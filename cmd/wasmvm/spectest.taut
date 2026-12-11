@@ -8,7 +8,7 @@ import std.encoding.json.{JsonValue}
 import std.os.fs
 import std.os.io.{println}
 import wasmvm.wasm.{
-    WasmError, ErrorKind, FeatureSet, Value, ValKind, ValType, RefType, HeapType, HeapKind, CompKind, Limits,
+    WasmError, ErrorKind, TrapCode, FeatureSet, Value, ValKind, ValType, RefType, HeapType, HeapKind, CompKind, Limits,
 }
 import wasmvm.core.module.{ValidatedModule, ExternalKind}
 import wasmvm.core.decode.{decode_module, DecodeLimits}
@@ -17,7 +17,7 @@ import wasmvm.engine.memory.{LinearMemory}
 import wasmvm.engine.state.{Instance, TableInst, GlobalInst, StoreConfig}
 import wasmvm.engine.heap.{handle_tag, TAG_NULL, TAG_FUNC, TAG_I31, TAG_STRUCT, TAG_ARRAY, TAG_EXTERN, TAG_EXN}
 import wasmvm.engine.execute.{
-    LinkImports, instantiate_with_imports_no_start, ExecSession, StepOutcome, resume_session, call_func,
+    LinkImports, instantiate_with_imports_no_start, apply_active_segments, ExecSession, StepOutcome, resume_session, call_func,
 }
 import wasmvm.vm.{Engine, BackendKind}
 
@@ -39,48 +39,6 @@ pure fn parse_u64_decimal(s Text) UInt64 {
         i += 1
     }
     if neg { 0u64.wrapping_sub(acc) } else { acc }
-}
-
-pure fn hex_digit_val(b Int) Int {
-    if b >= 48 && b <= 57 { return b - 48 }
-    if b >= 65 && b <= 70 { return b - 55 }
-    if b >= 97 && b <= 102 { return b - 87 }
-    -1
-}
-
-pure fn parse_hex4(b Bytes, off Int) Int {
-    if off + 4 > len(b) { return -1 }
-    let d0 = hex_digit_val(b[off] as Int)
-    let d1 = hex_digit_val(b[off + 1] as Int)
-    let d2 = hex_digit_val(b[off + 2] as Int)
-    let d3 = hex_digit_val(b[off + 3] as Int)
-    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 { return -1 }
-    (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
-}
-
-// Convert UTF-16 JSON surrogate pairs (`\uD800..\uDBFF\uDC00..\uDFFF`) to raw 4-byte UTF-8 before JSON parsing.
-pure fn preprocess_json_surrogates(src Bytes) Text {
-    let n = len(src)
-    var out = Bytes.with_capacity(n)
-    var i = 0
-    while i < n {
-        if src[i] == 92u8 && i + 11 < n && src[i + 1] == 117u8 && src[i + 6] == 92u8 && src[i + 7] == 117u8 {
-            let hi = parse_hex4(src, i + 2)
-            let lo = parse_hex4(src, i + 8)
-            if hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF {
-                let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
-                out.push((0xF0 | ((cp >> 18) & 0x07)) as UInt8)
-                out.push((0x80 | ((cp >> 12) & 0x3F)) as UInt8)
-                out.push((0x80 | ((cp >> 6) & 0x3F)) as UInt8)
-                out.push((0x80 | (cp & 0x3F)) as UInt8)
-                i += 12
-                continue
-            }
-        }
-        out.push(src[i])
-        i += 1
-    }
-    out.to_text()
 }
 
 pure fn dirname_of(path Text) Text {
@@ -150,7 +108,7 @@ pure fn parse_arg_json(jv JsonValue) Value {
         return Value { kind = ValKind.Ref, lo = 0u64, hi = 0u64 }
     }
     let id = parse_u64_decimal(val_s)
-    if ty == "externref" {
+    if ty == "externref" || ty == "anyref" {
         return Value { kind = ValKind.Ref, lo = (TAG_EXTERN << 60) | (id & 0xFFFFFFFFu64), hi = 0u64 }
     }
     Value { kind = ValKind.Ref, lo = (TAG_FUNC << 60) | (id & 0xFFFFFFFFu64), hi = 0u64 }
@@ -289,10 +247,94 @@ pure fn check_limits_compat(prov Limits, req Limits) Bool {
     check_limits_compat_cur(prov, prov.min, req)
 }
 
+record SharedBinding {
+    kind Int        // 0 = memory, 1 = table, 2 = global
+    local_idx Int
+    owner_idx Int   // index into `registry` of canonical owner
+    owner_slot Int  // slot index inside canonical owner
+}
+
 record NamedInst {
     name Text
     reg_as Text
     inst Instance
+    bindings List[SharedBinding]
+    active Bool
+}
+
+pure fn find_canonical_owner(registry List[NamedInst], prov_idx Int, kind Int, slot Int) (Int, Int) {
+    let entry = registry[prov_idx]
+    let rslot = if kind == 0 { entry.inst.resolve_mem(slot) }
+        else if kind == 1 { entry.inst.resolve_table(slot) }
+        else { entry.inst.resolve_global(slot) }
+    var bi = 0
+    while bi < entry.bindings.len() {
+        let b = entry.bindings[bi]
+        if b.kind == kind && b.local_idx == rslot {
+            return (b.owner_idx, b.owner_slot)
+        }
+        bi += 1
+    }
+    (prov_idx, rslot)
+}
+
+fn sync_in(inout inst Instance, bindings List[SharedBinding], registry List[NamedInst]) {
+    var i = 0
+    while i < bindings.len() {
+        let b = bindings[i]
+        if b.owner_idx >= 0 && b.owner_idx < registry.len() {
+            let own = registry[b.owner_idx].inst
+            if b.kind == 0 && b.local_idx < inst.memories.len() && b.owner_slot < own.memories.len() {
+                inst.memories[b.local_idx] = own.memories[b.owner_slot]
+            } else if b.kind == 1 && b.local_idx < inst.tables.len() && b.owner_slot < own.tables.len() {
+                inst.tables[b.local_idx] = own.tables[b.owner_slot]
+            } else if b.kind == 2 && b.local_idx < inst.globals.len() && b.owner_slot < own.globals.len() {
+                inst.globals[b.local_idx] = own.globals[b.owner_slot]
+            }
+        }
+        i += 1
+    }
+}
+
+fn sync_out(inst Instance, bindings List[SharedBinding], inout registry List[NamedInst]) {
+    var i = 0
+    while i < bindings.len() {
+        let b = bindings[i]
+        if b.owner_idx >= 0 && b.owner_idx < registry.len() {
+            var oe = registry[b.owner_idx]
+            var oi = oe.inst
+            if b.kind == 0 {
+                let rl = inst.resolve_mem(b.local_idx)
+                if rl < inst.memories.len() && b.owner_slot < oi.memories.len() {
+                    oi.memories[b.owner_slot] = inst.memories[rl]
+                }
+            } else if b.kind == 1 {
+                let rl = inst.resolve_table(b.local_idx)
+                if rl < inst.tables.len() && b.owner_slot < oi.tables.len() {
+                    oi.tables[b.owner_slot] = inst.tables[rl]
+                }
+            } else if b.kind == 2 {
+                let rl = inst.resolve_global(b.local_idx)
+                if rl < inst.globals.len() && b.owner_slot < oi.globals.len() {
+                    oi.globals[b.owner_slot] = inst.globals[rl]
+                }
+            }
+            registry[b.owner_idx] = NamedInst { name = oe.name, reg_as = oe.reg_as, inst = oi, bindings = oe.bindings, active = oe.active }
+        }
+        i += 1
+    }
+}
+
+pure fn parse_colon_pair(s Text) (Int, Int) {
+    let n = len(s)
+    var sep = -1
+    var i = 0
+    while i < n {
+        if s.byte_at(i) == 58 { sep = i; break }
+        i += 1
+    }
+    if sep < 0 { return (parse_u64_decimal(s) as Int, 0) }
+    (parse_u64_decimal(s[..sep]) as Int, parse_u64_decimal(s[(sep + 1)..]) as Int)
 }
 
 record NamedDef {
@@ -459,10 +501,18 @@ pure fn func_sig_matches(a_vm ValidatedModule, a_tidx Int, b_vm ValidatedModule,
     type_is_subtype_cross(a_vm, a_tidx, b_vm, b_tidx, 8)
 }
 
-fn resolve_spec_imports(vm ValidatedModule, registry List[NamedInst]) Result[LinkImports, WasmError] {
+fn resolve_spec_imports(vm ValidatedModule, registry List[NamedInst]) Result[(LinkImports, List[SharedBinding]), WasmError] {
     var mems List[LinearMemory] = []
     var tbls List[TableInst] = []
     var glbs List[GlobalInst] = []
+    var tag_ids List[Int] = []
+    var bindings List[SharedBinding] = []
+    var mem_aliases List[Int] = []
+    var table_aliases List[Int] = []
+    var global_aliases List[Int] = []
+    var has_mem_alias = false
+    var has_table_alias = false
+    var has_global_alias = false
     var fcnt = 0
     var i = 0
     while i < vm.raw.imports.len() {
@@ -491,6 +541,8 @@ fn resolve_spec_imports(vm ValidatedModule, registry List[NamedInst]) Result[Lin
                     if imp.global_ty.mutable {
                         return Err(WasmError.link("incompatible import type: spectest globals are immutable"))
                     }
+                    let slot_g = glbs.len()
+                    global_aliases.push(slot_g)
                     if nm == "global_i32" && (imp.global_ty.val_ty.kind as Int) == (ValKind.I32 as Int) {
                         glbs.push(GlobalInst { lo = 666u64, hi = 0u64, mutable = false, val_ty = ValType.i32() })
                     } else if nm == "global_i64" && (imp.global_ty.val_ty.kind as Int) == (ValKind.I64 as Int) {
@@ -509,17 +561,20 @@ fn resolve_spec_imports(vm ValidatedModule, registry List[NamedInst]) Result[Lin
                         if !check_limits_compat(prov_lim, imp.mem_ty.limits) {
                             return Err(WasmError.link("incompatible spectest memory limits"))
                         }
+                        mem_aliases.push(mems.len())
                         mems.push(LinearMemory.new(prov_lim, 256 * 1024 * 1024)?)
                     } else {
                         return Err(WasmError.link(f"unknown spectest memory {nm}"))
                     }
                 }
                 ExternalKind.Table => {
-                    if nm == "table" {
-                        let prov_lim = Limits { min = 10, max = 20, has_max = true, is_memory64 = false, is_shared = false, page_size_log2 = 16 }
+                    if nm == "table" || nm == "table64" {
+                        let is64 = nm == "table64"
+                        let prov_lim = Limits { min = 10, max = 20, has_max = true, is_memory64 = is64, is_shared = false, page_size_log2 = 16 }
                         if !check_limits_compat(prov_lim, imp.table_ty.limits) || !imp.table_ty.elem.nullable || (imp.table_ty.elem.heap.kind as Int) != (HeapKind.Func as Int) {
                             return Err(WasmError.link("incompatible spectest table import"))
                         }
+                        table_aliases.push(tbls.len())
                         tbls.push(TableInst.new(prov_lim, imp.table_ty.elem, 0u64, 1000000)?)
                     } else {
                         return Err(WasmError.link(f"unknown spectest table {nm}"))
@@ -545,10 +600,24 @@ fn resolve_spec_imports(vm ValidatedModule, registry List[NamedInst]) Result[Lin
                 ExternalKind.Memory => {
                     match src.find_export_memory(nm) {
                         Some(midx) => {
-                            let pm = src.memories[midx]
-                            if !check_limits_compat(pm.limits, imp.mem_ty.limits) {
+                            let (oi, oslot) = find_canonical_owner(registry, found, 0, midx)
+                            let pm = registry[oi].inst.memories[oslot]
+                            if !check_limits_compat_cur(pm.limits, pm.page_count(), imp.mem_ty.limits) {
                                 return Err(WasmError.link("incompatible memory import"))
                             }
+                            let local_slot = mems.len()
+                            var alias_to Int = local_slot
+                            var bk = 0
+                            while bk < bindings.len() {
+                                if bindings[bk].kind == 0 && bindings[bk].owner_idx == oi && bindings[bk].owner_slot == oslot {
+                                    alias_to = bindings[bk].local_idx
+                                    has_mem_alias = true
+                                    break
+                                }
+                                bk += 1
+                            }
+                            mem_aliases.push(alias_to)
+                            bindings.push(SharedBinding { kind = 0, local_idx = local_slot, owner_idx = oi, owner_slot = oslot })
                             mems.push(pm)
                         }
                         None => { return Err(WasmError.link(f"unknown memory export {m}.{nm}")) }
@@ -557,10 +626,24 @@ fn resolve_spec_imports(vm ValidatedModule, registry List[NamedInst]) Result[Lin
                 ExternalKind.Table => {
                     match src.find_export_table(nm) {
                         Some(tidx) => {
-                            let pt = src.tables[tidx]
+                            let (oi, oslot) = find_canonical_owner(registry, found, 1, tidx)
+                            let pt = registry[oi].inst.tables[oslot]
                             if !check_limits_compat_cur(pt.limits, pt.elems.len(), imp.table_ty.limits) || !ref_types_equal_cross(src.module, pt.elem_type, vm, imp.table_ty.elem, 8) {
                                 return Err(WasmError.link("incompatible table import"))
                             }
+                            let local_slot = tbls.len()
+                            var alias_to Int = local_slot
+                            var bk = 0
+                            while bk < bindings.len() {
+                                if bindings[bk].kind == 1 && bindings[bk].owner_idx == oi && bindings[bk].owner_slot == oslot {
+                                    alias_to = bindings[bk].local_idx
+                                    has_table_alias = true
+                                    break
+                                }
+                                bk += 1
+                            }
+                            table_aliases.push(alias_to)
+                            bindings.push(SharedBinding { kind = 1, local_idx = local_slot, owner_idx = oi, owner_slot = oslot })
                             tbls.push(pt)
                         }
                         None => { return Err(WasmError.link(f"unknown table export {m}.{nm}")) }
@@ -569,7 +652,8 @@ fn resolve_spec_imports(vm ValidatedModule, registry List[NamedInst]) Result[Lin
                 ExternalKind.Global => {
                     match src.find_export_global(nm) {
                         Some(gidx) => {
-                            let pg = src.globals[gidx]
+                            let (oi, oslot) = find_canonical_owner(registry, found, 2, gidx)
+                            let pg = registry[oi].inst.globals[oslot]
                             let ok_ty = if pg.mutable {
                                 val_types_equal_cross(src.module, pg.val_ty, vm, imp.global_ty.val_ty, 8)
                             } else {
@@ -578,6 +662,19 @@ fn resolve_spec_imports(vm ValidatedModule, registry List[NamedInst]) Result[Lin
                             if pg.mutable != imp.global_ty.mutable || !ok_ty {
                                 return Err(WasmError.link("incompatible global import"))
                             }
+                            let local_slot = glbs.len()
+                            var alias_to Int = local_slot
+                            var bk = 0
+                            while bk < bindings.len() {
+                                if bindings[bk].kind == 2 && bindings[bk].owner_idx == oi && bindings[bk].owner_slot == oslot {
+                                    alias_to = bindings[bk].local_idx
+                                    has_global_alias = true
+                                    break
+                                }
+                                bk += 1
+                            }
+                            global_aliases.push(alias_to)
+                            bindings.push(SharedBinding { kind = 2, local_idx = local_slot, owner_idx = oi, owner_slot = oslot })
                             glbs.push(pg)
                         }
                         None => { return Err(WasmError.link(f"unknown global export {m}.{nm}")) }
@@ -602,6 +699,7 @@ fn resolve_spec_imports(vm ValidatedModule, registry List[NamedInst]) Result[Lin
                             if !types_equal_cross(src.module, stidx, vm, imp.tag_ty.type_idx, 8) {
                                 return Err(WasmError.link(f"incompatible tag import type {m}.{nm}"))
                             }
+                            tag_ids.push(src.resolve_tag_id(tgidx))
                         }
                         None => { return Err(WasmError.link(f"unknown tag export {m}.{nm}")) }
                     }
@@ -610,30 +708,68 @@ fn resolve_spec_imports(vm ValidatedModule, registry List[NamedInst]) Result[Lin
         }
         i += 1
     }
-    Ok(LinkImports {
+    let inst_id = registry.len() + 1
+    Ok((LinkImports {
         memories = mems,
         tables = tbls,
         globals = glbs,
         func_count = fcnt,
         check_imports = true,
         skip_active_data = false,
-    })
+        instance_id = inst_id,
+        tag_ids = tag_ids,
+        mem_aliases = if has_mem_alias { mem_aliases } else { [] },
+        table_aliases = if has_table_alias { table_aliases } else { [] },
+        global_aliases = if has_global_alias { global_aliases } else { [] },
+    }, bindings))
 }
 
-fn run_spec_call(inout inst Instance, fidx Int, args List[Value], inout registry List[NamedInst]) Result[List[Value], WasmError] {
-    if inst.module.raw.num_imported_funcs == 0 {
-        return call_func(inst, fidx, args)
-    }
+fn run_spec_call(inout inst Instance, bindings List[SharedBinding], fidx Int, args List[Value], inout registry List[NamedInst]) Result[List[Value], WasmError] {
+    sync_in(inst, bindings, registry)
     var session = ExecSession.start(inst, fidx, args)?
     var host_res List[Value] = []
     while true {
-        match resume_session(inst, session, host_res)? {
-            StepOutcome.Done(vals) => return Ok(vals)
-            StepOutcome.HostCall(_, m, nm, hargs) => {
+        match resume_session(inst, session, host_res) {
+            Ok(StepOutcome.Done(vals)) => {
+                sync_out(inst, bindings, registry)
+                return Ok(vals)
+            }
+            Ok(StepOutcome.HostCall(hfidx, m, nm, hargs)) => {
+                sync_out(inst, bindings, registry)
                 if m == "spectest" {
                     host_res = []
+                } else if m == "__cross_inst__" {
+                    let (owner_id, expect_tidx) = parse_colon_pair(nm)
+                    let found = owner_id - 1
+                    if found < 0 || found >= registry.len() {
+                        return Err(WasmError.trap_err(TrapCode.UndefinedElement, -1, "unknown cross-instance table entry"))
+                    }
+                    let te = registry[found]
+                    var target = te.inst
+                    let target_tidx = target.module.func_type_index(hfidx)
+                    if !func_sig_matches(target.module, target_tidx, inst.module, expect_tidx) {
+                        return Err(WasmError.trap_err(TrapCode.IndirectCallTypeMismatch, -1, "indirect call type mismatch"))
+                    }
+                    match run_spec_call(target, te.bindings, hfidx, hargs, registry) {
+                        Ok(res) => {
+                            registry[found] = NamedInst { name = te.name, reg_as = te.reg_as, inst = target, bindings = te.bindings, active = te.active }
+                            sync_in(inst, bindings, registry)
+                            host_res = res
+                        }
+                        Err(e) => {
+                            registry[found] = NamedInst { name = te.name, reg_as = te.reg_as, inst = target, bindings = te.bindings, active = te.active }
+                            sync_in(inst, bindings, registry)
+                            if (e.kind as Int) == (ErrorKind.GuestException as Int) {
+                                session.pending_exn_tag = target.last_exn_tag
+                                session.pending_exn_vals = target.last_exn_vals
+                                host_res = []
+                            } else {
+                                return Err(e)
+                            }
+                        }
+                    }
                 } else {
-                    // Cross-module call dispatch (writes back updated target state!)
+                    // Cross-module call dispatch (writes back updated target state + propagates exceptions!)
                     var found = -1
                     var ri = registry.len() - 1
                     while ri >= 0 {
@@ -643,15 +779,36 @@ fn run_spec_call(inout inst Instance, fidx Int, args List[Value], inout registry
                     if found < 0 {
                         return Err(WasmError.link(f"unresolved import {m}.{nm}"))
                     }
-                    var target = registry[found].inst
+                    let te = registry[found]
+                    var target = te.inst
                     match target.find_export_func(nm) {
                         Some(tfidx) => {
-                            host_res = run_spec_call(target, tfidx, hargs, registry)?
-                            registry[found] = NamedInst { name = registry[found].name, reg_as = registry[found].reg_as, inst = target }
+                            match run_spec_call(target, te.bindings, tfidx, hargs, registry) {
+                                Ok(res) => {
+                                    registry[found] = NamedInst { name = te.name, reg_as = te.reg_as, inst = target, bindings = te.bindings, active = te.active }
+                                    sync_in(inst, bindings, registry)
+                                    host_res = res
+                                }
+                                Err(e) => {
+                                    registry[found] = NamedInst { name = te.name, reg_as = te.reg_as, inst = target, bindings = te.bindings, active = te.active }
+                                    sync_in(inst, bindings, registry)
+                                    if (e.kind as Int) == (ErrorKind.GuestException as Int) {
+                                        session.pending_exn_tag = target.last_exn_tag
+                                        session.pending_exn_vals = target.last_exn_vals
+                                        host_res = []
+                                    } else {
+                                        return Err(e)
+                                    }
+                                }
+                            }
                         }
                         None => { return Err(WasmError.link(f"unresolved func {m}.{nm}")) }
                     }
                 }
+            }
+            Err(e) => {
+                sync_out(inst, bindings, registry)
+                return Err(e)
             }
         }
     }
@@ -663,29 +820,47 @@ pure fn find_target_inst(registry List[NamedInst], mod_opt Option[Text]) Int {
         Some(nm) => {
             var i = registry.len() - 1
             while i >= 0 {
-                if registry[i].name == nm { return i }
+                if registry[i].active && registry[i].name == nm { return i }
                 i -= 1
             }
             -1
         }
-        None => registry.len() - 1
+        None => {
+            var i = registry.len() - 1
+            while i >= 0 {
+                if registry[i].active { return i }
+                i -= 1
+            }
+            -1
+        }
     }
 }
 
-fn compile_and_instantiate_spec(mbytes Bytes, feats FeatureSet, limits DecodeLimits, store_cfg StoreConfig, inout registry List[NamedInst]) Result[Instance, WasmError] {
+fn compile_and_instantiate_spec(mbytes Bytes, feats FeatureSet, limits DecodeLimits, store_cfg StoreConfig, inout registry List[NamedInst]) Result[Int, WasmError] {
     let unval = decode_module(mbytes, feats, limits)?
     let vm = validate_module(unval, feats)?
-    let imps = resolve_spec_imports(vm, registry)?
+    let (imps_raw, bindings) = resolve_spec_imports(vm, registry)?
+    let imps = LinkImports { ..imps_raw, skip_active_data = true }
     var ins = instantiate_with_imports_no_start(vm, store_cfg, imps)?
+    let my_idx = registry.len()
+    registry.push(NamedInst { name = "", reg_as = "", inst = ins, bindings = bindings, active = false })
+    let seg_res = apply_active_segments(ins)
+    // Always sync partial active elem/data writes to imported owners & preserve instance slot even on trap!
+    sync_out(ins, bindings, registry)
+    registry[my_idx] = NamedInst { name = "", reg_as = "", inst = ins, bindings = bindings, active = false }
+    discard seg_res?
     if ins.module.raw.has_start {
-        discard run_spec_call(ins, ins.module.raw.start_func, [], registry)?
+        let st_res = run_spec_call(ins, bindings, ins.module.raw.start_func, [], registry)
+        sync_out(ins, bindings, registry)
+        registry[my_idx] = NamedInst { name = "", reg_as = "", inst = ins, bindings = bindings, active = false }
+        discard st_res?
     }
-    Ok(ins)
+    Ok(my_idx)
 }
 
 pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int) Int {
     let raw = match fs.read_bytes(script_path) {
-        Ok(b) => preprocess_json_surrogates(b)
+        Ok(b) => b.to_text()
         Err(_) => {
             println(f"{{\"error\":\"cannot read {script_path}\"}}")
             return 1
@@ -737,8 +912,9 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
                 }
             }
             match compile_and_instantiate_spec(mbytes, feats, limits, store_cfg, registry) {
-                Ok(ins) => {
-                    registry.push(NamedInst { name = mname, reg_as = "", inst = ins })
+                Ok(my_idx) => {
+                    let cur = registry[my_idx]
+                    registry[my_idx] = NamedInst { name = mname, reg_as = "", inst = cur.inst, bindings = cur.bindings, active = true }
                     passed += 1
                 }
                 Err(e) => {
@@ -789,8 +965,9 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
                 if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} unknown module_definition {dname}") }
             } else {
                 match compile_and_instantiate_spec(defs[found_def].bytes, feats, limits, store_cfg, registry) {
-                    Ok(ins) => {
-                        registry.push(NamedInst { name = iname, reg_as = "", inst = ins })
+                    Ok(my_idx) => {
+                        let cur = registry[my_idx]
+                        registry[my_idx] = NamedInst { name = iname, reg_as = "", inst = cur.inst, bindings = cur.bindings, active = true }
                         passed += 1
                     }
                     Err(e) => {
@@ -804,7 +981,7 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
             let idx = find_target_inst(registry, cmd_v.get_str("name"))
             if idx >= 0 && idx < registry.len() {
                 let cur = registry[idx]
-                registry[idx] = NamedInst { name = cur.name, reg_as = as_name, inst = cur.inst }
+                registry[idx] = NamedInst { name = cur.name, reg_as = as_name, inst = cur.inst, bindings = cur.bindings, active = cur.active }
             }
         } else if ctype == "assert_invalid" || ctype == "assert_malformed" {
             let mtype = match cmd_v.get_str("module_type") { Some(t) => t, None => "binary" }
@@ -869,19 +1046,20 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
                     }
                 }
                 match cur_inst.find_export_func(field) {
-                    Some(fidx) => { eval_res = run_spec_call(cur_inst, fidx, cargs, registry) }
+                    Some(fidx) => { eval_res = run_spec_call(cur_inst, cur_entry.bindings, fidx, cargs, registry) }
                     None => { eval_res = Err(WasmError.link(f"export `{field}` not found")) }
                 }
             } else if atype == "get" {
+                sync_in(cur_inst, cur_entry.bindings, registry)
                 match cur_inst.find_export_global(field) {
                     Some(gidx) => {
-                        let g = cur_inst.globals[gidx]
+                        let g = cur_inst.globals[cur_inst.resolve_global(gidx)]
                         eval_res = Ok([Value { kind = g.val_ty.kind, lo = g.lo, hi = g.hi }])
                     }
                     None => { eval_res = Err(WasmError.link(f"global `{field}` not found")) }
                 }
             }
-            registry[idx] = NamedInst { name = cur_entry.name, reg_as = cur_entry.reg_as, inst = cur_inst }
+            registry[idx] = NamedInst { name = cur_entry.name, reg_as = cur_entry.reg_as, inst = cur_inst, bindings = cur_entry.bindings, active = cur_entry.active }
 
             if ctype == "action" {
                 match eval_res {

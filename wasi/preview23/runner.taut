@@ -3,6 +3,7 @@
 // resumable core engine with zero-GC Canonical ABI streams, futures, waitable sets, and `cabi_realloc`.
 
 import std.collections
+import std.os.fs
 import std.os.io
 import std.time
 import wasmvm.wasm.{WasmError, ErrorKind, FeatureSet, Value}
@@ -27,6 +28,7 @@ const CM_EVENT_FUTURE_WRITE UInt32 = 5u32
 pub record ComponentRunConfig {
     args List[Text]
     env List[(Text, Text)]
+    preopens List[(Text, Text, Bool)]
     stdin_buf Bytes
     capture_stdio Bool
     deterministic_seed UInt64
@@ -37,6 +39,7 @@ impl ComponentRunConfig {
         ComponentRunConfig {
             args = args,
             env = [],
+            preopens = [],
             stdin_buf = Bytes.new(0),
             capture_stdio = false,
             deterministic_seed = 0u64,
@@ -107,6 +110,14 @@ pub record ComponentRuntime {
     streams List[CmStream]
     futures List[CmFuture]
     wait_sets List[CmWaitSet]
+    fs_descs List[CmFsDesc]
+    dir_streams List[CmDirStream]
+    file_streams List[CmFileStream]
+    http_fields List[CmHttpFields]
+    http_reqs List[CmHttpReq]
+    http_resps List[CmHttpResp]
+    http_bodies List[CmHttpBody]
+    http_future_resps List[CmHttpFutureResp]
 }
 
 pure fn strip_version(mod_name Text) Text {
@@ -146,6 +157,25 @@ impl ComponentRuntime {
             streams = [],
             futures = [],
             wait_sets = [CmWaitSet { active = false, events = [] }], // index 0 unused
+            fs_descs = [],
+            dir_streams = [],
+            file_streams = [],
+            http_fields = [],
+            http_reqs = [],
+            http_resps = [],
+            http_bodies = [],
+            http_future_resps = [],
+        }
+    }
+
+    fn close_all_host_fds(inout self) {
+        var i = 0
+        while i < self.fs_descs.len() {
+            if self.fs_descs[i].open && self.fs_descs[i].host_fd >= 0 {
+                discard fs.close_fd(self.fs_descs[i].host_fd)
+                self.fs_descs[i] = CmFsDesc { ..self.fs_descs[i], open = false, host_fd = -1 }
+            }
+            i += 1
         }
     }
 
@@ -661,8 +691,59 @@ impl ComponentRuntime {
                 let ptr = args[1].lo as UInt32
                 let n = (args[2].lo as UInt32) as Int
                 let retptr = args[3].lo as UInt32
+                let chunk = if n > 0 { inst.memories[0].read_slice(ptr as UInt64, n, -1)? } else { Bytes.new(0) }
+                if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_FS_OUT_STREAM {
+                    let fsi = self.h_idx[h]
+                    let fst = self.file_streams[fsi]
+                    let hfd = self.fs_descs[fst.desc_idx].host_fd
+                    var wr_err = -1
+                    if len(chunk) > 0 {
+                        if fst.append {
+                            discard fs.lseek_fd(hfd, 0, fs.SEEK_END)
+                        } else {
+                            discard fs.lseek_fd(hfd, fst.offset, fs.SEEK_START)
+                        }
+                        match fs.write_fd(hfd, chunk) {
+                            Ok(wn) => {
+                                self.file_streams[fsi] = CmFileStream { ..fst, offset = fst.offset + wn }
+                            }
+                            Err(e) => { wr_err = cm_posix_err_to_fs(e) as Int }
+                        }
+                    }
+                    var mem = inst.memories[0]
+                    if wr_err >= 0 {
+                        let eh = self.alloc_handle(HK_IO_ERR, wr_err)
+                        discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)? // Err(LastOperationFailed(eh))
+                        discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, 0u8, -1)?
+                        discard mem.store_u32((retptr as UInt64) + 8u64, 0u64, eh as UInt32, -1)?
+                    } else {
+                        discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+                    }
+                    inst.memories[0] = mem
+                    return Ok([])
+                }
+                if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_HTTP_OUT_STREAM {
+                    let bidx = self.h_idx[h]
+                    var b = self.http_bodies[bidx]
+                    let next_w = b.written + (len(chunk) as Int64)
+                    if b.has_content_len && next_w > b.expected_len {
+                        var mem = inst.memories[0]
+                        let eh = self.alloc_handle(HK_IO_ERR, 0)
+                        discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)? // Err(LastOperationFailed)
+                        discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, 0u8, -1)?
+                        discard mem.store_u32((retptr as UInt64) + 8u64, 0u64, eh as UInt32, -1)?
+                        inst.memories[0] = mem
+                        return Ok([])
+                    }
+                    b.buf.append(chunk)
+                    b.written = next_w
+                    self.http_bodies[bidx] = b
+                    var mem = inst.memories[0]
+                    discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+                    inst.memories[0] = mem
+                    return Ok([])
+                }
                 if n > 0 {
-                    let chunk = inst.memories[0].read_slice(ptr as UInt64, n, -1)?
                     if h == 3 { self.emit_stderr(chunk) } else { self.emit_stdout(chunk) }
                 }
                 var mem = inst.memories[0]
@@ -682,8 +763,48 @@ impl ComponentRuntime {
                 return Ok([Value.i32(ph as Int32)])
             }
             if fn_name == "[method]input-stream.read" || fn_name == "[method]input-stream.blocking-read" {
+                let h = (args[0].lo as UInt32) as Int
                 let max_n = args[1].lo as Int
                 let retptr = args[2].lo as UInt32
+                if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_FS_IN_STREAM {
+                    let fsi = self.h_idx[h]
+                    let fst = self.file_streams[fsi]
+                    let hfd = self.fs_descs[fst.desc_idx].host_fd
+                    let want = if max_n > 65536 { 65536 } else if max_n < 0 { 0 } else { max_n }
+                    discard fs.lseek_fd(hfd, fst.offset, fs.SEEK_START)
+                    match fs.read_fd(hfd, want) {
+                        Ok(chunk) => {
+                            let got = len(chunk)
+                            if got == 0 {
+                                var mem = inst.memories[0]
+                                discard mem.fill(retptr as UInt64, 0u8, 12u64, -1)?
+                                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)? // Err(StreamError::Closed)
+                                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, 1u8, -1)?
+                                inst.memories[0] = mem
+                                return Ok([])
+                            }
+                            self.file_streams[fsi] = CmFileStream { ..fst, offset = fst.offset + got }
+                            let dp = self.cabi_alloc(inst, 1, got)?
+                            var mem = inst.memories[0]
+                            discard mem.write_bytes_at(dp as UInt64, chunk, 0, got, -1)?
+                            discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+                            discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, dp, -1)?
+                            discard mem.store_u32((retptr as UInt64) + 8u64, 0u64, got as UInt32, -1)?
+                            inst.memories[0] = mem
+                            return Ok([])
+                        }
+                        Err(e) => {
+                            let eh = self.alloc_handle(HK_IO_ERR, cm_posix_err_to_fs(e) as Int)
+                            var mem = inst.memories[0]
+                            discard mem.fill(retptr as UInt64, 0u8, 12u64, -1)?
+                            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                            discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, 0u8, -1)?
+                            discard mem.store_u32((retptr as UInt64) + 8u64, 0u64, eh as UInt32, -1)?
+                            inst.memories[0] = mem
+                            return Ok([])
+                        }
+                    }
+                }
                 let rem = len(self.config.stdin_buf) - self.stdin_pos
                 if rem <= 0 {
                     var mem = inst.memories[0]
@@ -804,12 +925,25 @@ impl ComponentRuntime {
             }
         }
 
-        // --- WASI Filesystem Preopens (0.2) ---
-        if base_mod == "wasi:filesystem/preopens" && fn_name == "get-directories" {
-            let retptr = args[0].lo as UInt32
+        // --- WASI Filesystem (0.2 & 0.3), WASI HTTP (0.2 & 0.3), WASI Sockets (0.2 & 0.3) ---
+        if let Some(res_fs) = dispatch_wasi_fs(self, base_mod, fn_name, args, inst)? {
+            return Ok(res_fs)
+        }
+        if let Some(res_http) = dispatch_wasi_http(self, mod_name, base_mod, fn_name, args, inst)? {
+            return Ok(res_http)
+        }
+        if let Some(res_sock) = dispatch_wasi_sockets(self, base_mod, fn_name, args, inst)? {
+            return Ok(res_sock)
+        }
+
+        if base_mod == "wasi:io/error" && fn_name == "[method]error.to-debug-string" {
+            let retptr = args[1].lo as UInt32
+            let msg = Bytes.from_text("wasi io error")
+            let mp = self.cabi_alloc(inst, 1, len(msg))?
             var mem = inst.memories[0]
-            discard mem.store_u32(retptr as UInt64, 0u64, 0u32, -1)?
-            discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, 0u32, -1)?
+            discard mem.write_bytes_at(mp as UInt64, msg, 0, len(msg), -1)?
+            discard mem.store_u32(retptr as UInt64, 0u64, mp, -1)?
+            discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, len(msg) as UInt32, -1)?
             inst.memories[0] = mem
             return Ok([])
         }
@@ -913,6 +1047,7 @@ pub fn run_wasi_component(comp_bytes Bytes, cfg ComponentRunConfig) Result[(Int,
                     }
                 }
                 let code = if rt.exited { rt.exit_code } else if rt.task_returned { rt.task_exit_code } else { 0 }
+                rt.close_all_host_fds()
                 return Ok((code, rt.stdout_captured, rt.stderr_captured))
             }
         }
@@ -921,6 +1056,7 @@ pub fn run_wasi_component(comp_bytes Bytes, cfg ComponentRunConfig) Result[(Int,
     // Fallback to WASI Preview 2 sync CLI entrypoint!
     if p2_run_idx >= 0 {
         let p2_out = call_component_export(rt, inst, p2_run_idx, [])
+        rt.close_all_host_fds()
         match p2_out {
             Err(e) => {
                 if (e.kind as Int) == (ErrorKind.Exit as Int) {

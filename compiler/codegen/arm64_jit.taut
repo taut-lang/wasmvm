@@ -38,7 +38,7 @@ import wasmvm.core.module.{
     OP_REF_NULL, OP_REF_IS_NULL, OP_REF_EQ,
     OP_BASE_FB, OP_BASE_FD, OP_BASE_FE,
     OP_STRUCT_NEW, OP_STRUCT_NEW_DEFAULT, OP_STRUCT_GET, OP_STRUCT_SET,
-    OP_ARRAY_GET, OP_ARRAY_SET, OP_ARRAY_LEN, OP_REF_I31, OP_I31_GET_S, OP_I31_GET_U,
+    OP_ARRAY_NEW_FIXED, OP_ARRAY_GET, OP_ARRAY_SET, OP_ARRAY_LEN, OP_REF_I31, OP_I31_GET_S, OP_I31_GET_U,
     OP_ATOMIC_NOTIFY, OP_ATOMIC_WAIT32, OP_ATOMIC_FENCE,
     OP_I32_ATOMIC_LOAD, OP_I64_ATOMIC_LOAD, OP_I32_ATOMIC_STORE, OP_I64_ATOMIC_STORE,
     OP_I32_ATOMIC_RMW_ADD, OP_I64_ATOMIC_RMW_ADD, OP_I32_ATOMIC_RMW_SUB, OP_I32_ATOMIC_RMW_AND,
@@ -64,6 +64,7 @@ const VK_F64_LOCAL Int = 6 // Deferred `f64` local (`reg` = local idx)
 const VK_F64_CONST Int = 7 // Immediate 64-bit FP bits (`const_val`)
 const VK_V128_REG Int = 8  // Physical NEON 128-bit register `v0..v31` (`reg`)
 const VK_V128_LOCAL Int = 9 // Deferred `v128` local (`reg` = local idx)
+const VK_ARR_IDX Int = 10  // Distinct immutable array[0..1] deferred index (`reg` = GPR holding 0 or 1)
 
 record VSlot {
     kind Int
@@ -936,11 +937,32 @@ pure fn detect_private_single_word_loop(code List[Instr], loop_pc Int, mem0_min_
 // Detect a straight-line non-allocating loop whose ONLY GC field ops are `struct.set`/`struct.get`
 // on one fixed `(tidx, fidx)` of a hoisted immutable array's elements `e0, e1` (`idx <= 1`).
 // Returns `(hgi, tidx, fidx, is_32)` packed, or `hgi = -1` if ineligible.
-pure fn detect_imm_arr2_struct_loop(vm ValidatedModule, code List[Instr], loop_pc Int, plan LocalPlan) (Int, Int, Int, Bool) {
-    if plan.hoisted_globals.len() == 0 { return (-1, -1, -1, false) }
+pure fn is_distinct_struct_pair_global(vm ValidatedModule, gidx Int) Bool {
+    let local_g = gidx - vm.raw.num_imported_globals
+    if local_g < 0 || local_g >= vm.raw.globals.len() { return false }
+    let gdecl = vm.raw.globals[local_g]
+    if gdecl.ty.mutable { return false }
+    let expr = gdecl.init_expr
+    var last_idx = expr.len() - 1
+    while last_idx >= 0 && expr[last_idx].op == OP_END { last_idx -= 1 }
+    if last_idx < 2 { return false }
+    if expr[last_idx].op != OP_ARRAY_NEW_FIXED || expr[last_idx].imm_b != 2i64 { return false }
+    var snew_cnt = 0
+    var i = 0
+    while i < last_idx {
+        let eop = expr[i].op
+        if eop == OP_GLOBAL_GET { return false }
+        if eop == OP_STRUCT_NEW || eop == OP_STRUCT_NEW_DEFAULT { snew_cnt += 1 }
+        i += 1
+    }
+    snew_cnt == 2
+}
+
+pure fn detect_imm_arr2_struct_loop(vm ValidatedModule, code List[Instr], loop_pc Int, plan LocalPlan) (Int, Int, Int, Bool, Bool) {
+    if plan.hoisted_globals.len() == 0 { return (-1, -1, -1, false, false) }
     var li = 0
     while li < plan.local_nonnull.len() {
-        if plan.local_nonnull[li] { return (-1, -1, -1, false) }
+        if plan.local_nonnull[li] { return (-1, -1, -1, false, false) }
         li += 1
     }
     var target_hgi = -1
@@ -948,6 +970,7 @@ pure fn detect_imm_arr2_struct_loop(vm ValidatedModule, code List[Instr], loop_p
     var target_fidx = -1
     var saw_get = false
     var saw_set = false
+    var trap_free_pure = true
     var pc = loop_pc + 1
     let n = code.len()
     while pc < n {
@@ -956,34 +979,46 @@ pure fn detect_imm_arr2_struct_loop(vm ValidatedModule, code List[Instr], loop_p
             if target_hgi >= 0 && saw_get && saw_set && target_tidx >= 0 && target_tidx < vm.raw.types.len() && target_fidx >= 0 && target_fidx < vm.raw.types[target_tidx].fields.len() {
                 let fk = vm.raw.types[target_tidx].fields[target_fidx].val_ty.kind as Int
                 let is_32 = fk == (ValKind.I32 as Int) || fk == (ValKind.F32 as Int)
-                return (target_hgi, target_tidx, target_fidx, is_32)
+                let distinct = trap_free_pure && is_distinct_struct_pair_global(vm, plan.hoisted_globals[target_hgi])
+                return (target_hgi, target_tidx, target_fidx, is_32, distinct)
             }
-            return (-1, -1, -1, false)
+            return (-1, -1, -1, false, false)
         }
         if op == OP_BLOCK || op == OP_LOOP || op == OP_IF || op == OP_ELSE || op == OP_CALL || op == OP_RETURN || op == OP_UNREACHABLE || op == OP_STRUCT_NEW || op == OP_STRUCT_NEW_DEFAULT || op == OP_ARRAY_SET || op == OP_MEMORY_GROW || op == OP_MEMORY_FILL {
-            return (-1, -1, -1, false)
+            return (-1, -1, -1, false, false)
+        }
+        if op == OP_BR || op == OP_BR_TABLE || (op == OP_BR_IF && code[pc].imm_a != 0i64) ||
+           op == OP_DROP || op == OP_SELECT || op == OP_SELECT_T || op == OP_GLOBAL_SET ||
+           op == OP_REF_EQ || op == OP_REF_IS_NULL || op == OP_REF_NULL ||
+           op == OP_I32_DIV_S || op == OP_I32_DIV_U || op == OP_I32_REM_S || op == OP_I32_REM_U ||
+           op == OP_I64_DIV_S || op == OP_I64_DIV_U || op == OP_I64_REM_S || op == OP_I64_REM_U ||
+           op == OP_I32_TRUNC_F64_S || op == OP_I32_TRUNC_F64_U ||
+           (op >= OP_I32_LOAD && op <= OP_I64_STORE32) {
+            trap_free_pure = false
         }
         if op == OP_ARRAY_GET {
             if pc < loop_pc + 3 || code[pc - 1].op != OP_I32_AND || code[pc - 2].op != OP_I32_CONST || code[pc - 2].imm_a != 1i64 {
-                return (-1, -1, -1, false)
+                return (-1, -1, -1, false, false)
             }
         } else if op == OP_GLOBAL_GET {
             let hgi = find_hoisted_global_idx(plan, code[pc].imm_a as Int)
             if hgi >= 0 && plan.hoisted_global_e0_regs[hgi] >= 0 && plan.hoisted_global_e1_regs[hgi] >= 0 {
-                if target_hgi >= 0 && target_hgi != hgi { return (-1, -1, -1, false) }
+                if target_hgi >= 0 && target_hgi != hgi { return (-1, -1, -1, false, false) }
                 target_hgi = hgi
+            } else {
+                trap_free_pure = false
             }
         } else if op == OP_STRUCT_GET || op == OP_STRUCT_SET {
             let tidx = code[pc].imm_a as Int
             let fidx = code[pc].imm_b as Int
-            if target_tidx >= 0 && (target_tidx != tidx || target_fidx != fidx) { return (-1, -1, -1, false) }
+            if target_tidx >= 0 && (target_tidx != tidx || target_fidx != fidx) { return (-1, -1, -1, false, false) }
             target_tidx = tidx
             target_fidx = fidx
             if op == OP_STRUCT_GET { saw_get = true } else { saw_set = true }
         }
         pc += 1
     }
-    (-1, -1, -1, false)
+    (-1, -1, -1, false, false)
 }
 
 // Detect a compact straight-line counting loop eligible for safe 4x/2x unrolling:
@@ -1337,6 +1372,7 @@ pure fn compile_func_arm64(
     var arr_sh_tidx = -1
     var arr_sh_fidx = -1
     var arr_sh_is32 = false
+    var arr_sh_distinct = false
     var arr_sh_depth = -1
     var arr_sh_last_rh = -1
     var arr_sh_last_rv = -1
@@ -1501,12 +1537,18 @@ pure fn compile_func_arm64(
                 }
                 if next_ins.op == OP_BR_IF {
                     if arr_sh_hgi >= 0 && arr_sh_last_rh >= 0 {
-                        let e0 = plan.hoisted_global_e0_regs[arr_sh_hgi] & 31
-                        let e1 = plan.hoisted_global_e1_regs[arr_sh_hgi] & 31
-                        buf.emit_u32_le(a64_cmp_reg(true, 13, e0))
-                        buf.emit_u32_le(a64_csel(!arr_sh_is32, 16, 14, 16, COND_EQ))
-                        buf.emit_u32_le(a64_cmp_reg(true, 13, e1))
-                        buf.emit_u32_le(a64_csel(!arr_sh_is32, 17, 14, 17, COND_EQ))
+                        if arr_sh_distinct {
+                            buf.emit_u32_le(a64_cmp_imm(false, 13, 0))
+                            buf.emit_u32_le(a64_csel(!arr_sh_is32, 16, 14, 16, COND_EQ))
+                            buf.emit_u32_le(a64_csel(!arr_sh_is32, 17, 14, 17, COND_NE))
+                        } else {
+                            let e0 = plan.hoisted_global_e0_regs[arr_sh_hgi] & 31
+                            let e1 = plan.hoisted_global_e1_regs[arr_sh_hgi] & 31
+                            buf.emit_u32_le(a64_cmp_reg(true, 13, e0))
+                            buf.emit_u32_le(a64_csel(!arr_sh_is32, 16, 14, 16, COND_EQ))
+                            buf.emit_u32_le(a64_cmp_reg(true, 13, e1))
+                            buf.emit_u32_le(a64_csel(!arr_sh_is32, 17, 14, 17, COND_EQ))
+                        }
                         arr_sh_last_rh = -1
                     }
                     ea_local = -1; fwd_sc_local = -1; fwd_v_local = -1; fwd_v_has_b16 = false; fwd_l32_local = -1
@@ -1674,12 +1716,14 @@ pure fn compile_func_arm64(
                 }
             }
             var direct_set = -1
-            if pc + 3 < n && code[pc + 3].op == OP_LOCAL_SET {
+            var direct_is_tee = false
+            if pc + 3 < n && (code[pc + 3].op == OP_LOCAL_SET || code[pc + 3].op == OP_LOCAL_TEE) {
                 let tl = code[pc + 3].imm_a as Int
                 if tl >= 0 && tl < plan.hw_reg.len() && plan.hw_reg[tl] >= 0 && plan.val_class[tl] == 0 {
                     let lr = plan.hw_reg[tl] & 31
                     if !reg_is_live_on_vstack(vstack, lr, plan) {
                         direct_set = tl
+                        direct_is_tee = code[pc + 3].op == OP_LOCAL_TEE
                     }
                 }
             }
@@ -1691,6 +1735,9 @@ pure fn compile_func_arm64(
                 if fwd_sc_local == direct_set || fwd_sc_val_local == direct_set { fwd_sc_local = -1 }
                 if fwd_v_local == direct_set || fwd_v_val_local == direct_set { fwd_v_local = -1; fwd_v_has_b16 = false }
                 if fwd_l32_local == direct_set || fwd_l32_val_local == direct_set { fwd_l32_local = -1 }
+                if direct_is_tee {
+                    vstack.push(VSlot { kind = VK_LOCAL, reg = direct_set, const_val = 0u64, is64 = false, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+                }
                 pc += 4
                 continue
             }
@@ -2223,18 +2270,31 @@ pure fn compile_func_arm64(
                 emit_cbz_trap(buf, true, rh, TrapCode.NullStructRef, cold_traps)
             }
             if arr_sh_hgi >= 0 && tidx == arr_sh_tidx && fidx == arr_sh_fidx {
-                let e0 = plan.hoisted_global_e0_regs[arr_sh_hgi] & 31
-                let e1 = plan.hoisted_global_e1_regs[arr_sh_hgi] & 31
-                if arr_sh_last_rh >= 0 {
-                    buf.emit_u32_le(a64_cmp_reg(true, 13, e0))
-                    buf.emit_u32_le(a64_csel(!arr_sh_is32, 16, 14, 16, COND_EQ))
-                    buf.emit_u32_le(a64_cmp_reg(true, 13, e1))
-                    buf.emit_u32_le(a64_csel(!arr_sh_is32, 17, 14, 17, COND_EQ))
-                    arr_sh_last_rh = -1
+                if arr_sh_distinct && h_s.kind == VK_ARR_IDX {
+                    let ri = h_s.reg & 31
+                    if arr_sh_last_rh >= 0 {
+                        buf.emit_u32_le(a64_cmp_imm(false, 13, 0))
+                        buf.emit_u32_le(a64_csel(!arr_sh_is32, 16, 14, 16, COND_EQ))
+                        buf.emit_u32_le(a64_csel(!arr_sh_is32, 17, 14, 17, COND_NE))
+                        arr_sh_last_rh = -1
+                    }
+                    buf.emit_u32_le(a64_cmp_imm(false, ri, 0))
+                    buf.emit_u32_le(a64_csel(!arr_sh_is32, dst, 16, 17, COND_EQ))
+                    vstack.push(mk_reg_slot(dst, !arr_sh_is32, -1i64))
+                } else {
+                    let e0 = plan.hoisted_global_e0_regs[arr_sh_hgi] & 31
+                    let e1 = plan.hoisted_global_e1_regs[arr_sh_hgi] & 31
+                    if arr_sh_last_rh >= 0 {
+                        buf.emit_u32_le(a64_cmp_reg(true, 13, e0))
+                        buf.emit_u32_le(a64_csel(!arr_sh_is32, 16, 14, 16, COND_EQ))
+                        buf.emit_u32_le(a64_cmp_reg(true, 13, e1))
+                        buf.emit_u32_le(a64_csel(!arr_sh_is32, 17, 14, 17, COND_EQ))
+                        arr_sh_last_rh = -1
+                    }
+                    buf.emit_u32_le(a64_cmp_reg(true, rh, e0))
+                    buf.emit_u32_le(a64_csel(!arr_sh_is32, dst, 16, 17, COND_EQ))
+                    vstack.push(mk_reg_slot(dst, !arr_sh_is32, -1i64))
                 }
-                buf.emit_u32_le(a64_cmp_reg(true, rh, e0))
-                buf.emit_u32_le(a64_csel(!arr_sh_is32, dst, 16, 17, COND_EQ))
-                vstack.push(mk_reg_slot(dst, !arr_sh_is32, -1i64))
             } else {
                 let is_32 = tidx >= 0 && tidx < vm.raw.types.len() && fidx >= 0 && fidx < vm.raw.types[tidx].fields.len() && ((vm.raw.types[tidx].fields[fidx].val_ty.kind as Int) == (ValKind.I32 as Int) || (vm.raw.types[tidx].fields[fidx].val_ty.kind as Int) == (ValKind.F32 as Int))
                 if is_32 {
@@ -2256,6 +2316,20 @@ pure fn compile_func_arm64(
             let v_s = pop_vslot(vstack)
             let h_s = pop_vslot(vstack)
             let rv = read_slot_reg(buf, v_s, 14, plan)
+            if arr_sh_hgi >= 0 && arr_sh_distinct && h_s.kind == VK_ARR_IDX && tidx == arr_sh_tidx && fidx == arr_sh_fidx {
+                if arr_sh_last_rh >= 0 {
+                    buf.emit_u32_le(a64_cmp_imm(false, 13, 0))
+                    buf.emit_u32_le(a64_csel(!arr_sh_is32, 16, 14, 16, COND_EQ))
+                    buf.emit_u32_le(a64_csel(!arr_sh_is32, 17, 14, 17, COND_NE))
+                }
+                let idx_r = h_s.reg & 31
+                if idx_r != 13 { buf.emit_u32_le(a64_mov_reg(true, 13, idx_r)) }
+                if rv != 14 { buf.emit_u32_le(a64_mov_reg(true, 14, rv)) }
+                arr_sh_last_rh = 13
+                arr_sh_last_rv = 14
+                pc += 1
+                continue
+            }
             let rh = read_slot_reg(buf, h_s, 13, plan)
             if !h_s.nonnull {
                 emit_cbz_trap(buf, true, rh, TrapCode.NullStructRef, cold_traps)
@@ -2312,25 +2386,37 @@ pure fn compile_func_arm64(
             if hgi >= 0 && plan.hoisted_global_len_regs[hgi] >= 0 && plan.hoisted_global_data_regs[hgi] >= 0 {
                 let lreg = plan.hoisted_global_len_regs[hgi] & 31
                 let dreg = plan.hoisted_global_data_regs[hgi] & 31
-                buf.emit_u32_le(a64_cmp_reg(false, ri, lreg))
-                emit_bcond_trap(buf, COND_HS, TrapCode.OutOfBoundsArrayAccess, cold_traps)
                 if idx_s.ubound >= 0i64 && idx_s.ubound <= 1i64 && plan.hoisted_global_e0_regs[hgi] >= 0 && plan.hoisted_global_e1_regs[hgi] >= 0 {
-                    // Direct fused `array.get; struct.get` on shadowed immutable array[0..1] -> 1-cycle `CSEL w_dst, w16, w17, EQ`!
+                    // Direct fused `array.get; struct.get` on shadowed immutable array[0..1] -> 5-cycle distinct-index bypass!
                     if arr_sh_hgi == hgi && pc + 1 < n && code[pc + 1].op == OP_STRUCT_GET && (code[pc + 1].imm_a as Int) == arr_sh_tidx && (code[pc + 1].imm_b as Int) == arr_sh_fidx {
+                        if !arr_sh_distinct {
+                            buf.emit_u32_le(a64_cmp_reg(false, ri, lreg))
+                            emit_bcond_trap(buf, COND_HS, TrapCode.OutOfBoundsArrayAccess, cold_traps)
+                        }
                         buf.emit_u32_le(a64_cmp_imm(false, ri, 0))
                         if arr_sh_last_rh >= 0 && arr_sh_last_rv >= 0 {
-                            let e0 = plan.hoisted_global_e0_regs[hgi] & 31
-                            let e1 = plan.hoisted_global_e1_regs[hgi] & 31
-                            // 1-level bypass: select obj1 & OLD x16/x17 at cycle 2, single CSEL vs w14 at cycle 5, THEN commit x16/x17 off critical path!
-                            buf.emit_u32_le(a64_csel(true, 15, e0, e1, COND_EQ))
-                            buf.emit_u32_le(a64_csel(!arr_sh_is32, dst, 16, 17, COND_EQ))
-                            buf.emit_u32_le(a64_cmp_reg(true, 15, 13))
-                            buf.emit_u32_le(a64_csel(!arr_sh_is32, dst, 14, dst, COND_EQ))
-                            buf.emit_u32_le(a64_cmp_reg(true, 13, e0))
-                            buf.emit_u32_le(a64_csel(!arr_sh_is32, 16, 14, 16, COND_EQ))
-                            buf.emit_u32_le(a64_cmp_reg(true, 13, e1))
-                            buf.emit_u32_le(a64_csel(!arr_sh_is32, 17, 14, 17, COND_EQ))
-                            arr_sh_last_rh = -1
+                            if arr_sh_distinct {
+                                // Distinct pair (`e0 != e1`, `len == 2`): `obj1 == obj0` iff `idx1 == idx0` (saves 1 full cycle + eliminates all in-loop stores/bounds checks)!
+                                buf.emit_u32_le(a64_csel(!arr_sh_is32, dst, 16, 17, COND_EQ))
+                                buf.emit_u32_le(a64_cmp_reg(false, ri, 13))
+                                buf.emit_u32_le(a64_csel(!arr_sh_is32, dst, 14, dst, COND_EQ))
+                                buf.emit_u32_le(a64_cmp_imm(false, 13, 0))
+                                buf.emit_u32_le(a64_csel(!arr_sh_is32, 16, 14, 16, COND_EQ))
+                                buf.emit_u32_le(a64_csel(!arr_sh_is32, 17, 14, 17, COND_NE))
+                                arr_sh_last_rh = -1
+                            } else {
+                                let e0 = plan.hoisted_global_e0_regs[hgi] & 31
+                                let e1 = plan.hoisted_global_e1_regs[hgi] & 31
+                                buf.emit_u32_le(a64_csel(true, 15, e0, e1, COND_EQ))
+                                buf.emit_u32_le(a64_csel(!arr_sh_is32, dst, 16, 17, COND_EQ))
+                                buf.emit_u32_le(a64_cmp_reg(true, 15, 13))
+                                buf.emit_u32_le(a64_csel(!arr_sh_is32, dst, 14, dst, COND_EQ))
+                                buf.emit_u32_le(a64_cmp_reg(true, 13, e0))
+                                buf.emit_u32_le(a64_csel(!arr_sh_is32, 16, 14, 16, COND_EQ))
+                                buf.emit_u32_le(a64_cmp_reg(true, 13, e1))
+                                buf.emit_u32_le(a64_csel(!arr_sh_is32, 17, 14, 17, COND_EQ))
+                                arr_sh_last_rh = -1
+                            }
                         } else {
                             buf.emit_u32_le(a64_csel(!arr_sh_is32, dst, 16, 17, COND_EQ))
                         }
@@ -2338,12 +2424,23 @@ pure fn compile_func_arm64(
                         pc += 2
                         continue
                     }
+                    if arr_sh_hgi == hgi && arr_sh_distinct {
+                        // Deferred distinct-pair index slot for downstream `struct.set` (0 bounds check, 0 CSEL, 0 in-loop store!)
+                        if dst != ri { buf.emit_u32_le(a64_mov_reg(true, dst, ri)) }
+                        vstack.push(VSlot { kind = VK_ARR_IDX, reg = dst, const_val = 0u64, is64 = false, ubound = 1i64, shift_kind = 0, shift_amt = 0, nonnull = true })
+                        pc += 1
+                        continue
+                    }
+                    buf.emit_u32_le(a64_cmp_reg(false, ri, lreg))
+                    emit_bcond_trap(buf, COND_HS, TrapCode.OutOfBoundsArrayAccess, cold_traps)
                     // 0-memory-load immutable array[0..1] select (`CMP + CSEL` in 1-2 cycles!)
                     let e0 = plan.hoisted_global_e0_regs[hgi] & 31
                     let e1 = plan.hoisted_global_e1_regs[hgi] & 31
                     buf.emit_u32_le(a64_cmp_imm(false, ri, 0))
                     buf.emit_u32_le(a64_csel(true, dst, e0, e1, COND_EQ))
                 } else {
+                    buf.emit_u32_le(a64_cmp_reg(false, ri, lreg))
+                    emit_bcond_trap(buf, COND_HS, TrapCode.OutOfBoundsArrayAccess, cold_traps)
                     buf.emit_u32_le(a64_ldst_reg_scaled(3, 1, dst, dreg, ri, true))
                 }
             } else {
@@ -2707,7 +2804,7 @@ pure fn compile_func_arm64(
                     }
                 }
                 if !metered && arr_sh_hgi < 0 && priv_loop_addr < 0 && unroll_phase == 0 {
-                    let (sh_hgi, sh_tidx, sh_fidx, sh_is32) = detect_imm_arr2_struct_loop(vm, code, pc, plan)
+                    let (sh_hgi, sh_tidx, sh_fidx, sh_is32, sh_distinct) = detect_imm_arr2_struct_loop(vm, code, pc, plan)
                     if sh_hgi >= 0 {
                         let lreg = plan.hoisted_global_len_regs[sh_hgi] & 31
                         let e0 = plan.hoisted_global_e0_regs[sh_hgi] & 31
@@ -2725,6 +2822,7 @@ pure fn compile_func_arm64(
                         arr_sh_tidx = sh_tidx
                         arr_sh_fidx = sh_fidx
                         arr_sh_is32 = sh_is32
+                        arr_sh_distinct = sh_distinct
                         arr_sh_depth = blocks.len()
                     }
                 }
@@ -2814,7 +2912,25 @@ pure fn compile_func_arm64(
                     priv_loop_depth = -1
                 }
                 if arr_sh_hgi >= 0 && blocks.len() == arr_sh_depth {
+                    if arr_sh_distinct {
+                        if arr_sh_last_rh >= 0 {
+                            buf.emit_u32_le(a64_cmp_imm(false, 13, 0))
+                            buf.emit_u32_le(a64_csel(!arr_sh_is32, 16, 14, 16, COND_EQ))
+                            buf.emit_u32_le(a64_csel(!arr_sh_is32, 17, 14, 17, COND_NE))
+                            arr_sh_last_rh = -1
+                        }
+                        let e0 = plan.hoisted_global_e0_regs[arr_sh_hgi] & 31
+                        let e1 = plan.hoisted_global_e1_regs[arr_sh_hgi] & 31
+                        if arr_sh_is32 {
+                            buf.emit_u32_le(a64_ldst_uimm(2, 0, 16, e0, ((arr_sh_fidx + 1) * 2) & 4095))
+                            buf.emit_u32_le(a64_ldst_uimm(2, 0, 17, e1, ((arr_sh_fidx + 1) * 2) & 4095))
+                        } else {
+                            buf.emit_u32_le(a64_ldst_uimm(3, 0, 16, e0, (arr_sh_fidx + 1) & 4095))
+                            buf.emit_u32_le(a64_ldst_uimm(3, 0, 17, e1, (arr_sh_fidx + 1) & 4095))
+                        }
+                    }
                     arr_sh_hgi = -1
+                    arr_sh_distinct = false
                     arr_sh_depth = -1
                 }
                 let end_off = buf.len()
@@ -2847,6 +2963,21 @@ pure fn compile_func_arm64(
                 blocks[target_idx] = JitBlock { ..blocks[target_idx], end_patches = ep }
             }
         } else if op == OP_BR_IF {
+            if arr_sh_hgi >= 0 && arr_sh_last_rh >= 0 {
+                if arr_sh_distinct {
+                    buf.emit_u32_le(a64_cmp_imm(false, 13, 0))
+                    buf.emit_u32_le(a64_csel(!arr_sh_is32, 16, 14, 16, COND_EQ))
+                    buf.emit_u32_le(a64_csel(!arr_sh_is32, 17, 14, 17, COND_NE))
+                } else {
+                    let e0 = plan.hoisted_global_e0_regs[arr_sh_hgi] & 31
+                    let e1 = plan.hoisted_global_e1_regs[arr_sh_hgi] & 31
+                    buf.emit_u32_le(a64_cmp_reg(true, 13, e0))
+                    buf.emit_u32_le(a64_csel(!arr_sh_is32, 16, 14, 16, COND_EQ))
+                    buf.emit_u32_le(a64_cmp_reg(true, 13, e1))
+                    buf.emit_u32_le(a64_csel(!arr_sh_is32, 17, 14, 17, COND_EQ))
+                }
+                arr_sh_last_rh = -1
+            }
             ea_local = -1; fwd_sc_local = -1; fwd_v_local = -1; fwd_v_has_b16 = false; fwd_l32_local = -1
             let cond = pop_vslot(vstack)
             let depth = ins.imm_a as Int

@@ -75,11 +75,29 @@ pub record LinkImports {
     func_count Int
     check_imports Bool
     skip_active_data Bool
+    // Multi-module store identity, canonical tag IDs, & intra-module alias maps (empty/0 for standalone)
+    instance_id Int
+    tag_ids List[Int]
+    mem_aliases List[Int]
+    table_aliases List[Int]
+    global_aliases List[Int]
 }
 
 impl LinkImports {
     pub pure fn empty() LinkImports {
-        LinkImports { memories = [], tables = [], globals = [], func_count = 0, check_imports = false, skip_active_data = false }
+        LinkImports {
+            memories = [],
+            tables = [],
+            globals = [],
+            func_count = 0,
+            check_imports = false,
+            skip_active_data = false,
+            instance_id = 0,
+            tag_ids = [],
+            mem_aliases = [],
+            table_aliases = [],
+            global_aliases = [],
+        }
     }
 }
 
@@ -132,7 +150,7 @@ pub fn instantiate_with_imports_no_start(vm ValidatedModule, config StoreConfig,
     var gi = 0
     while gi < vm.raw.globals.len() {
         let gd = vm.raw.globals[gi]
-        let (vlo, vhi) = eval_const_expr(gd.init_expr, globals, vm, heap)?
+        let (vlo, vhi) = eval_const_expr(gd.init_expr, globals, vm, heap, imports.instance_id)?
         globals.push(GlobalInst { lo = vlo, hi = vhi, mutable = gd.ty.mutable, val_ty = gd.ty.val_ty })
         gi += 1
     }
@@ -141,7 +159,7 @@ pub fn instantiate_with_imports_no_start(vm ValidatedModule, config StoreConfig,
     while ti < vm.raw.tables.len() {
         let td = vm.raw.tables[ti]
         let init_v = if td.has_init {
-            let (iv, _) = eval_const_expr(td.init_expr, globals, vm, heap)?
+            let (iv, _) = eval_const_expr(td.init_expr, globals, vm, heap, imports.instance_id)?
             iv
         } else {
             0u64
@@ -150,7 +168,7 @@ pub fn instantiate_with_imports_no_start(vm ValidatedModule, config StoreConfig,
         ti += 1
     }
 
-    // Populate passive/active data & elem segment stores
+    // Populate passive/active data & elem segment stores (active segments applied in spec order: elems then datas!)
     var data_segs List[Bytes] = []
     var data_dropped List[Bool] = []
     var di = 0
@@ -158,14 +176,6 @@ pub fn instantiate_with_imports_no_start(vm ValidatedModule, config StoreConfig,
         let seg = vm.raw.datas[di]
         data_segs.push(seg.bytes)
         data_dropped.push((seg.mode as Int) == (SegmentMode.Active as Int))
-        if (seg.mode as Int) == (SegmentMode.Active as Int) && !imports.skip_active_data {
-            let (off_lo, _) = eval_const_expr(seg.offset_expr, globals, vm, heap)?
-            if seg.mem_idx < 0 || seg.mem_idx >= memories.len() {
-                return Err(WasmError.link("active data segment references unknown memory"))
-            }
-            let addr = if memories[seg.mem_idx].limits.is_memory64 { off_lo } else { off_lo & 0xFFFFFFFFu64 }
-            discard memories[seg.mem_idx].write_bytes_at(addr, seg.bytes, 0, len(seg.bytes), -1)?
-        }
         di += 1
     }
 
@@ -178,7 +188,7 @@ pub fn instantiate_with_imports_no_start(vm ValidatedModule, config StoreConfig,
         if seg.uses_exprs {
             var k = 0
             while k < seg.init_exprs.len() {
-                let (vlo, _) = eval_const_expr(seg.init_exprs[k], globals, vm, heap)?
+                let (vlo, _) = eval_const_expr(seg.init_exprs[k], globals, vm, heap, imports.instance_id)?
                 vals.push(vlo)
                 k += 1
             }
@@ -188,23 +198,12 @@ pub fn instantiate_with_imports_no_start(vm ValidatedModule, config StoreConfig,
                 let fidx = seg.func_indices[k]
                 let tidx = vm.func_type_index(fidx)
                 let canon = if tidx >= 0 && tidx < vm.canonical_type_ids.len() { vm.canonical_type_ids[tidx] } else { tidx }
-                vals.push(((TAG_FUNC & 0xFu64) << 60) | (((canon as UInt64) & 0x0FFFFFFFu64) << 32) | ((fidx as UInt64) & 0xFFFFFFFFu64))
-                k += 1
-            }
-        }
-        if (seg.mode as Int) == (SegmentMode.Active as Int) && !imports.skip_active_data {
-            let (off_lo, _) = eval_const_expr(seg.offset_expr, globals, vm, heap)?
-            if seg.table_idx < 0 || seg.table_idx >= tables.len() {
-                return Err(WasmError.link("active elem segment references unknown table"))
-            }
-            let addr = if tables[seg.table_idx].limits.is_memory64 { off_lo } else { off_lo & 0xFFFFFFFFu64 }
-            // Validate bounds even for empty segments per Wasm spec!
-            if addr > (tables[seg.table_idx].len() as UInt64) || addr + (vals.len() as UInt64) > (tables[seg.table_idx].len() as UInt64) {
-                return Err(WasmError.trap_err(TrapCode.OutOfBoundsTableAccess, -1, "out of bounds table access"))
-            }
-            var k = 0
-            while k < vals.len() {
-                discard tables[seg.table_idx].set(addr + (k as UInt64), vals[k], -1)?
+                let slot = if imports.instance_id > 0 && imports.instance_id < 4096 && fidx >= 0 && fidx < 1048576 {
+                    ((imports.instance_id & 0xFFF) << 20) | (fidx & 0xFFFFF)
+                } else {
+                    fidx
+                }
+                vals.push(((TAG_FUNC & 0xFu64) << 60) | (((canon as UInt64) & 0x0FFFFFFFu64) << 32) | ((slot as UInt64) & 0xFFFFFFFFu64))
                 k += 1
             }
         }
@@ -229,6 +228,19 @@ pub fn instantiate_with_imports_no_start(vm ValidatedModule, config StoreConfig,
 
     let reg_funcs = lower_module_to_reg(vm)
 
+    var tag_ids List[Int] = []
+    var tgi_i = 0
+    while tgi_i < imports.tag_ids.len() {
+        tag_ids.push(imports.tag_ids[tgi_i])
+        tgi_i += 1
+    }
+    var tgi_l = 0
+    while tgi_l < vm.raw.tags.len() {
+        let cid = if imports.instance_id > 0 { imports.instance_id * 10000 + tgi_l } else { tag_ids.len() }
+        tag_ids.push(cid)
+        tgi_l += 1
+    }
+
     var inst = Instance {
         module = vm,
         memories = memories,
@@ -249,9 +261,64 @@ pub fn instantiate_with_imports_no_start(vm ValidatedModule, config StoreConfig,
         locals_lo = llo,
         locals_hi = lhi,
         reg_funcs = reg_funcs,
+        instance_id = imports.instance_id,
+        tag_ids = tag_ids,
+        mem_aliases = imports.mem_aliases,
+        table_aliases = imports.table_aliases,
+        global_aliases = imports.global_aliases,
+        last_exn_tag = -1,
+        last_exn_vals = [],
+    }
+
+    if !imports.skip_active_data {
+        discard apply_active_segments(inst)?
     }
 
     Ok(inst)
+}
+
+// Apply active elem segments (first) and active data segments (second) per WebAssembly 2.0/3.0 spec!
+// Mutates `inst` in place so any earlier active segment writes persist even if a later segment traps!
+pub fn apply_active_segments(inout inst Instance) Result[Int, WasmError] {
+    var ei = 0
+    while ei < inst.module.raw.elems.len() {
+        let seg = inst.module.raw.elems[ei]
+        if (seg.mode as Int) == (SegmentMode.Active as Int) {
+            let (off_lo, _) = eval_const_expr(seg.offset_expr, inst.globals, inst.module, inst.heap, inst.instance_id)?
+            let rtidx = inst.resolve_table(seg.table_idx)
+            if rtidx < 0 || rtidx >= inst.tables.len() {
+                return Err(WasmError.link("active elem segment references unknown table"))
+            }
+            let vals = inst.elem_segs[ei]
+            let addr = if inst.tables[rtidx].limits.is_memory64 { off_lo } else { off_lo & 0xFFFFFFFFu64 }
+            if addr > (inst.tables[rtidx].len() as UInt64) || addr + (vals.len() as UInt64) > (inst.tables[rtidx].len() as UInt64) {
+                return Err(WasmError.trap_err(TrapCode.OutOfBoundsTableAccess, -1, "out of bounds table access"))
+            }
+            var k = 0
+            while k < vals.len() {
+                let v = vals[k]
+                let ow = if v != 0u64 && inst.instance_id > 0 { (handle_slot(v) >> 20) & 0xFFF } else { 0 }
+                discard inst.tables[rtidx].set_with_owner(addr + (k as UInt64), v, ow, -1)?
+                k += 1
+            }
+        }
+        ei += 1
+    }
+    var di = 0
+    while di < inst.module.raw.datas.len() {
+        let seg = inst.module.raw.datas[di]
+        if (seg.mode as Int) == (SegmentMode.Active as Int) {
+            let (off_lo, _) = eval_const_expr(seg.offset_expr, inst.globals, inst.module, inst.heap, inst.instance_id)?
+            let rmidx = inst.resolve_mem(seg.mem_idx)
+            if rmidx < 0 || rmidx >= inst.memories.len() {
+                return Err(WasmError.link("active data segment references unknown memory"))
+            }
+            let addr = if inst.memories[rmidx].limits.is_memory64 { off_lo } else { off_lo & 0xFFFFFFFFu64 }
+            discard inst.memories[rmidx].write_bytes_at(addr, seg.bytes, 0, len(seg.bytes), -1)?
+        }
+        di += 1
+    }
+    Ok(0)
 }
 
 // Instantiate a ValidatedModule without invoking the start function (for WASI / host-linked runs).
@@ -268,7 +335,7 @@ pub fn instantiate(vm ValidatedModule, config StoreConfig) Result[Instance, Wasm
     Ok(inst)
 }
 
-pure fn eval_const_expr(code List[Instr], globals List[GlobalInst], vm ValidatedModule, inout heap GcHeap) Result[(UInt64, UInt64), WasmError] {
+pure fn eval_const_expr(code List[Instr], globals List[GlobalInst], vm ValidatedModule, inout heap GcHeap, inst_id Int) Result[(UInt64, UInt64), WasmError] {
     var slo List[UInt64] = []
     var shi List[UInt64] = []
     var i = 0
@@ -278,12 +345,18 @@ pure fn eval_const_expr(code List[Instr], globals List[GlobalInst], vm Validated
         if op == OP_END { break }
         else if op == OP_I32_CONST || op == OP_F32_CONST { slo.push((ins.imm_a as UInt64) & 0xFFFFFFFFu64); shi.push(0u64) }
         else if op == OP_I64_CONST || op == OP_F64_CONST { slo.push(ins.imm_a as UInt64); shi.push(0u64) }
+        else if (op as Int) == (OP_BASE_FD as Int) + 12 { slo.push(ins.imm_a as UInt64); shi.push(ins.imm_b as UInt64) }
         else if op == OP_REF_NULL { slo.push(0u64); shi.push(0u64) }
         else if op == OP_REF_FUNC {
             let fidx = ins.imm_a as Int
             let tidx = vm.func_type_index(fidx)
             let canon = if tidx >= 0 && tidx < vm.canonical_type_ids.len() { vm.canonical_type_ids[tidx] } else { tidx }
-            slo.push(((TAG_FUNC & 0xFu64) << 60) | (((canon as UInt64) & 0x0FFFFFFFu64) << 32) | ((fidx as UInt64) & 0xFFFFFFFFu64))
+            let slot = if inst_id > 0 && inst_id < 4096 && fidx >= 0 && fidx < 1048576 {
+                ((inst_id & 0xFFF) << 20) | (fidx & 0xFFFFF)
+            } else {
+                fidx
+            }
+            slo.push(((TAG_FUNC & 0xFu64) << 60) | (((canon as UInt64) & 0x0FFFFFFFu64) << 32) | ((slot as UInt64) & 0xFFFFFFFFu64))
             shi.push(0u64)
         } else if op == OP_GLOBAL_GET {
             let g = globals[ins.imm_a as Int]
@@ -383,6 +456,7 @@ record TryHandler {
 pub record ExecSession {
     entry_func Int
     frames List[CallFrame]
+    handlers List[TryHandler]
     cur_func Int
     pc Int
     lbase Int
@@ -394,6 +468,8 @@ pub record ExecSession {
     pending_host_rcnt Int
     pending_entry_host Bool
     pending_entry_args List[Value]
+    pending_exn_tag Int
+    pending_exn_vals List[Value]
     finished Bool
 }
 
@@ -413,6 +489,7 @@ impl ExecSession {
             return Ok(ExecSession {
                 entry_func = entry_func,
                 frames = [],
+                handlers = [],
                 cur_func = -1,
                 pc = 0,
                 lbase = 0,
@@ -424,6 +501,8 @@ impl ExecSession {
                 pending_host_rcnt = entry_sig.results.len(),
                 pending_entry_host = true,
                 pending_entry_args = args,
+                pending_exn_tag = -1,
+                pending_exn_vals = [],
                 finished = false,
             })
         }
@@ -454,6 +533,7 @@ impl ExecSession {
         Ok(ExecSession {
             entry_func = entry_func,
             frames = [],
+            handlers = [],
             cur_func = local_entry,
             pc = 0,
             lbase = 0,
@@ -465,6 +545,8 @@ impl ExecSession {
             pending_host_rcnt = 0,
             pending_entry_host = false,
             pending_entry_args = [],
+            pending_exn_tag = -1,
+            pending_exn_vals = [],
             finished = false,
         })
     }
@@ -474,7 +556,8 @@ impl ExecSession {
 pub fn call_i32_i32_to_i32(inout inst Instance, func_idx Int, a Int32, b Int32) Result[Int32, WasmError] {
     let local_entry = func_idx - inst.module.raw.num_imported_funcs
     let mem0_ok = inst.memories.len() == 0 || (!inst.memories[0].limits.is_memory64 && inst.memories[0].shared_handle == 0)
-    if !inst.fuel_enabled && !inst.canceled && mem0_ok && local_entry >= 0 && local_entry < inst.reg_funcs.len() {
+    let no_alias = inst.instance_id == 0 && inst.mem_aliases.len() == 0 && inst.table_aliases.len() == 0 && inst.global_aliases.len() == 0
+    if !inst.fuel_enabled && !inst.canceled && mem0_ok && no_alias && local_entry >= 0 && local_entry < inst.reg_funcs.len() {
         let rf = inst.reg_funcs[local_entry]
         if rf.supported && rf.num_params == 2 {
             return exec_reg_i32_i32(inst, local_entry, a, b)
@@ -492,7 +575,8 @@ pub fn call_i32_i32_to_i32(inout inst Instance, func_idx Int, a Int32, b Int32) 
 pub fn call_func(inout inst Instance, entry_func Int, args List[Value]) Result[List[Value], WasmError] {
     let local_entry = entry_func - inst.module.raw.num_imported_funcs
     let mem0_ok = inst.memories.len() == 0 || (!inst.memories[0].limits.is_memory64 && inst.memories[0].shared_handle == 0)
-    if !inst.fuel_enabled && !inst.canceled && mem0_ok && local_entry >= 0 && local_entry < inst.reg_funcs.len() {
+    let no_alias = inst.instance_id == 0 && inst.mem_aliases.len() == 0 && inst.table_aliases.len() == 0 && inst.global_aliases.len() == 0
+    if !inst.fuel_enabled && !inst.canceled && mem0_ok && no_alias && local_entry >= 0 && local_entry < inst.reg_funcs.len() {
         let rf = inst.reg_funcs[local_entry]
         if rf.supported && args.len() == rf.num_params {
             return exec_reg_func(inst, local_entry, args)
@@ -512,7 +596,7 @@ pub fn resume_session(inout inst Instance, inout session ExecSession, host_resul
     inst.stack_lo = []
     var llo = inst.locals_lo
     inst.locals_lo = []
-    let has_mem0 = inst.memories.len() > 0 && !inst.memories[0].limits.is_memory64 && inst.memories[0].shared_handle == 0
+    let has_mem0 = inst.memories.len() > 0 && !inst.memories[0].limits.is_memory64 && inst.memories[0].shared_handle == 0 && inst.mem_aliases.len() == 0
     var mem0_data = Bytes.new(0)
     if has_mem0 {
         mem0_data = inst.memories[0].data
@@ -579,7 +663,7 @@ fn run_interp_loop(
     }
 
     var frames = session.frames
-    var handlers List[TryHandler] = []
+    var handlers = session.handlers
     var cur_func = session.cur_func
     var pc = session.pc
     var lbase = session.lbase
@@ -593,6 +677,90 @@ fn run_interp_loop(
     var has_v128 = func_uses_v128(inst.module, vf)
     var mem0_len = len(mem0_data) as UInt64
     let fuel_on = inst.fuel_enabled
+
+    // Inject cross-module exception thrown by an imported call if resuming after GuestException!
+    if session.pending_exn_tag >= 0 {
+        let thrown_tag = session.pending_exn_tag
+        let pvals = session.pending_exn_vals
+        session.pending_exn_tag = -1
+        session.pending_exn_vals = []
+        session.pending_host_rcnt = 0
+        session.pending_host_tail = false
+        var elo List[UInt64] = []
+        var ehi List[UInt64] = []
+        var ek0 = 0
+        while ek0 < pvals.len() {
+            elo.push(pvals[ek0].lo)
+            ehi.push(pvals[ek0].hi)
+            ek0 += 1
+        }
+        let exn_h = inst.heap.alloc_exn(thrown_tag, elo, ehi)?
+        var caught = false
+        while handlers.len() > 0 && !caught {
+            let h = handlers[handlers.len() - 1]
+            discard handlers.pop()
+            let h_depth = h.frame_depth as Int
+            if h_depth == frames.len() && (pc - 1 >= (h.end_pc as Int) || pc - 1 < (h.try_pc as Int)) {
+                continue
+            }
+            while frames.len() > h_depth {
+                if let Some(caller) = frames.pop() {
+                    ltop = lbase
+                    cur_func = caller.func_idx as Int
+                    pc = caller.pc as Int
+                    lbase = caller.locals_base as Int
+                    sbase = caller.stack_base as Int
+                    cur_arity = caller.result_arity as Int
+                    vf = inst.module.funcs[cur_func]
+                    code = vf.body.code
+                    code_len = code.len()
+                    has_v128 = func_uses_v128(inst.module, vf)
+                }
+            }
+            let ps = h.pool_start as Int
+            let pn = h.pool_count as Int
+            var ci_c = 0
+            while ci_c < pn {
+                let cl = vf.body.catch_pool[ps + ci_c]
+                let ck = cl.kind as Int
+                let matches = ck == 2 || ck == 3 || inst.resolve_tag_id(cl.tag_idx as Int) == thrown_tag
+                if matches {
+                    let lbl = cl.label_idx as Int
+                    let (tpc, arity, keep_rel) = resolve_dynamic_br(vf, h.try_pc as Int, lbl, cur_arity)
+                    let keep = sbase + keep_rel
+                    var out_sp = keep
+                    if ck == 0 || ck == 1 {
+                        let ehdr = inst.heap.resolve_header(exn_h, TAG_EXN, -1)?
+                        let doff = ehdr.data_off as Int
+                        let elen = ehdr.len as Int
+                        var ek = 0
+                        while ek < elen {
+                            slo[out_sp] = inst.heap.words[doff + ek * 2]
+                            inst.stack_hi[out_sp] = inst.heap.words[doff + ek * 2 + 1]
+                            out_sp += 1
+                            ek += 1
+                        }
+                    }
+                    if ck == 1 || ck == 3 {
+                        slo[out_sp] = exn_h
+                        inst.stack_hi[out_sp] = 0u64
+                        out_sp += 1
+                    }
+                    discard arity
+                    sp = out_sp
+                    pc = tpc
+                    caught = true
+                    break
+                }
+                ci_c += 1
+            }
+        }
+        if !caught {
+            inst.last_exn_tag = thrown_tag
+            inst.last_exn_vals = pvals
+            return Err(WasmError { kind = ErrorKind.GuestException, trap = TrapCode.None, offset = -1, exit_code = 0, message = "uncaught exception" })
+        }
+    }
 
     // Inject results from a completed host call if resuming
     if session.pending_host_rcnt > 0 || host_results.len() > 0 {
@@ -978,8 +1146,9 @@ fn run_interp_loop(
                 var exn_h = 0u64
                 var thrown_tag = 0
                 if op == OP_THROW {
-                    thrown_tag = ins.imm_a as Int
-                    let tt_idx = inst.module.tag_type_index(thrown_tag)
+                    let local_tag = ins.imm_a as Int
+                    thrown_tag = inst.resolve_tag_id(local_tag)
+                    let tt_idx = inst.module.tag_type_index(local_tag)
                     let tsig = inst.module.raw.types[tt_idx].func_ty
                     let nvals = tsig.params.len()
                     var elo List[UInt64] = []
@@ -1034,7 +1203,7 @@ fn run_interp_loop(
                     while ci_c < pn {
                         let cl = vf.body.catch_pool[ps + ci_c]
                         let ck = cl.kind as Int
-                        let matches = ck == 2 || ck == 3 || (cl.tag_idx as Int) == thrown_tag
+                        let matches = ck == 2 || ck == 3 || inst.resolve_tag_id(cl.tag_idx as Int) == thrown_tag
                         if matches {
                             let lbl = cl.label_idx as Int
                             let (tpc, arity, keep_rel) = resolve_dynamic_br(vf, h.try_pc as Int, lbl, cur_arity)
@@ -1067,6 +1236,18 @@ fn run_interp_loop(
                     }
                 }
                 if !caught {
+                    inst.last_exn_tag = thrown_tag
+                    var evs List[Value] = []
+                    if let Ok(ehdr) = inst.heap.resolve_header(exn_h, TAG_EXN, off) {
+                        let doff = ehdr.data_off as Int
+                        let elen = ehdr.len as Int
+                        var ek2 = 0
+                        while ek2 < elen {
+                            evs.push(Value { kind = ValKind.I64, lo = inst.heap.words[doff + ek2 * 2], hi = inst.heap.words[doff + ek2 * 2 + 1] })
+                            ek2 += 1
+                        }
+                    }
+                    inst.last_exn_vals = evs
                     return Err(WasmError { kind = ErrorKind.GuestException, trap = TrapCode.None, offset = off, exit_code = 0, message = "uncaught exception" })
                 }
             }
@@ -1086,14 +1267,14 @@ fn run_interp_loop(
                 }
             }
             OP_GLOBAL_GET => {
-                let g = inst.globals[ins.imm_a as Int]
+                let g = inst.globals[inst.resolve_global(ins.imm_a as Int)]
                 slo[sp] = g.lo
                 if has_v128 { inst.stack_hi[sp] = g.hi }
                 sp += 1
             }
             OP_GLOBAL_SET => {
                 sp -= 1
-                let gi = ins.imm_a as Int
+                let gi = inst.resolve_global(ins.imm_a as Int)
                 inst.globals[gi] = GlobalInst { ..inst.globals[gi], lo = slo[sp], hi = if has_v128 { inst.stack_hi[sp] } else { 0u64 } }
             }
             OP_UNREACHABLE => { return Err(WasmError.trap_err(TrapCode.Unreachable, off, "unreachable")) }
@@ -1127,6 +1308,7 @@ fn run_interp_loop(
                     sp = arg_base
                     let (mname, fname) = inst.module.imported_func_name(fidx)
                     session.frames = frames
+                    session.handlers = handlers
                     session.cur_func = cur_func
                     session.pc = pc
                     session.lbase = lbase
@@ -1226,7 +1408,7 @@ fn run_interp_loop(
                     let expected_tidx = ins.imm_a as Int
                     if op == OP_CALL_INDIRECT || op == OP_RETURN_CALL_INDIRECT {
                         sp -= 1
-                        let tbl_idx = ins.imm_b as Int
+                        let tbl_idx = inst.resolve_table(ins.imm_b as Int)
                         let idx = if inst.tables[tbl_idx].limits.is_memory64 { slo[sp] } else { slo[sp] & 0xFFFFFFFFu64 }
                         fref = inst.tables[tbl_idx].get(idx, off)?
                         if fref == 0u64 { return Err(WasmError.trap_err(TrapCode.UninitializedElement, off, "uninitialized element")) }
@@ -1235,17 +1417,33 @@ fn run_interp_loop(
                         fref = slo[sp]
                         if fref == 0u64 { return Err(WasmError.trap_err(TrapCode.NullFuncRef, off, "null function reference")) }
                     }
-                    let fidx = handle_slot(fref)
+                    let raw_slot = handle_slot(fref)
+                    let f_owner = if inst.instance_id > 0 { (raw_slot >> 20) & 0xFFF } else { 0 }
+                    let fidx = if inst.instance_id > 0 { raw_slot & 0xFFFFF } else { raw_slot }
+                    let cft = inst.module.raw.types[expected_tidx].func_ty
+                    let pcnt = cft.params.len()
+                    let rcnt = cft.results.len()
+                    let is_tail = op == OP_RETURN_CALL_INDIRECT || op == OP_RETURN_CALL_REF
+                    if f_owner > 0 && f_owner != inst.instance_id {
+                        let arg_base = sp - pcnt
+                        var call_args List[Value] = []
+                        var ak = 0
+                        while ak < pcnt {
+                            call_args.push(Value { kind = cft.params[ak].kind, lo = slo[arg_base + ak], hi = inst.stack_hi[arg_base + ak] })
+                            ak += 1
+                        }
+                        sp = arg_base
+                        session.frames = frames; session.handlers = handlers; session.cur_func = cur_func; session.pc = pc
+                        session.lbase = lbase; session.ltop = ltop; session.sbase = sbase; session.sp = sp
+                        session.cur_arity = cur_arity; session.pending_host_tail = is_tail; session.pending_host_rcnt = rcnt
+                        return Ok(StepOutcome.HostCall(fidx, "__cross_inst__", f"{f_owner}:{expected_tidx}", call_args))
+                    }
                     let actual_canon = handle_gen(fref)
                     let expect_canon = inst.module.canonical_type_ids[expected_tidx]
                     if actual_canon != expect_canon && !type_is_runtime_subtype(inst, inst.module.func_type_index(fidx), expected_tidx) {
                         return Err(WasmError.trap_err(TrapCode.IndirectCallTypeMismatch, off, "indirect call type mismatch"))
                     }
                     let c_local = fidx - inst.module.raw.num_imported_funcs
-                    let cft = inst.module.raw.types[expected_tidx].func_ty
-                    let pcnt = cft.params.len()
-                    let rcnt = cft.results.len()
-                    let is_tail = op == OP_RETURN_CALL_INDIRECT || op == OP_RETURN_CALL_REF
                     if c_local < 0 {
                         let arg_base = sp - pcnt
                         var call_args List[Value] = []
@@ -1256,7 +1454,7 @@ fn run_interp_loop(
                         }
                         sp = arg_base
                         let (mname, fname) = inst.module.imported_func_name(fidx)
-                        session.frames = frames; session.cur_func = cur_func; session.pc = pc
+                        session.frames = frames; session.handlers = handlers; session.cur_func = cur_func; session.pc = pc
                         session.lbase = lbase; session.ltop = ltop; session.sbase = sbase; session.sp = sp
                         session.cur_arity = cur_arity; session.pending_host_tail = is_tail; session.pending_host_rcnt = rcnt
                         return Ok(StepOutcome.HostCall(fidx, mname, fname, call_args))
@@ -1304,14 +1502,16 @@ fn run_interp_loop(
                     }
                     sp = keep + arity; pc = tpc
                 } else if op == OP_TABLE_GET {
-                    let tidx = ins.imm_a as Int
+                    let tidx = inst.resolve_table(ins.imm_a as Int)
                     let idx = if inst.tables[tidx].limits.is_memory64 { slo[sp - 1] } else { slo[sp - 1] & 0xFFFFFFFFu64 }
                     slo[sp - 1] = inst.tables[tidx].get(idx, off)?
                 } else if op == OP_TABLE_SET {
                     sp -= 2
-                    let tidx = ins.imm_a as Int
+                    let tidx = inst.resolve_table(ins.imm_a as Int)
                     let idx = if inst.tables[tidx].limits.is_memory64 { slo[sp] } else { slo[sp] & 0xFFFFFFFFu64 }
-                    discard inst.tables[tidx].set(idx, slo[sp + 1], off)?
+                    let val = slo[sp + 1]
+                    let ow = if val != 0u64 { inst.instance_id } else { 0 }
+                    discard inst.tables[tidx].set_with_owner(idx, val, ow, off)?
                 } else if op == OP_BR_ON_NULL || op == OP_BR_ON_NON_NULL {
                     let bpc = pc - 1
                     let is_null = slo[sp - 1] == 0u64
@@ -1426,19 +1626,19 @@ fn exec_memory_op(inout inst Instance, ins Instr, sp_in Int, off Int) Result[Int
     var sp = sp_in
     let op = ins.op
     if op == OP_MEMORY_SIZE {
-        let midx = ins.imm_a as Int
+        let midx = inst.resolve_mem(ins.imm_a as Int)
         inst.stack_lo[sp] = inst.memories[midx].page_count() as UInt64
         inst.stack_hi[sp] = 0u64
         return Ok(sp + 1)
     }
     if op == OP_MEMORY_GROW {
-        let midx = ins.imm_a as Int
+        let midx = inst.resolve_mem(ins.imm_a as Int)
         let delta = if inst.memories[midx].limits.is_memory64 { inst.stack_lo[sp - 1] } else { inst.stack_lo[sp - 1] & 0xFFFFFFFFu64 }
         let prev = inst.memories[midx].grow(delta)
         inst.stack_lo[sp - 1] = if inst.memories[midx].limits.is_memory64 { prev as UInt64 } else { ((prev as Int32) as UInt32) as UInt64 }
         return Ok(sp)
     }
-    let midx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64) as Int
+    let midx = inst.resolve_mem(((ins.imm_b >> 8) & 0xFFFFFFFFi64) as Int)
     let moff = ins.imm_a as UInt64
     let is64 = inst.memories[midx].limits.is_memory64
     if op <= OP_I64_LOAD32_U {
@@ -1633,10 +1833,14 @@ fn exec_fc_op(inout inst Instance, ins Instr, sp_in Int, off Int) Result[Int, Wa
     if sub == 8 { // memory.init
         sp -= 3
         let didx = ins.imm_a as Int
-        let midx = ins.imm_b as Int
+        let midx = inst.resolve_mem(ins.imm_b as Int)
         let n = (inst.stack_lo[sp + 2] as UInt32) as Int
         let s = (inst.stack_lo[sp + 1] as UInt32) as Int
         let d = if inst.memories[midx].limits.is_memory64 { inst.stack_lo[sp] } else { inst.stack_lo[sp] & 0xFFFFFFFFu64 }
+        let mlen = inst.memories[midx].byte_len() as UInt64
+        if d > mlen || (n as UInt64) > mlen - d {
+            return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "out of bounds memory.init"))
+        }
         if inst.data_dropped[didx] {
             if n > 0 || s > 0 { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "dropped data segment")) }
             return Ok(sp)
@@ -1647,8 +1851,8 @@ fn exec_fc_op(inout inst Instance, ins Instr, sp_in Int, off Int) Result[Int, Wa
     if sub == 9 { inst.data_dropped[ins.imm_a as Int] = true; return Ok(sp) }
     if sub == 10 { // memory.copy
         sp -= 3
-        let dm = ins.imm_a as Int
-        let sm = ins.imm_b as Int
+        let dm = inst.resolve_mem(ins.imm_a as Int)
+        let sm = inst.resolve_mem(ins.imm_b as Int)
         let n = if inst.memories[dm].limits.is_memory64 && inst.memories[sm].limits.is_memory64 { inst.stack_lo[sp + 2] } else { inst.stack_lo[sp + 2] & 0xFFFFFFFFu64 }
         let s = if inst.memories[sm].limits.is_memory64 { inst.stack_lo[sp + 1] } else { inst.stack_lo[sp + 1] & 0xFFFFFFFFu64 }
         let d = if inst.memories[dm].limits.is_memory64 { inst.stack_lo[sp] } else { inst.stack_lo[sp] & 0xFFFFFFFFu64 }
@@ -1662,7 +1866,7 @@ fn exec_fc_op(inout inst Instance, ins Instr, sp_in Int, off Int) Result[Int, Wa
     }
     if sub == 11 { // memory.fill
         sp -= 3
-        let midx = ins.imm_a as Int
+        let midx = inst.resolve_mem(ins.imm_a as Int)
         let is64 = inst.memories[midx].limits.is_memory64
         let n = if is64 { inst.stack_lo[sp + 2] } else { inst.stack_lo[sp + 2] & 0xFFFFFFFFu64 }
         let val = inst.stack_lo[sp + 1] as UInt8
@@ -1673,7 +1877,7 @@ fn exec_fc_op(inout inst Instance, ins Instr, sp_in Int, off Int) Result[Int, Wa
     if sub == 12 { // table.init
         sp -= 3
         let eidx = ins.imm_a as Int
-        let tidx = ins.imm_b as Int
+        let tidx = inst.resolve_table(ins.imm_b as Int)
         let n_u = inst.stack_lo[sp + 2] & 0xFFFFFFFFu64
         let s_u = inst.stack_lo[sp + 1] & 0xFFFFFFFFu64
         let d = if inst.tables[tidx].limits.is_memory64 { inst.stack_lo[sp] } else { inst.stack_lo[sp] & 0xFFFFFFFFu64 }
@@ -1692,7 +1896,9 @@ fn exec_fc_op(inout inst Instance, ins Instr, sp_in Int, off Int) Result[Int, Wa
         }
         var k = 0
         while k < n {
-            discard inst.tables[tidx].set(d + (k as UInt64), inst.elem_segs[eidx][s + k], off)?
+            let v = inst.elem_segs[eidx][s + k]
+            let ow = if v != 0u64 { inst.instance_id } else { 0 }
+            discard inst.tables[tidx].set_with_owner(d + (k as UInt64), v, ow, off)?
             k += 1
         }
         return Ok(sp)
@@ -1700,8 +1906,8 @@ fn exec_fc_op(inout inst Instance, ins Instr, sp_in Int, off Int) Result[Int, Wa
     if sub == 13 { inst.elem_dropped[ins.imm_a as Int] = true; return Ok(sp) }
     if sub == 14 { // table.copy
         sp -= 3
-        let dt = ins.imm_a as Int
-        let st = ins.imm_b as Int
+        let dt = inst.resolve_table(ins.imm_a as Int)
+        let st = inst.resolve_table(ins.imm_b as Int)
         let d64 = inst.tables[dt].limits.is_memory64
         let s64 = inst.tables[st].limits.is_memory64
         let n_u = if d64 && s64 { inst.stack_lo[sp + 2] } else { inst.stack_lo[sp + 2] & 0xFFFFFFFFu64 }
@@ -1717,14 +1923,16 @@ fn exec_fc_op(inout inst Instance, ins Instr, sp_in Int, off Int) Result[Int, Wa
             var k = n - 1
             while k >= 0 {
                 let v = inst.tables[st].get(s + (k as UInt64), off)?
-                discard inst.tables[dt].set(d + (k as UInt64), v, off)?
+                let ow = inst.tables[st].owner_at(s + (k as UInt64))
+                discard inst.tables[dt].set_with_owner(d + (k as UInt64), v, ow, off)?
                 k -= 1
             }
         } else {
             var k = 0
             while k < n {
                 let v = inst.tables[st].get(s + (k as UInt64), off)?
-                discard inst.tables[dt].set(d + (k as UInt64), v, off)?
+                let ow = inst.tables[st].owner_at(s + (k as UInt64))
+                discard inst.tables[dt].set_with_owner(d + (k as UInt64), v, ow, off)?
                 k += 1
             }
         }
@@ -1732,21 +1940,21 @@ fn exec_fc_op(inout inst Instance, ins Instr, sp_in Int, off Int) Result[Int, Wa
     }
     if sub == 15 { // table.grow
         sp -= 1
-        let tidx = ins.imm_a as Int
+        let tidx = inst.resolve_table(ins.imm_a as Int)
         let delta = if inst.tables[tidx].limits.is_memory64 { inst.stack_lo[sp] } else { inst.stack_lo[sp] & 0xFFFFFFFFu64 }
         let prev = inst.tables[tidx].grow(delta, inst.stack_lo[sp - 1], inst.config.max_table_elems)
         inst.stack_lo[sp - 1] = if inst.tables[tidx].limits.is_memory64 { prev as UInt64 } else { ((prev as Int32) as UInt32) as UInt64 }
         return Ok(sp)
     }
     if sub == 16 { // table.size
-        let tidx = ins.imm_a as Int
+        let tidx = inst.resolve_table(ins.imm_a as Int)
         inst.stack_lo[sp] = inst.tables[tidx].len() as UInt64
         inst.stack_hi[sp] = 0u64
         return Ok(sp + 1)
     }
     if sub == 17 { // table.fill
         sp -= 3
-        let tidx = ins.imm_a as Int
+        let tidx = inst.resolve_table(ins.imm_a as Int)
         let is64 = inst.tables[tidx].limits.is_memory64
         let n_u = if is64 { inst.stack_lo[sp + 2] } else { inst.stack_lo[sp + 2] & 0xFFFFFFFFu64 }
         let val = inst.stack_lo[sp + 1]
@@ -1758,7 +1966,8 @@ fn exec_fc_op(inout inst Instance, ins Instr, sp_in Int, off Int) Result[Int, Wa
         let n = n_u as Int
         var k = 0
         while k < n {
-            discard inst.tables[tidx].set(d + (k as UInt64), val, off)?
+            let ow = if val != 0u64 { inst.instance_id } else { 0 }
+            discard inst.tables[tidx].set_with_owner(d + (k as UInt64), val, ow, off)?
             k += 1
         }
         return Ok(sp)
@@ -2354,12 +2563,13 @@ pure fn ref_matches_reftype(inst Instance, h UInt64, rt RefType) Bool {
     if hk == (HeapKind.Struct as Int) { return tg == TAG_STRUCT }
     if hk == (HeapKind.Array as Int) { return tg == TAG_ARRAY }
     if hk == (HeapKind.Func as Int) { return tg == TAG_FUNC }
-    if hk == (HeapKind.Extern as Int) { return tg == TAG_EXTERN }
+    if hk == (HeapKind.Extern as Int) { return true }
     if hk == (HeapKind.Exn as Int) { return tg == TAG_EXN }
     if hk == (HeapKind.Concrete as Int) {
         let target_t = rt.heap.type_idx
         if tg == TAG_FUNC {
-            let fidx = handle_slot(h)
+            let raw_s = handle_slot(h)
+            let fidx = if inst.instance_id > 0 { raw_s & 0xFFFFF } else { raw_s }
             let fti = inst.module.func_type_index(fidx)
             return type_is_runtime_subtype(inst, fti, target_t)
         }

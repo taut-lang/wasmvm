@@ -52,6 +52,7 @@ record ControlFrame {
     results List[ValType]
     height Int
     unreachable Bool
+    init_undo_len Int
 }
 
 record ValCtx {
@@ -279,6 +280,9 @@ pub pure fn validate_module(unval UnvalidatedModule, features FeatureSet) Result
         if !td.ty.elem.nullable && !td.has_init {
             return Err(WasmError.validate(-1, "non-nullable table requires initializer"))
         }
+        if td.has_init {
+            discard validate_const_expr(td.init_expr, ValType.ref_of(td.ty.elem), global_types, global_mut, raw.num_imported_globals, func_types, features, raw.types, canon_ids)?
+        }
         table_types.push(td.ty.elem)
         table_is64.push(td.ty.limits.is_memory64)
         tbi += 1
@@ -324,6 +328,13 @@ pub pure fn validate_module(unval UnvalidatedModule, features FeatureSet) Result
             declared_funcs[ex.index] = true
         }
         ei += 1
+    }
+    var tb_scan = 0
+    while tb_scan < raw.tables.len() {
+        if raw.tables[tb_scan].has_init {
+            mark_declared_in_expr(raw.tables[tb_scan].init_expr, declared_funcs)
+        }
+        tb_scan += 1
     }
     var gi_scan = 0
     while gi_scan < raw.globals.len() {
@@ -482,7 +493,7 @@ pure fn mark_declared_in_expr(code List[Instr], inout declared List[Bool]) {
 
 pure fn validate_mem_limits(lim Limits) Result[Int, WasmError] {
     if lim.is_memory64 {
-        let max_pages = if lim.page_size_log2 == 0 { 4611686018427387903 } else { 281474976710656 }
+        let max_pages = if lim.page_size_log2 == 0 { 9223372036854775807 } else { 281474976710656 }
         if lim.min > max_pages || (lim.has_max && lim.max > max_pages) {
             return Err(WasmError.validate(-1, "memory64 size exceeds maximum"))
         }
@@ -574,6 +585,10 @@ pure fn validate_const_expr(
             discard stk.pop()
             stk.push(ValType.i64())
         } else if features.has(FEAT_GC) && (op as Int) >= (OP_BASE_FB as Int) {
+            let gc_sub = (op as Int) - (OP_BASE_FB as Int)
+            if gc_sub != 0x00 && gc_sub != 0x01 && gc_sub != 0x06 && gc_sub != 0x07 && gc_sub != 0x08 && gc_sub != 0x1A && gc_sub != 0x1B && gc_sub != 0x1C {
+                return Err(WasmError.validate(ins.offset as Int, "constant expression required"))
+            }
             // GC const expressions: struct.new*, array.new*, ref.i31, any.convert_extern, extern.convert_any
             stk.clear()
             stk.push(expected)
@@ -601,6 +616,7 @@ pure fn resolve_block_sig(bt Int64, ctx ValCtx, body FuncBody) Result[(List[ValT
     if bt <= -100i64 {
         let ridx = (-(bt + 100i64)) as Int
         if ridx >= 0 && ridx < body.ref_types.len() {
+            discard check_reftype_bounds(body.ref_types[ridx], ctx.raw.types.len())?
             return Ok(([], [ValType.ref_of(body.ref_types[ridx])]))
         }
         return Err(WasmError.validate(-1, "invalid ref blocktype"))
@@ -684,10 +700,22 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
         locals.push(ft.params[pi])
         pi += 1
     }
+    var local_inits List[Bool] = []
+    var init_undo List[Int] = []
+    var has_nondefault_local = false
+    var pi2 = 0
+    while pi2 < ft.params.len() {
+        local_inits.push(true)
+        pi2 += 1
+    }
     var li = 0
     while li < body.local_types.len() {
         discard check_valtype_bounds(body.local_types[li], ctx.raw.types.len())?
-        locals.push(body.local_types[li])
+        let lvt = body.local_types[li]
+        locals.push(lvt)
+        let is_def = !((lvt.kind as Int) == (ValKind.Ref as Int) && !lvt.ref_ty.nullable)
+        if !is_def { has_nondefault_local = true }
+        local_inits.push(is_def)
         li += 1
     }
 
@@ -713,6 +741,7 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
             results = ft.results,
             height = 0,
             unreachable = false,
+            init_undo_len = 0,
         }
     ]
     var max_stack = 0
@@ -798,6 +827,7 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
                 results = bresults,
                 height = h,
                 unreachable = false,
+                init_undo_len = init_undo.len(),
             })
         } else if op == OP_ELSE {
             if cur.opcode != OP_IF {
@@ -806,6 +836,13 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
             discard pop_types(vals, cur, cur.results, ctx, off)?
             if vals.len() != cur.height {
                 return Err(WasmError.validate(off, "type mismatch at else"))
+            }
+            if has_nondefault_local {
+                while init_undo.len() > cur.init_undo_len {
+                    if let Some(ul) = init_undo.pop() {
+                        local_inits[ul] = false
+                    }
+                }
             }
             // Record else_pc on the matching `if`
             branch_target_pc[cur.start_pc] = (pc + 1) as Int32
@@ -818,6 +855,13 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
             }
             if cur.opcode == OP_IF && cur.params.len() != cur.results.len() {
                 return Err(WasmError.validate(off, "if without else must have matching param/result types"))
+            }
+            if has_nondefault_local {
+                while init_undo.len() > cur.init_undo_len {
+                    if let Some(ul) = init_undo.pop() {
+                        local_inits[ul] = false
+                    }
+                }
             }
             if cur.start_pc >= 0 {
                 if cur.opcode == OP_ELSE {
@@ -1005,6 +1049,7 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
                 return Err(WasmError.validate(off, "select t* requires arity 1"))
             }
             let t = body.select_types[start]
+            discard check_valtype_bounds(t, ctx.raw.types.len())?
             discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
             discard pop_expect(vals, cur, t, ctx, off)?
             discard pop_expect(vals, cur, t, ctx, off)?
@@ -1014,6 +1059,9 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
             if lidx < 0 || lidx >= locals.len() {
                 return Err(WasmError.validate(off, "unknown local"))
             }
+            if has_nondefault_local && !local_inits[lidx] {
+                return Err(WasmError.validate(off, "uninitialized local"))
+            }
             vals.push(locals[lidx])
         } else if op == OP_LOCAL_SET {
             let lidx = ins.imm_a as Int
@@ -1021,13 +1069,21 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
                 return Err(WasmError.validate(off, "unknown local"))
             }
             discard pop_expect(vals, cur, locals[lidx], ctx, off)?
+            if has_nondefault_local && !local_inits[lidx] {
+                local_inits[lidx] = true
+                init_undo.push(lidx)
+            }
         } else if op == OP_LOCAL_TEE {
             let lidx = ins.imm_a as Int
             if lidx < 0 || lidx >= locals.len() {
                 return Err(WasmError.validate(off, "unknown local"))
             }
-            let v = pop_expect(vals, cur, locals[lidx], ctx, off)?
-            vals.push(v)
+            discard pop_expect(vals, cur, locals[lidx], ctx, off)?
+            if has_nondefault_local && !local_inits[lidx] {
+                local_inits[lidx] = true
+                init_undo.push(lidx)
+            }
+            vals.push(locals[lidx])
         } else if op == OP_GLOBAL_GET {
             let gidx = ins.imm_a as Int
             if gidx < 0 || gidx >= ctx.global_types.len() {
@@ -1062,8 +1118,11 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
                 return Err(WasmError.validate(off, "unknown memory"))
             }
             let width = mem_access_width(op)
-            if (1 << align) > width {
+            if align > 4 || (1 << align) > width {
                 return Err(WasmError.validate(off, "alignment must not be larger than natural"))
+            }
+            if !ctx.mem_is64[mem_idx] && (ins.imm_a as UInt64) > 0xFFFFFFFFu64 {
+                return Err(WasmError.validate(off, "offset out of range"))
             }
             let addr_ty = if ctx.mem_is64[mem_idx] { ValType.i64() } else { ValType.i32() }
             if op <= OP_I64_LOAD32_U {
@@ -1320,6 +1379,9 @@ pure fn validate_fc_op(ins Instr, inout vals List[ValType], cur ControlFrame, ct
         let eidx = ins.imm_a as Int
         let tidx = ins.imm_b as Int
         if eidx < 0 || eidx >= ctx.raw.elems.len() || tidx < 0 || tidx >= ctx.table_types.len() { return Err(WasmError.validate(off, "unknown elem/table")) }
+        if !ref_is_subtype(ctx.raw.elems[eidx].elem_type, ctx.table_types[tidx], ctx.raw.types, ctx.canon_ids) {
+            return Err(WasmError.validate(off, "type mismatch in table.init"))
+        }
         let aty = if ctx.table_is64[tidx] { ValType.i64() } else { ValType.i32() }
         discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
         discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
@@ -1330,6 +1392,9 @@ pure fn validate_fc_op(ins Instr, inout vals List[ValType], cur ControlFrame, ct
         let dt = ins.imm_a as Int
         let st = ins.imm_b as Int
         if dt < 0 || dt >= ctx.table_types.len() || st < 0 || st >= ctx.table_types.len() { return Err(WasmError.validate(off, "unknown table")) }
+        if !ref_is_subtype(ctx.table_types[st], ctx.table_types[dt], ctx.raw.types, ctx.canon_ids) {
+            return Err(WasmError.validate(off, "type mismatch in table.copy"))
+        }
         let dty = if ctx.table_is64[dt] { ValType.i64() } else { ValType.i32() }
         let sty = if ctx.table_is64[st] { ValType.i64() } else { ValType.i32() }
         let nty = if ctx.table_is64[dt] && ctx.table_is64[st] { ValType.i64() } else { ValType.i32() }
