@@ -1,0 +1,170 @@
+// Native Execution Engine Driver: Bridges ValidatedModule, NativeCtx, and PublishedCode (Linear Typestate!).
+// Uses 8 GiB hardware guard-page linear memory + direct bump-pointer WasmGC slabs + zero-cgo C-ABI entry!
+
+import wasmvm.wasm.{WasmError, TrapCode, CompKind}
+import wasmvm.core.module.{ValidatedModule, SegmentMode, Instr, OP_END, OP_I32_CONST, OP_I64_CONST, OP_REF_NULL, OP_STRUCT_NEW, OP_ARRAY_NEW_FIXED}
+import wasmvm.platform.native.{PublishedCode, NativeCtx}
+import wasmvm.compiler.codegen.{CompiledNativeModule, compile_module_arm64}
+
+pub linear record NativeInstance {
+    module ValidatedModule
+    meta CompiledNativeModule
+    code PublishedCode
+    ctx NativeCtx
+}
+
+impl NativeInstance {
+    pub fn instantiate(vm ValidatedModule) Result[NativeInstance, WasmError] {
+        let (meta, pub_code) = compile_module_arm64(vm)?
+        let has_mem = vm.raw.memories.len() > 0
+        let page_bytes = if has_mem { vm.raw.memories[0].limits.page_bytes() } else { 65536 }
+        let mem_bytes = if has_mem { vm.raw.memories[0].limits.min * page_bytes } else { 0 }
+        let mem_max_bytes = if has_mem {
+            if vm.raw.memories[0].limits.has_max {
+                vm.raw.memories[0].limits.max * page_bytes
+            } else {
+                65536 * page_bytes
+            }
+        } else {
+            0
+        }
+        // Only allocate WasmGC bump slab if module defines any struct/array types!
+        var need_gc = false
+        var ti = 0
+        while ti < vm.raw.types.len() {
+            let ck = vm.raw.types[ti].comp_kind as Int
+            if ck == (CompKind.Struct as Int) || ck == (CompKind.Array as Int) {
+                need_gc = true
+                break
+            }
+            ti += 1
+        }
+
+        let num_globals = vm.raw.globals.len()
+        var ctx = match NativeCtx.new_ex(mem_bytes, mem_max_bytes, page_bytes, num_globals, need_gc) {
+            Ok(c) => c
+            Err(e) => {
+                pub_code.unpublish()
+                return Err(e)
+            }
+        }
+
+        // Initialize active data segments into off-heap memory
+        var di = 0
+        while di < vm.raw.datas.len() {
+            let seg = vm.raw.datas[di]
+            if (seg.mode as Int) == (SegmentMode.Active as Int) && seg.mem_idx == 0 {
+                let off = eval_native_const(seg.offset_expr, vm, ctx) as Int
+                ctx.write_mem(off, seg.bytes)
+            }
+            di += 1
+        }
+
+        // Initialize globals (including WasmGC struct.new / array.new_fixed global initializers!)
+        var gi = 0
+        while gi < vm.raw.globals.len() {
+            let gval = eval_native_const(vm.raw.globals[gi].init_expr, vm, ctx)
+            ctx.set_global(gi, gval, 0u64)
+            gi += 1
+        }
+
+        Ok(NativeInstance {
+            module = vm,
+            meta = meta,
+            code = pub_code,
+            ctx = ctx,
+        })
+    }
+
+    pub fn is_func_native(inout self, func_idx Int) Bool {
+        let local_idx = func_idx - self.module.raw.num_imported_funcs
+        local_idx >= 0 && local_idx < self.meta.supported.len() && self.meta.supported[local_idx]
+    }
+
+    pub fn find_export_func(inout self, name Text) Option[Int] {
+        var i = 0
+        while i < self.module.raw.exports.len() {
+            let ex = self.module.raw.exports[i]
+            if ex.name == name && (ex.kind as Int) == 0 {
+                return Some(ex.index)
+            }
+            i += 1
+        }
+        None
+    }
+
+    // Zero-cgo direct register-passing call `(a0, a1) -> u64`!
+    pub fn call2_u64(inout self, func_idx Int, a0 UInt64, a1 UInt64) Result[UInt64, WasmError] {
+        let local_idx = func_idx - self.module.raw.num_imported_funcs
+        if local_idx < 0 || local_idx >= self.meta.func_entry_offsets.len() || !self.meta.supported[local_idx] {
+            return Err(WasmError.native_unavailable("function not compiled for native backend"))
+        }
+        self.ctx.clear_trap()
+        let entry_off = self.meta.func_entry_offsets[local_idx]
+        let r = self.code.call2(entry_off, a0, a1, self.ctx.raw_addr())
+        let tc = self.ctx.trap_code()
+        if tc != 0u64 {
+            let trap = match TrapCode.from_int(tc as Int) {
+                Some(t) => t
+                None => TrapCode.Unreachable
+            }
+            return Err(WasmError.trap_err(trap, -1, f"native trap: {trap.name()}"))
+        }
+        Ok(r)
+    }
+
+    pub fn code_bytes(inout self) Int {
+        self.meta.code_bytes
+    }
+
+    pub fn close(self) {
+        self.ctx.close()
+        self.code.unpublish()
+    }
+}
+
+fn eval_native_const(code List[Instr], vm ValidatedModule, inout ctx NativeCtx) UInt64 {
+    var stk List[UInt64] = []
+    var i = 0
+    while i < code.len() {
+        let ins = code[i]
+        let op = ins.op
+        if op == OP_END { break }
+        else if op == OP_I32_CONST { stk.push((ins.imm_a as UInt64) & 0xFFFFFFFFu64) }
+        else if op == OP_I64_CONST { stk.push(ins.imm_a as UInt64) }
+        else if op == OP_REF_NULL { stk.push(0u64) }
+        else if op == OP_STRUCT_NEW {
+            let tidx = ins.imm_a as Int
+            let fcnt = if tidx >= 0 && tidx < vm.raw.types.len() { vm.raw.types[tidx].fields.len() } else { 0 }
+            let base = stk.len() - fcnt
+            var fields List[UInt64] = []
+            var k = 0
+            while k < fcnt {
+                if base + k >= 0 && base + k < stk.len() {
+                    fields.push(stk[base + k])
+                }
+                k += 1
+            }
+            while stk.len() > base && base >= 0 { discard stk.pop() }
+            let h = ctx.gc_alloc(3u32, tidx as UInt32, fields)
+            stk.push(h)
+        } else if op == OP_ARRAY_NEW_FIXED {
+            let tidx = ins.imm_a as Int
+            let cnt = ins.imm_b as Int
+            let base = stk.len() - cnt
+            var elems List[UInt64] = []
+            var k = 0
+            while k < cnt {
+                if base + k >= 0 && base + k < stk.len() {
+                    elems.push(stk[base + k])
+                }
+                k += 1
+            }
+            while stk.len() > base && base >= 0 { discard stk.pop() }
+            let h = ctx.gc_alloc(4u32, tidx as UInt32, elems)
+            stk.push(h)
+        }
+        i += 1
+    }
+    if stk.len() > 0 { stk[stk.len() - 1] } else { 0u64 }
+}

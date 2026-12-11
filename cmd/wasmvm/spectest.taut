@@ -1,0 +1,715 @@
+// Native In-Process WebAssembly Spec Test Runner (`wasmvm spectest`).
+// Executes official WebAssembly JSON test scripts (`script.json` + `script.*.wasm`)
+// across Core 2.0, Core 3.0, WasmGC, Threads, Wide Arithmetic, Compact Imports,
+// Custom Page Sizes, Custom Descriptors, Exception Handling, and Stack Switching!
+
+import std.collections
+import std.encoding.json.{JsonValue}
+import std.os.fs
+import std.os.io.{println}
+import wasmvm.wasm.{
+    WasmError, ErrorKind, FeatureSet, Value, ValKind, ValType, RefType, HeapType, HeapKind, Limits,
+}
+import wasmvm.core.module.{ValidatedModule, ExternalKind}
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.engine.memory.{LinearMemory}
+import wasmvm.engine.state.{Instance, TableInst, GlobalInst, StoreConfig}
+import wasmvm.engine.heap.{handle_tag, TAG_NULL, TAG_FUNC, TAG_I31, TAG_STRUCT, TAG_ARRAY, TAG_EXTERN, TAG_EXN}
+import wasmvm.engine.execute.{
+    LinkImports, instantiate_with_imports_no_start, ExecSession, StepOutcome, resume_session, call_func,
+}
+import wasmvm.vm.{Engine, BackendKind}
+
+pure fn parse_u64_decimal(s Text) UInt64 {
+    let n = len(s)
+    if n == 0 { return 0u64 }
+    var neg = false
+    var i = 0
+    if s.byte_at(0) == 45 { // '-'
+        neg = true
+        i = 1
+    }
+    var acc = 0u64
+    while i < n {
+        let ch = s.byte_at(i)
+        if ch >= 48 && ch <= 57 {
+            acc = acc.wrapping_mul(10u64).wrapping_add((ch - 48) as UInt64)
+        }
+        i += 1
+    }
+    if neg { 0u64.wrapping_sub(acc) } else { acc }
+}
+
+pure fn dirname_of(path Text) Text {
+    var last = -1
+    var i = 0
+    let n = len(path)
+    while i < n {
+        if path.byte_at(i) == 47 { last = i }
+        i += 1
+    }
+    if last < 0 { "." } else if last == 0 { "/" } else { path[..last] }
+}
+
+pure fn parse_v128_json(jv JsonValue) (UInt64, UInt64) {
+    let lt = match jv.get_str("lane_type") { Some(t) => t, None => "i32" }
+    let arr = match jv.get("value") { Some(v) => v, None => { return (0u64, 0u64) } }
+    var lo = 0u64
+    var hi = 0u64
+    let cnt = arr.len()
+    var i = 0
+    while i < cnt {
+        let s = match arr.at(i) {
+            Some(el) => match el.as_str() { Some(t) => t, None => "0" }
+            None => "0"
+        }
+        let v = parse_u64_decimal(s)
+        if lt == "i8" {
+            let b = v & 0xFFu64
+            if i < 8 { lo = lo | (b << ((i * 8) as UInt64)) }
+            else if i < 16 { hi = hi | (b << (((i - 8) * 8) as UInt64)) }
+        } else if lt == "i16" {
+            let w = v & 0xFFFFu64
+            if i < 4 { lo = lo | (w << ((i * 16) as UInt64)) }
+            else if i < 8 { hi = hi | (w << (((i - 4) * 16) as UInt64)) }
+        } else if lt == "i32" || lt == "f32" {
+            let d = v & 0xFFFFFFFFu64
+            if i < 2 { lo = lo | (d << ((i * 32) as UInt64)) }
+            else if i < 4 { hi = hi | (d << (((i - 2) * 32) as UInt64)) }
+        } else {
+            if i == 0 { lo = v } else if i == 1 { hi = v }
+        }
+        i += 1
+    }
+    (lo, hi)
+}
+
+pure fn parse_arg_json(jv JsonValue) Value {
+    let ty = match jv.get_str("type") { Some(t) => t, None => "i32" }
+    if ty == "v128" {
+        let (lo, hi) = parse_v128_json(jv)
+        return Value { kind = ValKind.V128, lo = lo, hi = hi }
+    }
+    let val_s = match jv.get_str("value") { Some(t) => t, None => "0" }
+    if ty == "i32" {
+        return Value { kind = ValKind.I32, lo = parse_u64_decimal(val_s) & 0xFFFFFFFFu64, hi = 0u64 }
+    }
+    if ty == "i64" {
+        return Value { kind = ValKind.I64, lo = parse_u64_decimal(val_s), hi = 0u64 }
+    }
+    if ty == "f32" {
+        return Value { kind = ValKind.F32, lo = parse_u64_decimal(val_s) & 0xFFFFFFFFu64, hi = 0u64 }
+    }
+    if ty == "f64" {
+        return Value { kind = ValKind.F64, lo = parse_u64_decimal(val_s), hi = 0u64 }
+    }
+    if val_s == "null" {
+        return Value { kind = ValKind.Ref, lo = 0u64, hi = 0u64 }
+    }
+    let id = parse_u64_decimal(val_s)
+    if ty == "externref" {
+        return Value { kind = ValKind.Ref, lo = (TAG_EXTERN << 60) | (id & 0xFFFFFFFFu64), hi = 0u64 }
+    }
+    Value { kind = ValKind.Ref, lo = (TAG_FUNC << 60) | (id & 0xFFFFFFFFu64), hi = 0u64 }
+}
+
+pure fn f32_is_nan(bits UInt32) Bool {
+    (bits & 0x7F800000u32) == 0x7F800000u32 && (bits & 0x007FFFFFu32) != 0u32
+}
+
+pure fn f32_is_canonical_nan(bits UInt32) Bool {
+    (bits & 0x7FFFFFFFu32) == 0x7FC00000u32
+}
+
+pure fn f32_is_arithmetic_nan(bits UInt32) Bool {
+    (bits & 0x7FC00000u32) == 0x7FC00000u32
+}
+
+pure fn f64_is_nan(bits UInt64) Bool {
+    (bits & 0x7FF0000000000000u64) == 0x7FF0000000000000u64 && (bits & 0x000FFFFFFFFFFFFFu64) != 0u64
+}
+
+pure fn f64_is_canonical_nan(bits UInt64) Bool {
+    (bits & 0x7FFFFFFFFFFFFFFFu64) == 0x7FF8000000000000u64
+}
+
+pure fn f64_is_arithmetic_nan(bits UInt64) Bool {
+    (bits & 0x7FF8000000000000u64) == 0x7FF8000000000000u64
+}
+
+pure fn v128_matches_json(actual Value, exp JsonValue) Bool {
+    let lt = match exp.get_str("lane_type") { Some(t) => t, None => "i32" }
+    let arr = match exp.get("value") { Some(v) => v, None => { return false } }
+    let cnt = arr.len()
+    if lt == "f32" {
+        var i = 0
+        while i < cnt && i < 4 {
+            let es = match arr.at(i) { Some(e) => match e.as_str() { Some(t) => t, None => "" }, None => "" }
+            let word = if i < 2 { actual.lo } else { actual.hi }
+            let bits = (word >> (((i & 1) * 32) as UInt64)) as UInt32
+            if es == "nan:canonical" { if !f32_is_canonical_nan(bits) { return false } }
+            else if es == "nan:arithmetic" { if !f32_is_arithmetic_nan(bits) { return false } }
+            else { if bits != (parse_u64_decimal(es) as UInt32) { return false } }
+            i += 1
+        }
+        return true
+    }
+    if lt == "f64" {
+        var i = 0
+        while i < cnt && i < 2 {
+            let es = match arr.at(i) { Some(e) => match e.as_str() { Some(t) => t, None => "" }, None => "" }
+            let bits = if i == 0 { actual.lo } else { actual.hi }
+            if es == "nan:canonical" { if !f64_is_canonical_nan(bits) { return false } }
+            else if es == "nan:arithmetic" { if !f64_is_arithmetic_nan(bits) { return false } }
+            else { if bits != parse_u64_decimal(es) { return false } }
+            i += 1
+        }
+        return true
+    }
+    let (elo, ehi) = parse_v128_json(exp)
+    actual.lo == elo && actual.hi == ehi
+}
+
+pure fn value_matches_expected(actual Value, exp JsonValue) Bool {
+    let ty = match exp.get_str("type") { Some(t) => t, None => "" }
+    if ty == "either" {
+        if let Some(vals) = exp.get("values") {
+            var i = 0
+            while i < vals.len() {
+                if let Some(sub) = vals.at(i) {
+                    if value_matches_expected(actual, sub) { return true }
+                }
+                i += 1
+            }
+        }
+        return false
+    }
+    if ty == "i32" {
+        let es = match exp.get_str("value") { Some(t) => t, None => "0" }
+        return (actual.lo as UInt32) == (parse_u64_decimal(es) as UInt32)
+    }
+    if ty == "i64" {
+        let es = match exp.get_str("value") { Some(t) => t, None => "0" }
+        return actual.lo == parse_u64_decimal(es)
+    }
+    if ty == "f32" {
+        let es = match exp.get_str("value") { Some(t) => t, None => "0" }
+        let bits = actual.lo as UInt32
+        if es == "nan:canonical" { return f32_is_canonical_nan(bits) }
+        if es == "nan:arithmetic" { return f32_is_arithmetic_nan(bits) }
+        return bits == (parse_u64_decimal(es) as UInt32)
+    }
+    if ty == "f64" {
+        let es = match exp.get_str("value") { Some(t) => t, None => "0" }
+        let bits = actual.lo
+        if es == "nan:canonical" { return f64_is_canonical_nan(bits) }
+        if es == "nan:arithmetic" { return f64_is_arithmetic_nan(bits) }
+        return bits == parse_u64_decimal(es)
+    }
+    if ty == "v128" {
+        return v128_matches_json(actual, exp)
+    }
+    // Reference expectations
+    let vs = match exp.get_str("value") { Some(t) => t, None => "" }
+    if vs == "null" || ty == "nullref" || ty == "nullfuncref" || ty == "nullexternref" || ty == "nullexnref" {
+        return actual.lo == 0u64
+    }
+    let tag = handle_tag(actual.lo)
+    if ty == "funcref" { return vs == "" && tag == TAG_FUNC || (actual.lo != 0u64 && tag == TAG_FUNC) }
+    if ty == "structref" { return actual.lo != 0u64 && tag == TAG_STRUCT }
+    if ty == "arrayref" { return actual.lo != 0u64 && tag == TAG_ARRAY }
+    if ty == "i31ref" { return actual.lo != 0u64 && tag == TAG_I31 }
+    if ty == "exnref" { return actual.lo != 0u64 && tag == TAG_EXN }
+    if ty == "externref" {
+        if vs == "" { return actual.lo != 0u64 }
+        return actual.lo == ((TAG_EXTERN << 60) | (parse_u64_decimal(vs) & 0xFFFFFFFFu64))
+    }
+    if ty == "anyref" || ty == "eqref" || ty == "ref" {
+        return actual.lo != 0u64
+    }
+    false
+}
+
+pure fn check_limits_compat(prov Limits, req Limits) Bool {
+    if prov.is_memory64 != req.is_memory64 { return false }
+    if prov.is_shared != req.is_shared { return false }
+    if prov.page_size_log2 != req.page_size_log2 { return false }
+    if prov.min < req.min { return false }
+    if req.has_max {
+        if !prov.has_max { return false }
+        if prov.max > req.max { return false }
+    }
+    true
+}
+
+record NamedInst {
+    name Text
+    reg_as Text
+    inst Instance
+}
+
+pure fn func_sig_matches(a_vm ValidatedModule, a_tidx Int, b_vm ValidatedModule, b_tidx Int) Bool {
+    if a_tidx < 0 || b_tidx < 0 || a_tidx >= a_vm.raw.types.len() || b_tidx >= b_vm.raw.types.len() { return false }
+    let fa = a_vm.raw.types[a_tidx].func_ty
+    let fb = b_vm.raw.types[b_tidx].func_ty
+    if fa.params.len() != fb.params.len() || fa.results.len() != fb.results.len() { return false }
+    var i = 0
+    while i < fa.params.len() {
+        if (fa.params[i].kind as Int) != (fb.params[i].kind as Int) { return false }
+        i += 1
+    }
+    var j = 0
+    while j < fa.results.len() {
+        if (fa.results[j].kind as Int) != (fb.results[j].kind as Int) { return false }
+        j += 1
+    }
+    true
+}
+
+pure fn resolve_spec_imports(vm ValidatedModule, registry List[NamedInst]) Result[LinkImports, WasmError] {
+    var mems List[LinearMemory] = []
+    var tbls List[TableInst] = []
+    var glbs List[GlobalInst] = []
+    var fcnt = 0
+    var i = 0
+    while i < vm.raw.imports.len() {
+        let imp = vm.raw.imports[i]
+        let m = imp.module_name
+        let nm = imp.field_name
+        if m == "spectest" {
+            match imp.kind {
+                ExternalKind.Func => {
+                    let ft = vm.raw.types[imp.type_idx].func_ty
+                    let ok_sig = if nm == "print" { ft.params.len() == 0 && ft.results.len() == 0 }
+                        else if nm == "print_i32" { ft.params.len() == 1 && (ft.params[0].kind as Int) == (ValKind.I32 as Int) && ft.results.len() == 0 }
+                        else if nm == "print_i64" { ft.params.len() == 1 && (ft.params[0].kind as Int) == (ValKind.I64 as Int) && ft.results.len() == 0 }
+                        else if nm == "print_f32" { ft.params.len() == 1 && (ft.params[0].kind as Int) == (ValKind.F32 as Int) && ft.results.len() == 0 }
+                        else if nm == "print_f64" { ft.params.len() == 1 && (ft.params[0].kind as Int) == (ValKind.F64 as Int) && ft.results.len() == 0 }
+                        else if nm == "print_i32_f32" { ft.params.len() == 2 && (ft.params[0].kind as Int) == (ValKind.I32 as Int) && (ft.params[1].kind as Int) == (ValKind.F32 as Int) && ft.results.len() == 0 }
+                        else if nm == "print_f64_f64" { ft.params.len() == 2 && (ft.params[0].kind as Int) == (ValKind.F64 as Int) && (ft.params[1].kind as Int) == (ValKind.F64 as Int) && ft.results.len() == 0 }
+                        else { false }
+                    if ok_sig {
+                        fcnt += 1
+                    } else {
+                        return Err(WasmError.link(f"incompatible spectest import {nm}"))
+                    }
+                }
+                ExternalKind.Global => {
+                    if imp.global_ty.mutable {
+                        return Err(WasmError.link("incompatible import type: spectest globals are immutable"))
+                    }
+                    if nm == "global_i32" && (imp.global_ty.val_ty.kind as Int) == (ValKind.I32 as Int) {
+                        glbs.push(GlobalInst { lo = 666u64, hi = 0u64, mutable = false, val_ty = ValType.i32() })
+                    } else if nm == "global_i64" && (imp.global_ty.val_ty.kind as Int) == (ValKind.I64 as Int) {
+                        glbs.push(GlobalInst { lo = 666u64, hi = 0u64, mutable = false, val_ty = ValType.i64() })
+                    } else if nm == "global_f32" && (imp.global_ty.val_ty.kind as Int) == (ValKind.F32 as Int) {
+                        glbs.push(GlobalInst { lo = 0x4426A666u64, hi = 0u64, mutable = false, val_ty = ValType.f32() })
+                    } else if nm == "global_f64" && (imp.global_ty.val_ty.kind as Int) == (ValKind.F64 as Int) {
+                        glbs.push(GlobalInst { lo = 0x4084D4CCCCCCCCCDu64, hi = 0u64, mutable = false, val_ty = ValType.f64() })
+                    } else {
+                        return Err(WasmError.link(f"incompatible spectest global import {nm}"))
+                    }
+                }
+                ExternalKind.Memory => {
+                    if nm == "memory" {
+                        let prov_lim = Limits { min = 1, max = 2, has_max = true, is_memory64 = false, is_shared = false, page_size_log2 = 16 }
+                        if !check_limits_compat(prov_lim, imp.mem_ty.limits) {
+                            return Err(WasmError.link("incompatible spectest memory limits"))
+                        }
+                        mems.push(LinearMemory.new(prov_lim, 256 * 1024 * 1024)?)
+                    } else {
+                        return Err(WasmError.link(f"unknown spectest memory {nm}"))
+                    }
+                }
+                ExternalKind.Table => {
+                    if nm == "table" {
+                        let prov_lim = Limits { min = 10, max = 20, has_max = true, is_memory64 = false, is_shared = false, page_size_log2 = 16 }
+                        if !check_limits_compat(prov_lim, imp.table_ty.limits) {
+                            return Err(WasmError.link("incompatible spectest table limits"))
+                        }
+                        tbls.push(TableInst.new(prov_lim, imp.table_ty.elem, 0u64, 1000000)?)
+                    } else {
+                        return Err(WasmError.link(f"unknown spectest table {nm}"))
+                    }
+                }
+                ExternalKind.Tag => {
+                    return Err(WasmError.link(f"unknown spectest tag {nm}"))
+                }
+            }
+        } else {
+            // Look up in registered modules
+            var found = -1
+            var ri = registry.len() - 1
+            while ri >= 0 {
+                if registry[ri].reg_as == m { found = ri; break }
+                ri -= 1
+            }
+            if found < 0 {
+                return Err(WasmError.link(f"unknown import module `{m}`"))
+            }
+            let src = registry[found].inst
+            match imp.kind {
+                ExternalKind.Memory => {
+                    match src.find_export_memory(nm) {
+                        Some(midx) => {
+                            let pm = src.memories[midx]
+                            if !check_limits_compat(pm.limits, imp.mem_ty.limits) {
+                                return Err(WasmError.link("incompatible memory import"))
+                            }
+                            mems.push(pm)
+                        }
+                        None => { return Err(WasmError.link(f"unknown memory export {m}.{nm}")) }
+                    }
+                }
+                ExternalKind.Table => {
+                    match src.find_export_table(nm) {
+                        Some(tidx) => {
+                            let pt = src.tables[tidx]
+                            if !check_limits_compat(pt.limits, imp.table_ty.limits) {
+                                return Err(WasmError.link("incompatible table import"))
+                            }
+                            tbls.push(pt)
+                        }
+                        None => { return Err(WasmError.link(f"unknown table export {m}.{nm}")) }
+                    }
+                }
+                ExternalKind.Global => {
+                    match src.find_export_global(nm) {
+                        Some(gidx) => {
+                            let pg = src.globals[gidx]
+                            if pg.mutable != imp.global_ty.mutable || (pg.val_ty.kind as Int) != (imp.global_ty.val_ty.kind as Int) {
+                                return Err(WasmError.link("incompatible global import"))
+                            }
+                            glbs.push(pg)
+                        }
+                        None => { return Err(WasmError.link(f"unknown global export {m}.{nm}")) }
+                    }
+                }
+                ExternalKind.Func => {
+                    match src.find_export_func(nm) {
+                        Some(tfidx) => {
+                            let stidx = src.module.func_type_index(tfidx)
+                            if !func_sig_matches(src.module, stidx, vm, imp.type_idx) {
+                                return Err(WasmError.link(f"incompatible func import type {m}.{nm}"))
+                            }
+                            fcnt += 1
+                        }
+                        None => { return Err(WasmError.link(f"unknown func export {m}.{nm}")) }
+                    }
+                }
+                ExternalKind.Tag => {
+                    match src.find_export_tag(nm) {
+                        Some(_) => {}
+                        None => { return Err(WasmError.link(f"unknown tag export {m}.{nm}")) }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    Ok(LinkImports {
+        memories = mems,
+        tables = tbls,
+        globals = glbs,
+        func_count = fcnt,
+        check_imports = true,
+    })
+}
+
+pure fn run_spec_call(inout inst Instance, fidx Int, args List[Value], registry List[NamedInst]) Result[List[Value], WasmError] {
+    if inst.module.raw.num_imported_funcs == 0 {
+        return call_func(inst, fidx, args)
+    }
+    var session = ExecSession.start(inst, fidx, args)?
+    var host_res List[Value] = []
+    while true {
+        match resume_session(inst, session, host_res)? {
+            StepOutcome.Done(vals) => return Ok(vals)
+            StepOutcome.HostCall(_, m, nm, hargs) => {
+                if m == "spectest" {
+                    host_res = []
+                } else {
+                    // Cross-module call dispatch
+                    var found = -1
+                    var ri = registry.len() - 1
+                    while ri >= 0 {
+                        if registry[ri].reg_as == m { found = ri; break }
+                        ri -= 1
+                    }
+                    if found < 0 {
+                        return Err(WasmError.link(f"unresolved import {m}.{nm}"))
+                    }
+                    var target = registry[found].inst
+                    match target.find_export_func(nm) {
+                        Some(tfidx) => {
+                            host_res = run_spec_call(target, tfidx, hargs, registry)?
+                        }
+                        None => { return Err(WasmError.link(f"unresolved func {m}.{nm}")) }
+                    }
+                }
+            }
+        }
+    }
+    Ok([])
+}
+
+pure fn find_target_inst(registry List[NamedInst], mod_opt Option[Text]) Int {
+    match mod_opt {
+        Some(nm) => {
+            var i = registry.len() - 1
+            while i >= 0 {
+                if registry[i].name == nm { return i }
+                i -= 1
+            }
+            -1
+        }
+        None => registry.len() - 1
+    }
+}
+
+pure fn compile_and_instantiate_spec(mbytes Bytes, feats FeatureSet, limits DecodeLimits, store_cfg StoreConfig, registry List[NamedInst]) Result[Instance, WasmError] {
+    let unval = decode_module(mbytes, feats, limits)?
+    let vm = validate_module(unval, feats)?
+    let imps = resolve_spec_imports(vm, registry)?
+    var ins = instantiate_with_imports_no_start(vm, store_cfg, imps)?
+    if ins.module.raw.has_start {
+        discard run_spec_call(ins, ins.module.raw.start_func, [], registry)?
+    }
+    Ok(ins)
+}
+
+pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int) Int {
+    let raw = match fs.read_bytes(script_path) {
+        Ok(b) => b.to_text()
+        Err(_) => {
+            println(f"{{\"error\":\"cannot read {script_path}\"}}")
+            return 1
+        }
+    }
+    let root = match JsonValue.parse(raw) {
+        Ok(v) => v
+        Err(_) => {
+            println(f"{{\"error\":\"invalid JSON in {script_path}\"}}")
+            return 1
+        }
+    }
+    let cmds = match root.get("commands") {
+        Some(c) => c
+        None => {
+            println(f"{{\"error\":\"missing commands array in {script_path}\"}}")
+            return 1
+        }
+    }
+    let dir = dirname_of(script_path)
+    let limits = DecodeLimits.standard()
+    let store_cfg = StoreConfig.standard()
+
+    var registry List[NamedInst] = []
+    var passed = 0
+    var failed = 0
+    var skipped = 0
+    var fail_msgs List[Text] = []
+
+    var ci = 0
+    while ci < cmds.len() invariant ci >= 0 {
+        let cmd_v = match cmds.at(ci) { Some(v) => v, None => { ci += 1; continue } }
+        let ctype = match cmd_v.get_str("type") { Some(t) => t, None => "" }
+        let line_no = match cmd_v.get_int("line") { Some(l) => l, None => 0 }
+
+        if ctype == "module" {
+            let mtype = match cmd_v.get_str("module_type") { Some(t) => t, None => "binary" }
+            if mtype != "binary" { skipped += 1; ci += 1; continue }
+            let fname = match cmd_v.get_str("filename") { Some(t) => t, None => "" }
+            let mname = match cmd_v.get_str("name") { Some(t) => t, None => "" }
+            let mpath = dir ++ "/" ++ fname
+            let mbytes = match fs.read_bytes(mpath) {
+                Ok(b) => b
+                Err(_) => {
+                    failed += 1
+                    if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} module read failed: {fname}") }
+                    ci += 1; continue
+                }
+            }
+            match compile_and_instantiate_spec(mbytes, feats, limits, store_cfg, registry) {
+                Ok(ins) => {
+                    registry.push(NamedInst { name = mname, reg_as = "", inst = ins })
+                    passed += 1
+                }
+                Err(e) => {
+                    failed += 1
+                    if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} module {fname}: {e.display()}") }
+                }
+            }
+        } else if ctype == "register" {
+            let as_name = match cmd_v.get_str("as") { Some(t) => t, None => "" }
+            let idx = find_target_inst(registry, cmd_v.get_str("name"))
+            if idx >= 0 && idx < registry.len() {
+                let cur = registry[idx]
+                registry[idx] = NamedInst { name = cur.name, reg_as = as_name, inst = cur.inst }
+            }
+        } else if ctype == "assert_invalid" || ctype == "assert_malformed" {
+            let mtype = match cmd_v.get_str("module_type") { Some(t) => t, None => "binary" }
+            if mtype != "binary" { skipped += 1; ci += 1; continue }
+            let fname = match cmd_v.get_str("filename") { Some(t) => t, None => "" }
+            let mbytes = match fs.read_bytes(dir ++ "/" ++ fname) {
+                Ok(b) => b
+                Err(_) => { skipped += 1; ci += 1; continue }
+            }
+            let ok_compiled = match decode_module(mbytes, feats, limits) {
+                Ok(unval) => match validate_module(unval, feats) {
+                    Ok(_) => true
+                    Err(_) => false
+                }
+                Err(_) => false
+            }
+            if !ok_compiled {
+                passed += 1
+            } else {
+                failed += 1
+                if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} {ctype} unexpectedly succeeded: {fname}") }
+            }
+        } else if ctype == "assert_unlinkable" || ctype == "assert_uninstantiable" {
+            let mtype = match cmd_v.get_str("module_type") { Some(t) => t, None => "binary" }
+            if mtype != "binary" { skipped += 1; ci += 1; continue }
+            let fname = match cmd_v.get_str("filename") { Some(t) => t, None => "" }
+            let mbytes = match fs.read_bytes(dir ++ "/" ++ fname) {
+                Ok(b) => b
+                Err(_) => { skipped += 1; ci += 1; continue }
+            }
+            let inst_ok = match compile_and_instantiate_spec(mbytes, feats, limits, store_cfg, registry) {
+                Ok(_) => true
+                Err(_) => false
+            }
+            if !inst_ok {
+                passed += 1
+            } else {
+                failed += 1
+                if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} {ctype} unexpectedly succeeded: {fname}") }
+            }
+        } else if ctype == "assert_return" || ctype == "assert_trap" || ctype == "assert_exhaustion" || ctype == "assert_exception" || ctype == "action" {
+            let act = match cmd_v.get("action") { Some(a) => a, None => { ci += 1; continue } }
+            let atype = match act.get_str("type") { Some(t) => t, None => "" }
+            let field = match act.get_str("field") { Some(t) => t, None => "" }
+            let idx = find_target_inst(registry, act.get_str("module"))
+            if idx < 0 || idx >= registry.len() {
+                failed += 1
+                if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} no active module for {field}") }
+                ci += 1; continue
+            }
+            var cur_entry = registry[idx]
+            var cur_inst = cur_entry.inst
+
+            var eval_res Result[List[Value], WasmError] = Err(WasmError.link("unknown action"))
+            if atype == "invoke" {
+                var cargs List[Value] = []
+                if let Some(aarr) = act.get("args") {
+                    var ai = 0
+                    while ai < aarr.len() {
+                        if let Some(av) = aarr.at(ai) { cargs.push(parse_arg_json(av)) }
+                        ai += 1
+                    }
+                }
+                match cur_inst.find_export_func(field) {
+                    Some(fidx) => { eval_res = run_spec_call(cur_inst, fidx, cargs, registry) }
+                    None => { eval_res = Err(WasmError.link(f"export `{field}` not found")) }
+                }
+            } else if atype == "get" {
+                match cur_inst.find_export_global(field) {
+                    Some(gidx) => {
+                        let g = cur_inst.globals[gidx]
+                        eval_res = Ok([Value { kind = g.val_ty.kind, lo = g.lo, hi = g.hi }])
+                    }
+                    None => { eval_res = Err(WasmError.link(f"global `{field}` not found")) }
+                }
+            }
+            registry[idx] = NamedInst { name = cur_entry.name, reg_as = cur_entry.reg_as, inst = cur_inst }
+
+            if ctype == "action" {
+                match eval_res {
+                    Ok(_) => { passed += 1 }
+                    Err(e) => {
+                        failed += 1
+                        if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} action {field} failed: {e.display()}") }
+                    }
+                }
+            } else if ctype == "assert_trap" || ctype == "assert_exhaustion" || ctype == "assert_exception" {
+                match eval_res {
+                    Ok(_) => {
+                        failed += 1
+                        if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} {ctype} `{field}` did not trap") }
+                    }
+                    Err(_) => { passed += 1 }
+                }
+            } else {
+                // assert_return
+                match eval_res {
+                    Ok(actuals) => {
+                        var exp_len = 0
+                        var matched = true
+                        if let Some(earr) = cmd_v.get("expected") {
+                            exp_len = earr.len()
+                            if actuals.len() != exp_len {
+                                matched = false
+                            } else {
+                                var k = 0
+                                while k < exp_len {
+                                    if let Some(ev) = earr.at(k) {
+                                        if !value_matches_expected(actuals[k], ev) {
+                                            matched = false
+                                            break
+                                        }
+                                    }
+                                    k += 1
+                                }
+                            }
+                        } else if let Some(eith) = cmd_v.get("either") {
+                            // Relaxed SIMD top-level "either": array of alternative expected values (for 1-result invokes)
+                            exp_len = 1
+                            if actuals.len() != 1 {
+                                matched = false
+                            } else {
+                                matched = false
+                                var k = 0
+                                while k < eith.len() {
+                                    if let Some(ev) = eith.at(k) {
+                                        if value_matches_expected(actuals[0], ev) {
+                                            matched = true
+                                            break
+                                        }
+                                    }
+                                    k += 1
+                                }
+                            }
+                        }
+                        if matched {
+                            passed += 1
+                        } else {
+                            failed += 1
+                            let got0 = if actuals.len() > 0 { actuals[0].lo } else { 0u64 }
+                            if fail_msgs.len() < max_fail_log {
+                                fail_msgs.push(f"L{line_no} assert_return `{field}` mismatch (len={actuals.len()}/{exp_len}, got0={got0})")
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        failed += 1
+                        if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} assert_return `{field}` trapped: {e.display()}") }
+                    }
+                }
+            }
+        }
+        ci += 1
+    }
+
+    var fj = "["
+    var fi = 0
+    while fi < fail_msgs.len() {
+        if fi > 0 { fj = fj ++ "," }
+        fj = fj ++ "\"" ++ fail_msgs[fi] ++ "\""
+        fi += 1
+    }
+    fj = fj ++ "]"
+    println(f"{{\"script\":\"{script_path}\",\"passed\":{passed},\"failed\":{failed},\"skipped\":{skipped},\"failures\":{fj}}}")
+    if failed == 0 { 0 } else { 1 }
+}

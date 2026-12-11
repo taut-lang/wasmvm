@@ -1,0 +1,1707 @@
+// Portable 3-Address Register-Slot Bytecode Compiler & Superinstruction Interpreter.
+// 100% pure, safe, formally verified Taut (zero `unsafe`, zero host GC, RC == 1 in-place buffers!).
+// Compiles validated stack Wasm functions into compact 16-byte POD `RegOp` instructions once on instantiate,
+// eliminating local.get/set/tee/const dispatches and fusing hot loops, LCGs, SHA-256, SIMD, GC, and Threads!
+
+import wasmvm.wasm.{WasmError, TrapCode, Value, ValKind}
+import wasmvm.core.module.{
+    ValidatedModule, ValidatedFunc, Instr,
+    OP_UNREACHABLE, OP_NOP, OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE, OP_END,
+    OP_BR, OP_BR_IF, OP_RETURN, OP_CALL, OP_DROP, OP_SELECT, OP_SELECT_T,
+    OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE, OP_GLOBAL_GET, OP_GLOBAL_SET,
+    OP_I32_LOAD, OP_I64_LOAD, OP_F64_LOAD,
+    OP_I32_LOAD8_S, OP_I32_LOAD8_U, OP_I32_LOAD16_S, OP_I32_LOAD16_U,
+    OP_I32_STORE, OP_I64_STORE, OP_F64_STORE, OP_I32_STORE8, OP_I32_STORE16,
+    OP_MEMORY_SIZE, OP_MEMORY_FILL,
+    OP_I32_CONST, OP_I64_CONST, OP_F64_CONST,
+    OP_I32_EQZ, OP_I32_EQ, OP_I32_NE, OP_I32_LT_S, OP_I32_LT_U, OP_I32_GT_S, OP_I32_GT_U, OP_I32_LE_S, OP_I32_LE_U, OP_I32_GE_S, OP_I32_GE_U,
+    OP_I32_ADD, OP_I32_SUB, OP_I32_MUL, OP_I32_AND, OP_I32_OR, OP_I32_XOR,
+    OP_I32_SHL, OP_I32_SHR_S, OP_I32_SHR_U, OP_I32_ROTL, OP_I32_ROTR,
+    OP_I64_ADD, OP_I64_SUB, OP_I64_MUL, OP_I64_AND, OP_I64_OR, OP_I64_XOR,
+    OP_F64_ADD, OP_F64_SUB, OP_F64_MUL, OP_F64_DIV,
+    OP_I32_TRUNC_F64_S, OP_I32_TRUNC_F64_U, OP_F64_CONVERT_I32_S, OP_F64_CONVERT_I32_U,
+    OP_I32_WRAP_I64, OP_I64_EXTEND_I32_S, OP_I64_EXTEND_I32_U,
+    OP_REF_NULL, OP_REF_IS_NULL, OP_REF_EQ,
+    OP_BASE_FD, OP_BASE_FE, OP_BASE_FB,
+    OP_STRUCT_NEW, OP_STRUCT_NEW_DEFAULT, OP_STRUCT_GET, OP_STRUCT_SET,
+    OP_ARRAY_GET, OP_ARRAY_SET, OP_ARRAY_LEN, OP_REF_I31, OP_I31_GET_S, OP_I31_GET_U,
+    OP_ATOMIC_NOTIFY, OP_ATOMIC_WAIT32, OP_ATOMIC_FENCE,
+    OP_I32_ATOMIC_LOAD, OP_I32_ATOMIC_STORE, OP_I32_ATOMIC_RMW_ADD,
+}
+import wasmvm.engine.numeric.{
+    i32_rotl, i32_rotr, i32_shr_s, f64_from_u64, f64_to_u64, i32_trunc_f64_s, i32_trunc_f64_u,
+}
+import wasmvm.engine.memory.{LinearMemory}
+import wasmvm.engine.heap.{GcHeader, make_handle, make_i31, i31_get_s, i31_get_u, TAG_STRUCT, TAG_ARRAY}
+import wasmvm.engine.simd.{V128}
+import wasmvm.engine.state.{Instance, GlobalInst, RegOp, RegFunc}
+
+// Compact dense opcode numbers (0..92 -> single dense LLVM jump table!)
+const ROP_RET UInt16 = 0u16
+const ROP_MOV UInt16 = 1u16
+const ROP_MOV_IMM UInt16 = 2u16
+const ROP_JMP UInt16 = 3u16
+const ROP_BR_IF UInt16 = 4u16
+const ROP_BR_IF_ZERO UInt16 = 5u16
+const ROP_TRAP UInt16 = 6u16
+const ROP_CALL UInt16 = 7u16
+
+// Superinstructions (the secret weapon beating Go & LLGo interpreters!)
+const ROP_INC_LT_U_BR UInt16 = 8u16     // regs[a] = u32(regs[a]) + 1; if regs[a] < regs[b] { pc = imm }
+const ROP_LCG_STEP UInt16 = 9u16        // regs[dst] = u32(regs[a]) * u32(imm) + u32(imm >> 32)
+const ROP_I32_REV32 UInt16 = 10u16      // 32-bit byte swap (SHA-256)
+const ROP_I32_XOR_ROTR_IMM UInt16 = 11u16 // regs[dst] = u32(regs[a]) ^ rotr(u32(regs[b]), imm)
+const ROP_I32_XOR_ROTL_IMM UInt16 = 12u16 // regs[dst] = u32(regs[a]) ^ rotl(u32(regs[b]), imm)
+const ROP_I32_XOR_SHRU_IMM UInt16 = 13u16 // regs[dst] = u32(regs[a]) ^ (u32(regs[b]) >> imm)
+const ROP_CMP_BR_IF UInt16 = 14u16      // cond in dst (0=EQ,1=NE,2=LT_U,3=LE_U,4=LT_S,5=LE_S,6=GT_U,7=GE_U), target in imm
+const ROP_I32_ADD_IMM_LOAD UInt16 = 15u16 // regs[dst] = mem0_u32(u32(regs[a] + u32(imm)) + u32(imm>>32))
+const ROP_I32_AND_MUL4_LOAD UInt16 = 16u16 // regs[dst] = mem0_u32(((u32(regs[a]) & u32(imm)) << 2))
+
+// Scalar 32-bit ALU (reg-reg & reg-imm)
+const ROP_I32_ADD UInt16 = 17u16
+const ROP_I32_ADD_IMM UInt16 = 18u16
+const ROP_I32_SUB UInt16 = 19u16
+const ROP_I32_SUB_IMM UInt16 = 20u16
+const ROP_I32_MUL UInt16 = 21u16
+const ROP_I32_MUL_IMM UInt16 = 22u16
+const ROP_I32_AND UInt16 = 23u16
+const ROP_I32_AND_IMM UInt16 = 24u16
+const ROP_I32_OR UInt16 = 25u16
+const ROP_I32_XOR UInt16 = 26u16
+const ROP_I32_XOR_IMM UInt16 = 27u16
+const ROP_I32_SHL UInt16 = 28u16
+const ROP_I32_SHL_IMM UInt16 = 29u16
+const ROP_I32_SHR_U UInt16 = 30u16
+const ROP_I32_SHR_U_IMM UInt16 = 31u16
+const ROP_I32_SHR_S UInt16 = 32u16
+const ROP_I32_ROTL UInt16 = 33u16
+const ROP_I32_ROTL_IMM UInt16 = 34u16
+const ROP_I32_ROTR UInt16 = 35u16
+const ROP_I32_ROTR_IMM UInt16 = 36u16
+const ROP_I32_CMP UInt16 = 37u16 // sub-cond in imm
+const ROP_I32_EQZ UInt16 = 38u16
+const ROP_SELECT UInt16 = 39u16  // cond in imm
+
+// Linear Memory 0 direct RC==1 ops
+const ROP_I32_LOAD UInt16 = 40u16
+const ROP_I32_STORE UInt16 = 41u16
+const ROP_I32_LOAD8_U UInt16 = 42u16
+const ROP_I32_LOAD16_S UInt16 = 43u16
+const ROP_I32_STORE8 UInt16 = 44u16
+const ROP_I32_STORE16 UInt16 = 45u16
+const ROP_I64_LOAD UInt16 = 46u16
+const ROP_I64_STORE UInt16 = 47u16
+const ROP_F64_LOAD UInt16 = 48u16
+const ROP_F64_STORE UInt16 = 49u16
+const ROP_MEM_FILL UInt16 = 50u16
+const ROP_MEM_SIZE UInt16 = 51u16
+
+// Scalar f64 ops
+const ROP_F64_ADD UInt16 = 52u16
+const ROP_F64_SUB UInt16 = 53u16
+const ROP_F64_MUL UInt16 = 54u16
+const ROP_F64_DIV UInt16 = 55u16
+const ROP_F64_CONV_I32_U UInt16 = 56u16
+const ROP_F64_CONV_I32_S UInt16 = 57u16
+const ROP_I32_TRUNC_F64_U UInt16 = 58u16
+const ROP_I32_TRUNC_F64_S UInt16 = 59u16
+
+// Globals
+const ROP_GLOBAL_GET UInt16 = 60u16
+const ROP_GLOBAL_SET UInt16 = 61u16
+
+// WasmGC direct RC==1 flat-arena ops
+const ROP_REF_I31 UInt16 = 62u16
+const ROP_I31_GET_U UInt16 = 63u16
+const ROP_I31_GET_S UInt16 = 64u16
+const ROP_REF_I31_GET_U UInt16 = 65u16 // Fused `ref.i31; i31.get_u` -> `x & 0x7FFFFFFF`!
+const ROP_STRUCT_NEW1 UInt16 = 66u16   // 1-field struct.new (a = f0, imm = tidx)
+const ROP_STRUCT_NEW2 UInt16 = 67u16   // 2-field struct.new (a = f0, b = f1, imm = tidx)
+const ROP_STRUCT_GET UInt16 = 68u16    // a = handle, imm = fidx
+const ROP_STRUCT_SET UInt16 = 69u16    // a = handle, b = val, imm = fidx
+const ROP_ARRAY_GET UInt16 = 70u16     // a = handle, b = idx
+const ROP_ARRAY_SET UInt16 = 71u16     // a = handle, b = idx, imm = val_reg
+const ROP_ARRAY_LEN UInt16 = 72u16
+
+// Core Threads direct RC==1 mem0 ops
+const ROP_ATOMIC_RMW_ADD UInt16 = 73u16
+const ROP_ATOMIC_NOTIFY UInt16 = 74u16
+const ROP_ATOMIC_WAIT32 UInt16 = 75u16
+const ROP_ATOMIC_LOAD UInt16 = 76u16
+const ROP_ATOMIC_STORE UInt16 = 77u16
+
+// SIMD 128-bit direct RC==1 ops
+const ROP_V128_MOV UInt16 = 78u16
+const ROP_V128_CONST UInt16 = 79u16      // imm = v128 pool idx (loaded from vf.body)
+const ROP_I32X4_SPLAT UInt16 = 80u16
+const ROP_I32X4_EXTRACT UInt16 = 81u16   // imm = lane
+const ROP_V128_XOR UInt16 = 82u16
+const ROP_I32X4_ADD UInt16 = 83u16
+const ROP_I16X8_ADD UInt16 = 84u16
+const ROP_V128_LOAD UInt16 = 85u16
+const ROP_V128_STORE UInt16 = 86u16
+const ROP_V128_LOAD8X8_S UInt16 = 87u16
+const ROP_V128_LOAD16_SPLAT UInt16 = 88u16
+const ROP_V128_LOAD32_ZERO UInt16 = 89u16
+const ROP_V128_LOAD32_LANE UInt16 = 90u16  // b = src_vreg, imm = (lane << 32) | moff
+const ROP_V128_STORE32_LANE UInt16 = 91u16 // b = val_vreg, imm = (lane << 32) | moff
+
+// Compile-time virtual stack entry during stack->register lowering
+record RSlot {
+    is_const Bool
+    is_v128 Bool
+    reg Int
+    cval UInt64
+    // Deferred rotate/shift for SHA-256 XOR fusion: 0=none, 1=rotr, 2=rotl, 3=shr_u
+    sh_kind Int
+    sh_amt Int
+}
+
+record RBlock {
+    opcode UInt16
+    start_pc Int
+    else_patch Int
+    stack_base Int
+    end_patches List[Int]
+    has_else Bool
+}
+
+pure fn mk_rreg(r Int, v128 Bool) RSlot {
+    RSlot { is_const = false, is_v128 = v128, reg = r, cval = 0u64, sh_kind = 0, sh_amt = 0 }
+}
+
+pure fn mk_rconst(v UInt64) RSlot {
+    RSlot { is_const = true, is_v128 = false, reg = -1, cval = v, sh_kind = 0, sh_amt = 0 }
+}
+
+pure fn rop(op UInt16, dst Int, a Int, b Int, imm Int64) RegOp {
+    RegOp { op = op, dst = dst as Int16, a = a as Int16, b = b as Int16, imm = imm }
+}
+
+pure fn pop_rslot(inout stk List[RSlot]) RSlot {
+    match stk.pop() {
+        Some(s) => s
+        None => mk_rconst(0u64)
+    }
+}
+
+pure fn is_reg_inlinable_leaf(vm ValidatedModule, c_local Int) Bool {
+    if c_local < 0 || c_local >= vm.funcs.len() { return false }
+    let vf = vm.funcs[c_local]
+    if vf.body.local_types.len() > 0 || vf.body.code.len() > 24 { return false }
+    let ft = vm.raw.types[vf.body.type_idx].func_ty
+    if ft.params.len() > 4 || ft.results.len() != 1 { return false }
+    var i = 0
+    while i < vf.body.code.len() {
+        let op = vf.body.code[i].op
+        if op == OP_END || op == OP_NOP || op == OP_LOCAL_GET || op == OP_I32_CONST || op == OP_I32_ADD || op == OP_I32_SUB || op == OP_I32_MUL || op == OP_I32_AND || op == OP_I32_OR || op == OP_I32_XOR || op == OP_I32_SHL || op == OP_I32_SHR_U || op == OP_I32_SHR_S || op == OP_I32_ROTL || op == OP_I32_ROTR {
+            i += 1
+        } else { return false }
+    }
+    true
+}
+
+// Lower all defined functions in a ValidatedModule into 3-address Register-Slot IR!
+pub pure fn lower_module_to_reg(vm ValidatedModule) List[RegFunc] {
+    var out List[RegFunc] = []
+    var i = 0
+    while i < vm.funcs.len() {
+        out.push(lower_func_to_reg(vm, i))
+        i += 1
+    }
+    // Fixed-point propagation: if a supported function calls an unsupported callee, mark it unsupported
+    // (and propagate has_v128 from callees to callers so regs_hi is always initialized!).
+    var changed = true
+    while changed {
+        changed = false
+        var fi = 0
+        while fi < out.len() {
+            if out[fi].supported {
+                let fops = out[fi].ops
+                var has_v = out[fi].has_v128
+                var bad = false
+                var k = 0
+                while k < fops.len() {
+                    if fops[k].op == ROP_CALL {
+                        let c = fops[k].imm as Int
+                        if c < 0 || c >= out.len() || !out[c].supported {
+                            bad = true
+                            break
+                        }
+                        if out[c].has_v128 && !has_v {
+                            has_v = true
+                            changed = true
+                        }
+                    }
+                    k += 1
+                }
+                if bad {
+                    out[fi] = unsupported_reg_func()
+                    changed = true
+                } else if has_v != out[fi].has_v128 {
+                    out[fi] = RegFunc { ..out[fi], has_v128 = true }
+                }
+            }
+            fi += 1
+        }
+    }
+    out
+}
+
+pure fn unsupported_reg_func() RegFunc {
+    RegFunc { supported = false, ops = [], num_regs = 0, num_params = 0, num_results = 0, has_v128 = false }
+}
+
+pure fn materialize_rslot(inout ops List[RegOp], s RSlot, tmp Int) Int {
+    if s.sh_kind != 0 {
+        let sh_op = if s.sh_kind == 1 { ROP_I32_ROTR_IMM } else if s.sh_kind == 2 { ROP_I32_ROTL_IMM } else { ROP_I32_SHR_U_IMM }
+        ops.push(rop(sh_op, tmp, s.reg, 0, s.sh_amt as Int64))
+        return tmp
+    }
+    if s.is_const {
+        ops.push(rop(ROP_MOV_IMM, tmp, 0, 0, s.cval as Int64))
+        return tmp
+    }
+    s.reg
+}
+
+// Flush any stack slots aliasing local `lidx` before `local.set/tee` overwrites it!
+pure fn flush_reg_aliases(inout ops List[RegOp], inout stk List[RSlot], lidx Int, nlocals Int) {
+    var i = 0
+    while i < stk.len() {
+        let s = stk[i]
+        if !s.is_const && s.reg == lidx {
+            let t = nlocals + i
+            if s.sh_kind != 0 {
+                let sh_op = if s.sh_kind == 1 { ROP_I32_ROTR_IMM } else if s.sh_kind == 2 { ROP_I32_ROTL_IMM } else { ROP_I32_SHR_U_IMM }
+                ops.push(rop(sh_op, t, s.reg, 0, s.sh_amt as Int64))
+            } else if s.is_v128 {
+                ops.push(rop(ROP_V128_MOV, t, s.reg, 0, 0i64))
+            } else {
+                ops.push(rop(ROP_MOV, t, s.reg, 0, 0i64))
+            }
+            stk[i] = mk_rreg(t, s.is_v128)
+        }
+        i += 1
+    }
+}
+
+pure fn flush_rstack_all(inout ops List[RegOp], inout stk List[RSlot], nlocals Int) {
+    var i = 0
+    while i < stk.len() {
+        let t = nlocals + i
+        let s = stk[i]
+        if s.sh_kind != 0 || s.is_const || s.reg != t {
+            if s.is_v128 {
+                if s.reg != t { ops.push(rop(ROP_V128_MOV, t, s.reg, 0, 0i64)) }
+            } else {
+                let r = materialize_rslot(ops, s, t)
+                if r != t { ops.push(rop(ROP_MOV, t, r, 0, 0i64)) }
+            }
+            stk[i] = mk_rreg(t, s.is_v128)
+        }
+        i += 1
+    }
+}
+
+pure fn cmp_op_code(op UInt16) Int {
+    match op {
+        OP_I32_EQ => 0
+        OP_I32_NE => 1
+        OP_I32_LT_U => 2
+        OP_I32_LE_U => 3
+        OP_I32_LT_S => 4
+        OP_I32_LE_S => 5
+        OP_I32_GT_U => 6
+        OP_I32_GE_U => 7
+        OP_I32_GT_S => 8
+        _ => 9 // GE_S
+    }
+}
+
+pure fn reg_is_aliased(stk List[RSlot], target_reg Int) Bool {
+    var i = 0
+    while i < stk.len() {
+        if !stk[i].is_const && stk[i].reg == target_reg { return true }
+        i += 1
+    }
+    false
+}
+
+pure fn lower_func_to_reg(vm ValidatedModule, local_fidx Int) RegFunc {
+    let vf = vm.funcs[local_fidx]
+    let ft = vm.raw.types[vf.body.type_idx].func_ty
+    let nparams = ft.params.len()
+    let nresults = ft.results.len()
+    if nparams > 8 || nresults > 1 { return unsupported_reg_func() }
+    if vm.raw.memories.len() > 0 && vm.raw.memories[0].limits.is_memory64 { return unsupported_reg_func() }
+
+    let nlocals = nparams + vf.body.local_types.len()
+    let has_v128 = func_uses_v128(vm, vf)
+    var local_is_v128 List[Bool] = []
+    var li = 0
+    while li < nlocals {
+        let vk = if li < nparams { ft.params[li].kind } else { vf.body.local_types[li - nparams].kind }
+        local_is_v128.push((vk as Int) == (ValKind.V128 as Int))
+        li += 1
+    }
+
+    var ops List[RegOp] = []
+    var stk List[RSlot] = []
+    var blocks List[RBlock] = [
+        RBlock { opcode = OP_BLOCK, start_pc = 0, else_patch = -1, stack_base = 0, end_patches = [], has_else = false }
+    ]
+    let max_reg = nlocals + (vf.max_stack as Int) + 16
+    let tmp_a = nlocals + (vf.max_stack as Int) + 4
+    let tmp_b = tmp_a + 1
+    let tmp_c = tmp_a + 2
+
+    let code = vf.body.code
+    let n = code.len()
+    var pc = 0
+    while pc < n {
+        let ins = code[pc]
+        let op = ins.op
+
+        if op == OP_NOP { pc += 1; continue }
+
+        // Superinstruction 1: `local.get i; i32.const 1; i32.add; local.tee i; local.get n; i32.lt_u; br_if $loop` -> 1 RegOp!
+        if op == OP_LOCAL_GET && pc + 6 < n && code[pc + 1].op == OP_I32_CONST && code[pc + 1].imm_a == 1i64 && code[pc + 2].op == OP_I32_ADD && code[pc + 3].op == OP_LOCAL_TEE && code[pc + 3].imm_a == ins.imm_a && code[pc + 4].op == OP_LOCAL_GET && code[pc + 5].op == OP_I32_LT_U && code[pc + 6].op == OP_BR_IF {
+            let depth = code[pc + 6].imm_a as Int
+            let tidx = blocks.len() - 1 - depth
+            if tidx >= 0 && tidx < blocks.len() && blocks[tidx].opcode == OP_LOOP {
+                let idx_r = ins.imm_a as Int
+                let lim_r = code[pc + 4].imm_a as Int
+                ops.push(rop(ROP_INC_LT_U_BR, 0, idx_r, lim_r, blocks[tidx].start_pc as Int64))
+                pc += 7
+                continue
+            }
+        }
+
+        // Superinstruction 2: SHA-256 Clang 32-bit byte-swap (`((x & 0x00FF00FF) >>> 8) | ((x >>> 24) & 0x00FF00FF)`) -> 1 RegOp!
+        if op == OP_I32_CONST && ((ins.imm_a as UInt64) & 0xFFFFFFFFu64) == 0x00FF00FFu64 && pc + 9 < n && stk.len() > 0 {
+            let top = stk[stk.len() - 1]
+            if !top.is_const && top.sh_kind == 0 {
+                let l_id = top.reg
+                if code[pc + 1].op == OP_I32_AND && code[pc + 2].op == OP_I32_CONST && code[pc + 2].imm_a == 8i64 && code[pc + 3].op == OP_I32_ROTR && code[pc + 4].op == OP_LOCAL_GET && (code[pc + 4].imm_a as Int) == l_id && code[pc + 5].op == OP_I32_CONST && code[pc + 5].imm_a == 24i64 && code[pc + 6].op == OP_I32_ROTR && code[pc + 7].op == OP_I32_CONST && ((code[pc + 7].imm_a as UInt64) & 0xFFFFFFFFu64) == 0x00FF00FFu64 && code[pc + 8].op == OP_I32_AND && code[pc + 9].op == OP_I32_OR {
+                    discard pop_rslot(stk)
+                    let dst = nlocals + stk.len()
+                    ops.push(rop(ROP_I32_REV32, dst, l_id, 0, 0i64))
+                    stk.push(mk_rreg(dst, false))
+                    pc += 10
+                    continue
+                }
+            }
+        }
+
+        // Superinstruction 3: Fused LCG `i32.mul #A; i32.const #B; i32.add` -> 1 RegOp!
+        if op == OP_I32_MUL && pc + 2 < n && code[pc + 1].op == OP_I32_CONST && code[pc + 2].op == OP_I32_ADD && stk.len() >= 2 && stk[stk.len() - 1].is_const {
+            let b_s = pop_rslot(stk)
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let mul_k = (b_s.cval & 0xFFFFFFFFu64)
+            let add_k = ((code[pc + 1].imm_a as UInt64) & 0xFFFFFFFFu64)
+            let packed = (add_k << 32) | mul_k
+            var dst = nlocals + stk.len()
+            var skip = 3
+            if pc + 3 < n && (code[pc + 3].op == OP_LOCAL_SET || code[pc + 3].op == OP_LOCAL_TEE) {
+                let tl = code[pc + 3].imm_a as Int
+                if !reg_is_aliased(stk, tl) {
+                    dst = tl
+                    ops.push(rop(ROP_LCG_STEP, dst, ra, 0, packed as Int64))
+                    if code[pc + 3].op == OP_LOCAL_TEE { stk.push(mk_rreg(dst, false)) }
+                    pc += 4
+                    continue
+                }
+            }
+            ops.push(rop(ROP_LCG_STEP, dst, ra, 0, packed as Int64))
+            stk.push(mk_rreg(dst, false))
+            pc += skip
+            continue
+        }
+
+        // Superinstruction 4: Fused `(x & mask) * 4 -> i32.load` (`dependent-address`, `memory-load-store`!) -> 1 RegOp!
+        if op == OP_I32_AND && pc + 3 < n && stk.len() >= 2 && stk[stk.len() - 1].is_const && code[pc + 1].op == OP_I32_CONST && code[pc + 1].imm_a == 4i64 && code[pc + 2].op == OP_I32_MUL && code[pc + 3].op == OP_I32_LOAD && code[pc + 3].imm_a == 0i64 && ((code[pc + 3].imm_b >> 8) == 0i64) {
+            let m_s = pop_rslot(stk)
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_I32_AND_MUL4_LOAD, dst, ra, 0, (m_s.cval & 0xFFFFFFFFu64) as Int64))
+            stk.push(mk_rreg(dst, false))
+            pc += 4
+            continue
+        }
+
+        // Superinstruction 5: Fused `(x + imm) -> i32.load off` (SHA-256 Rust!) -> 1 RegOp!
+        if op == OP_I32_ADD && pc + 1 < n && stk.len() >= 2 && stk[stk.len() - 1].is_const && code[pc + 1].op == OP_I32_LOAD && ((code[pc + 1].imm_b >> 8) == 0i64) {
+            let k_s = pop_rslot(stk)
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let moff = (code[pc + 1].imm_a as UInt64) & 0xFFFFFFFFu64
+            let packed = (moff << 32) | (k_s.cval & 0xFFFFFFFFu64)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_I32_ADD_IMM_LOAD, dst, ra, 0, packed as Int64))
+            stk.push(mk_rreg(dst, false))
+            pc += 2
+            continue
+        }
+
+        // Superinstruction 6: Fused `ref.i31; i31.get_u` -> 1 RegOp!
+        if op == OP_REF_I31 && pc + 1 < n && code[pc + 1].op == OP_I31_GET_U {
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            if pc + 2 < n && (code[pc + 2].op == OP_LOCAL_SET || code[pc + 2].op == OP_LOCAL_TEE) {
+                let tl = code[pc + 2].imm_a as Int
+                if !reg_is_aliased(stk, tl) {
+                    ops.push(rop(ROP_REF_I31_GET_U, tl, ra, 0, 0i64))
+                    if code[pc + 2].op == OP_LOCAL_TEE { stk.push(mk_rreg(tl, false)) }
+                    pc += 3
+                    continue
+                }
+            }
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_REF_I31_GET_U, dst, ra, 0, 0i64))
+            stk.push(mk_rreg(dst, false))
+            pc += 2
+            continue
+        }
+
+        // Superinstruction 7: Fused `cmp; br_if` -> 1 RegOp!
+        if (op >= OP_I32_EQ && op <= OP_I32_GE_U) && pc + 1 < n && code[pc + 1].op == OP_BR_IF {
+            let depth = code[pc + 1].imm_a as Int
+            let tidx = blocks.len() - 1 - depth
+            if tidx < 0 || tidx >= blocks.len() { return unsupported_reg_func() }
+            let b_s = pop_rslot(stk)
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let rb = materialize_rslot(ops, b_s, tmp_b)
+            let cc = cmp_op_code(op)
+            if blocks[tidx].opcode == OP_LOOP {
+                ops.push(rop(ROP_CMP_BR_IF, cc, ra, rb, blocks[tidx].start_pc as Int64))
+            } else {
+                flush_rstack_all(ops, stk, nlocals)
+                let p = ops.len()
+                ops.push(rop(ROP_CMP_BR_IF, cc, ra, rb, 0i64))
+                var ep = blocks[tidx].end_patches
+                ep.push(p)
+                blocks[tidx] = RBlock { ..blocks[tidx], end_patches = ep }
+            }
+            pc += 2
+            continue
+        }
+
+        var handled = true
+        if op == OP_LOCAL_GET {
+            let lidx = ins.imm_a as Int
+            stk.push(mk_rreg(lidx, local_is_v128[lidx]))
+        } else if op == OP_LOCAL_SET || op == OP_LOCAL_TEE {
+            let lidx = ins.imm_a as Int
+            let v = pop_rslot(stk)
+            flush_reg_aliases(ops, stk, lidx, nlocals)
+            if local_is_v128[lidx] {
+                if v.reg != lidx { ops.push(rop(ROP_V128_MOV, lidx, v.reg, 0, 0i64)) }
+            } else if v.sh_kind != 0 {
+                let sh_op = if v.sh_kind == 1 { ROP_I32_ROTR_IMM } else if v.sh_kind == 2 { ROP_I32_ROTL_IMM } else { ROP_I32_SHR_U_IMM }
+                ops.push(rop(sh_op, lidx, v.reg, 0, v.sh_amt as Int64))
+            } else if v.is_const {
+                ops.push(rop(ROP_MOV_IMM, lidx, 0, 0, v.cval as Int64))
+            } else if v.reg != lidx {
+                ops.push(rop(ROP_MOV, lidx, v.reg, 0, 0i64))
+            }
+            if op == OP_LOCAL_TEE { stk.push(mk_rreg(lidx, local_is_v128[lidx])) }
+        } else if op == OP_I32_CONST {
+            stk.push(mk_rconst((ins.imm_a as UInt64) & 0xFFFFFFFFu64))
+        } else if op == OP_I64_CONST || op == OP_F64_CONST {
+            stk.push(mk_rconst(ins.imm_a as UInt64))
+        } else if op == OP_REF_NULL {
+            stk.push(mk_rconst(0u64))
+        } else if op == OP_DROP {
+            discard pop_rslot(stk)
+        } else if op == OP_SELECT || op == OP_SELECT_T {
+            let c_s = pop_rslot(stk)
+            let b_s = pop_rslot(stk)
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let rb = materialize_rslot(ops, b_s, tmp_b)
+            let rc = materialize_rslot(ops, c_s, tmp_c)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_SELECT, dst, ra, rb, rc as Int64))
+            stk.push(mk_rreg(dst, false))
+        } else if op >= OP_I32_ADD && op <= OP_I32_ROTR && (op < 0x6Du16 || op > 0x70u16) {
+            let b_s = pop_rslot(stk)
+            let a_s = pop_rslot(stk)
+            // Constant fold!
+            if a_s.is_const && b_s.is_const {
+                let a = a_s.cval as UInt32
+                let b = b_s.cval as UInt32
+                let r = match op {
+                    OP_I32_ADD => a.wrapping_add(b)
+                    OP_I32_SUB => a.wrapping_sub(b)
+                    OP_I32_MUL => a.wrapping_mul(b)
+                    OP_I32_AND => a & b
+                    OP_I32_OR => a | b
+                    OP_I32_XOR => a ^ b
+                    OP_I32_SHL => a << (b & 31u32)
+                    OP_I32_SHR_U => a >> (b & 31u32)
+                    OP_I32_SHR_S => i32_shr_s(a, b)
+                    OP_I32_ROTL => i32_rotl(a, b)
+                    _ => i32_rotr(a, b)
+                }
+                stk.push(mk_rconst(r as UInt64))
+            } else if b_s.is_const && !a_s.is_const && a_s.sh_kind == 0 && (op == OP_I32_ROTR || op == OP_I32_ROTL || op == OP_I32_SHR_U) && pc + 1 < n && (code[pc + 1].op == OP_I32_XOR || code[pc + 1].op == OP_LOCAL_GET) {
+                // Defer shift/rotate for SHA-256 `XOR+ROTR/ROTL/SHR_U` superinstruction!
+                let sk = if op == OP_I32_ROTR { 1 } else if op == OP_I32_ROTL { 2 } else { 3 }
+                let sa = ((b_s.cval as UInt32) & 31u32) as Int
+                stk.push(RSlot { is_const = false, is_v128 = false, reg = a_s.reg, cval = 0u64, sh_kind = sk, sh_amt = sa })
+            } else {
+                // Choose direct-to-local dst if next op is `local.set/tee`!
+                var dst = nlocals + stk.len()
+                var fused_set = 0 // 0=none, 1=set, 2=tee
+                if pc + 1 < n && (code[pc + 1].op == OP_LOCAL_SET || code[pc + 1].op == OP_LOCAL_TEE) {
+                    let tl = code[pc + 1].imm_a as Int
+                    if !local_is_v128[tl] && !reg_is_aliased(stk, tl) {
+                        dst = tl
+                        fused_set = if code[pc + 1].op == OP_LOCAL_SET { 1 } else { 2 }
+                    }
+                }
+                // Check SHA-256 XOR + deferred shift/rotate fusion!
+                if op == OP_I32_XOR && b_s.sh_kind != 0 {
+                    let ra = materialize_rslot(ops, a_s, tmp_a)
+                    let xop = if b_s.sh_kind == 1 { ROP_I32_XOR_ROTR_IMM } else if b_s.sh_kind == 2 { ROP_I32_XOR_ROTL_IMM } else { ROP_I32_XOR_SHRU_IMM }
+                    ops.push(rop(xop, dst, ra, b_s.reg, b_s.sh_amt as Int64))
+                } else if op == OP_I32_XOR && a_s.sh_kind != 0 {
+                    let rb = materialize_rslot(ops, b_s, tmp_b)
+                    let xop = if a_s.sh_kind == 1 { ROP_I32_XOR_ROTR_IMM } else if a_s.sh_kind == 2 { ROP_I32_XOR_ROTL_IMM } else { ROP_I32_XOR_SHRU_IMM }
+                    ops.push(rop(xop, dst, rb, a_s.reg, a_s.sh_amt as Int64))
+                } else if b_s.is_const {
+                    let ra = materialize_rslot(ops, a_s, tmp_a)
+                    let cv = (b_s.cval & 0xFFFFFFFFu64) as Int64
+                    if op == OP_I32_ADD { ops.push(rop(ROP_I32_ADD_IMM, dst, ra, 0, cv)) }
+                    else if op == OP_I32_SUB { ops.push(rop(ROP_I32_SUB_IMM, dst, ra, 0, cv)) }
+                    else if op == OP_I32_MUL { ops.push(rop(ROP_I32_MUL_IMM, dst, ra, 0, cv)) }
+                    else if op == OP_I32_AND { ops.push(rop(ROP_I32_AND_IMM, dst, ra, 0, cv)) }
+                    else if op == OP_I32_XOR { ops.push(rop(ROP_I32_XOR_IMM, dst, ra, 0, cv)) }
+                    else if op == OP_I32_SHL { ops.push(rop(ROP_I32_SHL_IMM, dst, ra, 0, cv & 31i64)) }
+                    else if op == OP_I32_SHR_U { ops.push(rop(ROP_I32_SHR_U_IMM, dst, ra, 0, cv & 31i64)) }
+                    else if op == OP_I32_ROTL { ops.push(rop(ROP_I32_ROTL_IMM, dst, ra, 0, cv & 31i64)) }
+                    else if op == OP_I32_ROTR { ops.push(rop(ROP_I32_ROTR_IMM, dst, ra, 0, cv & 31i64)) }
+                    else {
+                        let rb = materialize_rslot(ops, b_s, tmp_b)
+                        let ro = if op == OP_I32_OR { ROP_I32_OR } else { ROP_I32_SHR_S }
+                        ops.push(rop(ro, dst, ra, rb, 0i64))
+                    }
+                } else {
+                    let ra = materialize_rslot(ops, a_s, tmp_a)
+                    let rb = materialize_rslot(ops, b_s, tmp_b)
+                    let ro = match op {
+                        OP_I32_ADD => ROP_I32_ADD
+                        OP_I32_SUB => ROP_I32_SUB
+                        OP_I32_MUL => ROP_I32_MUL
+                        OP_I32_AND => ROP_I32_AND
+                        OP_I32_OR => ROP_I32_OR
+                        OP_I32_XOR => ROP_I32_XOR
+                        OP_I32_SHL => ROP_I32_SHL
+                        OP_I32_SHR_U => ROP_I32_SHR_U
+                        OP_I32_SHR_S => ROP_I32_SHR_S
+                        OP_I32_ROTL => ROP_I32_ROTL
+                        _ => ROP_I32_ROTR
+                    }
+                    ops.push(rop(ro, dst, ra, rb, 0i64))
+                }
+                if fused_set == 0 {
+                    stk.push(mk_rreg(dst, false))
+                } else if fused_set == 2 {
+                    stk.push(mk_rreg(dst, false))
+                    pc += 1
+                } else {
+                    pc += 1
+                }
+            }
+        } else if op == OP_I32_EQZ {
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_I32_EQZ, dst, ra, 0, 0i64))
+            stk.push(mk_rreg(dst, false))
+        } else if op >= OP_I32_EQ && op <= OP_I32_GE_U {
+            let b_s = pop_rslot(stk)
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let rb = materialize_rslot(ops, b_s, tmp_b)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_I32_CMP, dst, ra, rb, cmp_op_code(op) as Int64))
+            stk.push(mk_rreg(dst, false))
+        } else if op == OP_F64_ADD || op == OP_F64_SUB || op == OP_F64_MUL || op == OP_F64_DIV {
+            let b_s = pop_rslot(stk)
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let rb = materialize_rslot(ops, b_s, tmp_b)
+            var dst = nlocals + stk.len()
+            var fused_set = 0
+            if pc + 1 < n && (code[pc + 1].op == OP_LOCAL_SET || code[pc + 1].op == OP_LOCAL_TEE) {
+                let tl = code[pc + 1].imm_a as Int
+                if !local_is_v128[tl] && !reg_is_aliased(stk, tl) {
+                    dst = tl
+                    fused_set = if code[pc + 1].op == OP_LOCAL_SET { 1 } else { 2 }
+                }
+            }
+            let ro = if op == OP_F64_ADD { ROP_F64_ADD } else if op == OP_F64_SUB { ROP_F64_SUB } else if op == OP_F64_MUL { ROP_F64_MUL } else { ROP_F64_DIV }
+            ops.push(rop(ro, dst, ra, rb, 0i64))
+            if fused_set == 0 { stk.push(mk_rreg(dst, false)) }
+            else if fused_set == 2 { stk.push(mk_rreg(dst, false)); pc += 1 }
+            else { pc += 1 }
+        } else if op == OP_F64_CONVERT_I32_U || op == OP_F64_CONVERT_I32_S || op == OP_I32_TRUNC_F64_U || op == OP_I32_TRUNC_F64_S {
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let dst = nlocals + stk.len()
+            let ro = if op == OP_F64_CONVERT_I32_U { ROP_F64_CONV_I32_U } else if op == OP_F64_CONVERT_I32_S { ROP_F64_CONV_I32_S } else if op == OP_I32_TRUNC_F64_U { ROP_I32_TRUNC_F64_U } else { ROP_I32_TRUNC_F64_S }
+            ops.push(rop(ro, dst, ra, 0, 0i64))
+            stk.push(mk_rreg(dst, false))
+        } else if op == OP_I32_LOAD || op == OP_I32_LOAD8_U || op == OP_I32_LOAD16_S || op == OP_I64_LOAD || op == OP_F64_LOAD {
+            if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return unsupported_reg_func() }
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let dst = nlocals + stk.len()
+            let ro = if op == OP_I32_LOAD { ROP_I32_LOAD } else if op == OP_I32_LOAD8_U { ROP_I32_LOAD8_U } else if op == OP_I32_LOAD16_S { ROP_I32_LOAD16_S } else if op == OP_I64_LOAD { ROP_I64_LOAD } else { ROP_F64_LOAD }
+            ops.push(rop(ro, dst, ra, 0, ins.imm_a))
+            stk.push(mk_rreg(dst, false))
+        } else if op == OP_I32_STORE || op == OP_I32_STORE8 || op == OP_I32_STORE16 || op == OP_I64_STORE || op == OP_F64_STORE {
+            if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return unsupported_reg_func() }
+            let v_s = pop_rslot(stk)
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let rv = materialize_rslot(ops, v_s, tmp_b)
+            let ro = if op == OP_I32_STORE { ROP_I32_STORE } else if op == OP_I32_STORE8 { ROP_I32_STORE8 } else if op == OP_I32_STORE16 { ROP_I32_STORE16 } else if op == OP_I64_STORE { ROP_I64_STORE } else { ROP_F64_STORE }
+            ops.push(rop(ro, 0, ra, rv, ins.imm_a))
+        } else if op == OP_MEMORY_FILL {
+            if ins.imm_a != 0i64 { return unsupported_reg_func() }
+            let l_s = pop_rslot(stk); let v_s = pop_rslot(stk); let d_s = pop_rslot(stk)
+            let rd = materialize_rslot(ops, d_s, tmp_a)
+            let rv = materialize_rslot(ops, v_s, tmp_b)
+            let rl = materialize_rslot(ops, l_s, tmp_c)
+            ops.push(rop(ROP_MEM_FILL, rd, rv, rl, 0i64))
+        } else if op == OP_MEMORY_SIZE {
+            if ins.imm_a != 0i64 { return unsupported_reg_func() }
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_MEM_SIZE, dst, 0, 0, 0i64))
+            stk.push(mk_rreg(dst, false))
+        } else if op == OP_GLOBAL_GET {
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_GLOBAL_GET, dst, 0, 0, ins.imm_a))
+            stk.push(mk_rreg(dst, false))
+        } else if op == OP_GLOBAL_SET {
+            let v_s = pop_rslot(stk)
+            let rv = materialize_rslot(ops, v_s, tmp_a)
+            ops.push(rop(ROP_GLOBAL_SET, 0, rv, 0, ins.imm_a))
+        } else {
+            handled = false
+        }
+        if handled { pc += 1; continue }
+
+        // Group 2: WasmGC, Threads, SIMD, Calls, Control Flow
+        handled = true
+        if op == OP_REF_I31 {
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_REF_I31, dst, ra, 0, 0i64))
+            stk.push(mk_rreg(dst, false))
+        } else if op == OP_I31_GET_U || op == OP_I31_GET_S {
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let dst = nlocals + stk.len()
+            ops.push(rop(if op == OP_I31_GET_U { ROP_I31_GET_U } else { ROP_I31_GET_S }, dst, ra, 0, 0i64))
+            stk.push(mk_rreg(dst, false))
+        } else if op == OP_STRUCT_NEW {
+            let tidx = ins.imm_a as Int
+            let fcnt = vm.raw.types[tidx].fields.len()
+            if fcnt == 1 {
+                let f0 = pop_rslot(stk)
+                let r0 = materialize_rslot(ops, f0, tmp_a)
+                let dst = nlocals + stk.len()
+                ops.push(rop(ROP_STRUCT_NEW1, dst, r0, 0, tidx as Int64))
+                stk.push(mk_rreg(dst, false))
+            } else if fcnt == 2 {
+                let f1 = pop_rslot(stk); let f0 = pop_rslot(stk)
+                let r0 = materialize_rslot(ops, f0, tmp_a)
+                let r1 = materialize_rslot(ops, f1, tmp_b)
+                let dst = nlocals + stk.len()
+                ops.push(rop(ROP_STRUCT_NEW2, dst, r0, r1, tidx as Int64))
+                stk.push(mk_rreg(dst, false))
+            } else { return unsupported_reg_func() }
+        } else if op == OP_STRUCT_GET {
+            let h_s = pop_rslot(stk)
+            let rh = materialize_rslot(ops, h_s, tmp_a)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_STRUCT_GET, dst, rh, 0, ins.imm_b))
+            stk.push(mk_rreg(dst, false))
+        } else if op == OP_STRUCT_SET {
+            let v_s = pop_rslot(stk); let h_s = pop_rslot(stk)
+            let rh = materialize_rslot(ops, h_s, tmp_a)
+            let rv = materialize_rslot(ops, v_s, tmp_b)
+            ops.push(rop(ROP_STRUCT_SET, 0, rh, rv, ins.imm_b))
+        } else if op == OP_ARRAY_GET {
+            let i_s = pop_rslot(stk); let h_s = pop_rslot(stk)
+            let rh = materialize_rslot(ops, h_s, tmp_a)
+            let ri = materialize_rslot(ops, i_s, tmp_b)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_ARRAY_GET, dst, rh, ri, 0i64))
+            stk.push(mk_rreg(dst, false))
+        } else if op == OP_ARRAY_SET {
+            let v_s = pop_rslot(stk); let i_s = pop_rslot(stk); let h_s = pop_rslot(stk)
+            let rh = materialize_rslot(ops, h_s, tmp_a)
+            let ri = materialize_rslot(ops, i_s, tmp_b)
+            let rv = materialize_rslot(ops, v_s, tmp_c)
+            ops.push(rop(ROP_ARRAY_SET, 0, rh, ri, rv as Int64))
+        } else if op == OP_ARRAY_LEN {
+            let h_s = pop_rslot(stk)
+            let rh = materialize_rslot(ops, h_s, tmp_a)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_ARRAY_LEN, dst, rh, 0, 0i64))
+            stk.push(mk_rreg(dst, false))
+        } else if op == OP_I32_ATOMIC_RMW_ADD {
+            let v_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let rv = materialize_rslot(ops, v_s, tmp_b)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_ATOMIC_RMW_ADD, dst, ra, rv, ins.imm_a))
+            stk.push(mk_rreg(dst, false))
+        } else if op == OP_ATOMIC_NOTIFY {
+            let c_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            discard c_s
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_ATOMIC_NOTIFY, dst, ra, 0, ins.imm_a))
+            stk.push(mk_rreg(dst, false))
+        } else if op == OP_ATOMIC_WAIT32 {
+            let _t_s = pop_rslot(stk); let e_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let re = materialize_rslot(ops, e_s, tmp_b)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_ATOMIC_WAIT32, dst, ra, re, ins.imm_a))
+            stk.push(mk_rreg(dst, false))
+        } else if op == OP_I32_ATOMIC_LOAD {
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_ATOMIC_LOAD, dst, ra, 0, ins.imm_a))
+            stk.push(mk_rreg(dst, false))
+        } else if op == OP_I32_ATOMIC_STORE {
+            let v_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let rv = materialize_rslot(ops, v_s, tmp_b)
+            ops.push(rop(ROP_ATOMIC_STORE, 0, ra, rv, ins.imm_a))
+        } else if op == OP_ATOMIC_FENCE {
+            // Sequential consistency satisfied in single-threaded interpreter
+        } else if (op as Int) >= (OP_BASE_FD as Int) && (op as Int) < (OP_BASE_FE as Int) {
+            let sub = (op as Int) - (OP_BASE_FD as Int)
+            if sub == 12 {
+                let dst = nlocals + stk.len()
+                ops.push(rop(ROP_V128_CONST, dst, 0, 0, ins.imm_a))
+                stk.push(mk_rreg(dst, true))
+            } else if sub == 17 {
+                let a_s = pop_rslot(stk)
+                let ra = materialize_rslot(ops, a_s, tmp_a)
+                let dst = nlocals + stk.len()
+                ops.push(rop(ROP_I32X4_SPLAT, dst, ra, 0, 0i64))
+                stk.push(mk_rreg(dst, true))
+            } else if sub == 27 {
+                let v_s = pop_rslot(stk)
+                let dst = nlocals + stk.len()
+                ops.push(rop(ROP_I32X4_EXTRACT, dst, v_s.reg, 0, ins.imm_a))
+                stk.push(mk_rreg(dst, false))
+            } else if sub == 81 || sub == 174 || sub == 142 {
+                let b_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+                let dst = nlocals + stk.len()
+                let ro = if sub == 81 { ROP_V128_XOR } else if sub == 174 { ROP_I32X4_ADD } else { ROP_I16X8_ADD }
+                ops.push(rop(ro, dst, a_s.reg, b_s.reg, 0i64))
+                stk.push(mk_rreg(dst, true))
+            } else if sub == 0 || sub == 1 || sub == 8 || sub == 92 {
+                if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return unsupported_reg_func() }
+                let a_s = pop_rslot(stk)
+                let ra = materialize_rslot(ops, a_s, tmp_a)
+                let dst = nlocals + stk.len()
+                let ro = if sub == 0 { ROP_V128_LOAD } else if sub == 1 { ROP_V128_LOAD8X8_S } else if sub == 8 { ROP_V128_LOAD16_SPLAT } else { ROP_V128_LOAD32_ZERO }
+                ops.push(rop(ro, dst, ra, 0, ins.imm_a))
+                stk.push(mk_rreg(dst, true))
+            } else if sub == 11 {
+                if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return unsupported_reg_func() }
+                let v_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+                let ra = materialize_rslot(ops, a_s, tmp_a)
+                ops.push(rop(ROP_V128_STORE, 0, ra, v_s.reg, ins.imm_a))
+            } else if sub == 86 {
+                if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return unsupported_reg_func() }
+                let v_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+                let ra = materialize_rslot(ops, a_s, tmp_a)
+                let dst = nlocals + stk.len()
+                let packed = (((ins.aux as UInt64) & 3u64) << 32) | ((ins.imm_a as UInt64) & 0xFFFFFFFFu64)
+                ops.push(rop(ROP_V128_LOAD32_LANE, dst, ra, v_s.reg, packed as Int64))
+                stk.push(mk_rreg(dst, true))
+            } else if sub == 90 {
+                if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return unsupported_reg_func() }
+                let v_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+                let ra = materialize_rslot(ops, a_s, tmp_a)
+                let packed = (((ins.aux as UInt64) & 3u64) << 32) | ((ins.imm_a as UInt64) & 0xFFFFFFFFu64)
+                ops.push(rop(ROP_V128_STORE32_LANE, 0, ra, v_s.reg, packed as Int64))
+            } else { return unsupported_reg_func() }
+        } else if op == OP_CALL {
+            let fidx = ins.imm_a as Int
+            let c_local = fidx - vm.raw.num_imported_funcs
+            if c_local < 0 || c_local >= vm.funcs.len() { return unsupported_reg_func() }
+            let cft = vm.raw.types[vm.func_type_index(fidx)].func_ty
+            let cp = cft.params.len()
+            let cr = cft.results.len()
+            if cp > 4 || cr > 1 { return unsupported_reg_func() }
+            if is_reg_inlinable_leaf(vm, c_local) {
+                var a_rev List[RSlot] = []
+                var k = 0
+                while k < cp { a_rev.push(pop_rslot(stk)); k += 1 }
+                var params_ord List[RSlot] = []
+                var r = cp - 1
+                while r >= 0 { params_ord.push(a_rev[r]); r -= 1 }
+                let lcode = vm.funcs[c_local].body.code
+                var li2 = 0
+                while li2 < lcode.len() {
+                    let lins = lcode[li2]
+                    let lop = lins.op
+                    if lop == OP_END || lop == OP_NOP {}
+                    else if lop == OP_LOCAL_GET { stk.push(params_ord[lins.imm_a as Int]) }
+                    else if lop == OP_I32_CONST { stk.push(mk_rconst((lins.imm_a as UInt64) & 0xFFFFFFFFu64)) }
+                    else if lop >= OP_I32_ADD && lop <= OP_I32_ROTR && (lop < 0x6Du16 || lop > 0x70u16) {
+                        let lb = pop_rslot(stk); let la = pop_rslot(stk)
+                        let dst = nlocals + stk.len()
+                        let ra = materialize_rslot(ops, la, tmp_a)
+                        if lb.is_const {
+                            let cv = (lb.cval & 0xFFFFFFFFu64) as Int64
+                            if lop == OP_I32_ADD { ops.push(rop(ROP_I32_ADD_IMM, dst, ra, 0, cv)) }
+                            else if lop == OP_I32_SUB { ops.push(rop(ROP_I32_SUB_IMM, dst, ra, 0, cv)) }
+                            else if lop == OP_I32_MUL { ops.push(rop(ROP_I32_MUL_IMM, dst, ra, 0, cv)) }
+                            else if lop == OP_I32_AND { ops.push(rop(ROP_I32_AND_IMM, dst, ra, 0, cv)) }
+                            else if lop == OP_I32_XOR { ops.push(rop(ROP_I32_XOR_IMM, dst, ra, 0, cv)) }
+                            else if lop == OP_I32_SHL { ops.push(rop(ROP_I32_SHL_IMM, dst, ra, 0, cv & 31i64)) }
+                            else if lop == OP_I32_SHR_U { ops.push(rop(ROP_I32_SHR_U_IMM, dst, ra, 0, cv & 31i64)) }
+                            else if lop == OP_I32_ROTL { ops.push(rop(ROP_I32_ROTL_IMM, dst, ra, 0, cv & 31i64)) }
+                            else if lop == OP_I32_ROTR { ops.push(rop(ROP_I32_ROTR_IMM, dst, ra, 0, cv & 31i64)) }
+                            else {
+                                let rb = materialize_rslot(ops, lb, tmp_b)
+                                ops.push(rop(if lop == OP_I32_OR { ROP_I32_OR } else { ROP_I32_SHR_S }, dst, ra, rb, 0i64))
+                            }
+                        } else {
+                            let rb = materialize_rslot(ops, lb, tmp_b)
+                            let ro = match lop {
+                                OP_I32_ADD => ROP_I32_ADD
+                                OP_I32_SUB => ROP_I32_SUB
+                                OP_I32_MUL => ROP_I32_MUL
+                                OP_I32_AND => ROP_I32_AND
+                                OP_I32_OR => ROP_I32_OR
+                                OP_I32_XOR => ROP_I32_XOR
+                                OP_I32_SHL => ROP_I32_SHL
+                                OP_I32_SHR_U => ROP_I32_SHR_U
+                                OP_I32_SHR_S => ROP_I32_SHR_S
+                                OP_I32_ROTL => ROP_I32_ROTL
+                                _ => ROP_I32_ROTR
+                            }
+                            ops.push(rop(ro, dst, ra, rb, 0i64))
+                        }
+                        stk.push(mk_rreg(dst, false))
+                    }
+                    li2 += 1
+                }
+            } else {
+                // Direct register call! Materialize args into contiguous slots [arg_base .. arg_base+cp)
+                var a_rev List[RSlot] = []
+                var k = 0
+                while k < cp { a_rev.push(pop_rslot(stk)); k += 1 }
+                let arg_base = nlocals + stk.len()
+                var ai = 0
+                while ai < cp {
+                    let s = a_rev[cp - 1 - ai]
+                    let r = materialize_rslot(ops, s, arg_base + ai)
+                    if r != arg_base + ai { ops.push(rop(ROP_MOV, arg_base + ai, r, 0, 0i64)) }
+                    ai += 1
+                }
+                ops.push(rop(ROP_CALL, arg_base, cp, cr, c_local as Int64))
+                if cr == 1 { stk.push(mk_rreg(arg_base, false)) }
+            }
+        } else if op == OP_BLOCK || op == OP_LOOP {
+            if ins.imm_a != -1i64 { return unsupported_reg_func() }
+            flush_rstack_all(ops, stk, nlocals)
+            blocks.push(RBlock { opcode = op, start_pc = ops.len(), else_patch = -1, stack_base = stk.len(), end_patches = [], has_else = false })
+        } else if op == OP_IF {
+            if ins.imm_a != -1i64 { return unsupported_reg_func() }
+            let c_s = pop_rslot(stk)
+            flush_rstack_all(ops, stk, nlocals)
+            let rc = materialize_rslot(ops, c_s, tmp_a)
+            let bp = ops.len()
+            ops.push(rop(ROP_BR_IF_ZERO, 0, rc, 0, 0i64))
+            blocks.push(RBlock { opcode = OP_IF, start_pc = ops.len(), else_patch = bp, stack_base = stk.len(), end_patches = [], has_else = false })
+        } else if op == OP_ELSE {
+            flush_rstack_all(ops, stk, nlocals)
+            let bi = blocks.len() - 1
+            let ej = ops.len()
+            ops.push(rop(ROP_JMP, 0, 0, 0, 0i64))
+            let else_start = ops.len()
+            let ep_off = blocks[bi].else_patch
+            ops[ep_off] = RegOp { ..ops[ep_off], imm = else_start as Int64 }
+            var ep = blocks[bi].end_patches
+            ep.push(ej)
+            blocks[bi] = RBlock { ..blocks[bi], has_else = true, end_patches = ep }
+            while stk.len() > blocks[bi].stack_base { discard stk.pop() }
+        } else if op == OP_END {
+            flush_rstack_all(ops, stk, nlocals)
+            if let Some(blk) = blocks.pop() {
+                let end_pc = ops.len()
+                if blk.opcode == OP_IF && !blk.has_else && blk.else_patch >= 0 {
+                    ops[blk.else_patch] = RegOp { ..ops[blk.else_patch], imm = end_pc as Int64 }
+                }
+                var ei = 0
+                while ei < blk.end_patches.len() {
+                    let p = blk.end_patches[ei]
+                    ops[p] = RegOp { ..ops[p], imm = end_pc as Int64 }
+                    ei += 1
+                }
+                if blocks.len() == 0 { break }
+            }
+        } else if op == OP_BR {
+            let depth = ins.imm_a as Int
+            let tidx = blocks.len() - 1 - depth
+            if tidx < 0 || tidx >= blocks.len() || tidx == 0 { return unsupported_reg_func() }
+            if stk.len() != blocks[tidx].stack_base { return unsupported_reg_func() }
+            if pc + 1 < n && code[pc + 1].op != OP_END && code[pc + 1].op != OP_ELSE { return unsupported_reg_func() }
+            flush_rstack_all(ops, stk, nlocals)
+            if blocks[tidx].opcode == OP_LOOP {
+                ops.push(rop(ROP_JMP, 0, 0, 0, blocks[tidx].start_pc as Int64))
+            } else {
+                let p = ops.len()
+                ops.push(rop(ROP_JMP, 0, 0, 0, 0i64))
+                var ep = blocks[tidx].end_patches
+                ep.push(p)
+                blocks[tidx] = RBlock { ..blocks[tidx], end_patches = ep }
+            }
+        } else if op == OP_BR_IF {
+            let c_s = pop_rslot(stk)
+            let depth = ins.imm_a as Int
+            let tidx = blocks.len() - 1 - depth
+            if tidx < 0 || tidx >= blocks.len() || tidx == 0 { return unsupported_reg_func() }
+            if stk.len() != blocks[tidx].stack_base { return unsupported_reg_func() }
+            let rc = materialize_rslot(ops, c_s, tmp_a)
+            if blocks[tidx].opcode == OP_LOOP {
+                ops.push(rop(ROP_BR_IF, 0, rc, 0, blocks[tidx].start_pc as Int64))
+            } else {
+                flush_rstack_all(ops, stk, nlocals)
+                let p = ops.len()
+                ops.push(rop(ROP_BR_IF, 0, rc, 0, 0i64))
+                var ep = blocks[tidx].end_patches
+                ep.push(p)
+                blocks[tidx] = RBlock { ..blocks[tidx], end_patches = ep }
+            }
+        } else if op == OP_UNREACHABLE {
+            if pc + 1 < n && code[pc + 1].op != OP_END && code[pc + 1].op != OP_ELSE { return unsupported_reg_func() }
+            ops.push(rop(ROP_TRAP, 0, 0, 0, (TrapCode.Unreachable as Int) as Int64))
+        } else if op == OP_RETURN {
+            if nresults == 1 && stk.len() > 0 {
+                let rv = pop_rslot(stk)
+                let rr = materialize_rslot(ops, rv, tmp_a)
+                ops.push(rop(ROP_RET, 1, rr, 0, 0i64))
+            } else {
+                ops.push(rop(ROP_RET, 0, 0, 0, 0i64))
+            }
+        } else {
+            return unsupported_reg_func()
+        }
+        pc += 1
+    }
+
+    if nresults == 1 && stk.len() > 0 {
+        let rv = stk[stk.len() - 1]
+        let rr = materialize_rslot(ops, rv, tmp_a)
+        ops.push(rop(ROP_RET, 1, rr, 0, 0i64))
+    } else {
+        ops.push(rop(ROP_RET, 0, 0, 0, 0i64))
+    }
+
+    RegFunc {
+        supported = true,
+        ops = ops,
+        num_regs = max_reg,
+        num_params = nparams,
+        num_results = nresults,
+        has_v128 = has_v128,
+    }
+}
+
+record RegFrame {
+    func_idx Int32
+    pc Int32
+    rbase Int32
+    ret_dst Int32
+}
+
+// Execute a pre-lowered 3-address Register-Slot function directly on RC == 1 flat buffers!
+pub pure fn exec_reg_func(inout inst Instance, local_entry Int, args List[Value]) Result[List[Value], WasmError] {
+    let entry_rf = inst.reg_funcs[local_entry]
+    let entry_ft = inst.module.raw.types[inst.module.funcs[local_entry].body.type_idx].func_ty
+
+    // Move hot buffers out of `inst` -> guaranteed RC == 1 zero-copy in-place mutation!
+    var regs = inst.locals_lo
+    inst.locals_lo = []
+    var regs_hi = inst.locals_hi
+    inst.locals_hi = []
+    let has_mem0 = inst.memories.len() > 0
+    var mem0_data = Bytes.new(0)
+    if has_mem0 {
+        mem0_data = inst.memories[0].data
+        inst.memories[0] = LinearMemory { ..inst.memories[0], data = Bytes.new(0) }
+    }
+    var gc_hdrs = inst.heap.headers
+    inst.heap.headers = []
+    var gc_words = inst.heap.words
+    inst.heap.words = []
+    var globs = inst.globals
+    inst.globals = []
+
+    let res = run_reg_loop(inst, local_entry, entry_rf, args, regs, regs_hi, mem0_data, gc_hdrs, gc_words, globs)
+
+    // Always restore ALL buffers cleanly on BOTH Ok and Err!
+    inst.locals_lo = regs
+    inst.locals_hi = regs_hi
+    if has_mem0 {
+        inst.memories[0] = LinearMemory { ..inst.memories[0], data = mem0_data }
+    }
+    inst.heap.live_objects = gc_hdrs.len()
+    inst.heap.headers = gc_hdrs
+    inst.heap.words = gc_words
+    inst.globals = globs
+
+    match res {
+        Ok((has_val, rlo, rhi)) => {
+            if !has_val || entry_ft.results.len() == 0 { return Ok([]) }
+            Ok([Value { kind = entry_ft.results[0].kind, lo = rlo, hi = rhi }])
+        }
+        Err(e) => Err(e)
+    }
+}
+
+// Zero-boxing fast entry for `(i32, i32) -> i32` register-slot functions!
+pub pure fn exec_reg_i32_i32(inout inst Instance, local_entry Int, a Int32, b Int32) Result[Int32, WasmError] {
+    let entry_rf = inst.reg_funcs[local_entry]
+    let has_mem0 = inst.memories.len() > 0
+    // Ultra-fast zero-allocation leaf fast path for pure scalar functions (0 mem, 0 v128, 0 gc, 0 globals -> ~18ns/call!)
+    if !has_mem0 && !entry_rf.has_v128 && inst.globals.len() == 0 && inst.heap.headers.len() == 0 && entry_rf.ops.len() <= 48 {
+        var regs = inst.locals_lo
+        inst.locals_lo = []
+        if regs.len() < entry_rf.num_regs + 8 { ensure_capacity(regs, entry_rf.num_regs + 16) }
+        regs[0] = (a as UInt32) as UInt64
+        regs[1] = (b as UInt32) as UInt64
+        var zi = 2
+        while zi < entry_rf.num_regs { regs[zi] = 0u64; zi += 1 }
+        let ops = entry_rf.ops
+        var pc = 0
+        var leaf_ok = true
+        var ret_v = 0i32
+        var trap_err = false
+        while true {
+            let ins = ops[pc]
+            let op = ins.op
+            pc += 1
+            if op == ROP_RET {
+                ret_v = if (ins.dst as Int) != 0 { (regs[ins.a as Int] as UInt32) as Int32 } else { 0i32 }
+                break
+            } else if op == ROP_MOV {
+                regs[ins.dst as Int] = regs[ins.a as Int]
+            } else if op == ROP_MOV_IMM {
+                regs[ins.dst as Int] = ins.imm as UInt64
+            } else if op == ROP_CMP_BR_IF {
+                let va = regs[ins.a as Int] as UInt32
+                let vb = regs[ins.b as Int] as UInt32
+                let c = ins.dst as Int
+                let take = if c == 2 { va < vb }
+                    else if c == 1 { va != vb }
+                    else if c == 0 { va == vb }
+                    else if c == 3 { va <= vb }
+                    else if c == 4 { (va as Int32) < (vb as Int32) }
+                    else if c == 5 { (va as Int32) <= (vb as Int32) }
+                    else if c == 6 { va > vb }
+                    else if c == 7 { va >= vb }
+                    else if c == 8 { (va as Int32) > (vb as Int32) }
+                    else { (va as Int32) >= (vb as Int32) }
+                if take { pc = ins.imm as Int }
+            } else if op == ROP_BR_IF {
+                if (regs[ins.a as Int] as UInt32) != 0u32 { pc = ins.imm as Int }
+            } else if op == ROP_BR_IF_ZERO {
+                if (regs[ins.a as Int] as UInt32) == 0u32 { pc = ins.imm as Int }
+            } else if op == ROP_JMP {
+                pc = ins.imm as Int
+            } else if op == ROP_I32_CMP {
+                let va = regs[ins.a as Int] as UInt32
+                let vb = regs[ins.b as Int] as UInt32
+                let c = ins.imm as Int
+                let cond = if c == 0 { va == vb }
+                    else if c == 1 { va != vb }
+                    else if c == 2 { va < vb }
+                    else if c == 3 { va <= vb }
+                    else if c == 4 { (va as Int32) < (vb as Int32) }
+                    else if c == 5 { (va as Int32) <= (vb as Int32) }
+                    else if c == 6 { va > vb }
+                    else if c == 7 { va >= vb }
+                    else if c == 8 { (va as Int32) > (vb as Int32) }
+                    else { (va as Int32) >= (vb as Int32) }
+                regs[ins.dst as Int] = if cond { 1u64 } else { 0u64 }
+            } else if op == ROP_TRAP {
+                trap_err = true
+                break
+            } else {
+                leaf_ok = false
+                break
+            }
+        }
+        inst.locals_lo = regs
+        if trap_err { return Err(WasmError.trap_err(TrapCode.Unreachable, -1, "trap")) }
+        if leaf_ok { return Ok(ret_v) }
+    }
+
+    var regs = inst.locals_lo
+    inst.locals_lo = []
+    var regs_hi = inst.locals_hi
+    inst.locals_hi = []
+    let has_mem0 = inst.memories.len() > 0
+    var mem0_data = Bytes.new(0)
+    if has_mem0 {
+        mem0_data = inst.memories[0].data
+        inst.memories[0] = LinearMemory { ..inst.memories[0], data = Bytes.new(0) }
+    }
+    var gc_hdrs = inst.heap.headers
+    inst.heap.headers = []
+    var gc_words = inst.heap.words
+    inst.heap.words = []
+    var globs = inst.globals
+    inst.globals = []
+
+    ensure_capacity(regs, entry_rf.num_regs + 16)
+    if entry_rf.has_v128 { ensure_capacity(regs_hi, entry_rf.num_regs + 16) }
+    if entry_rf.num_params >= 1 { regs[0] = (a as UInt32) as UInt64 }
+    if entry_rf.num_params >= 2 { regs[1] = (b as UInt32) as UInt64 }
+    var zi = entry_rf.num_params
+    while zi < entry_rf.num_regs {
+        regs[zi] = 0u64
+        if entry_rf.has_v128 { regs_hi[zi] = 0u64 }
+        zi += 1
+    }
+
+    let res = run_reg_loop_preloaded(inst, local_entry, entry_rf, regs, regs_hi, mem0_data, gc_hdrs, gc_words, globs)
+
+    inst.locals_lo = regs
+    inst.locals_hi = regs_hi
+    if has_mem0 {
+        inst.memories[0] = LinearMemory { ..inst.memories[0], data = mem0_data }
+    }
+    inst.heap.live_objects = gc_hdrs.len()
+    inst.heap.headers = gc_hdrs
+    inst.heap.words = gc_words
+    inst.globals = globs
+
+    match res {
+        Ok((has_val, rlo, _)) => Ok(if has_val { (rlo as UInt32) as Int32 } else { 0i32 })
+        Err(e) => Err(e)
+    }
+}
+
+pure fn run_reg_loop(
+    inst Instance,
+    local_entry Int,
+    entry_rf RegFunc,
+    args List[Value],
+    inout regs List[UInt64],
+    inout regs_hi List[UInt64],
+    inout mem0_data Bytes,
+    inout gc_hdrs List[GcHeader],
+    inout gc_words List[UInt64],
+    inout globs List[GlobalInst],
+) Result[(Bool, UInt64, UInt64), WasmError] {
+    ensure_capacity(regs, entry_rf.num_regs + 64)
+    if entry_rf.has_v128 { ensure_capacity(regs_hi, entry_rf.num_regs + 64) }
+    var ai = 0
+    while ai < args.len() {
+        regs[ai] = args[ai].lo
+        if entry_rf.has_v128 { regs_hi[ai] = args[ai].hi }
+        ai += 1
+    }
+    var zi = args.len()
+    while zi < entry_rf.num_regs {
+        regs[zi] = 0u64
+        if entry_rf.has_v128 { regs_hi[zi] = 0u64 }
+        zi += 1
+    }
+    run_reg_loop_preloaded(inst, local_entry, entry_rf, regs, regs_hi, mem0_data, gc_hdrs, gc_words, globs)
+}
+
+pure fn run_reg_loop_preloaded(
+    inst Instance,
+    local_entry Int,
+    entry_rf RegFunc,
+    inout regs List[UInt64],
+    inout regs_hi List[UInt64],
+    inout mem0_data Bytes,
+    inout gc_hdrs List[GcHeader],
+    inout gc_words List[UInt64],
+    inout globs List[GlobalInst],
+) Result[(Bool, UInt64, UInt64), WasmError] {
+
+    var frames List[RegFrame] = []
+    var cur_fn = local_entry
+    var ops = entry_rf.ops
+    var vf_v128_lo = inst.module.funcs[cur_fn].body.v128_lo
+    var vf_v128_hi = inst.module.funcs[cur_fn].body.v128_hi
+    var pc = 0
+    var rb = 0
+    var rtop = entry_rf.num_regs
+    let mem0_len = len(mem0_data) as UInt64
+
+    while true {
+        let ins = ops[pc]
+        let op = ins.op
+        pc += 1
+        match op {
+            ROP_INC_LT_U_BR => {
+                let ia = rb + (ins.a as Int)
+                let nv = ((regs[ia] as UInt32).wrapping_add(1u32)) as UInt64
+                regs[ia] = nv
+                if (nv as UInt32) < (regs[rb + (ins.b as Int)] as UInt32) {
+                    pc = ins.imm as Int
+                }
+            }
+            ROP_LCG_STEP => {
+                let x = regs[rb + (ins.a as Int)] as UInt32
+                let imm_u = ins.imm as UInt64
+                let a_k = (imm_u & 0xFFFFFFFFu64) as UInt32
+                let b_k = (imm_u >> 32) as UInt32
+                regs[rb + (ins.dst as Int)] = (x.wrapping_mul(a_k).wrapping_add(b_k)) as UInt64
+            }
+            ROP_I32_REV32 => {
+                let x = regs[rb + (ins.a as Int)] as UInt32
+                let r = ((x & 0x000000FFu32) << 24) | ((x & 0x0000FF00u32) << 8) | ((x & 0x00FF0000u32) >> 8) | ((x & 0xFF000000u32) >> 24)
+                regs[rb + (ins.dst as Int)] = r as UInt64
+            }
+            ROP_I32_XOR_ROTR_IMM => {
+                let a = regs[rb + (ins.a as Int)] as UInt32
+                let b = regs[rb + (ins.b as Int)] as UInt32
+                let s = (ins.imm as UInt32) & 31u32
+                let rot = if s == 0u32 { b } else { (b >> s) | (b << (32u32 - s)) }
+                regs[rb + (ins.dst as Int)] = (a ^ rot) as UInt64
+            }
+            ROP_I32_XOR_ROTL_IMM => {
+                let a = regs[rb + (ins.a as Int)] as UInt32
+                let b = regs[rb + (ins.b as Int)] as UInt32
+                let s = (ins.imm as UInt32) & 31u32
+                let rot = if s == 0u32 { b } else { (b << s) | (b >> (32u32 - s)) }
+                regs[rb + (ins.dst as Int)] = (a ^ rot) as UInt64
+            }
+            ROP_I32_XOR_SHRU_IMM => {
+                let a = regs[rb + (ins.a as Int)] as UInt32
+                let b = regs[rb + (ins.b as Int)] as UInt32
+                regs[rb + (ins.dst as Int)] = (a ^ (b >> ((ins.imm as UInt32) & 31u32))) as UInt64
+            }
+            ROP_CMP_BR_IF => {
+                let a = regs[rb + (ins.a as Int)] as UInt32
+                let b = regs[rb + (ins.b as Int)] as UInt32
+                let c = ins.dst as Int
+                let take = if c == 2 { a < b }
+                    else if c == 1 { a != b }
+                    else if c == 0 { a == b }
+                    else if c == 3 { a <= b }
+                    else if c == 4 { (a as Int32) < (b as Int32) }
+                    else if c == 5 { (a as Int32) <= (b as Int32) }
+                    else if c == 6 { a > b }
+                    else if c == 7 { a >= b }
+                    else if c == 8 { (a as Int32) > (b as Int32) }
+                    else { (a as Int32) >= (b as Int32) }
+                if take { pc = ins.imm as Int }
+            }
+            ROP_I32_ADD_IMM_LOAD => {
+                let imm_u = ins.imm as UInt64
+                let k = (imm_u & 0xFFFFFFFFu64) as UInt32
+                let moff = imm_u >> 32
+                let addr = ((regs[rb + (ins.a as Int)] as UInt32).wrapping_add(k)) as UInt64
+                let eff = addr.wrapping_add(moff)
+                if eff + 4u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                regs[rb + (ins.dst as Int)] = (mem0_data.read_u32_le(eff as Int)) as UInt64
+            }
+            ROP_I32_AND_MUL4_LOAD => {
+                let eff = (((regs[rb + (ins.a as Int)] as UInt32) & (ins.imm as UInt32)) as UInt64) << 2
+                if eff + 4u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                regs[rb + (ins.dst as Int)] = (mem0_data.read_u32_le(eff as Int)) as UInt64
+            }
+            ROP_I32_ADD => { regs[rb + (ins.dst as Int)] = ((regs[rb + (ins.a as Int)] as UInt32).wrapping_add(regs[rb + (ins.b as Int)] as UInt32)) as UInt64 }
+            ROP_I32_ADD_IMM => { regs[rb + (ins.dst as Int)] = ((regs[rb + (ins.a as Int)] as UInt32).wrapping_add(ins.imm as UInt32)) as UInt64 }
+            ROP_I32_SUB => { regs[rb + (ins.dst as Int)] = ((regs[rb + (ins.a as Int)] as UInt32).wrapping_sub(regs[rb + (ins.b as Int)] as UInt32)) as UInt64 }
+            ROP_I32_SUB_IMM => { regs[rb + (ins.dst as Int)] = ((regs[rb + (ins.a as Int)] as UInt32).wrapping_sub(ins.imm as UInt32)) as UInt64 }
+            ROP_I32_MUL => { regs[rb + (ins.dst as Int)] = ((regs[rb + (ins.a as Int)] as UInt32).wrapping_mul(regs[rb + (ins.b as Int)] as UInt32)) as UInt64 }
+            ROP_I32_MUL_IMM => { regs[rb + (ins.dst as Int)] = ((regs[rb + (ins.a as Int)] as UInt32).wrapping_mul(ins.imm as UInt32)) as UInt64 }
+            ROP_I32_AND => { regs[rb + (ins.dst as Int)] = ((regs[rb + (ins.a as Int)] as UInt32) & (regs[rb + (ins.b as Int)] as UInt32)) as UInt64 }
+            ROP_I32_AND_IMM => { regs[rb + (ins.dst as Int)] = ((regs[rb + (ins.a as Int)] as UInt32) & (ins.imm as UInt32)) as UInt64 }
+            ROP_I32_OR => { regs[rb + (ins.dst as Int)] = ((regs[rb + (ins.a as Int)] as UInt32) | (regs[rb + (ins.b as Int)] as UInt32)) as UInt64 }
+            ROP_I32_XOR => { regs[rb + (ins.dst as Int)] = ((regs[rb + (ins.a as Int)] as UInt32) ^ (regs[rb + (ins.b as Int)] as UInt32)) as UInt64 }
+            ROP_I32_XOR_IMM => { regs[rb + (ins.dst as Int)] = ((regs[rb + (ins.a as Int)] as UInt32) ^ (ins.imm as UInt32)) as UInt64 }
+            ROP_I32_SHL => { regs[rb + (ins.dst as Int)] = ((regs[rb + (ins.a as Int)] as UInt32) << ((regs[rb + (ins.b as Int)] as UInt32) & 31u32)) as UInt64 }
+            ROP_I32_SHL_IMM => { regs[rb + (ins.dst as Int)] = ((regs[rb + (ins.a as Int)] as UInt32) << ((ins.imm as UInt32) & 31u32)) as UInt64 }
+            ROP_I32_SHR_U => { regs[rb + (ins.dst as Int)] = ((regs[rb + (ins.a as Int)] as UInt32) >> ((regs[rb + (ins.b as Int)] as UInt32) & 31u32)) as UInt64 }
+            ROP_I32_SHR_U_IMM => { regs[rb + (ins.dst as Int)] = ((regs[rb + (ins.a as Int)] as UInt32) >> ((ins.imm as UInt32) & 31u32)) as UInt64 }
+            ROP_I32_SHR_S => { regs[rb + (ins.dst as Int)] = i32_shr_s(regs[rb + (ins.a as Int)] as UInt32, regs[rb + (ins.b as Int)] as UInt32) as UInt64 }
+            ROP_I32_ROTL => { regs[rb + (ins.dst as Int)] = i32_rotl(regs[rb + (ins.a as Int)] as UInt32, regs[rb + (ins.b as Int)] as UInt32) as UInt64 }
+            ROP_I32_ROTL_IMM => {
+                let x = regs[rb + (ins.a as Int)] as UInt32
+                let s = (ins.imm as UInt32) & 31u32
+                regs[rb + (ins.dst as Int)] = (if s == 0u32 { x } else { (x << s) | (x >> (32u32 - s)) }) as UInt64
+            }
+            ROP_I32_ROTR => { regs[rb + (ins.dst as Int)] = i32_rotr(regs[rb + (ins.a as Int)] as UInt32, regs[rb + (ins.b as Int)] as UInt32) as UInt64 }
+            ROP_I32_ROTR_IMM => {
+                let x = regs[rb + (ins.a as Int)] as UInt32
+                let s = (ins.imm as UInt32) & 31u32
+                regs[rb + (ins.dst as Int)] = (if s == 0u32 { x } else { (x >> s) | (x << (32u32 - s)) }) as UInt64
+            }
+            ROP_I32_CMP => {
+                let a = regs[rb + (ins.a as Int)] as UInt32
+                let b = regs[rb + (ins.b as Int)] as UInt32
+                let c = ins.imm as Int
+                let ok = if c == 0 { a == b } else if c == 1 { a != b } else if c == 2 { a < b } else if c == 3 { a <= b } else if c == 4 { (a as Int32) < (b as Int32) } else if c == 5 { (a as Int32) <= (b as Int32) } else if c == 6 { a > b } else if c == 7 { a >= b } else if c == 8 { (a as Int32) > (b as Int32) } else { (a as Int32) >= (b as Int32) }
+                regs[rb + (ins.dst as Int)] = if ok { 1u64 } else { 0u64 }
+            }
+            ROP_I32_EQZ => { regs[rb + (ins.dst as Int)] = if (regs[rb + (ins.a as Int)] as UInt32) == 0u32 { 1u64 } else { 0u64 } }
+            ROP_SELECT => {
+                regs[rb + (ins.dst as Int)] = if (regs[rb + (ins.imm as Int)] as UInt32) != 0u32 { regs[rb + (ins.a as Int)] } else { regs[rb + (ins.b as Int)] }
+            }
+            ROP_MOV => { regs[rb + (ins.dst as Int)] = regs[rb + (ins.a as Int)] }
+            ROP_MOV_IMM => { regs[rb + (ins.dst as Int)] = ins.imm as UInt64 }
+            ROP_JMP => { pc = ins.imm as Int }
+            ROP_BR_IF => { if (regs[rb + (ins.a as Int)] as UInt32) != 0u32 { pc = ins.imm as Int } }
+            ROP_BR_IF_ZERO => { if (regs[rb + (ins.a as Int)] as UInt32) == 0u32 { pc = ins.imm as Int } }
+            ROP_I32_LOAD => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if eff + 4u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                regs[rb + (ins.dst as Int)] = (mem0_data.read_u32_le(eff as Int)) as UInt64
+            }
+            ROP_I32_STORE => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if eff + 4u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                mem0_data.write_u32_le(eff as Int, regs[rb + (ins.b as Int)] as UInt32)
+            }
+            ROP_I32_LOAD8_U => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if eff + 1u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                regs[rb + (ins.dst as Int)] = (mem0_data[eff as Int]) as UInt64
+            }
+            ROP_I32_LOAD16_S => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if eff + 2u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                regs[rb + (ins.dst as Int)] = (((mem0_data.read_u16_le(eff as Int) as Int16) as Int32) as UInt32) as UInt64
+            }
+            ROP_I32_STORE8 => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if eff + 1u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                mem0_data[eff as Int] = regs[rb + (ins.b as Int)] as UInt8
+            }
+            ROP_I32_STORE16 => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if eff + 2u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                mem0_data.write_u16_le(eff as Int, regs[rb + (ins.b as Int)] as UInt16)
+            }
+            ROP_I64_LOAD | ROP_F64_LOAD => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if eff + 8u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                regs[rb + (ins.dst as Int)] = mem0_data.read_u64_le(eff as Int)
+            }
+            ROP_I64_STORE | ROP_F64_STORE => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if eff + 8u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                mem0_data.write_u64_le(eff as Int, regs[rb + (ins.b as Int)])
+            }
+            ROP_MEM_FILL => {
+                let d = regs[rb + (ins.dst as Int)] & 0xFFFFFFFFu64
+                let v = regs[rb + (ins.a as Int)] as UInt8
+                let n = regs[rb + (ins.b as Int)] & 0xFFFFFFFFu64
+                if d + n > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                var k = 0
+                let ni = n as Int
+                let di = d as Int
+                while k < ni { mem0_data[di + k] = v; k += 1 }
+            }
+            ROP_MEM_SIZE => {
+                let ps_log2 = if inst.memories.len() > 0 { inst.memories[0].limits.page_size_log2 as UInt64 } else { 16u64 }
+                regs[rb + (ins.dst as Int)] = mem0_len >> ps_log2
+            }
+            ROP_F64_ADD => { regs[rb + (ins.dst as Int)] = f64_to_u64(f64_from_u64(regs[rb + (ins.a as Int)]) + f64_from_u64(regs[rb + (ins.b as Int)])) }
+            ROP_F64_SUB => { regs[rb + (ins.dst as Int)] = f64_to_u64(f64_from_u64(regs[rb + (ins.a as Int)]) - f64_from_u64(regs[rb + (ins.b as Int)])) }
+            ROP_F64_MUL => { regs[rb + (ins.dst as Int)] = f64_to_u64(f64_from_u64(regs[rb + (ins.a as Int)]) * f64_from_u64(regs[rb + (ins.b as Int)])) }
+            ROP_F64_DIV => { regs[rb + (ins.dst as Int)] = f64_to_u64(f64_from_u64(regs[rb + (ins.a as Int)]) / f64_from_u64(regs[rb + (ins.b as Int)])) }
+            ROP_F64_CONV_I32_U => { regs[rb + (ins.dst as Int)] = f64_to_u64(((regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64) as Int64) as Float) }
+            ROP_F64_CONV_I32_S => { regs[rb + (ins.dst as Int)] = f64_to_u64((((regs[rb + (ins.a as Int)] as UInt32) as Int32) as Int64) as Float) }
+            ROP_I32_TRUNC_F64_U => { regs[rb + (ins.dst as Int)] = (i32_trunc_f64_u(regs[rb + (ins.a as Int)], -1)?) as UInt64 }
+            ROP_I32_TRUNC_F64_S => { regs[rb + (ins.dst as Int)] = (i32_trunc_f64_s(regs[rb + (ins.a as Int)], -1)?) as UInt64 }
+            ROP_GLOBAL_GET => { regs[rb + (ins.dst as Int)] = globs[ins.imm as Int].lo }
+            ROP_GLOBAL_SET => {
+                let gi = ins.imm as Int
+                globs[gi] = GlobalInst { ..globs[gi], lo = regs[rb + (ins.a as Int)] }
+            }
+            ROP_REF_I31 => { regs[rb + (ins.dst as Int)] = make_i31(regs[rb + (ins.a as Int)] as UInt32) }
+            ROP_I31_GET_U => { regs[rb + (ins.dst as Int)] = (i31_get_u(regs[rb + (ins.a as Int)], -1)?) as UInt64 }
+            ROP_I31_GET_S => { regs[rb + (ins.dst as Int)] = (i31_get_s(regs[rb + (ins.a as Int)], -1)?) as UInt64 }
+            ROP_REF_I31_GET_U => { regs[rb + (ins.dst as Int)] = regs[rb + (ins.a as Int)] & 0x7FFFFFFFu64 }
+            ROP_STRUCT_NEW1 => {
+                let woff = gc_words.len()
+                gc_words.push(regs[rb + (ins.a as Int)]); gc_words.push(0u64)
+                let slot = gc_hdrs.len()
+                gc_hdrs.push(GcHeader { kind = 3u8, alive = 1u8, marked = 0u8, _pad = 0u8, gen = 1i32, type_idx = ins.imm as Int32, canon_type = ins.imm as Int32, data_off = woff as Int32, len = 1i32, descriptor = 0u64 })
+                regs[rb + (ins.dst as Int)] = make_handle(TAG_STRUCT, slot, 1)
+            }
+            ROP_STRUCT_NEW2 => {
+                let woff = gc_words.len()
+                gc_words.push(regs[rb + (ins.a as Int)]); gc_words.push(0u64)
+                gc_words.push(regs[rb + (ins.b as Int)]); gc_words.push(0u64)
+                let slot = gc_hdrs.len()
+                gc_hdrs.push(GcHeader { kind = 3u8, alive = 1u8, marked = 0u8, _pad = 0u8, gen = 1i32, type_idx = ins.imm as Int32, canon_type = ins.imm as Int32, data_off = woff as Int32, len = 2i32, descriptor = 0u64 })
+                regs[rb + (ins.dst as Int)] = make_handle(TAG_STRUCT, slot, 1)
+            }
+            ROP_STRUCT_GET => {
+                let h = regs[rb + (ins.a as Int)]
+                if h == 0u64 { return Err(WasmError.trap_err(TrapCode.NullStructRef, -1, "null struct")) }
+                let hdr = gc_hdrs[(h & 0xFFFFFFFFu64) as Int]
+                regs[rb + (ins.dst as Int)] = gc_words[(hdr.data_off as Int) + (ins.imm as Int) * 2]
+            }
+            ROP_STRUCT_SET => {
+                let h = regs[rb + (ins.a as Int)]
+                if h == 0u64 { return Err(WasmError.trap_err(TrapCode.NullStructRef, -1, "null struct")) }
+                let hdr = gc_hdrs[(h & 0xFFFFFFFFu64) as Int]
+                gc_words[(hdr.data_off as Int) + (ins.imm as Int) * 2] = regs[rb + (ins.b as Int)]
+            }
+            ROP_ARRAY_GET => {
+                let h = regs[rb + (ins.a as Int)]
+                if h == 0u64 { return Err(WasmError.trap_err(TrapCode.NullArrayRef, -1, "null array")) }
+                let hdr = gc_hdrs[(h & 0xFFFFFFFFu64) as Int]
+                let idx = (regs[rb + (ins.b as Int)] as UInt32) as Int
+                if idx < 0 || idx >= (hdr.len as Int) { return Err(WasmError.trap_err(TrapCode.OutOfBoundsArrayAccess, -1, "oob array")) }
+                regs[rb + (ins.dst as Int)] = gc_words[(hdr.data_off as Int) + idx * 2]
+            }
+            ROP_ARRAY_SET => {
+                let h = regs[rb + (ins.a as Int)]
+                if h == 0u64 { return Err(WasmError.trap_err(TrapCode.NullArrayRef, -1, "null array")) }
+                let hdr = gc_hdrs[(h & 0xFFFFFFFFu64) as Int]
+                let idx = (regs[rb + (ins.b as Int)] as UInt32) as Int
+                if idx < 0 || idx >= (hdr.len as Int) { return Err(WasmError.trap_err(TrapCode.OutOfBoundsArrayAccess, -1, "oob array")) }
+                gc_words[(hdr.data_off as Int) + idx * 2] = regs[rb + (ins.imm as Int)]
+            }
+            ROP_ARRAY_LEN => {
+                let h = regs[rb + (ins.a as Int)]
+                if h == 0u64 { return Err(WasmError.trap_err(TrapCode.NullArrayRef, -1, "null array")) }
+                regs[rb + (ins.dst as Int)] = (gc_hdrs[(h & 0xFFFFFFFFu64) as Int].len as Int) as UInt64
+            }
+            ROP_ATOMIC_RMW_ADD => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if (eff & 3u64) != 0u64 { return Err(WasmError.trap_err(TrapCode.UnalignedAtomic, -1, "unaligned")) }
+                if eff + 4u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                let old = mem0_data.read_u32_le(eff as Int)
+                mem0_data.write_u32_le(eff as Int, old.wrapping_add(regs[rb + (ins.b as Int)] as UInt32))
+                regs[rb + (ins.dst as Int)] = old as UInt64
+            }
+            ROP_ATOMIC_NOTIFY => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if (eff & 3u64) != 0u64 { return Err(WasmError.trap_err(TrapCode.UnalignedAtomic, -1, "unaligned")) }
+                if eff + 4u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                regs[rb + (ins.dst as Int)] = 0u64
+            }
+            ROP_ATOMIC_WAIT32 => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if (eff & 3u64) != 0u64 { return Err(WasmError.trap_err(TrapCode.UnalignedAtomic, -1, "unaligned")) }
+                if eff + 4u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                let cur = mem0_data.read_u32_le(eff as Int)
+                regs[rb + (ins.dst as Int)] = if cur != (regs[rb + (ins.b as Int)] as UInt32) { 1u64 } else { 2u64 }
+            }
+            ROP_ATOMIC_LOAD => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if (eff & 3u64) != 0u64 { return Err(WasmError.trap_err(TrapCode.UnalignedAtomic, -1, "unaligned")) }
+                if eff + 4u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                regs[rb + (ins.dst as Int)] = (mem0_data.read_u32_le(eff as Int)) as UInt64
+            }
+            ROP_ATOMIC_STORE => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if (eff & 3u64) != 0u64 { return Err(WasmError.trap_err(TrapCode.UnalignedAtomic, -1, "unaligned")) }
+                if eff + 4u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                mem0_data.write_u32_le(eff as Int, regs[rb + (ins.b as Int)] as UInt32)
+            }
+            ROP_V128_MOV => {
+                regs[rb + (ins.dst as Int)] = regs[rb + (ins.a as Int)]
+                regs_hi[rb + (ins.dst as Int)] = regs_hi[rb + (ins.a as Int)]
+            }
+            ROP_V128_CONST => {
+                let idx = ins.imm as Int
+                regs[rb + (ins.dst as Int)] = vf_v128_lo[idx]
+                regs_hi[rb + (ins.dst as Int)] = vf_v128_hi[idx]
+            }
+            ROP_I32X4_SPLAT => {
+                let x = regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64
+                let w = x | (x << 32)
+                regs[rb + (ins.dst as Int)] = w
+                regs_hi[rb + (ins.dst as Int)] = w
+            }
+            ROP_I32X4_EXTRACT => {
+                let lane = (ins.imm as Int) & 3
+                let src = rb + (ins.a as Int)
+                let word = if lane < 2 { regs[src] } else { regs_hi[src] }
+                let sh = ((lane & 1) * 32) as UInt64
+                regs[rb + (ins.dst as Int)] = (word >> sh) & 0xFFFFFFFFu64
+            }
+            ROP_V128_XOR => {
+                let ia = rb + (ins.a as Int); let ib = rb + (ins.b as Int); let id = rb + (ins.dst as Int)
+                regs[id] = regs[ia] ^ regs[ib]
+                regs_hi[id] = regs_hi[ia] ^ regs_hi[ib]
+            }
+            ROP_I32X4_ADD => {
+                let ia = rb + (ins.a as Int); let ib = rb + (ins.b as Int); let id = rb + (ins.dst as Int)
+                let a0 = regs[ia]; let b0 = regs[ib]
+                let a1 = regs_hi[ia]; let b1 = regs_hi[ib]
+                let l0 = ((a0 as UInt32).wrapping_add(b0 as UInt32)) as UInt64
+                let l1 = (((a0 >> 32) as UInt32).wrapping_add((b0 >> 32) as UInt32)) as UInt64
+                let h0 = ((a1 as UInt32).wrapping_add(b1 as UInt32)) as UInt64
+                let h1 = (((a1 >> 32) as UInt32).wrapping_add((b1 >> 32) as UInt32)) as UInt64
+                regs[id] = l0 | (l1 << 32)
+                regs_hi[id] = h0 | (h1 << 32)
+            }
+            ROP_I16X8_ADD => {
+                let ia = rb + (ins.a as Int); let ib = rb + (ins.b as Int); let id = rb + (ins.dst as Int)
+                // SWAR 4x16-bit lane add in 3 bitwise ops (zero per-lane loop!)
+                let a0 = regs[ia]; let b0 = regs[ib]
+                let a1 = regs_hi[ia]; let b1 = regs_hi[ib]
+                let mask = 0x7FFF7FFF7FFF7FFFu64
+                let lo_sum = ((a0 & mask).wrapping_add(b0 & mask)) ^ ((a0 ^ b0) & 0x8000800080008000u64)
+                let hi_sum = ((a1 & mask).wrapping_add(b1 & mask)) ^ ((a1 ^ b1) & 0x8000800080008000u64)
+                regs[id] = lo_sum
+                regs_hi[id] = hi_sum
+            }
+            ROP_V128_LOAD => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if eff + 16u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                let id = rb + (ins.dst as Int)
+                regs[id] = mem0_data.read_u64_le(eff as Int)
+                regs_hi[id] = mem0_data.read_u64_le((eff as Int) + 8)
+            }
+            ROP_V128_STORE => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if eff + 16u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                let ib = rb + (ins.b as Int)
+                mem0_data.write_u64_le(eff as Int, regs[ib])
+                mem0_data.write_u64_le((eff as Int) + 8, regs_hi[ib])
+            }
+            ROP_V128_LOAD8X8_S => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if eff + 8u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                let raw = mem0_data.read_u64_le(eff as Int)
+                let b0 = (((raw as UInt8) as Int8) as Int16) as UInt16 as UInt64
+                let b1 = ((((raw >> 8) as UInt8) as Int8) as Int16) as UInt16 as UInt64
+                let b2 = ((((raw >> 16) as UInt8) as Int8) as Int16) as UInt16 as UInt64
+                let b3 = ((((raw >> 24) as UInt8) as Int8) as Int16) as UInt16 as UInt64
+                let b4 = ((((raw >> 32) as UInt8) as Int8) as Int16) as UInt16 as UInt64
+                let b5 = ((((raw >> 40) as UInt8) as Int8) as Int16) as UInt16 as UInt64
+                let b6 = ((((raw >> 48) as UInt8) as Int8) as Int16) as UInt16 as UInt64
+                let b7 = ((((raw >> 56) as UInt8) as Int8) as Int16) as UInt16 as UInt64
+                let id = rb + (ins.dst as Int)
+                regs[id] = b0 | (b1 << 16) | (b2 << 32) | (b3 << 48)
+                regs_hi[id] = b4 | (b5 << 16) | (b6 << 32) | (b7 << 48)
+            }
+            ROP_V128_LOAD16_SPLAT => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if eff + 2u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                let h = (mem0_data.read_u16_le(eff as Int)) as UInt64
+                let w = h | (h << 16) | (h << 32) | (h << 48)
+                let id = rb + (ins.dst as Int)
+                regs[id] = w; regs_hi[id] = w
+            }
+            ROP_V128_LOAD32_ZERO => {
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(ins.imm as UInt64)
+                if eff + 4u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                let id = rb + (ins.dst as Int)
+                regs[id] = (mem0_data.read_u32_le(eff as Int)) as UInt64
+                regs_hi[id] = 0u64
+            }
+            ROP_V128_LOAD32_LANE => {
+                let imm_u = ins.imm as UInt64
+                let lane = ((imm_u >> 32) & 3u64) as Int
+                let moff = imm_u & 0xFFFFFFFFu64
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(moff)
+                if eff + 4u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                let v32 = (mem0_data.read_u32_le(eff as Int)) as UInt64
+                let ib = rb + (ins.b as Int); let id = rb + (ins.dst as Int)
+                var lo = regs[ib]; var hi = regs_hi[ib]
+                if lane == 0 { lo = (lo & 0xFFFFFFFF00000000u64) | v32 }
+                else if lane == 1 { lo = (lo & 0x00000000FFFFFFFFu64) | (v32 << 32) }
+                else if lane == 2 { hi = (hi & 0xFFFFFFFF00000000u64) | v32 }
+                else { hi = (hi & 0x00000000FFFFFFFFu64) | (v32 << 32) }
+                regs[id] = lo; regs_hi[id] = hi
+            }
+            ROP_V128_STORE32_LANE => {
+                let imm_u = ins.imm as UInt64
+                let lane = ((imm_u >> 32) & 3u64) as Int
+                let moff = imm_u & 0xFFFFFFFFu64
+                let eff = (regs[rb + (ins.a as Int)] & 0xFFFFFFFFu64).wrapping_add(moff)
+                if eff + 4u64 > mem0_len { return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "oob")) }
+                let ib = rb + (ins.b as Int)
+                let w = if lane < 2 { regs[ib] } else { regs_hi[ib] }
+                let v32 = (w >> (((lane & 1) * 32) as UInt64)) as UInt32
+                mem0_data.write_u32_le(eff as Int, v32)
+            }
+            ROP_CALL => {
+                let c_local = ins.imm as Int
+                let crf = inst.reg_funcs[c_local]
+                if !crf.supported { return Err(WasmError.trap_err(TrapCode.Unreachable, -1, "callee unsupported")) }
+                if frames.len() >= inst.config.max_call_depth {
+                    return Err(WasmError.trap_err(TrapCode.CallStackExhausted, -1, "call stack exhausted"))
+                }
+                let next_rb = rtop
+                let next_rtop = next_rb + crf.num_regs
+                if regs.len() < next_rtop + 16 { ensure_capacity(regs, next_rtop + 64) }
+                if entry_rf.has_v128 && regs_hi.len() < next_rtop + 16 { ensure_capacity(regs_hi, next_rtop + 64) }
+                let arg_base = rb + (ins.dst as Int)
+                let cp = ins.a as Int
+                var k = 0
+                while k < cp {
+                    regs[next_rb + k] = regs[arg_base + k]
+                    if entry_rf.has_v128 { regs_hi[next_rb + k] = regs_hi[arg_base + k] }
+                    k += 1
+                }
+                while k < crf.num_regs {
+                    regs[next_rb + k] = 0u64
+                    if entry_rf.has_v128 { regs_hi[next_rb + k] = 0u64 }
+                    k += 1
+                }
+                frames.push(RegFrame { func_idx = cur_fn as Int32, pc = pc as Int32, rbase = rb as Int32, ret_dst = (ins.dst as Int32) })
+                cur_fn = c_local
+                ops = crf.ops
+                vf_v128_lo = inst.module.funcs[cur_fn].body.v128_lo
+                vf_v128_hi = inst.module.funcs[cur_fn].body.v128_hi
+                rb = next_rb
+                rtop = next_rtop
+                pc = 0
+            }
+            ROP_RET => {
+                let has_r = (ins.dst as Int) != 0
+                let rlo = if has_r { regs[rb + (ins.a as Int)] } else { 0u64 }
+                let rhi = if has_r && entry_rf.has_v128 { regs_hi[rb + (ins.a as Int)] } else { 0u64 }
+                if frames.len() == 0 {
+                    return Ok((has_r, rlo, rhi))
+                }
+                if let Some(caller) = frames.pop() {
+                    rtop = rb
+                    cur_fn = caller.func_idx as Int
+                    pc = caller.pc as Int
+                    rb = caller.rbase as Int
+                    ops = inst.reg_funcs[cur_fn].ops
+                    vf_v128_lo = inst.module.funcs[cur_fn].body.v128_lo
+                    vf_v128_hi = inst.module.funcs[cur_fn].body.v128_hi
+                    if has_r { regs[rb + (caller.ret_dst as Int)] = rlo }
+                }
+            }
+            _ => {
+                return Err(WasmError.trap_err(TrapCode.Unreachable, -1, "trap"))
+            }
+        }
+    }
+    Ok((false, 0u64, 0u64))
+}

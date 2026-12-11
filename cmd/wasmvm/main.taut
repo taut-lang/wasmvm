@@ -1,0 +1,548 @@
+// Taut WasmVM Standalone CLI (`wasmvm`)
+// Commands: `validate`, `inspect`, `run`, `bench`, `version`.
+// Compiles via `taut build --backend llvm --opt O3 cmd/wasmvm/main.taut -o bin/wasmvm`.
+
+import std.collections
+import std.os.args
+import std.os.fs
+import std.os.io.{println}
+import std.text
+import std.time
+import wasmvm.wasm.{
+    FeatureSet, Value, ValKind,
+    FEAT_THREADS, FEAT_COMPACT_IMPORTS, FEAT_WIDE_ARITHMETIC,
+    FEAT_CUSTOM_PAGE_SIZES, FEAT_CUSTOM_DESCRIPTORS, FEAT_STACK_SWITCHING,
+}
+import wasmvm.platform.native.{host_argv}
+import wasmvm.vm.{Engine, EngineConfig, BackendKind, interp_call, interp_call_i32_i32, interp_call_i32_i32_idx}
+import wasmvm.wasi.preview1.{WasiP1Config, PreopenDir}
+import wasmvm.wasi.preview23.{WasiWorldState, HttpRequest, HttpHeader}
+import wasmvm.component.{AsyncByteStream}
+
+pure fn parse_features(cli args.CliArgs) FeatureSet {
+    let prof = cli.get_opt_or("profile", "core3")
+    var f = if prof == "core2" { FeatureSet.core2() } else { FeatureSet.core3() }
+    if cli.has_flag("threads") { f = f.with(FEAT_THREADS) }
+    if cli.has_flag("compact-imports") { f = f.with(FEAT_COMPACT_IMPORTS) }
+    if cli.has_flag("wide-arithmetic") { f = f.with(FEAT_WIDE_ARITHMETIC) }
+    if cli.has_flag("custom-page-sizes") { f = f.with(FEAT_CUSTOM_PAGE_SIZES) }
+    if cli.has_flag("custom-descriptors") { f = f.with(FEAT_CUSTOM_DESCRIPTORS) }
+    if cli.has_flag("stack-switching") { f = f.with(FEAT_STACK_SWITCHING) }
+    f
+}
+
+pure fn parse_u64_arg(s Text) UInt64 {
+    let raw = if s.starts_with("i32:") { s[4..] }
+        else if s.starts_with("i64:") { s[4..] }
+        else if s.starts_with("f32:") { s[4..] }
+        else if s.starts_with("f64:") { s[4..] }
+        else { s }
+    parse_u64_decimal(raw)
+}
+
+pure fn collect_repeated_opt(argv List[Text], flag_name Text) List[Text] {
+    let long = "--" ++ flag_name
+    let eq_pref = long ++ "="
+    var out List[Text] = []
+    var i = 0
+    while i < argv.len() {
+        let tok = argv[i]
+        if tok == "--" { break }
+        if tok == long && i + 1 < argv.len() {
+            out.push(argv[i + 1])
+            i += 2
+        } else if tok.starts_with(eq_pref) {
+            out.push(tok[len(eq_pref)..])
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+pure fn parse_preopen(spec Text, ro Bool) PreopenDir {
+    match spec.find("=") {
+        Some(eq) => PreopenDir { guest_path = spec[..eq], host_path = spec[eq + 1..], read_only = ro }
+        None => PreopenDir { guest_path = spec, host_path = spec, read_only = ro }
+    }
+}
+
+pure fn format_values_json(vals List[Value]) Text {
+    var out = "["
+    var i = 0
+    while i < vals.len() {
+        if i > 0 { out = out ++ "," }
+        let v = vals[i]
+        let k = v.kind as Int
+        if k == (ValKind.I32 as Int) {
+            out = out ++ f"{{\"type\":\"i32\",\"value\":{v.as_i32()}}}"
+        } else if k == (ValKind.I64 as Int) {
+            out = out ++ f"{{\"type\":\"i64\",\"value\":{v.as_i64()}}}"
+        } else if k == (ValKind.F32 as Int) {
+            out = out ++ f"{{\"type\":\"f32\",\"bits\":{v.as_u32()}}}"
+        } else if k == (ValKind.F64 as Int) {
+            out = out ++ f"{{\"type\":\"f64\",\"bits\":{v.as_u64()}}}"
+        } else {
+            out = out ++ f"{{\"type\":\"ref\",\"bits\":{v.as_u64()}}}"
+        }
+        i += 1
+    }
+    out ++ "]"
+}
+
+pure fn sort_ints(inout xs List[Int]) {
+    var i = 1
+    while i < xs.len() {
+        let key = xs[i]
+        var j = i - 1
+        while j >= 0 && xs[j] > key {
+            xs[j + 1] = xs[j]
+            j -= 1
+        }
+        xs[j + 1] = key
+        i += 1
+    }
+}
+
+fn print_usage() {
+    println("taut-wasmvm 0.5.0 — Formally Verified WebAssembly 2.0/3.0 + Component + WASI Runtime")
+    println("Usage:")
+    println("  wasmvm version")
+    println("  wasmvm validate [--profile core2|core3] [--threads] [--compact-imports] [--wide-arithmetic]")
+    println("                  [--custom-page-sizes] [--custom-descriptors] [--stack-switching] <file.wasm>")
+    println("  wasmvm inspect  [--profile core2|core3] [--threads] <file.wasm>")
+    println("  wasmvm run      [--backend auto|interpreter|native] [--profile core2|core3] [--threads]")
+    println("                  [--export name] [--fuel N] [--timeout dur] [--native-code-bytes N]")
+    println("                  [--wasi | --wasi-preview 1|2|3] [--wasi-threads] [--max-threads N]")
+    println("                  [--env K=V]... [--dir G=H]... [--read-only-dir G=H]... [--stdin file] <file.wasm> [args...]")
+    println("  wasmvm bench    [--backend interpreter|native] [--profile core2|core3] [--threads]")
+    println("                  [--export name] [--warmup N] [--samples N] [--calls N] <file.wasm> [a0] [a1]")
+    println("  wasmvm bench-p3 [--payload-bytes N] [--requests N]")
+    println("  wasmvm spectest [--profile core2|core3] [--threads] [--wide-arithmetic] ... <script.json>")
+}
+
+pub fn main() Int {
+    let raw_argv = host_argv()
+    if raw_argv.len() == 0 {
+        print_usage()
+        return 0
+    }
+    let cmd = raw_argv[0]
+    if cmd == "version" || cmd == "--version" || cmd == "-v" {
+        println("taut-wasmvm 0.5.0 (Taut formal-verification + ARM64 verified JIT + LLVM O3)")
+        return 0
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        print_usage()
+        return 0
+    }
+
+    var rest List[Text] = []
+    var i = 1
+    while i < raw_argv.len() {
+        rest.push(raw_argv[i])
+        i += 1
+    }
+    let value_flags = ["profile", "backend", "export", "fuel", "warmup", "samples", "calls", "env", "dir", "read-only-dir", "stdin", "wasi-preview", "max-threads", "timeout", "native-code-bytes", "max-fails", "payload-bytes", "requests"]
+    let cli = args.parse_args(rest, value_flags)
+
+    if cmd == "bench-p3" {
+        let pbytes = match cli.get_int_opt("payload-bytes", 16) { Ok(v) => v, Err(_) => 16 }
+        let nreqs = match cli.get_int_opt("requests", 50000) { Ok(v) => v, Err(_) => 50000 }
+        var world = WasiWorldState.preview3(["p3-bench"], [])
+        var payload = Bytes.zeroed(if pbytes > 0 { pbytes } else { 1 })
+        var pi = 0
+        while pi < len(payload) { payload[pi] = ((pi * 31 + 7) & 0xFF) as UInt8; pi += 1 }
+        let hdrs = [HttpHeader { name = "content-type", value = Bytes.from_text("application/octet-stream") }]
+        let cap_sz = if pbytes + 1024 > 65536 { pbytes + 1024 } else { 65536 }
+        // Warmup
+        var wi = 0
+        while wi < 1000 {
+            var bs = AsyncByteStream.new(cap_sz)
+            discard bs.write_chunk(payload)
+            bs.close_writer()
+            var req = HttpRequest { method = "POST", path = "/echo", headers = hdrs, body = bs }
+            discard world.handle_http_echo(req)
+            wi += 1
+        }
+        let t0 = time.monotonic_ns()
+        var ri = 0
+        var total_bytes = 0
+        while ri < nreqs {
+            var bs = AsyncByteStream.new(cap_sz)
+            discard bs.write_chunk(payload)
+            bs.close_writer()
+            var req = HttpRequest { method = "POST", path = "/echo", headers = hdrs, body = bs }
+            match world.handle_http_echo(req) {
+                Ok(resp) => { total_bytes += resp.body.readable_bytes() }
+                Err(e) => { println(f"error: {e.display()}"); return 1 }
+            }
+            ri += 1
+        }
+        let dt_ns = time.monotonic_ns() - t0
+        let req_per_s = if dt_ns > 0 { ((nreqs as Float) * 1000000000.0) / (dt_ns as Float) } else { 0.0 }
+        let ns_per_req = if nreqs > 0 { (dt_ns as Float) / (nreqs as Float) } else { 0.0 }
+        println(f"{{\"wasi_version\":\"0.3.2\",\"payload_bytes\":{pbytes},\"requests\":{nreqs},\"total_bytes\":{total_bytes},\"elapsed_ns\":{dt_ns},\"ns_per_req\":{ns_per_req:.2f},\"req_per_sec\":{req_per_s:.1f}}}")
+        return 0
+    }
+
+    let pos = cli.positionals()
+    if pos.len() == 0 {
+        println(f"error: missing <file.wasm> for `{cmd}`")
+        return 2
+    }
+    let path = pos[0]
+    let feats = parse_features(cli)
+    if cmd == "spectest" {
+        let max_fail = match cli.get_int_opt("max-fails", 8) { Ok(v) => v, Err(_) => 8 }
+        return run_spectest_script(path, feats, max_fail)
+    }
+
+    let wasm_bytes = match fs.read_bytes(path) {
+        Ok(b) => b
+        Err(_) => {
+            println(f"error: cannot read `{path}`")
+            return 1
+        }
+    }
+
+    let backend_str = cli.get_opt_or("backend", "auto")
+    let backend = if backend_str == "interpreter" {
+        BackendKind.Interpreter
+    } else if backend_str == "native" {
+        BackendKind.Native
+    } else {
+        BackendKind.Auto
+    }
+    let eng = Engine.new(EngineConfig.core3().with_features(feats).with_backend(backend))
+
+    if cmd == "validate" {
+        match eng.validate(wasm_bytes) {
+            Ok(fn_cnt) => {
+                println(f"{{\"ok\":true,\"profile\":\"{feats.profile_name()}\",\"funcs\":{fn_cnt}}}")
+                return 0
+            }
+            Err(e) => {
+                println(f"{{\"ok\":false,\"error\":\"{e.display()}\"}}")
+                return 1
+            }
+        }
+    }
+
+    if cmd == "inspect" {
+        match eng.inspect_json(wasm_bytes) {
+            Ok(j) => {
+                println(j)
+                return 0
+            }
+            Err(e) => {
+                println(f"error: {e.display()}")
+                return 1
+            }
+        }
+    }
+
+    if cmd == "run" {
+        if cli.has_flag("wasi") || cli.has_flag("wasi-threads") || cli.get_opt("wasi-preview").is_some() {
+            var wcfg = WasiP1Config.sandboxed()
+            var wargs List[Text] = [path]
+            var pi = 1
+            while pi < pos.len() {
+                wargs.push(pos[pi])
+                pi += 1
+            }
+            wcfg.args = wargs
+            let env_vals = collect_repeated_opt(rest, "env")
+            var ei = 0
+            while ei < env_vals.len() {
+                wcfg.env.push(env_vals[ei])
+                ei += 1
+            }
+            let dir_vals = collect_repeated_opt(rest, "dir")
+            var di = 0
+            while di < dir_vals.len() {
+                wcfg.preopens.push(parse_preopen(dir_vals[di], false))
+                di += 1
+            }
+            let ro_vals = collect_repeated_opt(rest, "read-only-dir")
+            var ri = 0
+            while ri < ro_vals.len() {
+                wcfg.preopens.push(parse_preopen(ro_vals[ri], true))
+                ri += 1
+            }
+            if let Some(sp) = cli.get_opt("stdin") {
+                if let Ok(sb) = fs.read_bytes(sp) {
+                    wcfg.stdin_buf = sb
+                }
+            }
+            match eng.run_wasi_p1(wasm_bytes, wcfg) {
+                Ok((code, _, _)) => return code
+                Err(e) => {
+                    println(f"error: {e.display()}")
+                    return 1
+                }
+            }
+        }
+
+        let export_name = cli.get_opt_or("export", "run")
+        let vm = match eng.compile(wasm_bytes) {
+            Ok(m) => m
+            Err(e) => {
+                println(f"error: {e.display()}")
+                return 1
+            }
+        }
+        let a0 = if pos.len() > 1 { parse_u64_arg(pos[1]) } else { 0u64 }
+        let a1 = if pos.len() > 2 { parse_u64_arg(pos[2]) } else { 0u64 }
+
+        if (backend as Int) == (BackendKind.Native as Int) || (backend as Int) == (BackendKind.Auto as Int) {
+            match eng.instantiate_native(vm) {
+                Ok(n0) => {
+                    var ninst = n0
+                    match ninst.find_export_func(export_name) {
+                        Some(fidx) => {
+                            if ninst.is_func_native(fidx) {
+                                match ninst.call2_u64(fidx, a0, a1) {
+                                    Ok(rv) => {
+                                        ninst.close()
+                                        println(f"{{\"backend\":\"native\",\"export\":\"{export_name}\",\"results\":[{{\"type\":\"i32\",\"value\":{rv as Int32},\"u32\":{rv as UInt32}}}]}}")
+                                        return 0
+                                    }
+                                    Err(e) => {
+                                        ninst.close()
+                                        println(f"error: {e.display()}")
+                                        return 1
+                                    }
+                                }
+                            } else if (backend as Int) == (BackendKind.Native as Int) {
+                                ninst.close()
+                                println(f"error: export `{export_name}` is not supported by native backend")
+                                return 1
+                            }
+                            ninst.close()
+                        }
+                        None => {
+                            ninst.close()
+                            println(f"error: export `{export_name}` not found")
+                            return 1
+                        }
+                    }
+                }
+                Err(e) => {
+                    if (backend as Int) == (BackendKind.Native as Int) {
+                        println(f"error: {e.display()}")
+                        return 1
+                    }
+                }
+            }
+        }
+
+        // Interpreter path
+        var inst = match eng.instantiate_interpreter(vm) {
+            Ok(ins) => ins
+            Err(e) => {
+                println(f"error: {e.display()}")
+                return 1
+            }
+        }
+        if let Some(fuel_s) = cli.get_opt("fuel") {
+            let fv = parse_u64_decimal(fuel_s) as Int
+            if fv > 0 {
+                inst.fuel_enabled = true
+                inst.fuel_remaining = fv
+            }
+        }
+        let fidx = match inst.find_export_func(export_name) {
+            Some(idx) => idx
+            None => {
+                println(f"error: export `{export_name}` not found")
+                return 1
+            }
+        }
+        let sig = inst.module.raw.types[inst.module.func_type_index(fidx)].func_ty
+        var call_args List[Value] = []
+        var ai = 0
+        while ai < sig.params.len() {
+            let raw_v = if pos.len() > ai + 1 { parse_u64_arg(pos[ai + 1]) } else { 0u64 }
+            call_args.push(Value { kind = sig.params[ai].kind, lo = raw_v, hi = 0u64 })
+            ai += 1
+        }
+        match interp_call(inst, export_name, call_args) {
+            Ok(res) => {
+                println(f"{{\"backend\":\"interpreter\",\"export\":\"{export_name}\",\"results\":{format_values_json(res)}}}")
+                return 0
+            }
+            Err(e) => {
+                println(f"error: {e.display()}")
+                return 1
+            }
+        }
+    }
+
+    if cmd == "bench" {
+        let export_name = cli.get_opt_or("export", "run")
+        let warmup = match cli.get_int_opt("warmup", 2) { Ok(v) => v, Err(_) => 2 }
+        let samples = match cli.get_int_opt("samples", 7) { Ok(v) => v, Err(_) => 7 }
+        let calls_per_sample = match cli.get_int_opt("calls", 1) { Ok(v) => v, Err(_) => 1 }
+        let a0 = if pos.len() > 1 { parse_u64_arg(pos[1]) } else { 1u64 }
+        let a1 = if pos.len() > 2 { parse_u64_arg(pos[2]) } else { 1000000u64 }
+
+        let t0 = time.monotonic_ns()
+        let vm = match eng.compile(wasm_bytes) {
+            Ok(m) => m
+            Err(e) => { println(f"error: {e.display()}"); return 1 }
+        }
+        let t_validate = time.monotonic_ns()
+
+        if (backend as Int) == (BackendKind.Native as Int) || (backend as Int) == (BackendKind.Auto as Int) {
+            var ninst = match eng.instantiate_native(vm) {
+                Ok(n) => n
+                Err(e) => { println(f"error: {e.display()}"); return 1 }
+            }
+            let t_ready = time.monotonic_ns()
+            let fidx = match ninst.find_export_func(export_name) {
+                Some(idx) => idx
+                None => { ninst.close(); println(f"error: export `{export_name}` not found"); return 1 }
+            }
+            if !ninst.is_func_native(fidx) {
+                ninst.close()
+                println(f"error: export `{export_name}` not compiled for native backend")
+                return 1
+            }
+            let code_sz = ninst.code_bytes()
+            // First call
+            let tf0 = time.monotonic_ns()
+            let first_val = match ninst.call2_u64(fidx, a0, a1) {
+                Ok(v) => v
+                Err(e) => { ninst.close(); println(f"error: {e.display()}"); return 1 }
+            }
+            let tf1 = time.monotonic_ns()
+
+            // Warmup
+            var wi = 0
+            while wi < warmup {
+                var ci = 0
+                while ci < calls_per_sample {
+                    match ninst.call2_u64(fidx, a0, a1) {
+                        Ok(_) => {}
+                        Err(e) => { ninst.close(); println(f"error: {e.display()}"); return 1 }
+                    }
+                    ci += 1
+                }
+                wi += 1
+            }
+
+            // Measured samples
+            var times List[Int] = []
+            var last_val = first_val
+            var si = 0
+            while si < samples {
+                let s0 = time.monotonic_ns()
+                var ci = 0
+                while ci < calls_per_sample {
+                    match ninst.call2_u64(fidx, a0, a1) {
+                        Ok(v) => { last_val = v }
+                        Err(e) => { ninst.close(); println(f"error: {e.display()}"); return 1 }
+                    }
+                    ci += 1
+                }
+                let s1 = time.monotonic_ns()
+                times.push(s1 - s0)
+                si += 1
+            }
+            ninst.close()
+            sort_ints(times)
+            let med_ns = if times.len() > 0 { times[times.len() / 2] } else { 0 }
+            let denom = if a1 > 0u64 { (a1 as Int) * calls_per_sample } else { calls_per_sample }
+            let ns_per_iter = (med_ns as Float) / (denom as Float)
+            println(f"{{\"backend\":\"native\",\"compile_ns\":{t_ready - t0},\"validate_ns\":{t_validate - t0},\"jit_ns\":{t_ready - t_validate},\"code_bytes\":{code_sz},\"first_call_ns\":{tf1 - tf0},\"median_ns\":{med_ns},\"calls\":{calls_per_sample},\"iters\":{a1},\"ns_per_iter\":{ns_per_iter:.4f},\"result_u32\":{last_val as UInt32}}}")
+            return 0
+        } else {
+            var inst = match eng.instantiate_interpreter(vm) {
+                Ok(ins) => ins
+                Err(e) => { println(f"error: {e.display()}"); return 1 }
+            }
+            let t_ready = time.monotonic_ns()
+            let fidx = match inst.find_export_func(export_name) {
+                Some(idx) => idx
+                None => { println(f"error: export `{export_name}` not found"); return 1 }
+            }
+            let sig = inst.module.raw.types[inst.module.func_type_index(fidx)].func_ty
+            let use_fast_i32 = sig.params.len() == 2 && sig.results.len() == 1 && (sig.params[0].kind as Int) == (ValKind.I32 as Int) && (sig.params[1].kind as Int) == (ValKind.I32 as Int) && (sig.results[0].kind as Int) == (ValKind.I32 as Int)
+            var call_args List[Value] = []
+            if sig.params.len() >= 1 { call_args.push(Value { kind = sig.params[0].kind, lo = a0, hi = 0u64 }) }
+            if sig.params.len() >= 2 { call_args.push(Value { kind = sig.params[1].kind, lo = a1, hi = 0u64 }) }
+
+            let tf0 = time.monotonic_ns()
+            let first_u32 = if use_fast_i32 {
+                match interp_call_i32_i32_idx(inst, fidx, a0 as Int32, a1 as Int32) {
+                    Ok(v) => v as UInt32
+                    Err(e) => { println(f"error: {e.display()}"); return 1 }
+                }
+            } else {
+                let first_res = match interp_call(inst, export_name, call_args) {
+                    Ok(v) => v
+                    Err(e) => { println(f"error: {e.display()}"); return 1 }
+                }
+                if first_res.len() > 0 { first_res[0].as_u32() } else { 0u32 }
+            }
+            let tf1 = time.monotonic_ns()
+
+            var wi = 0
+            while wi < warmup {
+                var ci = 0
+                while ci < calls_per_sample {
+                    if use_fast_i32 {
+                        match interp_call_i32_i32_idx(inst, fidx, a0 as Int32, a1 as Int32) {
+                            Ok(_) => {}
+                            Err(e) => { println(f"error: {e.display()}"); return 1 }
+                        }
+                    } else {
+                        match interp_call(inst, export_name, call_args) {
+                            Ok(_) => {}
+                            Err(e) => { println(f"error: {e.display()}"); return 1 }
+                        }
+                    }
+                    ci += 1
+                }
+                wi += 1
+            }
+
+            var times List[Int] = []
+            var last_u32 = first_u32
+            var si = 0
+            while si < samples {
+                let s0 = time.monotonic_ns()
+                var ci = 0
+                while ci < calls_per_sample {
+                    if use_fast_i32 {
+                        match interp_call_i32_i32_idx(inst, fidx, a0 as Int32, a1 as Int32) {
+                            Ok(v) => { last_u32 = v as UInt32 }
+                            Err(e) => { println(f"error: {e.display()}"); return 1 }
+                        }
+                    } else {
+                        match interp_call(inst, export_name, call_args) {
+                            Ok(v) => { if v.len() > 0 { last_u32 = v[0].as_u32() } }
+                            Err(e) => { println(f"error: {e.display()}"); return 1 }
+                        }
+                    }
+                    ci += 1
+                }
+                let s1 = time.monotonic_ns()
+                times.push(s1 - s0)
+                si += 1
+            }
+            sort_ints(times)
+            let med_ns = if times.len() > 0 { times[times.len() / 2] } else { 0 }
+            let denom = if a1 > 0u64 { (a1 as Int) * calls_per_sample } else { calls_per_sample }
+            let ns_per_iter = (med_ns as Float) / (denom as Float)
+            println(f"{{\"backend\":\"interpreter\",\"compile_ns\":{t_ready - t0},\"validate_ns\":{t_validate - t0},\"first_call_ns\":{tf1 - tf0},\"median_ns\":{med_ns},\"calls\":{calls_per_sample},\"iters\":{a1},\"ns_per_iter\":{ns_per_iter:.4f},\"result_u32\":{last_u32}}}")
+            return 0
+        }
+    }
+
+    println(f"error: unknown command `{cmd}`")
+    print_usage()
+    2
+}

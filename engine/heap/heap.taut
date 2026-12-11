@@ -1,0 +1,376 @@
+// WasmGC Generational Heap (Zero Host GC Interference, Flat Arena Storage, Bounded Quotas).
+// 64-bit tagged handle layout:
+//   0x0... = ref.null
+//   0x1... = funcref   (bits 31..0 = func_idx, bits 59..32 = canonical_type_id)
+//   0x2... = i31ref    (bits 30..0 = 31-bit immediate integer, 0 heap allocation!)
+//   0x3... = structref (bits 31..0 = slot, bits 59..32 = generation)
+//   0x4... = arrayref  (bits 31..0 = slot, bits 59..32 = generation)
+//   0x5... = externref (bits 31..0 = extern_slot, bits 59..32 = generation)
+//   0x6... = exnref    (bits 31..0 = exn_slot, bits 59..32 = generation)
+//   0x7... = contref   (bits 31..0 = cont_slot, bits 59..32 = generation)
+
+import wasmvm.wasm.{WasmError, TrapCode}
+
+pub const TAG_NULL UInt64 = 0u64
+pub const TAG_FUNC UInt64 = 1u64
+pub const TAG_I31 UInt64 = 2u64
+pub const TAG_STRUCT UInt64 = 3u64
+pub const TAG_ARRAY UInt64 = 4u64
+pub const TAG_EXTERN UInt64 = 5u64
+pub const TAG_EXN UInt64 = 6u64
+pub const TAG_CONT UInt64 = 7u64
+
+pub pure fn handle_tag(h UInt64) UInt64 {
+    (h >> 60) & 0xFu64
+}
+
+pub pure fn handle_slot(h UInt64) Int {
+    (h & 0xFFFFFFFFu64) as Int
+}
+
+pub pure fn handle_gen(h UInt64) Int {
+    ((h >> 32) & 0x0FFFFFFFu64) as Int
+}
+
+pub pure fn make_handle(tag UInt64, slot Int, gen Int) UInt64 {
+    ((tag & 0xFu64) << 60) | (((gen as UInt64) & 0x0FFFFFFFu64) << 32) | ((slot as UInt64) & 0xFFFFFFFFu64)
+}
+
+pub pure fn make_i31(val UInt32) UInt64 {
+    (TAG_I31 << 60) | ((val & 0x7FFFFFFFu32) as UInt64)
+}
+
+pub pure fn i31_get_u(h UInt64, off Int) Result[UInt32, WasmError] {
+    if h == 0u64 { return Err(WasmError.trap_err(TrapCode.NullReference, off, "null i31 reference")) }
+    Ok((h & 0x7FFFFFFFu64) as UInt32)
+}
+
+pub pure fn i31_get_s(h UInt64, off Int) Result[UInt32, WasmError] {
+    if h == 0u64 { return Err(WasmError.trap_err(TrapCode.NullReference, off, "null i31 reference")) }
+    let v = (h & 0x7FFFFFFFu64) as UInt32
+    let signed = ((v << 1) as Int32) >> 1
+    Ok(signed as UInt32)
+}
+
+// Flat POD object header in the guest GC heap (zero nested allocations per object!)
+pub record GcHeader {
+    kind UInt8          // 3 = struct, 4 = array, 6 = exn
+    alive UInt8
+    marked UInt8
+    _pad UInt8
+    gen Int32
+    type_idx Int32
+    canon_type Int32
+    data_off Int32      // Offset into flat `words` arena (each field/elem = 2 u64 words for full v128/scalar/ref parity)
+    len Int32           // Field count (struct) or element count (array)
+    descriptor UInt64   // Optional custom descriptor handle
+}
+
+pub record GcHeap {
+    headers List[GcHeader]
+    words List[UInt64]       // Flat contiguous arena: 2 words (lo, hi) per field/element
+    free_slots List[Int32]
+    live_objects Int
+    max_objects Int
+    max_words Int
+} where live_objects >= 0 && max_objects >= 0 && max_words >= 0
+
+impl GcHeap {
+    pub pure fn new(max_objects Int, max_words Int) GcHeap {
+        let mo = if max_objects < 0 { 0 } else { max_objects }
+        let mw = if max_words < 0 { 0 } else { max_words }
+        GcHeap {
+            headers = [],
+            words = [],
+            free_slots = [],
+            live_objects = 0,
+            max_objects = mo,
+            max_words = mw,
+        }
+    }
+
+    pub pure fn alloc_struct(
+        inout self,
+        type_idx Int,
+        canon_type Int,
+        fields_lo List[UInt64],
+        fields_hi List[UInt64],
+        descriptor UInt64,
+    ) Result[UInt64, WasmError] {
+        let n = fields_lo.len()
+        if self.live_objects >= self.max_objects {
+            return Err(WasmError.resource_limit("WasmGC heap object quota exceeded"))
+        }
+        if self.words.len() + n * 2 > self.max_words {
+            return Err(WasmError.resource_limit("WasmGC heap memory quota exceeded"))
+        }
+        let off = self.words.len()
+        var i = 0
+        while i < n {
+            self.words.push(fields_lo[i])
+            self.words.push(if i < fields_hi.len() { fields_hi[i] } else { 0u64 })
+            i += 1
+        }
+        let slot = self.headers.len()
+        let gen = 1
+        self.headers.push(GcHeader {
+            kind = 3u8,
+            alive = 1u8,
+            marked = 0u8,
+            _pad = 0u8,
+            gen = gen as Int32,
+            type_idx = type_idx as Int32,
+            canon_type = canon_type as Int32,
+            data_off = off as Int32,
+            len = n as Int32,
+            descriptor = descriptor,
+        })
+        self.live_objects += 1
+        Ok(make_handle(TAG_STRUCT, slot, gen))
+    }
+
+    pub pure fn alloc_exn(
+        inout self,
+        tag_idx Int,
+        fields_lo List[UInt64],
+        fields_hi List[UInt64],
+    ) Result[UInt64, WasmError] {
+        let n = fields_lo.len()
+        if self.live_objects >= self.max_objects {
+            return Err(WasmError.resource_limit("WasmGC heap object quota exceeded"))
+        }
+        if self.words.len() + n * 2 > self.max_words {
+            return Err(WasmError.resource_limit("WasmGC heap memory quota exceeded"))
+        }
+        let off = self.words.len()
+        var i = 0
+        while i < n {
+            self.words.push(fields_lo[i])
+            self.words.push(if i < fields_hi.len() { fields_hi[i] } else { 0u64 })
+            i += 1
+        }
+        let slot = self.headers.len()
+        let gen = 1
+        self.headers.push(GcHeader {
+            kind = 6u8,
+            alive = 1u8,
+            marked = 0u8,
+            _pad = 0u8,
+            gen = gen as Int32,
+            type_idx = tag_idx as Int32,
+            canon_type = tag_idx as Int32,
+            data_off = off as Int32,
+            len = n as Int32,
+            descriptor = 0u64,
+        })
+        self.live_objects += 1
+        Ok(make_handle(TAG_EXN, slot, gen))
+    }
+
+    pub pure fn alloc_array(
+        inout self,
+        type_idx Int,
+        canon_type Int,
+        n Int,
+        init_lo UInt64,
+        init_hi UInt64,
+    ) Result[UInt64, WasmError] {
+        if n < 0 {
+            return Err(WasmError.resource_limit("negative array length"))
+        }
+        if self.live_objects >= self.max_objects {
+            return Err(WasmError.resource_limit("WasmGC heap object quota exceeded"))
+        }
+        if self.words.len() + n * 2 > self.max_words {
+            return Err(WasmError.resource_limit("WasmGC heap memory quota exceeded"))
+        }
+        let off = self.words.len()
+        var i = 0
+        while i < n {
+            self.words.push(init_lo)
+            self.words.push(init_hi)
+            i += 1
+        }
+        let slot = self.headers.len()
+        let gen = 1
+        self.headers.push(GcHeader {
+            kind = 4u8,
+            alive = 1u8,
+            marked = 0u8,
+            _pad = 0u8,
+            gen = gen as Int32,
+            type_idx = type_idx as Int32,
+            canon_type = canon_type as Int32,
+            data_off = off as Int32,
+            len = n as Int32,
+            descriptor = 0u64,
+        })
+        self.live_objects += 1
+        Ok(make_handle(TAG_ARRAY, slot, gen))
+    }
+
+    pub pure fn alloc_array_from(
+        inout self,
+        type_idx Int,
+        canon_type Int,
+        elems_lo List[UInt64],
+        elems_hi List[UInt64],
+    ) Result[UInt64, WasmError] {
+        let n = elems_lo.len()
+        if self.live_objects >= self.max_objects {
+            return Err(WasmError.resource_limit("WasmGC heap object quota exceeded"))
+        }
+        if self.words.len() + n * 2 > self.max_words {
+            return Err(WasmError.resource_limit("WasmGC heap memory quota exceeded"))
+        }
+        let off = self.words.len()
+        var i = 0
+        while i < n {
+            self.words.push(elems_lo[i])
+            self.words.push(if i < elems_hi.len() { elems_hi[i] } else { 0u64 })
+            i += 1
+        }
+        let slot = self.headers.len()
+        let gen = 1
+        self.headers.push(GcHeader {
+            kind = 4u8,
+            alive = 1u8,
+            marked = 0u8,
+            _pad = 0u8,
+            gen = gen as Int32,
+            type_idx = type_idx as Int32,
+            canon_type = canon_type as Int32,
+            data_off = off as Int32,
+            len = n as Int32,
+            descriptor = 0u64,
+        })
+        self.live_objects += 1
+        Ok(make_handle(TAG_ARRAY, slot, gen))
+    }
+
+    pub pure fn resolve_header(self, h UInt64, expected_tag UInt64, off Int) Result[GcHeader, WasmError] {
+        if h == 0u64 {
+            let tc = if expected_tag == TAG_STRUCT { TrapCode.NullStructRef } else if expected_tag == TAG_ARRAY { TrapCode.NullArrayRef } else { TrapCode.NullReference }
+            return Err(WasmError.trap_err(tc, off, "null reference"))
+        }
+        if handle_tag(h) != expected_tag {
+            return Err(WasmError.trap_err(TrapCode.CastFailure, off, "invalid heap handle tag"))
+        }
+        let slot = handle_slot(h)
+        let gen = handle_gen(h)
+        if slot < 0 || slot >= self.headers.len() {
+            return Err(WasmError.trap_err(TrapCode.NullReference, off, "stale heap handle"))
+        }
+        let hdr = self.headers[slot]
+        if hdr.alive == 0u8 || (hdr.gen as Int) != gen {
+            return Err(WasmError.trap_err(TrapCode.NullReference, off, "stale heap handle generation"))
+        }
+        Ok(hdr)
+    }
+
+    pub pure fn struct_get(self, h UInt64, field_idx Int, off Int) Result[(UInt64, UInt64), WasmError] {
+        let hdr = self.resolve_header(h, TAG_STRUCT, off)?
+        if field_idx < 0 || field_idx >= (hdr.len as Int) {
+            return Err(WasmError.trap_err(TrapCode.OutOfBoundsArrayAccess, off, "struct field out of bounds"))
+        }
+        let w = (hdr.data_off as Int) + field_idx * 2
+        Ok((self.words[w], self.words[w + 1]))
+    }
+
+    pub pure fn struct_set(inout self, h UInt64, field_idx Int, lo UInt64, hi UInt64, off Int) Result[Int, WasmError] {
+        let hdr = self.resolve_header(h, TAG_STRUCT, off)?
+        if field_idx < 0 || field_idx >= (hdr.len as Int) {
+            return Err(WasmError.trap_err(TrapCode.OutOfBoundsArrayAccess, off, "struct field out of bounds"))
+        }
+        let w = (hdr.data_off as Int) + field_idx * 2
+        self.words[w] = lo
+        self.words[w + 1] = hi
+        Ok(0)
+    }
+
+    pub pure fn array_len(self, h UInt64, off Int) Result[UInt32, WasmError] {
+        let hdr = self.resolve_header(h, TAG_ARRAY, off)?
+        Ok(hdr.len as UInt32)
+    }
+
+    pub pure fn array_get(self, h UInt64, elem_idx UInt32, off Int) Result[(UInt64, UInt64), WasmError] {
+        let hdr = self.resolve_header(h, TAG_ARRAY, off)?
+        let idx = elem_idx as Int
+        if idx < 0 || idx >= (hdr.len as Int) {
+            return Err(WasmError.trap_err(TrapCode.OutOfBoundsArrayAccess, off, "out of bounds array access"))
+        }
+        let w = (hdr.data_off as Int) + idx * 2
+        Ok((self.words[w], self.words[w + 1]))
+    }
+
+    pub pure fn array_set(inout self, h UInt64, elem_idx UInt32, lo UInt64, hi UInt64, off Int) Result[Int, WasmError] {
+        let hdr = self.resolve_header(h, TAG_ARRAY, off)?
+        let idx = elem_idx as Int
+        if idx < 0 || idx >= (hdr.len as Int) {
+            return Err(WasmError.trap_err(TrapCode.OutOfBoundsArrayAccess, off, "out of bounds array access"))
+        }
+        let w = (hdr.data_off as Int) + idx * 2
+        self.words[w] = lo
+        self.words[w + 1] = hi
+        Ok(0)
+    }
+
+    // Stop-the-world mark/sweep collection from an explicit root handle list.
+    pub pure fn collect(inout self, roots List[UInt64]) Int {
+        var i = 0
+        while i < self.headers.len() {
+            self.headers[i] = GcHeader { ..self.headers[i], marked = 0u8 }
+            i += 1
+        }
+        var work List[UInt64] = []
+        var ri = 0
+        while ri < roots.len() {
+            work.push(roots[ri])
+            ri += 1
+        }
+        while work.len() > 0 {
+            if let Some(h) = work.pop() {
+                let tg = handle_tag(h)
+                if tg == TAG_STRUCT || tg == TAG_ARRAY {
+                    let sl = handle_slot(h)
+                    let gn = handle_gen(h)
+                    if sl >= 0 && sl < self.headers.len() {
+                        let hdr = self.headers[sl]
+                        if hdr.alive == 1u8 && (hdr.gen as Int) == gn && hdr.marked == 0u8 {
+                            self.headers[sl] = GcHeader { ..hdr, marked = 1u8 }
+                            if hdr.descriptor != 0u64 {
+                                work.push(hdr.descriptor)
+                            }
+                            var k = 0
+                            while k < (hdr.len as Int) {
+                                let w = self.words[(hdr.data_off as Int) + k * 2]
+                                let wt = handle_tag(w)
+                                if wt == TAG_STRUCT || wt == TAG_ARRAY {
+                                    work.push(w)
+                                }
+                                k += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        var reclaimed = 0
+        var si = 0
+        while si < self.headers.len()
+            invariant self.live_objects >= 0 && self.max_objects >= 0 && self.max_words >= 0
+        {
+            let hdr = self.headers[si]
+            if hdr.alive == 1u8 && hdr.marked == 0u8 {
+                let next_gen = if (hdr.gen as Int) < 268435455 { (hdr.gen as Int) + 1 } else { 268435455 }
+                self.headers[si] = GcHeader { ..hdr, alive = 0u8, gen = next_gen as Int32 }
+                if self.live_objects > 0 {
+                    self.live_objects -= 1
+                }
+                reclaimed += 1
+            }
+            si += 1
+        }
+        reclaimed
+    }
+}

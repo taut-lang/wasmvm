@@ -1,0 +1,226 @@
+// Runtime Store, Instance, Table, Global, Tag, and Linear RootScope.
+// Flat POD layouts for zero-allocation execution across interpreter and native JIT.
+
+import wasmvm.wasm.{WasmError, TrapCode, Limits, ValType, RefType, Value}
+import wasmvm.core.module.{ValidatedModule, SegmentMode}
+import wasmvm.engine.memory.{LinearMemory}
+import wasmvm.engine.heap.{GcHeap, make_handle, TAG_FUNC}
+
+pub record TableInst {
+    elems List[UInt64]
+    limits Limits
+    elem_type RefType
+}
+
+impl TableInst {
+    pub pure fn new(limits Limits, elem_type RefType, init_val UInt64, max_elems Int) Result[TableInst, WasmError] {
+        if limits.min > max_elems {
+            return Err(WasmError.resource_limit("table initial size exceeds host quota"))
+        }
+        var xs List[UInt64] = []
+        var i = 0
+        while i < limits.min {
+            xs.push(init_val)
+            i += 1
+        }
+        Ok(TableInst { elems = xs, limits = limits, elem_type = elem_type })
+    }
+
+    pub pure fn len(self) Int { self.elems.len() }
+
+    pub pure fn get(self, idx UInt64, off Int) Result[UInt64, WasmError] {
+        let i = idx as Int
+        if idx > (self.elems.len() as UInt64) || i < 0 || i >= self.elems.len() {
+            return Err(WasmError.trap_err(TrapCode.OutOfBoundsTableAccess, off, "out of bounds table access"))
+        }
+        Ok(self.elems[i])
+    }
+
+    pub pure fn set(inout self, idx UInt64, val UInt64, off Int) Result[Int, WasmError] {
+        let i = idx as Int
+        if idx > (self.elems.len() as UInt64) || i < 0 || i >= self.elems.len() {
+            return Err(WasmError.trap_err(TrapCode.OutOfBoundsTableAccess, off, "out of bounds table access"))
+        }
+        self.elems[i] = val
+        Ok(0)
+    }
+
+    pub pure fn grow(inout self, delta UInt64, init_val UInt64, max_host_elems Int) Int64 {
+        let cur = self.elems.len()
+        if delta > (max_host_elems as UInt64) { return -1i64 }
+        let d = delta as Int
+        let next = cur + d
+        if self.limits.has_max && next > self.limits.max { return -1i64 }
+        if next > max_host_elems { return -1i64 }
+        var i = 0
+        while i < d {
+            self.elems.push(init_val)
+            i += 1
+        }
+        cur as Int64
+    }
+}
+
+pub record GlobalInst {
+    lo UInt64
+    hi UInt64
+    mutable Bool
+    val_ty ValType
+}
+
+pub record StoreConfig {
+    max_memory_bytes Int
+    max_table_elems Int
+    max_heap_objects Int
+    max_heap_words Int
+    max_call_depth Int
+    max_stack_slots Int
+}
+
+impl StoreConfig {
+    pub pure fn standard() StoreConfig {
+        StoreConfig {
+            max_memory_bytes = 256 * 1024 * 1024,
+            max_table_elems = 1000000,
+            max_heap_objects = 2000000,
+            max_heap_words = 16000000,
+            max_call_depth = 1024,
+            max_stack_slots = 65536,
+        }
+    }
+}
+
+// Linear typestate RootScope (`E0821`): guarantees temporary GC roots are always released!
+pub linear record RootScope {
+    saved_len Int
+}
+
+impl RootScope {
+    pub pure fn enter(root_count Int) RootScope {
+        RootScope { saved_len = root_count }
+    }
+
+    pub pure fn release(self, inout roots List[UInt64]) {
+        while roots.len() > self.saved_len {
+            discard roots.pop()
+        }
+    }
+}
+
+// Compact 16-byte POD 3-address Register-Slot IR instruction (TAG_FLAT_POD_LIST, 0 RC!)
+pub record RegOp {
+    op UInt16
+    dst Int16
+    a Int16
+    b Int16
+    imm Int64
+}
+
+pub record RegFunc {
+    supported Bool
+    ops List[RegOp]
+    num_regs Int
+    num_params Int
+    num_results Int
+    has_v128 Bool
+}
+
+pub record Instance {
+    module ValidatedModule
+    memories List[LinearMemory]
+    tables List[TableInst]
+    globals List[GlobalInst]
+    heap GcHeap
+    // Active/passive data segments remaining (empty = dropped)
+    data_segs List[Bytes]
+    data_dropped List[Bool]
+    // Active/passive elem segments remaining
+    elem_segs List[List[UInt64]]
+    elem_dropped List[Bool]
+    // Explicit host/temporary roots
+    roots List[UInt64]
+    config StoreConfig
+    // Execution budget & cancellation
+    fuel_enabled Bool
+    fuel_remaining Int
+    canceled Bool
+    // Pre-allocated flat operand/local stacks reused across invocations (0 alloc in warm calls!)
+    stack_lo List[UInt64]
+    stack_hi List[UInt64]
+    locals_lo List[UInt64]
+    locals_hi List[UInt64]
+    // Pre-lowered 3-address Register-Slot bytecode functions (compiled once on instantiate!)
+    reg_funcs List[RegFunc]
+}
+
+impl Instance {
+    pub pure fn find_export_func(self, name Text) Option[Int] {
+        var i = 0
+        while i < self.module.raw.exports.len() {
+            let ex = self.module.raw.exports[i]
+            if ex.name == name && (ex.kind as Int) == 0 {
+                return Some(ex.index)
+            }
+            i += 1
+        }
+        None
+    }
+
+    pub pure fn find_export_global(self, name Text) Option[Int] {
+        var i = 0
+        while i < self.module.raw.exports.len() {
+            let ex = self.module.raw.exports[i]
+            if ex.name == name && (ex.kind as Int) == 3 {
+                return Some(ex.index)
+            }
+            i += 1
+        }
+        None
+    }
+
+    pub pure fn find_export_memory(self, name Text) Option[Int] {
+        var i = 0
+        while i < self.module.raw.exports.len() {
+            let ex = self.module.raw.exports[i]
+            if ex.name == name && (ex.kind as Int) == 2 {
+                return Some(ex.index)
+            }
+            i += 1
+        }
+        None
+    }
+
+    pub pure fn find_export_table(self, name Text) Option[Int] {
+        var i = 0
+        while i < self.module.raw.exports.len() {
+            let ex = self.module.raw.exports[i]
+            if ex.name == name && (ex.kind as Int) == 1 {
+                return Some(ex.index)
+            }
+            i += 1
+        }
+        None
+    }
+
+    pub pure fn find_export_tag(self, name Text) Option[Int] {
+        var i = 0
+        while i < self.module.raw.exports.len() {
+            let ex = self.module.raw.exports[i]
+            if ex.name == name && (ex.kind as Int) == 4 {
+                return Some(ex.index)
+            }
+            i += 1
+        }
+        None
+    }
+
+    pub pure fn make_func_ref(self, func_idx Int) UInt64 {
+        let tidx = self.module.func_type_index(func_idx)
+        let canon = if tidx >= 0 && tidx < self.module.canonical_type_ids.len() {
+            self.module.canonical_type_ids[tidx]
+        } else {
+            tidx
+        }
+        make_handle(TAG_FUNC, func_idx, canon)
+    }
+}

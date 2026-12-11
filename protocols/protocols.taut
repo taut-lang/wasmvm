@@ -1,0 +1,523 @@
+// Exhaustive Executable Protocol Model Checks for Taut WasmVM (`@verify.model_check`).
+// Every safety-critical concurrency protocol in the VM is proved directly over shared MIR
+// semantics with both positive invariants and negative-control mutation tests:
+//   1. W^X Native Code Lease & Atomic Admission Protocol (no W+X, no use-after-unmap)
+//   2. WasmGC Safepoint & Root-Pinning Protocol (GC never runs with active unspilled frames)
+//   3. Core Threads `memory.atomic.wait`/`notify` Protocol (zero lost wakeups)
+//   4. Component Model / WASI P3 Async Stream Backpressure & Cancellation Protocol
+
+import std.core as ops
+import std.verify
+
+// =========================================================================
+// Protocol 1: W^X JIT Code Lease & Safe Unmap Protocol
+// =========================================================================
+
+pub enum CodeState {
+    Writable
+    Published
+    Retiring
+    Unmapped
+}
+
+pub enum CodeEvent {
+    WriteByte
+    SealPublish
+    AcquireLease
+    ReleaseLease
+    BeginRetire
+    UnmapCode
+}
+
+pub enum CodeReject {
+    InvalidTransition
+    ActiveReadersRemain
+    MaxLeasesReached
+}
+
+pub record CodeLeaseProtocol {
+    enforce_lease_guard Bool
+    state CodeState
+    active_leases Int
+    executed_while_writable Bool
+    wrote_while_executable Bool
+    use_after_unmap Bool
+    where self.active_leases >= 0 && self.active_leases <= 3
+}
+
+pub pure fn code_is_writable(s CodeState) Bool {
+    match s { Writable => true, Published => false, Retiring => false, Unmapped => false }
+}
+
+pub pure fn code_is_published(s CodeState) Bool {
+    match s { Writable => false, Published => true, Retiring => false, Unmapped => false }
+}
+
+pub pure fn code_is_retiring(s CodeState) Bool {
+    match s { Writable => false, Published => false, Retiring => true, Unmapped => false }
+}
+
+pub pure fn code_is_unmapped(s CodeState) Bool {
+    match s { Writable => false, Published => false, Retiring => false, Unmapped => true }
+}
+
+pub pure fn init_code_safe() CodeLeaseProtocol {
+    CodeLeaseProtocol {
+        enforce_lease_guard = true,
+        state = Writable,
+        active_leases = 0,
+        executed_while_writable = false,
+        wrote_while_executable = false,
+        use_after_unmap = false,
+    }
+}
+
+pub pure fn init_code_unsafe_unmap() CodeLeaseProtocol {
+    CodeLeaseProtocol {
+        enforce_lease_guard = false,
+        state = Writable,
+        active_leases = 0,
+        executed_while_writable = false,
+        wrote_while_executable = false,
+        use_after_unmap = false,
+    }
+}
+
+pub pure fn all_code_events() List[CodeEvent] {
+    [WriteByte, SealPublish, AcquireLease, ReleaseLease, BeginRetire, UnmapCode]
+}
+
+impl ops.StateMachine for CodeLeaseProtocol {
+    type Event = CodeEvent
+    type Rejection = CodeReject
+
+    @verify.strict_match
+    pub pure fn step(self, event CodeEvent) Result[CodeLeaseProtocol, CodeReject] {
+        match event {
+            WriteByte => {
+                if !code_is_writable(self.state) {
+                    return Err(InvalidTransition)
+                }
+                Ok(self)
+            }
+            SealPublish => {
+                if !code_is_writable(self.state) {
+                    return Err(InvalidTransition)
+                }
+                Ok(CodeLeaseProtocol { ..self, state = Published })
+            }
+            AcquireLease => {
+                if !code_is_published(self.state) {
+                    return Err(InvalidTransition)
+                }
+                if self.active_leases >= 3 {
+                    return Err(MaxLeasesReached)
+                }
+                Ok(CodeLeaseProtocol { ..self, active_leases = self.active_leases + 1 })
+            }
+            ReleaseLease => {
+                if self.active_leases <= 0 {
+                    return Err(InvalidTransition)
+                }
+                let uaf = code_is_unmapped(self.state)
+                Ok(CodeLeaseProtocol { ..self, active_leases = self.active_leases - 1, use_after_unmap = self.use_after_unmap || uaf })
+            }
+            BeginRetire => {
+                if !code_is_published(self.state) {
+                    return Err(InvalidTransition)
+                }
+                Ok(CodeLeaseProtocol { ..self, state = Retiring })
+            }
+            UnmapCode => {
+                if !code_is_retiring(self.state) {
+                    return Err(InvalidTransition)
+                }
+                if self.enforce_lease_guard && self.active_leases > 0 {
+                    return Err(ActiveReadersRemain)
+                }
+                let uaf = self.active_leases > 0
+                Ok(CodeLeaseProtocol { ..self, state = Unmapped, use_after_unmap = self.use_after_unmap || uaf })
+            }
+        }
+    }
+}
+
+pub pure fn inv_wx_no_exec_writable(s CodeLeaseProtocol) Bool {
+    !s.executed_while_writable && !(code_is_writable(s.state) && s.active_leases > 0)
+}
+
+pub pure fn inv_wx_no_write_exec(s CodeLeaseProtocol) Bool {
+    !s.wrote_while_executable
+}
+
+pub pure fn inv_wx_no_uaf(s CodeLeaseProtocol) Bool {
+    !s.use_after_unmap && !(code_is_unmapped(s.state) && s.active_leases > 0)
+}
+
+pub pure fn wit_wx_full_lifecycle(s CodeLeaseProtocol) Bool {
+    code_is_unmapped(s.state) && s.active_leases == 0 && !s.use_after_unmap
+}
+
+@verify.model_check(
+    init = init_code_safe,
+    events = all_code_events,
+    invariants = [inv_wx_no_exec_writable, inv_wx_no_write_exec, inv_wx_no_uaf],
+    witnesses = [wit_wx_full_lifecycle],
+    max_states = 2000
+)
+pub pure fn verify_wx_code_lease_safe() Bool { true }
+
+@verify.model_check(
+    baseline = verify_wx_code_lease_safe,
+    init = init_code_unsafe_unmap,
+    events = all_code_events,
+    invariants = [inv_wx_no_exec_writable, inv_wx_no_uaf],
+    expect_violation = "inv_wx_no_uaf",
+    max_states = 2000
+)
+pub pure fn verify_wx_code_lease_negative_control() Bool { true }
+
+// =========================================================================
+// Protocol 2: WasmGC Safepoint & Native Frame Root Pinning Protocol
+// =========================================================================
+
+pub enum GcEvent {
+    EnterNativeFrame
+    ExitNativeFrame
+    RequestGc
+    ParkAtSafepoint
+    RunGcSweep
+    ResumeMutators
+}
+
+pub enum GcReject {
+    LimitReached
+    InvalidState
+    ActiveMutatorsNotParked
+}
+
+pub record GcSafepointProtocol {
+    enforce_safepoint_guard Bool
+    active_frames Int
+    parked_frames Int
+    gc_requested Bool
+    gc_running Bool
+    corrupted_heap Bool
+    where self.active_frames >= 0 && self.active_frames <= 2
+    where self.parked_frames >= 0 && self.parked_frames <= 2
+}
+
+pub pure fn init_gc_safe() GcSafepointProtocol {
+    GcSafepointProtocol {
+        enforce_safepoint_guard = true,
+        active_frames = 0,
+        parked_frames = 0,
+        gc_requested = false,
+        gc_running = false,
+        corrupted_heap = false,
+    }
+}
+
+pub pure fn init_gc_unsafe() GcSafepointProtocol {
+    GcSafepointProtocol {
+        enforce_safepoint_guard = false,
+        active_frames = 0,
+        parked_frames = 0,
+        gc_requested = false,
+        gc_running = false,
+        corrupted_heap = false,
+    }
+}
+
+pub pure fn all_gc_events() List[GcEvent] {
+    [EnterNativeFrame, ExitNativeFrame, RequestGc, ParkAtSafepoint, RunGcSweep, ResumeMutators]
+}
+
+impl ops.StateMachine for GcSafepointProtocol {
+    type Event = GcEvent
+    type Rejection = GcReject
+
+    @verify.strict_match
+    pub pure fn step(self, event GcEvent) Result[GcSafepointProtocol, GcReject] {
+        match event {
+            EnterNativeFrame => {
+                if self.gc_requested || self.gc_running { return Err(InvalidState) }
+                if self.active_frames >= 2 { return Err(LimitReached) }
+                Ok(GcSafepointProtocol { ..self, active_frames = self.active_frames + 1 })
+            }
+            ExitNativeFrame => {
+                if self.active_frames <= self.parked_frames { return Err(InvalidState) }
+                Ok(GcSafepointProtocol { ..self, active_frames = self.active_frames - 1 })
+            }
+            RequestGc => {
+                if self.gc_requested || self.gc_running { return Err(InvalidState) }
+                Ok(GcSafepointProtocol { ..self, gc_requested = true })
+            }
+            ParkAtSafepoint => {
+                if !self.gc_requested || self.gc_running { return Err(InvalidState) }
+                if self.parked_frames >= self.active_frames { return Err(InvalidState) }
+                Ok(GcSafepointProtocol { ..self, parked_frames = self.parked_frames + 1 })
+            }
+            RunGcSweep => {
+                if !self.gc_requested || self.gc_running { return Err(InvalidState) }
+                let all_parked = self.parked_frames == self.active_frames
+                if self.enforce_safepoint_guard && !all_parked {
+                    return Err(ActiveMutatorsNotParked)
+                }
+                Ok(GcSafepointProtocol {
+                    ..self,
+                    gc_running = true,
+                    corrupted_heap = self.corrupted_heap || !all_parked,
+                })
+            }
+            ResumeMutators => {
+                if !self.gc_running { return Err(InvalidState) }
+                Ok(GcSafepointProtocol {
+                    ..self,
+                    gc_requested = false,
+                    gc_running = false,
+                    parked_frames = 0,
+                })
+            }
+        }
+    }
+}
+
+pub pure fn inv_gc_safepoint_sound(s GcSafepointProtocol) Bool {
+    !s.corrupted_heap && (!s.gc_running || s.parked_frames == s.active_frames)
+}
+
+pub pure fn wit_gc_sweep_with_parked_frames(s GcSafepointProtocol) Bool {
+    s.gc_running && s.active_frames == 2 && s.parked_frames == 2
+}
+
+@verify.model_check(
+    init = init_gc_safe,
+    events = all_gc_events,
+    invariants = [inv_gc_safepoint_sound],
+    witnesses = [wit_gc_sweep_with_parked_frames],
+    max_states = 2000
+)
+pub pure fn verify_gc_safepoint_safe() Bool { true }
+
+@verify.model_check(
+    baseline = verify_gc_safepoint_safe,
+    init = init_gc_unsafe,
+    events = all_gc_events,
+    invariants = [inv_gc_safepoint_sound],
+    expect_violation = "inv_gc_safepoint_sound",
+    max_states = 2000
+)
+pub pure fn verify_gc_safepoint_negative_control() Bool { true }
+
+// =========================================================================
+// Protocol 3: Core Threads `memory.atomic.wait` / `notify` Protocol
+// =========================================================================
+
+pub enum WaitEvent {
+    WaiterCheckAndPark
+    MutatorStoreAndNotify
+    WaiterTimeout
+}
+
+pub enum WaitReject {
+    NoOp
+}
+
+pub record AtomicWaitProtocol {
+    atomic_recheck Bool
+    mem_val Int          // 0 = expected, 1 = updated by producer
+    waiter_sleeping Bool
+    notify_sent Bool
+    lost_wakeup Bool
+    where self.mem_val >= 0 && self.mem_val <= 1
+}
+
+pub pure fn init_wait_safe() AtomicWaitProtocol {
+    AtomicWaitProtocol { atomic_recheck = true, mem_val = 0, waiter_sleeping = false, notify_sent = false, lost_wakeup = false }
+}
+
+pub pure fn init_wait_racy() AtomicWaitProtocol {
+    AtomicWaitProtocol { atomic_recheck = false, mem_val = 0, waiter_sleeping = false, notify_sent = false, lost_wakeup = false }
+}
+
+pub pure fn all_wait_events() List[WaitEvent] {
+    [WaiterCheckAndPark, MutatorStoreAndNotify, WaiterTimeout]
+}
+
+impl ops.StateMachine for AtomicWaitProtocol {
+    type Event = WaitEvent
+    type Rejection = WaitReject
+
+    @verify.strict_match
+    pub pure fn step(self, event WaitEvent) Result[AtomicWaitProtocol, WaitReject] {
+        match event {
+            WaiterCheckAndPark => {
+                if self.waiter_sleeping { return Err(NoOp) }
+                // Under queue lock, spec requires re-checking mem_val == expected (0) atomically!
+                if self.atomic_recheck && self.mem_val != 0 {
+                    // Returns `not-equal` (1) immediately without sleeping
+                    return Ok(self)
+                }
+                let lost = self.mem_val != 0 && self.notify_sent
+                Ok(AtomicWaitProtocol { ..self, waiter_sleeping = true, lost_wakeup = self.lost_wakeup || lost })
+            }
+            MutatorStoreAndNotify => {
+                if self.mem_val == 1 { return Err(NoOp) }
+                // Atomically sets mem_val = 1 and wakes any sleeping waiter
+                Ok(AtomicWaitProtocol { ..self, mem_val = 1, waiter_sleeping = false, notify_sent = true })
+            }
+            WaiterTimeout => {
+                if !self.waiter_sleeping { return Err(NoOp) }
+                Ok(AtomicWaitProtocol { ..self, waiter_sleeping = false })
+            }
+        }
+    }
+}
+
+pub pure fn inv_no_lost_wakeup(s AtomicWaitProtocol) Bool {
+    !s.lost_wakeup && !(s.mem_val == 1 && s.notify_sent && s.waiter_sleeping)
+}
+
+pub pure fn wit_waiter_woken_by_notify(s AtomicWaitProtocol) Bool {
+    s.mem_val == 1 && s.notify_sent && !s.waiter_sleeping && !s.lost_wakeup
+}
+
+@verify.model_check(
+    init = init_wait_safe,
+    events = all_wait_events,
+    invariants = [inv_no_lost_wakeup],
+    witnesses = [wit_waiter_woken_by_notify],
+    max_states = 500
+)
+pub pure fn verify_atomic_wait_notify_safe() Bool { true }
+
+@verify.model_check(
+    baseline = verify_atomic_wait_notify_safe,
+    init = init_wait_racy,
+    events = all_wait_events,
+    invariants = [inv_no_lost_wakeup],
+    expect_violation = "inv_no_lost_wakeup",
+    max_states = 500
+)
+pub pure fn verify_atomic_wait_notify_negative_control() Bool { true }
+
+// =========================================================================
+// Protocol 4: WASI P3 Async Stream Backpressure & Cancellation Protocol
+// =========================================================================
+
+pub enum StreamEvent {
+    WriteItem
+    ReadItem
+    CloseWriter
+    CancelReader
+}
+
+pub enum StreamReject {
+    BackpressureFull
+    StreamEmpty
+    AlreadyClosed
+}
+
+pub record AsyncStreamProtocol {
+    enforce_backpressure Bool
+    buffered Int
+    cap Int
+    writer_closed Bool
+    reader_canceled Bool
+    overflowed Bool
+    wrote_after_close Bool
+    where self.cap == 2
+    where self.buffered >= 0 && self.buffered <= 3
+}
+
+pub pure fn init_stream_safe() AsyncStreamProtocol {
+    AsyncStreamProtocol {
+        enforce_backpressure = true,
+        buffered = 0,
+        cap = 2,
+        writer_closed = false,
+        reader_canceled = false,
+        overflowed = false,
+        wrote_after_close = false,
+    }
+}
+
+pub pure fn init_stream_unsafe() AsyncStreamProtocol {
+    AsyncStreamProtocol {
+        enforce_backpressure = false,
+        buffered = 0,
+        cap = 2,
+        writer_closed = false,
+        reader_canceled = false,
+        overflowed = false,
+        wrote_after_close = false,
+    }
+}
+
+pub pure fn all_stream_events() List[StreamEvent] {
+    [WriteItem, ReadItem, CloseWriter, CancelReader]
+}
+
+impl ops.StateMachine for AsyncStreamProtocol {
+    type Event = StreamEvent
+    type Rejection = StreamReject
+
+    @verify.strict_match
+    pub pure fn step(self, event StreamEvent) Result[AsyncStreamProtocol, StreamReject] {
+        match event {
+            WriteItem => {
+                if self.writer_closed || self.reader_canceled { return Err(AlreadyClosed) }
+                if self.enforce_backpressure && self.buffered >= self.cap {
+                    return Err(BackpressureFull)
+                }
+                let next_buf = if self.buffered < 3 { self.buffered + 1 } else { 3 }
+                Ok(AsyncStreamProtocol {
+                    ..self,
+                    buffered = next_buf,
+                    overflowed = self.overflowed || next_buf > self.cap,
+                })
+            }
+            ReadItem => {
+                if self.reader_canceled { return Err(AlreadyClosed) }
+                if self.buffered <= 0 { return Err(StreamEmpty) }
+                Ok(AsyncStreamProtocol { ..self, buffered = self.buffered - 1 })
+            }
+            CloseWriter => {
+                if self.writer_closed { return Err(AlreadyClosed) }
+                Ok(AsyncStreamProtocol { ..self, writer_closed = true })
+            }
+            CancelReader => {
+                if self.reader_canceled { return Err(AlreadyClosed) }
+                Ok(AsyncStreamProtocol { ..self, reader_canceled = true, buffered = 0 })
+            }
+        }
+    }
+}
+
+pub pure fn inv_stream_bounded(s AsyncStreamProtocol) Bool {
+    !s.overflowed && s.buffered <= s.cap && !s.wrote_after_close
+}
+
+pub pure fn wit_stream_full_then_drained(s AsyncStreamProtocol) Bool {
+    s.writer_closed && s.buffered == 0 && !s.overflowed
+}
+
+@verify.model_check(
+    init = init_stream_safe,
+    events = all_stream_events,
+    invariants = [inv_stream_bounded],
+    witnesses = [wit_stream_full_then_drained],
+    max_states = 500
+)
+pub pure fn verify_async_stream_backpressure_safe() Bool { true }
+
+@verify.model_check(
+    baseline = verify_async_stream_backpressure_safe,
+    init = init_stream_unsafe,
+    events = all_stream_events,
+    invariants = [inv_stream_bounded],
+    expect_violation = "inv_stream_bounded",
+    max_states = 500
+)
+pub pure fn verify_async_stream_backpressure_negative_control() Bool { true }

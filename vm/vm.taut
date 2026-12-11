@@ -1,0 +1,220 @@
+// Public Embedding API (`wasmvm.vm`): Explicit Backend Selection, Linear Security Gates & Polyglot C-ABI.
+// Strictly preserves Go `wasmvm` contracts:
+// - `BackendKind.Native` fails explicitly if a function cannot run natively (zero silent fallback).
+// - Every module passes through `UnvalidatedModule -> ValidatedModule` linear typestate gate (`E0821`).
+// - Zero host GC overhead: deterministic Perceus RC + off-heap linear `NativeInstance`.
+
+import std.collections
+import std.ffi
+import wasmvm.wasm.{WasmError, FeatureSet, Value, ValKind}
+import wasmvm.core.module.{ValidatedModule, ExternalKind}
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.engine.memory.{LinearMemory}
+import wasmvm.engine.state.{Instance, TableInst, GlobalInst, StoreConfig, RootScope}
+import wasmvm.engine.execute.{LinkImports, instantiate, instantiate_no_start, instantiate_with_imports_no_start, call_func, call_i32_i32_to_i32}
+import wasmvm.engine.nativeexec.{NativeInstance}
+import wasmvm.component.{is_component_binary, decode_component, DecodedComponent}
+import wasmvm.wasi.preview1.{WasiP1Config, WasiP1Process, run_wasi_start, run_wasi_export}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum BackendKind {
+    Auto = 0
+    Interpreter = 1
+    Native = 2
+}
+
+pub record EngineConfig {
+    features FeatureSet
+    backend BackendKind
+    decode_limits DecodeLimits
+    store_config StoreConfig
+}
+
+impl EngineConfig {
+    pub pure fn core2() EngineConfig {
+        EngineConfig {
+            features = FeatureSet.core2(),
+            backend = BackendKind.Auto,
+            decode_limits = DecodeLimits.standard(),
+            store_config = StoreConfig.standard(),
+        }
+    }
+
+    pub pure fn core3() EngineConfig {
+        EngineConfig {
+            features = FeatureSet.core3(),
+            backend = BackendKind.Auto,
+            decode_limits = DecodeLimits.standard(),
+            store_config = StoreConfig.standard(),
+        }
+    }
+
+    pub pure fn with_backend(self, b BackendKind) EngineConfig {
+        EngineConfig { ..self, backend = b }
+    }
+
+    pub pure fn with_features(self, f FeatureSet) EngineConfig {
+        EngineConfig { ..self, features = f }
+    }
+}
+
+pub record Engine {
+    config EngineConfig
+}
+
+impl Engine {
+    pub pure fn new(config EngineConfig) Engine {
+        Engine { config = config }
+    }
+
+    // Decode & statically validate a WebAssembly binary (consumes linear `UnvalidatedModule`).
+    pub pure fn compile(self, wasm_bytes Bytes) Result[ValidatedModule, WasmError] {
+        let unval = decode_module(wasm_bytes, self.config.features, self.config.decode_limits)?
+        validate_module(unval, self.config.features)
+    }
+
+    // Validate only (explicitly consumes `UnvalidatedModule`).
+    pub pure fn validate(self, wasm_bytes Bytes) Result[Int, WasmError] {
+        let vm = self.compile(wasm_bytes)?
+        Ok(vm.funcs.len())
+    }
+
+    // Decode a WebAssembly Component binary.
+    pub pure fn decode_component(self, comp_bytes Bytes) Result[DecodedComponent, WasmError] {
+        decode_component(comp_bytes)
+    }
+
+    // Instantiate on the portable resumable interpreter.
+    pub pure fn instantiate_interpreter(self, vm ValidatedModule) Result[Instance, WasmError] {
+        instantiate(vm, self.config.store_config)
+    }
+
+    // Instantiate for WASI Preview 1 (delays `_start` until WASI host is attached).
+    pub pure fn instantiate_wasi_p1(self, vm ValidatedModule) Result[Instance, WasmError] {
+        instantiate_no_start(vm, self.config.store_config)
+    }
+
+    // Instantiate on the verified ARM64 native JIT (linear resource: caller MUST `.close()`!).
+    pub fn instantiate_native(self, vm ValidatedModule) Result[NativeInstance, WasmError] {
+        NativeInstance.instantiate(vm)
+    }
+
+    // High-level WASI Preview 1 execution helper.
+    pub fn run_wasi_p1(self, wasm_bytes Bytes, wasi_cfg WasiP1Config) Result[(Int, Bytes, Bytes), WasmError] {
+        let vm = self.compile(wasm_bytes)?
+        var inst = instantiate_no_start(vm, self.config.store_config)?
+        var proc = WasiP1Process.new(wasi_cfg)
+        let code = run_wasi_start(proc, inst)?
+        Ok((code, proc.stdout_captured, proc.stderr_captured))
+    }
+
+    // Format a validated module's inspection metadata as JSON (matches `wasmvm inspect`).
+    pub pure fn inspect_json(self, wasm_bytes Bytes) Result[Text, WasmError] {
+        if is_component_binary(wasm_bytes) {
+            let comp = decode_component(wasm_bytes)?
+            return Ok(f"{{\"kind\":\"component\",\"sections\":{comp.section_count},\"core_modules\":{comp.core_modules.len()},\"sub_components\":{comp.sub_components.len()},\"imports\":{comp.imports.len()},\"exports\":{comp.exports.len()},\"canons\":{comp.canons.len()}}}")
+        }
+        let vm = self.compile(wasm_bytes)?
+        var ex_names = ""
+        var i = 0
+        while i < vm.raw.exports.len() {
+            if i > 0 { ex_names = ex_names ++ "," }
+            ex_names = ex_names ++ "\"" ++ vm.raw.exports[i].name ++ "\""
+            i += 1
+        }
+        Ok(f"{{\"kind\":\"core\",\"profile\":\"{self.config.features.profile_name()}\",\"types\":{vm.raw.types.len()},\"imports\":{vm.raw.imports.len()},\"funcs\":{vm.funcs.len()},\"tables\":{vm.raw.tables.len()},\"memories\":{vm.raw.memories.len()},\"globals\":{vm.raw.globals.len()},\"exports\":[{ex_names}]}}")
+    }
+}
+
+// Explicit Embedding Linker (mirrors `cpunion/wasmvm` `pkg/vm.Linker` + `Store` + `CallOptions`!).
+pub record CallOptions {
+    metered Bool
+    fuel Int
+} where fuel >= 0
+
+impl CallOptions {
+    pub pure fn standard() CallOptions {
+        CallOptions { metered = false, fuel = 0 }
+    }
+
+    pub pure fn with_fuel(limit Int) CallOptions {
+        let f = if limit < 0 { 0 } else { limit }
+        CallOptions { metered = true, fuel = f }
+    }
+}
+
+pub record Linker {
+    memories List[LinearMemory]
+    tables List[TableInst]
+    globals List[GlobalInst]
+    store_config StoreConfig
+}
+
+impl Linker {
+    pub pure fn new(store_config StoreConfig) Linker {
+        Linker { memories = [], tables = [], globals = [], store_config = store_config }
+    }
+
+    pub pure fn add_memory(inout self, mem LinearMemory) {
+        self.memories.push(mem)
+    }
+
+    pub pure fn add_table(inout self, tbl TableInst) {
+        self.tables.push(tbl)
+    }
+
+    pub pure fn add_global(inout self, g GlobalInst) {
+        self.globals.push(g)
+    }
+
+    pub pure fn instantiate(self, vm ValidatedModule, opts CallOptions) Result[Instance, WasmError] {
+        let imps = LinkImports {
+            memories = self.memories,
+            tables = self.tables,
+            globals = self.globals,
+            func_count = vm.raw.num_imported_funcs,
+            check_imports = false,
+        }
+        var inst = instantiate_with_imports_no_start(vm, self.store_config, imps)?
+        if opts.metered {
+            inst.fuel_enabled = true
+            inst.fuel_remaining = opts.fuel
+        }
+        if inst.module.raw.has_start {
+            discard call_func(inst, inst.module.raw.start_func, [])?
+        }
+        Ok(inst)
+    }
+}
+
+// Re-export convenience execution wrappers
+pub pure fn interp_call(inout inst Instance, export_name Text, args List[Value]) Result[List[Value], WasmError] {
+    match inst.find_export_func(export_name) {
+        Some(fidx) => call_func(inst, fidx, args)
+        None => Err(WasmError.link(f"export `{export_name}` not found"))
+    }
+}
+
+pub pure fn interp_call_i32_i32(inout inst Instance, export_name Text, a Int32, b Int32) Result[Int32, WasmError] {
+    match inst.find_export_func(export_name) {
+        Some(fidx) => call_i32_i32_to_i32(inst, fidx, a, b)
+        None => Err(WasmError.link(f"export `{export_name}` not found"))
+    }
+}
+
+pub pure fn interp_call_i32_i32_idx(inout inst Instance, fidx Int, a Int32, b Int32) Result[Int32, WasmError] {
+    call_i32_i32_to_i32(inst, fidx, a, b)
+}
+
+// Polyglot C-ABI entrypoints (`@ffi.export`) enabling C, Rust, Go, Swift, and Python embedding!
+@ffi.export
+pub fn taut_wasmvm_version_major() Int32 {
+    0i32
+}
+
+@ffi.export
+pub fn taut_wasmvm_version_minor() Int32 {
+    5i32
+}

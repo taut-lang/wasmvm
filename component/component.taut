@@ -1,0 +1,397 @@
+// WebAssembly Component Model Binary Decoder, Canonical ABI, Resource Table, and Async Tasks/Streams/Futures.
+// Zero host-GC overhead: flat generational resource & stream slabs with deterministic cleanup.
+
+import std.collections
+import std.ffi
+import wasmvm.wasm.{WasmError, FeatureSet}
+import wasmvm.binary.{Reader}
+import wasmvm.engine.memory.{LinearMemory}
+
+// Component binary version header: version=0x000d, layer=0x0001 -> 0x0001000d LE
+pub const COMPONENT_VERSION_LE UInt32 = 0x0001000Du32
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum CompSectionKind {
+    Custom = 0
+    CoreModule = 1
+    CoreInstance = 2
+    CoreType = 3
+    Component = 4
+    Instance = 5
+    Alias = 6
+    Type = 7
+    Canon = 8
+    Start = 9
+    Import = 10
+    Export = 11
+    Value = 12
+}
+
+@ffi.repr(UInt8)
+@derive(FromRepr, Name)
+pub enum StringEncoding {
+    Utf8 = 0
+    Utf16 = 1
+    Latin1Utf16 = 2
+}
+
+pub record CompImport {
+    name Text
+    extern_kind UInt8
+    type_idx Int
+}
+
+pub record CompExport {
+    name Text
+    extern_kind UInt8
+    index Int
+}
+
+pub record CanonOp {
+    kind UInt8 // 0=lift, 1=lower, 2=resource.new, 3=resource.drop, 4=resource.rep, 5=backpressure.set, 6=task.return, 7=stream.*, 8=future.*, 9=error-context.*
+    func_idx Int
+    type_idx Int
+    mem_idx Int
+    realloc_idx Int
+    post_return_idx Int
+    is_async Bool
+    encoding StringEncoding
+}
+
+pub record DecodedComponent {
+    core_modules List[Bytes]
+    sub_components List[Bytes]
+    imports List[CompImport]
+    exports List[CompExport]
+    canons List[CanonOp]
+    section_count Int
+}
+
+pub pure fn is_component_binary(data Bytes) Bool {
+    if len(data) < 8 { return false }
+    let magic = data.read_u32_le(0)
+    let ver = data.read_u32_le(4)
+    magic == 0x6D736100u32 && ver == COMPONENT_VERSION_LE
+}
+
+pure fn decode_comp_name(inout sr Reader) Result[Text, WasmError] {
+    let disc = sr.read_byte()? as Int
+    let nm = sr.read_name(65536)?
+    if disc == 0 {
+        return Ok(nm)
+    }
+    if disc == 1 {
+        return Ok(nm)
+    }
+    if disc == 2 {
+        // Attributed component name: vec(attr_kind, attr_value)
+        let an = sr.read_u32_leb()? as Int
+        var ai = 0
+        while ai < an {
+            discard sr.read_byte()?
+            discard sr.read_name(65536)?
+            ai += 1
+        }
+        return Ok(nm)
+    }
+    Err(WasmError.decode(sr.position(), f"malformed component extern name discriminator {disc}"))
+}
+
+pure fn skip_extern_desc(inout sr Reader) Result[(UInt8, Int), WasmError] {
+    let ek = sr.read_byte()?
+    var tidx = 0
+    if ek == 0x00u8 {
+        // Core sort: 0x11 = core module type idx
+        let sub = sr.read_byte()? as Int
+        if sub == 0x11 { tidx = sr.read_u32_leb()? as Int }
+        else { tidx = sub }
+    } else if ek == 0x01u8 || ek == 0x02u8 || ek == 0x04u8 || ek == 0x05u8 {
+        tidx = sr.read_u32_leb()? as Int
+    } else if ek == 0x03u8 {
+        let tb = sr.read_byte()? as Int
+        if tb == 0 { tidx = sr.read_u32_leb()? as Int }
+    } else {
+        return Err(WasmError.decode(sr.position(), f"malformed component externdesc 0x{ek:x}"))
+    }
+    Ok((ek, tidx))
+}
+
+pub pure fn decode_component(data Bytes) Result[DecodedComponent, WasmError] {
+    var r = Reader.new(data)
+    if r.remaining() < 8 {
+        return Err(WasmError.decode(0, "component binary too short"))
+    }
+    let magic = r.read_u32_le()?
+    let ver = r.read_u32_le()?
+    if magic != 0x6D736100u32 || ver != COMPONENT_VERSION_LE {
+        return Err(WasmError.decode(0, "not a WebAssembly Component binary"))
+    }
+
+    var core_modules List[Bytes] = []
+    var sub_components List[Bytes] = []
+    var imports List[CompImport] = []
+    var exports List[CompExport] = []
+    var canons List[CanonOp] = []
+    var sec_cnt = 0
+
+    while !r.is_eof() {
+        let off = r.position()
+        let sid = r.read_byte()? as Int
+        let ssz = r.read_u32_leb()? as Int
+        var sr = r.sub_reader(ssz)?
+        sec_cnt += 1
+
+        if sid == 1 { // Embedded Core Module
+            let mod_bytes = sr.read_bytes(sr.remaining())?
+            core_modules.push(mod_bytes)
+        } else if sid == 4 { // Nested Component
+            let sub_bytes = sr.read_bytes(sr.remaining())?
+            sub_components.push(sub_bytes)
+        } else if sid == 10 { // Component Import Section
+            let n = sr.read_u32_leb()? as Int
+            var i = 0
+            while i < n {
+                let nm = decode_comp_name(sr)?
+                let (ek, tidx) = skip_extern_desc(sr)?
+                imports.push(CompImport { name = nm, extern_kind = ek, type_idx = tidx })
+                i += 1
+            }
+        } else if sid == 11 { // Component Export Section
+            let n = sr.read_u32_leb()? as Int
+            var i = 0
+            while i < n {
+                let nm = decode_comp_name(sr)?
+                let ek = sr.read_byte()?
+                if ek == 0x00u8 { discard sr.read_byte()? } // core sort byte
+                let idx = sr.read_u32_leb()? as Int
+                let has_desc = sr.read_byte()? as Int
+                if has_desc == 1 {
+                    discard skip_extern_desc(sr)?
+                }
+                exports.push(CompExport { name = nm, extern_kind = ek, index = idx })
+                i += 1
+            }
+        } else if sid == 8 { // Canonical Section
+            let n = sr.read_u32_leb()? as Int
+            var i = 0
+            while i < n && !sr.is_eof() {
+                let kind = sr.read_byte()?
+                var fidx = -1
+                var tidx = -1
+                var midx = -1
+                var ridx = -1
+                var pidx = -1
+                var is_async = false
+                var enc = StringEncoding.Utf8
+                if kind == 0x00u8 || kind == 0x01u8 {
+                    let sub = sr.read_byte()?
+                    if sub != 0x00u8 {
+                        return Err(WasmError.decode(off, "malformed canon lift/lower marker"))
+                    }
+                    fidx = sr.read_u32_leb()? as Int
+                    let opt_n = sr.read_u32_leb()? as Int
+                    var oi = 0
+                    while oi < opt_n {
+                        let ob = sr.read_byte()? as Int
+                        if ob == 0 { enc = StringEncoding.Utf8 }
+                        else if ob == 1 { enc = StringEncoding.Utf16 }
+                        else if ob == 2 { enc = StringEncoding.Latin1Utf16 }
+                        else if ob == 3 { midx = sr.read_u32_leb()? as Int }
+                        else if ob == 4 { ridx = sr.read_u32_leb()? as Int }
+                        else if ob == 5 { pidx = sr.read_u32_leb()? as Int }
+                        else if ob == 6 { is_async = true }
+                        else if ob == 7 { discard sr.read_u32_leb()? } // callback
+                        oi += 1
+                    }
+                    if kind == 0x00u8 {
+                        tidx = sr.read_u32_leb()? as Int
+                    }
+                } else if kind == 0x02u8 || kind == 0x03u8 || kind == 0x04u8 {
+                    tidx = sr.read_u32_leb()? as Int
+                } else {
+                    // Remaining canonical async/resource/stream/future builtins: consume rest safely
+                    break
+                }
+                canons.push(CanonOp {
+                    kind = kind,
+                    func_idx = fidx,
+                    type_idx = tidx,
+                    mem_idx = midx,
+                    realloc_idx = ridx,
+                    post_return_idx = pidx,
+                    is_async = is_async,
+                    encoding = enc,
+                })
+                i += 1
+            }
+        }
+        // Other sections (2, 3, 5, 6, 7, 9, 12, 0) are cleanly framed & skipped by sub_reader
+    }
+
+    Ok(DecodedComponent {
+        core_modules = core_modules,
+        sub_components = sub_components,
+        imports = imports,
+        exports = exports,
+        canons = canons,
+        section_count = sec_cnt,
+    })
+}
+
+// =========================================================================
+// Canonical ABI Resource Table (Own / Borrow with Borrow-Count Safety Invariant!)
+// =========================================================================
+pub record ResourceEntry {
+    alive Bool
+    is_own Bool
+    type_id Int
+    rep UInt32
+    lend_count Int
+} where lend_count >= 0
+
+pub record ResourceTable {
+    entries List[ResourceEntry]
+    free_list List[Int]
+    max_entries Int
+} where max_entries >= 0
+
+impl ResourceTable {
+    pub pure fn new(max_entries Int) ResourceTable {
+        let m = if max_entries < 0 { 0 } else { max_entries }
+        ResourceTable { entries = [], free_list = [], max_entries = m }
+    }
+
+    pub pure fn insert_own(inout self, type_id Int, rep UInt32) Result[Int, WasmError] {
+        if let Some(slot) = self.free_list.pop() {
+            if slot >= 0 && slot < self.entries.len() {
+                self.entries[slot] = ResourceEntry { alive = true, is_own = true, type_id = type_id, rep = rep, lend_count = 0 }
+                return Ok(slot + 1) // 1-based handles (0 reserved)
+            }
+        }
+        if self.entries.len() >= self.max_entries {
+            return Err(WasmError.resource_limit("component resource table full"))
+        }
+        let handle = self.entries.len() + 1
+        self.entries.push(ResourceEntry { alive = true, is_own = true, type_id = type_id, rep = rep, lend_count = 0 })
+        Ok(handle)
+    }
+
+    pub pure fn borrow_start(inout self, handle Int, expected_type Int) Result[UInt32, WasmError] {
+        let idx = handle - 1
+        if idx < 0 || idx >= self.entries.len() {
+            return Err(WasmError.component_err("invalid resource handle"))
+        }
+        let e = self.entries[idx]
+        if !e.alive || e.type_id != expected_type {
+            return Err(WasmError.component_err("resource handle type mismatch or dropped"))
+        }
+        self.entries[idx] = ResourceEntry { ..e, lend_count = e.lend_count + 1 }
+        Ok(e.rep)
+    }
+
+    pub pure fn borrow_end(inout self, handle Int) Result[Int, WasmError] {
+        let idx = handle - 1
+        if idx < 0 || idx >= self.entries.len() {
+            return Err(WasmError.component_err("invalid resource handle"))
+        }
+        let e = self.entries[idx]
+        if !e.alive || e.lend_count <= 0 {
+            return Err(WasmError.component_err("unbalanced borrow end"))
+        }
+        self.entries[idx] = ResourceEntry { ..e, lend_count = e.lend_count - 1 }
+        Ok(0)
+    }
+
+    pub pure fn drop_handle(inout self, handle Int) Result[UInt32, WasmError] {
+        let idx = handle - 1
+        if idx < 0 || idx >= self.entries.len() {
+            return Err(WasmError.component_err("invalid resource handle"))
+        }
+        let e = self.entries[idx]
+        if !e.alive {
+            return Err(WasmError.component_err("resource already dropped"))
+        }
+        if e.lend_count > 0 {
+            return Err(WasmError.component_err("cannot drop resource while actively borrowed"))
+        }
+        self.entries[idx] = ResourceEntry { ..e, alive = false }
+        self.free_list.push(idx)
+        Ok(e.rep)
+    }
+}
+
+// =========================================================================
+// Canonical ABI Async Stream / Future Bounded Ring Buffer (WASI P3 Backpressure!)
+// =========================================================================
+pub record AsyncByteStream {
+    buf Bytes
+    read_pos Int
+    cap Int
+    closed_writer Bool
+    closed_reader Bool
+} where read_pos >= 0 && read_pos <= len(buf) && cap >= 0
+
+impl AsyncByteStream {
+    pub pure fn new(cap Int) AsyncByteStream {
+        let c = if cap < 64 { 64 } else { cap }
+        AsyncByteStream {
+            buf = Bytes.with_capacity(c),
+            read_pos = 0,
+            cap = c,
+            closed_writer = false,
+            closed_reader = false,
+        }
+    }
+
+    pub pure fn readable_bytes(self) Int
+        ensures result >= 0
+    {
+        len(self.buf) - self.read_pos
+    }
+
+    pub pure fn write_chunk(inout self, src Bytes) Result[Int, WasmError] {
+        if self.closed_reader || self.closed_writer {
+            return Err(WasmError.component_err("stream closed"))
+        }
+        let avail = self.cap - (len(self.buf) - self.read_pos)
+        if avail <= 0 { return Ok(0) } // backpressure!
+        let to_write = if len(src) < avail { len(src) } else { avail }
+        self.buf.append_range(src, 0, to_write)
+        Ok(to_write)
+    }
+
+    pub pure fn read_chunk(inout self, max_bytes Int) Result[Bytes, WasmError] {
+        if self.closed_reader {
+            return Err(WasmError.component_err("stream reader closed"))
+        }
+        let rem = len(self.buf) - self.read_pos
+        if rem <= 0 || max_bytes <= 0 {
+            return Ok(Bytes.new(0))
+        }
+        let n = if max_bytes < rem { max_bytes } else { rem }
+        var out = Bytes.with_capacity(n)
+        out.append_range(self.buf, self.read_pos, n)
+        self.read_pos += n
+        if self.read_pos == len(self.buf) {
+            self.buf.clear()
+            self.read_pos = 0
+        }
+        Ok(out)
+    }
+
+    pub pure fn close_writer(inout self) { self.closed_writer = true }
+    pub pure fn close_reader(inout self) { self.closed_reader = true }
+}
+
+// Canonical ABI UTF-8 String Lift & Lower across guest LinearMemory
+pub pure fn canon_lift_string_utf8(mem LinearMemory, ptr UInt32, byte_len UInt32) Result[Text, WasmError] {
+    let raw = mem.read_slice(ptr as UInt64, byte_len as Int, -1)?
+    Ok(raw.to_text())
+}
+
+pub pure fn canon_lower_string_utf8(inout mem LinearMemory, dst UInt32, s Text) Result[Int, WasmError] {
+    let raw = Bytes.from_text(s)
+    discard mem.write_bytes_at(dst as UInt64, raw, 0, len(raw), -1)?
+    Ok(len(raw))
+}

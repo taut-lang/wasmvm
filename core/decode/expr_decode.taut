@@ -1,0 +1,707 @@
+// Complete WebAssembly Instruction & Type-Encoding Decoder
+// Covers Core 2.0, Core 3.0 (GC, EH, TailCall, ExtendedConst, MultiMemory, Memory64, RelaxedSIMD),
+// Core Threads (67 atomics), Wide Arithmetic, Custom Descriptors, and Stack Switching.
+
+import wasmvm.wasm.{
+    WasmError, FeatureSet, ValType, ValKind, RefType, HeapType, HeapKind,
+    FEAT_SIGN_EXT, FEAT_NONTRAPPING_F2I, FEAT_REFERENCE_TYPES, FEAT_BULK_MEMORY,
+    FEAT_SIMD, FEAT_TAIL_CALL, FEAT_FUNCTION_REFERENCES, FEAT_GC, FEAT_MULTI_MEMORY,
+    FEAT_RELAXED_SIMD, FEAT_EXCEPTION_HANDLING, FEAT_MEMORY64, FEAT_THREADS,
+    FEAT_WIDE_ARITHMETIC, FEAT_CUSTOM_DESCRIPTORS, FEAT_STACK_SWITCHING,
+}
+import wasmvm.binary.{Reader}
+import wasmvm.core.module.{
+    Instr, CatchClause, FuncBody,
+    OP_UNREACHABLE, OP_NOP, OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE, OP_THROW, OP_THROW_REF,
+    OP_END, OP_BR, OP_BR_IF, OP_BR_TABLE, OP_RETURN, OP_CALL, OP_CALL_INDIRECT,
+    OP_RETURN_CALL, OP_RETURN_CALL_INDIRECT, OP_CALL_REF, OP_RETURN_CALL_REF, OP_TRY_TABLE,
+    OP_DROP, OP_SELECT, OP_SELECT_T,
+    OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE, OP_GLOBAL_GET, OP_GLOBAL_SET,
+    OP_TABLE_GET, OP_TABLE_SET,
+    OP_I32_LOAD, OP_I64_STORE32, OP_MEMORY_SIZE, OP_MEMORY_GROW,
+    OP_I32_CONST, OP_I64_CONST, OP_F32_CONST, OP_F64_CONST,
+    OP_I32_EQZ, OP_F64_REINTERPRET_I64, OP_I32_EXTEND8_S, OP_I64_EXTEND32_S,
+    OP_REF_NULL, OP_REF_IS_NULL, OP_REF_FUNC, OP_REF_EQ, OP_REF_AS_NON_NULL,
+    OP_BR_ON_NULL, OP_BR_ON_NON_NULL,
+    OP_CONT_NEW, OP_CONT_BIND, OP_SUSPEND, OP_RESUME, OP_RESUME_THROW, OP_SWITCH,
+    OP_BASE_FC, OP_BASE_FD, OP_BASE_FE, OP_BASE_FB,
+}
+
+pub pure fn decode_heap_type(inout r Reader, features FeatureSet) Result[HeapType, WasmError] {
+    let off = r.position()
+    let raw = r.read_s33_leb()?
+    if raw >= 0i64 {
+        if !features.has(FEAT_FUNCTION_REFERENCES) {
+            return Err(WasmError.unsupported(off, "concrete heap type requires function-references or gc"))
+        }
+        return Ok(HeapType.concrete(raw as Int))
+    }
+    let code = (raw + 128i64) as Int
+    match code {
+        0x70 => Ok(HeapType.abstract(HeapKind.Func))
+        0x6F => Ok(HeapType.abstract(HeapKind.Extern))
+        0x6E => {
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "anyref requires gc")) }
+            Ok(HeapType.abstract(HeapKind.Any))
+        }
+        0x6D => {
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "eqref requires gc")) }
+            Ok(HeapType.abstract(HeapKind.Eq))
+        }
+        0x6C => {
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "i31ref requires gc")) }
+            Ok(HeapType.abstract(HeapKind.I31))
+        }
+        0x6B => {
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "structref requires gc")) }
+            Ok(HeapType.abstract(HeapKind.Struct))
+        }
+        0x6A => {
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "arrayref requires gc")) }
+            Ok(HeapType.abstract(HeapKind.Array))
+        }
+        0x73 => {
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "nofunc requires gc")) }
+            Ok(HeapType.abstract(HeapKind.NoFunc))
+        }
+        0x72 => {
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "noextern requires gc")) }
+            Ok(HeapType.abstract(HeapKind.NoExtern))
+        }
+        0x71 => {
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "none requires gc")) }
+            Ok(HeapType.abstract(HeapKind.None))
+        }
+        0x69 => {
+            if !features.has(FEAT_EXCEPTION_HANDLING) { return Err(WasmError.unsupported(off, "exnref requires exception-handling")) }
+            Ok(HeapType.abstract(HeapKind.Exn))
+        }
+        0x74 => {
+            if !features.has(FEAT_EXCEPTION_HANDLING) { return Err(WasmError.unsupported(off, "noexn requires exception-handling")) }
+            Ok(HeapType.abstract(HeapKind.NoExn))
+        }
+        0x68 => {
+            if !features.has(FEAT_STACK_SWITCHING) { return Err(WasmError.unsupported(off, "contref requires stack-switching")) }
+            Ok(HeapType.abstract(HeapKind.Cont))
+        }
+        0x75 => {
+            if !features.has(FEAT_STACK_SWITCHING) { return Err(WasmError.unsupported(off, "nocont requires stack-switching")) }
+            Ok(HeapType.abstract(HeapKind.NoCont))
+        }
+        _ => Err(WasmError.decode(off, f"malformed heap type 0x{code:x}"))
+    }
+}
+
+pub pure fn decode_ref_type_from_byte(first UInt8, inout r Reader, features FeatureSet) Result[RefType, WasmError] {
+    let off = r.position() - 1
+    let b = first as Int
+    match b {
+        0x70 => Ok(RefType.funcref())
+        0x6F => {
+            if !features.has(FEAT_REFERENCE_TYPES) {
+                return Err(WasmError.unsupported(off, "externref requires reference-types"))
+            }
+            Ok(RefType.externref())
+        }
+        0x6E => {
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "anyref requires gc")) }
+            Ok(RefType { nullable = true, exact = false, heap = HeapType.abstract(HeapKind.Any) })
+        }
+        0x6D => {
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "eqref requires gc")) }
+            Ok(RefType { nullable = true, exact = false, heap = HeapType.abstract(HeapKind.Eq) })
+        }
+        0x6C => {
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "i31ref requires gc")) }
+            Ok(RefType { nullable = true, exact = false, heap = HeapType.abstract(HeapKind.I31) })
+        }
+        0x6B => {
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "structref requires gc")) }
+            Ok(RefType { nullable = true, exact = false, heap = HeapType.abstract(HeapKind.Struct) })
+        }
+        0x6A => {
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "arrayref requires gc")) }
+            Ok(RefType { nullable = true, exact = false, heap = HeapType.abstract(HeapKind.Array) })
+        }
+        0x73 => {
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "nullfuncref requires gc")) }
+            Ok(RefType { nullable = true, exact = false, heap = HeapType.abstract(HeapKind.NoFunc) })
+        }
+        0x72 => {
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "nullexternref requires gc")) }
+            Ok(RefType { nullable = true, exact = false, heap = HeapType.abstract(HeapKind.NoExtern) })
+        }
+        0x71 => {
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "nullref requires gc")) }
+            Ok(RefType { nullable = true, exact = false, heap = HeapType.abstract(HeapKind.None) })
+        }
+        0x69 => {
+            if !features.has(FEAT_EXCEPTION_HANDLING) { return Err(WasmError.unsupported(off, "exnref requires exception-handling")) }
+            Ok(RefType.exnref())
+        }
+        0x74 => {
+            if !features.has(FEAT_EXCEPTION_HANDLING) { return Err(WasmError.unsupported(off, "nullexnref requires exception-handling")) }
+            Ok(RefType { nullable = true, exact = false, heap = HeapType.abstract(HeapKind.NoExn) })
+        }
+        0x68 => {
+            if !features.has(FEAT_STACK_SWITCHING) { return Err(WasmError.unsupported(off, "contref requires stack-switching")) }
+            Ok(RefType { nullable = true, exact = false, heap = HeapType.abstract(HeapKind.Cont) })
+        }
+        0x75 => {
+            if !features.has(FEAT_STACK_SWITCHING) { return Err(WasmError.unsupported(off, "nullcontref requires stack-switching")) }
+            Ok(RefType { nullable = true, exact = false, heap = HeapType.abstract(HeapKind.NoCont) })
+        }
+        0x63 | 0x64 => {
+            if !features.has(FEAT_FUNCTION_REFERENCES) {
+                return Err(WasmError.unsupported(off, "typed ref requires function-references"))
+            }
+            let nullable = b == 0x63
+            var exact = false
+            if features.has(FEAT_CUSTOM_DESCRIPTORS) {
+                let p = r.peek_byte()?
+                if p == 0x62u8 {
+                    discard r.read_byte()?
+                    exact = true
+                }
+            }
+            let ht = decode_heap_type(r, features)?
+            if exact && (ht.kind as Int) != (HeapKind.Concrete as Int) {
+                return Err(WasmError.decode(off, "exact reference requires concrete heap type"))
+            }
+            Ok(RefType { nullable = nullable, exact = exact, heap = ht })
+        }
+        _ => Err(WasmError.decode(off, f"malformed reference type 0x{b:x}"))
+    }
+}
+
+pub pure fn decode_ref_type(inout r Reader, features FeatureSet) Result[RefType, WasmError] {
+    let b = r.read_byte()?
+    decode_ref_type_from_byte(b, r, features)
+}
+
+pub pure fn decode_val_type(inout r Reader, features FeatureSet) Result[ValType, WasmError] {
+    let off = r.position()
+    let b = r.read_byte()? as Int
+    match b {
+        0x7F => Ok(ValType.i32())
+        0x7E => Ok(ValType.i64())
+        0x7D => Ok(ValType.f32())
+        0x7C => Ok(ValType.f64())
+        0x7B => {
+            if !features.has(FEAT_SIMD) {
+                return Err(WasmError.unsupported(off, "v128 requires simd"))
+            }
+            Ok(ValType.v128())
+        }
+        _ => {
+            let rt = decode_ref_type_from_byte(b as UInt8, r, features)?
+            Ok(ValType.ref_of(rt))
+        }
+    }
+}
+
+pure fn decode_memarg(inout r Reader, features FeatureSet) Result[(Int64, Int64), WasmError] {
+    let off = r.position()
+    let align_raw = r.read_u32_leb()? as Int
+    var mem_idx = 0
+    var align = align_raw
+    if (align_raw & 0x40) != 0 {
+        if !features.has(FEAT_MULTI_MEMORY) {
+            return Err(WasmError.unsupported(off, "multi-memory memarg requires multi-memory"))
+        }
+        align = align_raw & (~0x40)
+        mem_idx = r.read_u32_leb()? as Int
+    }
+    if align >= 64 {
+        return Err(WasmError.decode(off, "malformed memop flags"))
+    }
+    let offset = if features.has(FEAT_MEMORY64) {
+        r.read_u64_leb()? as Int64
+    } else {
+        (r.read_u32_leb()? as UInt64) as Int64
+    }
+    let packed_b = ((mem_idx as Int64) << 8) | (align as Int64)
+    Ok((offset, packed_b))
+}
+
+pure fn decode_block_type(inout r Reader, features FeatureSet, inout body FuncBody) Result[Int64, WasmError] {
+    let off = r.position()
+    let first = r.peek_byte()? as Int
+    if first == 0x40 {
+        discard r.read_byte()?
+        return Ok(-1i64) // empty blocktype
+    }
+    // Single value type encodings (0x7F..0x68, 0x63, 0x64)
+    if first == 0x7F { discard r.read_byte()?; return Ok(-2i64) } // i32
+    if first == 0x7E { discard r.read_byte()?; return Ok(-3i64) } // i64
+    if first == 0x7D { discard r.read_byte()?; return Ok(-4i64) } // f32
+    if first == 0x7C { discard r.read_byte()?; return Ok(-5i64) } // f64
+    if first == 0x7B {
+        if !features.has(FEAT_SIMD) { return Err(WasmError.unsupported(off, "v128 blocktype requires simd")) }
+        discard r.read_byte()?
+        return Ok(-6i64)
+    }
+    if first == 0x63 || first == 0x64 || (first >= 0x68 && first <= 0x75) {
+        let rt = decode_ref_type(r, features)?
+        let idx = body.ref_types.len()
+        body.ref_types.push(rt)
+        return Ok(-(100 + idx) as Int64)
+    }
+    // Otherwise s33 type index (>= 0)
+    let raw = r.read_s33_leb()?
+    if raw < 0i64 {
+        return Err(WasmError.decode(off, "invalid block type"))
+    }
+    Ok(raw)
+}
+
+// Decodes a complete instruction sequence terminated by matching depth-0 `end` (0x0B).
+pub pure fn decode_expr_into(inout r Reader, features FeatureSet, inout body FuncBody, max_instrs Int) Result[Int, WasmError] {
+    var depth = 0
+    var count = 0
+    while true {
+        if count >= max_instrs {
+            return Err(WasmError.resource_limit("function instruction count exceeds limit"))
+        }
+        let off = r.position()
+        let b = r.read_byte()? as Int
+        count += 1
+
+        if b == 0x0B { // end
+            body.code.push(Instr.simple(OP_END, off as Int32))
+            if depth == 0 {
+                return Ok(count)
+            }
+            depth -= 1
+        } else if b == 0x00 || b == 0x01 || b == 0x0F || b == 0x1A || b == 0x1B || b == 0xD1 {
+            // unreachable, nop, return, drop, select, ref.is_null
+            body.code.push(Instr.simple(b as UInt16, off as Int32))
+        } else if b == 0x02 || b == 0x03 || b == 0x04 {
+            // block, loop, if
+            let bt = decode_block_type(r, features, body)?
+            body.code.push(Instr.with_a(b as UInt16, off as Int32, bt))
+            depth += 1
+        } else if b == 0x05 { // else
+            if depth == 0 {
+                return Err(WasmError.decode(off, "unexpected else outside block"))
+            }
+            body.code.push(Instr.simple(OP_ELSE, off as Int32))
+        } else if b == 0x08 { // throw tagidx
+            if !features.has(FEAT_EXCEPTION_HANDLING) {
+                return Err(WasmError.unsupported(off, "throw requires exception-handling"))
+            }
+            let tag_idx = r.read_u32_leb()? as Int64
+            body.code.push(Instr.with_a(OP_THROW, off as Int32, tag_idx))
+        } else if b == 0x0A { // throw_ref
+            if !features.has(FEAT_EXCEPTION_HANDLING) {
+                return Err(WasmError.unsupported(off, "throw_ref requires exception-handling"))
+            }
+            body.code.push(Instr.simple(OP_THROW_REF, off as Int32))
+        } else if b == 0x1F { // try_table bt vec(catch)
+            if !features.has(FEAT_EXCEPTION_HANDLING) {
+                return Err(WasmError.unsupported(off, "try_table requires exception-handling"))
+            }
+            let bt = decode_block_type(r, features, body)?
+            let catch_n = r.read_u32_leb()? as Int
+            let pool_start = body.catch_pool.len()
+            var ci = 0
+            while ci < catch_n {
+                let ck = r.read_byte()? as Int
+                var tag_idx = -1
+                if ck == 0 || ck == 1 {
+                    tag_idx = r.read_u32_leb()? as Int
+                } else if ck != 2 && ck != 3 {
+                    return Err(WasmError.decode(off, f"invalid catch clause kind {ck}"))
+                }
+                let lbl = r.read_u32_leb()? as Int
+                body.catch_pool.push(CatchClause { kind = ck as UInt8, tag_idx = tag_idx as Int32, label_idx = lbl as Int32 })
+                ci += 1
+            }
+            let packed = (pool_start as Int64) | ((catch_n as Int64) << 32)
+            body.code.push(Instr.with_ab(OP_TRY_TABLE, off as Int32, bt, packed))
+            depth += 1
+        } else if b == 0x0C || b == 0x0D || b == 0x10 || b == 0x20 || b == 0x21 || b == 0x22 || b == 0x23 || b == 0x24 || b == 0x25 || b == 0x26 {
+            // br, br_if, call, local.{get,set,tee}, global.{get,set}, table.{get,set}
+            if (b == 0x25 || b == 0x26) && !features.has(FEAT_REFERENCE_TYPES) {
+                return Err(WasmError.unsupported(off, "table.get/set requires reference-types"))
+            }
+            let idx = r.read_u32_leb()? as Int64
+            body.code.push(Instr.with_a(b as UInt16, off as Int32, idx))
+        } else if b == 0x0E { // br_table vec(l) l_default
+            let n = r.read_u32_leb()? as Int
+            if n > 1000000 {
+                return Err(WasmError.resource_limit("br_table target count exceeds limit"))
+            }
+            let pool_start = body.br_table_pool.len()
+            var i = 0
+            while i <= n {
+                let lbl = r.read_u32_leb()? as Int32
+                body.br_table_pool.push(lbl)
+                i += 1
+            }
+            body.code.push(Instr.with_ab(OP_BR_TABLE, off as Int32, pool_start as Int64, n as Int64))
+        } else if b == 0x11 || b == 0x13 { // call_indirect / return_call_indirect
+            if b == 0x13 && !features.has(FEAT_TAIL_CALL) {
+                return Err(WasmError.unsupported(off, "return_call_indirect requires tail-call"))
+            }
+            let type_idx = r.read_u32_leb()? as Int64
+            let table_idx = r.read_u32_leb()? as Int64
+            if table_idx != 0i64 && !features.has(FEAT_REFERENCE_TYPES) {
+                return Err(WasmError.decode(off, "zero byte expected in call_indirect"))
+            }
+            body.code.push(Instr.with_ab(b as UInt16, off as Int32, type_idx, table_idx))
+        } else if b == 0x12 { // return_call
+            if !features.has(FEAT_TAIL_CALL) {
+                return Err(WasmError.unsupported(off, "return_call requires tail-call"))
+            }
+            let idx = r.read_u32_leb()? as Int64
+            body.code.push(Instr.with_a(OP_RETURN_CALL, off as Int32, idx))
+        } else if b == 0x14 || b == 0x15 { // call_ref / return_call_ref
+            if !features.has(FEAT_FUNCTION_REFERENCES) {
+                return Err(WasmError.unsupported(off, "call_ref requires function-references"))
+            }
+            if b == 0x15 && !features.has(FEAT_TAIL_CALL) {
+                return Err(WasmError.unsupported(off, "return_call_ref requires tail-call"))
+            }
+            let type_idx = r.read_u32_leb()? as Int64
+            body.code.push(Instr.with_a(b as UInt16, off as Int32, type_idx))
+        } else if b == 0x1C { // select t*
+            if !features.has(FEAT_REFERENCE_TYPES) {
+                return Err(WasmError.unsupported(off, "typed select requires reference-types"))
+            }
+            let n = r.read_u32_leb()? as Int
+            let start = body.select_types.len()
+            var i = 0
+            while i < n {
+                let vt = decode_val_type(r, features)?
+                body.select_types.push(vt)
+                i += 1
+            }
+            body.code.push(Instr.with_ab(OP_SELECT_T, off as Int32, start as Int64, n as Int64))
+        } else if b >= 0x28 && b <= 0x3E { // memory load/store
+            let (moff, packed) = decode_memarg(r, features)?
+            body.code.push(Instr.with_ab(b as UInt16, off as Int32, moff, packed))
+        } else if b == 0x3F || b == 0x40 { // memory.size / memory.grow
+            let mem_idx = r.read_u32_leb()? as Int64
+            if mem_idx != 0i64 && !features.has(FEAT_MULTI_MEMORY) {
+                return Err(WasmError.decode(off, "zero byte expected after memory.size/grow"))
+            }
+            body.code.push(Instr.with_a(b as UInt16, off as Int32, mem_idx))
+        } else if b == 0x41 { // i32.const
+            let v = r.read_i32_leb()?
+            body.code.push(Instr.with_a(OP_I32_CONST, off as Int32, ((v as UInt32) as UInt64) as Int64))
+        } else if b == 0x42 { // i64.const
+            let v = r.read_i64_leb()?
+            body.code.push(Instr.with_a(OP_I64_CONST, off as Int32, v))
+        } else if b == 0x43 { // f32.const
+            let bits = r.read_u32_le()?
+            body.code.push(Instr.with_a(OP_F32_CONST, off as Int32, (bits as UInt64) as Int64))
+        } else if b == 0x44 { // f64.const
+            let bits = r.read_u64_le()?
+            body.code.push(Instr.with_a(OP_F64_CONST, off as Int32, bits as Int64))
+        } else if b >= 0x45 && b <= 0xBF {
+            // All scalar numeric unary/binary/comparison/conversion ops (0 immediates)
+            body.code.push(Instr.simple(b as UInt16, off as Int32))
+        } else if b >= 0xC0 && b <= 0xC4 {
+            // Sign-extension operators
+            if !features.has(FEAT_SIGN_EXT) {
+                return Err(WasmError.unsupported(off, "sign-extension operator requires sign-ext"))
+            }
+            body.code.push(Instr.simple(b as UInt16, off as Int32))
+        } else if b == 0xD0 { // ref.null ht
+            if !features.has(FEAT_REFERENCE_TYPES) {
+                return Err(WasmError.unsupported(off, "ref.null requires reference-types"))
+            }
+            let ht = decode_heap_type(r, features)?
+            let idx = body.ref_types.len()
+            body.ref_types.push(RefType { nullable = true, exact = false, heap = ht })
+            body.code.push(Instr.full(OP_REF_NULL, (ht.kind as Int) as UInt16, off as Int32, idx as Int64, ht.type_idx as Int64))
+        } else if b == 0xD2 { // ref.func funcidx
+            if !features.has(FEAT_REFERENCE_TYPES) {
+                return Err(WasmError.unsupported(off, "ref.func requires reference-types"))
+            }
+            let fidx = r.read_u32_leb()? as Int64
+            body.code.push(Instr.with_a(OP_REF_FUNC, off as Int32, fidx))
+        } else if b == 0xD3 { // ref.eq
+            if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "ref.eq requires gc")) }
+            body.code.push(Instr.simple(OP_REF_EQ, off as Int32))
+        } else if b == 0xD4 { // ref.as_non_null
+            if !features.has(FEAT_FUNCTION_REFERENCES) {
+                return Err(WasmError.unsupported(off, "ref.as_non_null requires function-references"))
+            }
+            body.code.push(Instr.simple(OP_REF_AS_NON_NULL, off as Int32))
+        } else if b == 0xD5 || b == 0xD6 { // br_on_null / br_on_non_null
+            if !features.has(FEAT_FUNCTION_REFERENCES) {
+                return Err(WasmError.unsupported(off, "br_on_null requires function-references"))
+            }
+            let lbl = r.read_u32_leb()? as Int64
+            body.code.push(Instr.with_a(b as UInt16, off as Int32, lbl))
+        } else if b >= 0xE0 && b <= 0xE5 {
+            // Stack switching instructions
+            if !features.has(FEAT_STACK_SWITCHING) {
+                return Err(WasmError.unsupported(off, "stack-switching instruction requires stack-switching"))
+            }
+            decode_stack_switching_instr(b, off, r, body)?
+        } else if b == 0xFC {
+            decode_fc_instr(off, r, features, body)?
+        } else if b == 0xFD {
+            decode_fd_simd_instr(off, r, features, body)?
+        } else if b == 0xFE {
+            decode_fe_atomic_instr(off, r, features, body)?
+        } else if b == 0xFB {
+            decode_fb_gc_instr(off, r, features, body)?
+        } else {
+            return Err(WasmError.decode(off, f"illegal opcode 0x{b:x}"))
+        }
+    }
+    Ok(count)
+}
+
+pure fn decode_stack_switching_instr(b Int, off Int, inout r Reader, inout body FuncBody) Result[Int, WasmError] {
+    if b == 0xE0 || b == 0xE2 { // cont.new $ct | suspend $tag
+        let idx = r.read_u32_leb()? as Int64
+        body.code.push(Instr.with_a(b as UInt16, off as Int32, idx))
+    } else if b == 0xE1 { // cont.bind $ct1 $ct2
+        let ct1 = r.read_u32_leb()? as Int64
+        let ct2 = r.read_u32_leb()? as Int64
+        body.code.push(Instr.with_ab(OP_CONT_BIND, off as Int32, ct1, ct2))
+    } else if b == 0xE3 || b == 0xE4 { // resume $ct on* | resume_throw $ct $tag on*
+        let ct = r.read_u32_leb()? as Int64
+        var extra_tag = -1
+        if b == 0xE4 {
+            extra_tag = r.read_u32_leb()? as Int
+        }
+        let n = r.read_u32_leb()? as Int
+        let pool_start = body.catch_pool.len()
+        var i = 0
+        while i < n {
+            let kind = r.read_byte()? as Int
+            let tag_idx = r.read_u32_leb()? as Int
+            var lbl = -1
+            if kind == 0 {
+                lbl = r.read_u32_leb()? as Int
+            } else if kind != 1 {
+                return Err(WasmError.decode(off, "invalid on clause kind in resume"))
+            }
+            body.catch_pool.push(CatchClause { kind = kind as UInt8, tag_idx = tag_idx as Int32, label_idx = lbl as Int32 })
+            i += 1
+        }
+        let packed = (pool_start as Int64) | ((n as Int64) << 32)
+        body.code.push(Instr.full(b as UInt16, (extra_tag + 1) as UInt16, off as Int32, ct, packed))
+    } else { // 0xE5 switch $ct $tag
+        let ct = r.read_u32_leb()? as Int64
+        let tag_idx = r.read_u32_leb()? as Int64
+        body.code.push(Instr.with_ab(OP_SWITCH, off as Int32, ct, tag_idx))
+    }
+    Ok(0)
+}
+
+pure fn decode_fc_instr(off Int, inout r Reader, features FeatureSet, inout body FuncBody) Result[Int, WasmError] {
+    let sub = r.read_u32_leb()? as Int
+    if sub <= 7 {
+        if !features.has(FEAT_NONTRAPPING_F2I) {
+            return Err(WasmError.unsupported(off, "trunc_sat requires nontrapping-f2i"))
+        }
+        body.code.push(Instr.simple(((OP_BASE_FC as Int) + sub) as UInt16, off as Int32))
+        return Ok(0)
+    }
+    if sub >= 8 && sub <= 17 {
+        if sub <= 14 && !features.has(FEAT_BULK_MEMORY) {
+            return Err(WasmError.unsupported(off, "bulk memory/table op requires bulk-memory"))
+        }
+        if sub >= 15 && !features.has(FEAT_REFERENCE_TYPES) {
+            return Err(WasmError.unsupported(off, "table.grow/size/fill requires reference-types"))
+        }
+        let op = ((OP_BASE_FC as Int) + sub) as UInt16
+        if sub == 8 { // memory.init dataidx memidx
+            let data_idx = r.read_u32_leb()? as Int64
+            let mem_idx = r.read_u32_leb()? as Int64
+            if mem_idx != 0i64 && !features.has(FEAT_MULTI_MEMORY) {
+                return Err(WasmError.decode(off, "zero byte expected in memory.init"))
+            }
+            body.code.push(Instr.with_ab(op, off as Int32, data_idx, mem_idx))
+        } else if sub == 9 || sub == 13 { // data.drop / elem.drop
+            let idx = r.read_u32_leb()? as Int64
+            body.code.push(Instr.with_a(op, off as Int32, idx))
+        } else if sub == 10 { // memory.copy dst_mem src_mem
+            let dst_m = r.read_u32_leb()? as Int64
+            let src_m = r.read_u32_leb()? as Int64
+            if (dst_m != 0i64 || src_m != 0i64) && !features.has(FEAT_MULTI_MEMORY) {
+                return Err(WasmError.decode(off, "zero bytes expected in memory.copy"))
+            }
+            body.code.push(Instr.with_ab(op, off as Int32, dst_m, src_m))
+        } else if sub == 11 { // memory.fill memidx
+            let mem_idx = r.read_u32_leb()? as Int64
+            if mem_idx != 0i64 && !features.has(FEAT_MULTI_MEMORY) {
+                return Err(WasmError.decode(off, "zero byte expected in memory.fill"))
+            }
+            body.code.push(Instr.with_a(op, off as Int32, mem_idx))
+        } else if sub == 12 { // table.init elemidx tableidx
+            let elem_idx = r.read_u32_leb()? as Int64
+            let tbl_idx = r.read_u32_leb()? as Int64
+            body.code.push(Instr.with_ab(op, off as Int32, elem_idx, tbl_idx))
+        } else if sub == 14 { // table.copy dst_tbl src_tbl
+            let dst_t = r.read_u32_leb()? as Int64
+            let src_t = r.read_u32_leb()? as Int64
+            body.code.push(Instr.with_ab(op, off as Int32, dst_t, src_t))
+        } else { // 15, 16, 17: table.grow / table.size / table.fill
+            let tbl_idx = r.read_u32_leb()? as Int64
+            body.code.push(Instr.with_a(op, off as Int32, tbl_idx))
+        }
+        return Ok(0)
+    }
+    if sub >= 19 && sub <= 22 {
+        if !features.has(FEAT_WIDE_ARITHMETIC) {
+            return Err(WasmError.unsupported(off, "wide arithmetic instruction requires wide-arithmetic"))
+        }
+        body.code.push(Instr.simple(((OP_BASE_FC as Int) + sub) as UInt16, off as Int32))
+        return Ok(0)
+    }
+    Err(WasmError.decode(off, f"illegal 0xFC sub-opcode {sub}"))
+}
+
+pure fn decode_fd_simd_instr(off Int, inout r Reader, features FeatureSet, inout body FuncBody) Result[Int, WasmError] {
+    if !features.has(FEAT_SIMD) {
+        return Err(WasmError.unsupported(off, "SIMD instruction requires simd"))
+    }
+    let sub = r.read_u32_leb()? as Int
+    if sub >= 0x100 {
+        if !features.has(FEAT_RELAXED_SIMD) || sub > 0x113 {
+            return Err(WasmError.decode(off, f"illegal or unsupported SIMD sub-opcode {sub}"))
+        }
+        body.code.push(Instr.simple(((OP_BASE_FD as Int) + sub) as UInt16, off as Int32))
+        return Ok(0)
+    }
+    let op = ((OP_BASE_FD as Int) + sub) as UInt16
+    if sub <= 11 || sub == 92 || sub == 93 {
+        // v128.load / load8x8..64_splat / store / load32_zero / load64_zero
+        let (moff, packed) = decode_memarg(r, features)?
+        body.code.push(Instr.with_ab(op, off as Int32, moff, packed))
+    } else if sub >= 84 && sub <= 91 {
+        // v128.load{8,16,32,64}_lane / v128.store{8,16,32,64}_lane
+        let (moff, packed) = decode_memarg(r, features)?
+        let lane = r.read_byte()? as UInt16
+        body.code.push(Instr.full(op, lane, off as Int32, moff, packed))
+    } else if sub == 12 || sub == 13 {
+        // v128.const (16 bytes) or i8x16.shuffle (16 lane indices)
+        let lo = r.read_u64_le()?
+        let hi = r.read_u64_le()?
+        let idx = body.v128_lo.len()
+        body.v128_lo.push(lo)
+        body.v128_hi.push(hi)
+        body.code.push(Instr.with_a(op, off as Int32, idx as Int64))
+    } else if sub >= 21 && sub <= 34 {
+        // extract_lane / replace_lane (1-byte lane index)
+        let lane = r.read_byte()? as Int64
+        body.code.push(Instr.with_a(op, off as Int32, lane))
+    } else {
+        // Validate exact 20 illegal SIMD sub-opcode gaps in 0..255 (256 - 20 = 236 Fixed-Width SIMD ops!)
+        if sub == 154 || sub == 162 || sub == 165 || sub == 166 || sub == 175 || sub == 176 || sub == 178 || sub == 179 || sub == 180 || sub == 187 || sub == 194 || sub == 197 || sub == 198 || sub == 207 || sub == 208 || sub == 210 || sub == 211 || sub == 212 || sub == 226 || sub == 238 {
+            return Err(WasmError.decode(off, f"illegal SIMD sub-opcode {sub}"))
+        }
+        body.code.push(Instr.simple(op, off as Int32))
+    }
+    Ok(0)
+}
+
+pure fn decode_fe_atomic_instr(off Int, inout r Reader, features FeatureSet, inout body FuncBody) Result[Int, WasmError] {
+    if !features.has(FEAT_THREADS) {
+        return Err(WasmError.unsupported(off, "atomic instruction requires threads"))
+    }
+    let sub = r.read_u32_leb()? as Int
+    let op = ((OP_BASE_FE as Int) + sub) as UInt16
+    if sub == 0x03 { // atomic.fence (reserved 0x00 byte)
+        let z = r.read_byte()?
+        if z != 0u8 {
+            return Err(WasmError.decode(off, "non-zero immediate in atomic.fence"))
+        }
+        body.code.push(Instr.simple(op, off as Int32))
+        return Ok(0)
+    }
+    if (sub >= 0x00 && sub <= 0x02) || (sub >= 0x10 && sub <= 0x4E) {
+        let (moff, packed) = decode_memarg(r, features)?
+        body.code.push(Instr.with_ab(op, off as Int32, moff, packed))
+        return Ok(0)
+    }
+    Err(WasmError.decode(off, f"illegal atomic sub-opcode 0x{sub:x}"))
+}
+
+pure fn decode_fb_gc_instr(off Int, inout r Reader, features FeatureSet, inout body FuncBody) Result[Int, WasmError] {
+    if !features.has(FEAT_GC) {
+        return Err(WasmError.unsupported(off, "GC instruction requires gc"))
+    }
+    let sub = r.read_u32_leb()? as Int
+    let op = ((OP_BASE_FB as Int) + sub) as UInt16
+    if sub == 0x00 || sub == 0x01 || sub == 0x06 || sub == 0x07 {
+        // struct.new / struct.new_default / array.new / array.new_default
+        let tidx = r.read_u32_leb()? as Int64
+        body.code.push(Instr.with_a(op, off as Int32, tidx))
+    } else if sub >= 0x02 && sub <= 0x05 {
+        // struct.get / get_s / get_u / set
+        let tidx = r.read_u32_leb()? as Int64
+        let fidx = r.read_u32_leb()? as Int64
+        body.code.push(Instr.with_ab(op, off as Int32, tidx, fidx))
+    } else if sub == 0x08 {
+        // array.new_fixed tidx len
+        let tidx = r.read_u32_leb()? as Int64
+        let n = r.read_u32_leb()? as Int64
+        body.code.push(Instr.with_ab(op, off as Int32, tidx, n))
+    } else if sub == 0x09 || sub == 0x0A || sub == 0x12 || sub == 0x13 {
+        // array.new_data / new_elem / init_data / init_elem
+        let tidx = r.read_u32_leb()? as Int64
+        let sidx = r.read_u32_leb()? as Int64
+        body.code.push(Instr.with_ab(op, off as Int32, tidx, sidx))
+    } else if sub >= 0x0B && sub <= 0x0E || sub == 0x10 {
+        // array.get / get_s / get_u / set / array.fill
+        let tidx = r.read_u32_leb()? as Int64
+        body.code.push(Instr.with_a(op, off as Int32, tidx))
+    } else if sub == 0x0F || sub == 0x1A || sub == 0x1B || sub == 0x1C || sub == 0x1D || sub == 0x1E {
+        // array.len, any.convert_extern, extern.convert_any, ref.i31, i31.get_s, i31.get_u
+        body.code.push(Instr.simple(op, off as Int32))
+    } else if sub == 0x11 {
+        // array.copy dst_type src_type
+        let dst_t = r.read_u32_leb()? as Int64
+        let src_t = r.read_u32_leb()? as Int64
+        body.code.push(Instr.with_ab(op, off as Int32, dst_t, src_t))
+    } else if sub >= 0x14 && sub <= 0x17 {
+        // ref.test / ref.test null / ref.cast / ref.cast null
+        let nullable = sub == 0x15 || sub == 0x17
+        let ht = decode_heap_type(r, features)?
+        let idx = body.ref_types.len()
+        body.ref_types.push(RefType { nullable = nullable, exact = false, heap = ht })
+        body.code.push(Instr.with_a(op, off as Int32, idx as Int64))
+    } else if sub == 0x18 || sub == 0x19 {
+        // br_on_cast / br_on_cast_fail flags label rt1 rt2
+        let flags = r.read_byte()? as Int
+        if flags > 3 {
+            return Err(WasmError.decode(off, "invalid br_on_cast flags"))
+        }
+        let lbl = r.read_u32_leb()? as Int64
+        let ht1 = decode_heap_type(r, features)?
+        let ht2 = decode_heap_type(r, features)?
+        let ridx = body.ref_types.len()
+        body.ref_types.push(RefType { nullable = (flags & 1) != 0, exact = false, heap = ht1 })
+        body.ref_types.push(RefType { nullable = (flags & 2) != 0, exact = false, heap = ht2 })
+        body.code.push(Instr.with_ab(op, off as Int32, lbl, ridx as Int64))
+    } else if sub >= 0x20 && sub <= 0x26 {
+        if !features.has(FEAT_CUSTOM_DESCRIPTORS) {
+            return Err(WasmError.unsupported(off, "custom-descriptors instruction requires custom-descriptors"))
+        }
+        if sub == 0x20 || sub == 0x21 || sub == 0x22 || sub == 0x23 || sub == 0x24 {
+            let tidx = r.read_u32_leb()? as Int64
+            body.code.push(Instr.with_a(op, off as Int32, tidx))
+        } else {
+            let flags = r.read_byte()? as Int
+            let lbl = r.read_u32_leb()? as Int64
+            let ht1 = decode_heap_type(r, features)?
+            let ht2 = decode_heap_type(r, features)?
+            let ridx = body.ref_types.len()
+            body.ref_types.push(RefType { nullable = (flags & 1) != 0, exact = false, heap = ht1 })
+            body.ref_types.push(RefType { nullable = (flags & 2) != 0, exact = false, heap = ht2 })
+            body.code.push(Instr.with_ab(op, off as Int32, lbl, ridx as Int64))
+        }
+    } else {
+        return Err(WasmError.decode(off, f"illegal GC sub-opcode 0x{sub:x}"))
+    }
+    Ok(0)
+}

@@ -1,0 +1,746 @@
+// Complete Bounded WebAssembly Binary Module Decoder.
+// Produces `UnvalidatedModule` (a `linear record`), enforcing validation before execution.
+
+import wasmvm.wasm.{
+    WasmError, FeatureSet, Limits, ValType, RefType, HeapType, HeapKind,
+    FuncType, FieldType, StorageKind, CompKind, SubType, TableType, MemType, GlobalType, TagType,
+    FEAT_GC, FEAT_EXCEPTION_HANDLING, FEAT_MEMORY64, FEAT_THREADS, FEAT_BULK_MEMORY,
+    FEAT_REFERENCE_TYPES, FEAT_COMPACT_IMPORTS, FEAT_CUSTOM_PAGE_SIZES,
+    FEAT_CUSTOM_DESCRIPTORS, FEAT_STACK_SWITCHING, FEAT_FUNCTION_REFERENCES,
+}
+import wasmvm.binary.{Reader}
+import wasmvm.core.module.{
+    RawModule, UnvalidatedModule, ExternalKind, ImportDecl, ExportDecl,
+    GlobalDecl, TableDecl, ElemSegment, DataSegment, SegmentMode, FuncBody, Instr,
+}
+
+pub record DecodeLimits {
+    max_module_bytes Int
+    max_types Int
+    max_imports Int
+    max_funcs Int
+    max_tables Int
+    max_mems Int
+    max_globals Int
+    max_tags Int
+    max_exports Int
+    max_elems Int
+    max_datas Int
+    max_locals Int
+    max_instrs_per_func Int
+    max_name_bytes Int
+}
+
+impl DecodeLimits {
+    pub pure fn standard() DecodeLimits {
+        DecodeLimits {
+            max_module_bytes = 256 * 1024 * 1024,
+            max_types = 100000,
+            max_imports = 100000,
+            max_funcs = 1000000,
+            max_tables = 100000,
+            max_mems = 10000,
+            max_globals = 1000000,
+            max_tags = 100000,
+            max_exports = 100000,
+            max_elems = 100000,
+            max_datas = 100000,
+            max_locals = 50000,
+            max_instrs_per_func = 2000000,
+            max_name_bytes = 100000,
+        }
+    }
+}
+
+pure fn section_order(id Int) Int {
+    match id {
+        1 => 1   // Type
+        2 => 2   // Import
+        3 => 3   // Function
+        4 => 4   // Table
+        5 => 5   // Memory
+        13 => 6  // Tag (EH: between Memory and Global)
+        6 => 7   // Global
+        7 => 8   // Export
+        8 => 9   // Start
+        9 => 10  // Element
+        12 => 11 // DataCount (between Element and Code)
+        10 => 12 // Code
+        11 => 13 // Data
+        _ => -1
+    }
+}
+
+pure fn decode_limits(inout r Reader, features FeatureSet, is_memory Bool) Result[Limits, WasmError] {
+    let off = r.position()
+    let flags = r.read_byte()? as Int
+    let has_max = (flags & 0x01) != 0
+    let is_shared = (flags & 0x02) != 0
+    let is_mem64 = (flags & 0x04) != 0
+    let has_page_size = (flags & 0x08) != 0
+    let unknown_bits = flags & (~0x0F)
+    if unknown_bits != 0 {
+        return Err(WasmError.decode(off, "malformed limits flags"))
+    }
+    if is_shared && (!is_memory || !features.has(FEAT_THREADS)) {
+        return Err(WasmError.decode(off, "shared limits require threads memory"))
+    }
+    if is_shared && !has_max {
+        return Err(WasmError.validate(off, "shared memory must have maximum"))
+    }
+    if is_mem64 && !features.has(FEAT_MEMORY64) {
+        return Err(WasmError.unsupported(off, "memory64/table64 limits require memory64"))
+    }
+    if has_page_size && (!is_memory || !features.has(FEAT_CUSTOM_PAGE_SIZES)) {
+        return Err(WasmError.unsupported(off, "custom page size requires custom-page-sizes"))
+    }
+    let min_v = if is_mem64 { r.read_u64_leb()? as Int } else { r.read_u32_leb()? as Int }
+    let max_v = if has_max {
+        if is_mem64 { r.read_u64_leb()? as Int } else { r.read_u32_leb()? as Int }
+    } else {
+        0
+    }
+    var page_log2 = 16
+    if has_page_size {
+        page_log2 = r.read_u32_leb()? as Int
+        if page_log2 != 0 && page_log2 != 16 {
+            return Err(WasmError.decode(off, "invalid custom page size exponent"))
+        }
+    }
+    Limits.new(min_v, max_v, has_max, is_mem64, is_shared, page_log2)
+}
+
+pure fn decode_field_type(inout r Reader, features FeatureSet) Result[FieldType, WasmError] {
+    let off = r.position()
+    let b = r.peek_byte()? as Int
+    var storage = StorageKind.Val
+    var vt = ValType.i32()
+    if b == 0x78 {
+        discard r.read_byte()?
+        storage = StorageKind.I8
+    } else if b == 0x77 {
+        discard r.read_byte()?
+        storage = StorageKind.I16
+    } else {
+        vt = decode_val_type(r, features)?
+    }
+    let mut_b = r.read_byte()? as Int
+    if mut_b != 0 && mut_b != 1 {
+        return Err(WasmError.decode(off, "malformed mutability byte"))
+    }
+    Ok(FieldType { storage = storage, val_ty = vt, mutable = mut_b == 1 })
+}
+
+pure fn decode_sub_type(inout r Reader, features FeatureSet, rec_id Int, rec_idx Int, rec_size Int) Result[SubType, WasmError] {
+    let off = r.position()
+    var is_final = true
+    var supers List[Int] = []
+    var b = r.peek_byte()? as Int
+    if b == 0x50 || b == 0x4F {
+        if !features.has(FEAT_GC) {
+            return Err(WasmError.unsupported(off, "sub type requires gc"))
+        }
+        discard r.read_byte()?
+        is_final = b == 0x4F
+        let sn = r.read_u32_leb()? as Int
+        var si = 0
+        while si < sn {
+            supers.push(r.read_u32_leb()? as Int)
+            si += 1
+        }
+        b = r.peek_byte()? as Int
+    }
+    var describes = -1
+    var descriptor = -1
+    if b == 0x4C {
+        if !features.has(FEAT_CUSTOM_DESCRIPTORS) {
+            return Err(WasmError.unsupported(off, "describes requires custom-descriptors"))
+        }
+        discard r.read_byte()?
+        describes = r.read_u32_leb()? as Int
+        b = r.peek_byte()? as Int
+    }
+    if b == 0x4D {
+        if !features.has(FEAT_CUSTOM_DESCRIPTORS) {
+            return Err(WasmError.unsupported(off, "descriptor requires custom-descriptors"))
+        }
+        discard r.read_byte()?
+        descriptor = r.read_u32_leb()? as Int
+        b = r.peek_byte()? as Int
+    }
+    let comp_byte = r.read_byte()? as Int
+    let empty_field = FieldType { storage = StorageKind.Val, val_ty = ValType.i32(), mutable = false }
+    if comp_byte == 0x60 {
+        let pn = r.read_u32_leb()? as Int
+        var params List[ValType] = []
+        var pi = 0
+        while pi < pn {
+            params.push(decode_val_type(r, features)?)
+            pi += 1
+        }
+        let rn = r.read_u32_leb()? as Int
+        var results List[ValType] = []
+        var ri = 0
+        while ri < rn {
+            results.push(decode_val_type(r, features)?)
+            ri += 1
+        }
+        return Ok(SubType {
+            is_final = is_final,
+            supers = supers,
+            comp_kind = CompKind.Func,
+            func_ty = FuncType.new(params, results),
+            fields = [],
+            elem_field = empty_field,
+            cont_func_type = -1,
+            describes = describes,
+            descriptor = descriptor,
+            rec_group_id = rec_id,
+            rec_group_idx = rec_idx,
+            rec_group_size = rec_size,
+        })
+    } else if comp_byte == 0x5F {
+        if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "struct type requires gc")) }
+        let fn_cnt = r.read_u32_leb()? as Int
+        var fields List[FieldType] = []
+        var fi = 0
+        while fi < fn_cnt {
+            fields.push(decode_field_type(r, features)?)
+            fi += 1
+        }
+        return Ok(SubType {
+            is_final = is_final,
+            supers = supers,
+            comp_kind = CompKind.Struct,
+            func_ty = FuncType.new([], []),
+            fields = fields,
+            elem_field = empty_field,
+            cont_func_type = -1,
+            describes = describes,
+            descriptor = descriptor,
+            rec_group_id = rec_id,
+            rec_group_idx = rec_idx,
+            rec_group_size = rec_size,
+        })
+    } else if comp_byte == 0x5E {
+        if !features.has(FEAT_GC) { return Err(WasmError.unsupported(off, "array type requires gc")) }
+        let ef = decode_field_type(r, features)?
+        return Ok(SubType {
+            is_final = is_final,
+            supers = supers,
+            comp_kind = CompKind.Array,
+            func_ty = FuncType.new([], []),
+            fields = [],
+            elem_field = ef,
+            cont_func_type = -1,
+            describes = describes,
+            descriptor = descriptor,
+            rec_group_id = rec_id,
+            rec_group_idx = rec_idx,
+            rec_group_size = rec_size,
+        })
+    } else if comp_byte == 0x5D {
+        if !features.has(FEAT_STACK_SWITCHING) { return Err(WasmError.unsupported(off, "cont type requires stack-switching")) }
+        let ft = r.read_u32_leb()? as Int
+        return Ok(SubType {
+            is_final = is_final,
+            supers = supers,
+            comp_kind = CompKind.Cont,
+            func_ty = FuncType.new([], []),
+            fields = [],
+            elem_field = empty_field,
+            cont_func_type = ft,
+            describes = describes,
+            descriptor = descriptor,
+            rec_group_id = rec_id,
+            rec_group_idx = rec_idx,
+            rec_group_size = rec_size,
+        })
+    }
+    Err(WasmError.decode(off, f"malformed composite type 0x{comp_byte:x}"))
+}
+
+pure fn decode_import_desc(inout r Reader, features FeatureSet, mod_name Text, field_name Text, inout m RawModule) Result[ImportDecl, WasmError] {
+    let off = r.position()
+    let kind_b = r.read_byte()? as Int
+    let empty_lim = Limits.new(0, 0, false, false, false, 16)?
+    let empty_tbl = TableType { elem = RefType.funcref(), limits = empty_lim }
+    let empty_mem = MemType { limits = empty_lim }
+    let empty_glob = GlobalType { val_ty = ValType.i32(), mutable = false }
+    let empty_tag = TagType { attribute = 0u8, type_idx = 0 }
+    match kind_b {
+        0 => {
+            let tidx = r.read_u32_leb()? as Int
+            m.num_imported_funcs += 1
+            Ok(ImportDecl {
+                module_name = mod_name, field_name = field_name, kind = ExternalKind.Func,
+                type_idx = tidx, table_ty = empty_tbl, mem_ty = empty_mem, global_ty = empty_glob, tag_ty = empty_tag,
+            })
+        }
+        1 => {
+            let elem = decode_ref_type(r, features)?
+            let lim = decode_limits(r, features, false)?
+            m.num_imported_tables += 1
+            Ok(ImportDecl {
+                module_name = mod_name, field_name = field_name, kind = ExternalKind.Table,
+                type_idx = -1, table_ty = TableType { elem = elem, limits = lim }, mem_ty = empty_mem, global_ty = empty_glob, tag_ty = empty_tag,
+            })
+        }
+        2 => {
+            let lim = decode_limits(r, features, true)?
+            m.num_imported_mems += 1
+            Ok(ImportDecl {
+                module_name = mod_name, field_name = field_name, kind = ExternalKind.Memory,
+                type_idx = -1, table_ty = empty_tbl, mem_ty = MemType { limits = lim }, global_ty = empty_glob, tag_ty = empty_tag,
+            })
+        }
+        3 => {
+            let vt = decode_val_type(r, features)?
+            let mut_b = r.read_byte()? as Int
+            if mut_b != 0 && mut_b != 1 {
+                return Err(WasmError.decode(off, "malformed global mutability"))
+            }
+            m.num_imported_globals += 1
+            Ok(ImportDecl {
+                module_name = mod_name, field_name = field_name, kind = ExternalKind.Global,
+                type_idx = -1, table_ty = empty_tbl, mem_ty = empty_mem, global_ty = GlobalType { val_ty = vt, mutable = mut_b == 1 }, tag_ty = empty_tag,
+            })
+        }
+        4 => {
+            if !features.has(FEAT_EXCEPTION_HANDLING) {
+                return Err(WasmError.unsupported(off, "tag import requires exception-handling"))
+            }
+            let attr = r.read_byte()?
+            if attr != 0u8 {
+                return Err(WasmError.decode(off, "tag attribute must be 0"))
+            }
+            let tidx = r.read_u32_leb()? as Int
+            m.num_imported_tags += 1
+            Ok(ImportDecl {
+                module_name = mod_name, field_name = field_name, kind = ExternalKind.Tag,
+                type_idx = tidx, table_ty = empty_tbl, mem_ty = empty_mem, global_ty = empty_glob, tag_ty = TagType { attribute = attr, type_idx = tidx },
+            })
+        }
+        _ => Err(WasmError.decode(off, f"malformed import kind {kind_b}"))
+    }
+}
+
+pure fn decode_const_expr(inout r Reader, features FeatureSet) Result[List[Instr], WasmError] {
+    var tmp = FuncBody.empty(-1)
+    discard decode_expr_into(r, features, tmp, 4096)?
+    Ok(tmp.code)
+}
+
+pub pure fn decode_module(data Bytes, features FeatureSet, limits DecodeLimits) Result[UnvalidatedModule, WasmError] {
+    if len(data) > limits.max_module_bytes {
+        return Err(WasmError.resource_limit("module byte size exceeds limit"))
+    }
+    var r = Reader.new(data)
+    if r.remaining() < 8 {
+        return Err(WasmError.decode(0, "unexpected end of binary header"))
+    }
+    let magic = r.read_u32_le()?
+    if magic != 0x6D736100u32 {
+        return Err(WasmError.decode(0, "magic header not detected"))
+    }
+    let version = r.read_u32_le()?
+    if version != 1u32 {
+        return Err(WasmError.decode(4, f"unknown binary version {version}"))
+    }
+
+    var m = RawModule.empty()
+    var last_order = 0
+    var rec_group_counter = 0
+
+    while !r.is_eof() {
+        let sec_off = r.position()
+        let sec_id = r.read_byte()? as Int
+        let sec_size = r.read_u32_leb()? as Int
+        var sr = r.sub_reader(sec_size)?
+
+        if sec_id == 0 {
+            let cname = sr.read_name(limits.max_name_bytes)?
+            m.custom_names.push(cname)
+        } else {
+            let ord = section_order(sec_id)
+            if ord < 0 {
+                return Err(WasmError.decode(sec_off, f"malformed section id {sec_id}"))
+            }
+            if ord <= last_order {
+                return Err(WasmError.decode(sec_off, "unexpected content or out-of-order section"))
+            }
+            last_order = ord
+
+            if sec_id == 1 { // Type Section
+                let n = sr.read_u32_leb()? as Int
+                var i = 0
+                while i < n {
+                    if m.types.len() >= limits.max_types {
+                        return Err(WasmError.resource_limit("type count exceeds limit"))
+                    }
+                    let b = sr.peek_byte()? as Int
+                    if b == 0x4E {
+                        if !features.has(FEAT_GC) {
+                            return Err(WasmError.unsupported(sr.position(), "rec group requires gc"))
+                        }
+                        discard sr.read_byte()?
+                        let gn = sr.read_u32_leb()? as Int
+                        let gid = rec_group_counter
+                        rec_group_counter += 1
+                        var gi = 0
+                        while gi < gn {
+                            if m.types.len() >= limits.max_types {
+                                return Err(WasmError.resource_limit("type count exceeds limit"))
+                            }
+                            let st = decode_sub_type(sr, features, gid, gi, gn)?
+                            m.types.push(st)
+                            gi += 1
+                        }
+                    } else {
+                        let gid = rec_group_counter
+                        rec_group_counter += 1
+                        let st = decode_sub_type(sr, features, gid, 0, 1)?
+                        m.types.push(st)
+                    }
+                    i += 1
+                }
+            } else if sec_id == 2 { // Import Section (+ Compact Import Section)
+                let n = sr.read_u32_leb()? as Int
+                var i = 0
+                while i < n {
+                    if m.imports.len() >= limits.max_imports {
+                        return Err(WasmError.resource_limit("import count exceeds limit"))
+                    }
+                    let mod_name = sr.read_name(limits.max_name_bytes)?
+                    let field_name = sr.read_name(limits.max_name_bytes)?
+                    let peek_b = sr.peek_byte()? as Int
+                    if len(field_name) == 0 && (peek_b == 0x7F || peek_b == 0x7E) {
+                        if !features.has(FEAT_COMPACT_IMPORTS) {
+                            return Err(WasmError.unsupported(sr.position(), "compact import encoding requires compact-imports"))
+                        }
+                        discard sr.read_byte()?
+                        if peek_b == 0x7F {
+                            // Grouped by module: vec(field_name, desc)
+                            let gn = sr.read_u32_leb()? as Int
+                            var gi = 0
+                            while gi < gn {
+                                let fnm = sr.read_name(limits.max_name_bytes)?
+                                let imp = decode_import_desc(sr, features, mod_name, fnm, m)?
+                                m.imports.push(imp)
+                                gi += 1
+                            }
+                        } else {
+                            // Grouped by module + shared descriptor (0x7E): desc, then vec(field_name)
+                            let saved_f = m.num_imported_funcs
+                            let saved_t = m.num_imported_tables
+                            let saved_m = m.num_imported_mems
+                            let saved_g = m.num_imported_globals
+                            let saved_tg = m.num_imported_tags
+                            let template = decode_import_desc(sr, features, mod_name, "", m)?
+                            // Roll back the 1 count added by decode_import_desc and apply exact `gn` count below
+                            m.num_imported_funcs = saved_f
+                            m.num_imported_tables = saved_t
+                            m.num_imported_mems = saved_m
+                            m.num_imported_globals = saved_g
+                            m.num_imported_tags = saved_tg
+                            let gn = sr.read_u32_leb()? as Int
+                            var gi = 0
+                            while gi < gn {
+                                let fnm = sr.read_name(limits.max_name_bytes)?
+                                match template.kind {
+                                    ExternalKind.Func => { m.num_imported_funcs += 1 }
+                                    ExternalKind.Table => { m.num_imported_tables += 1 }
+                                    ExternalKind.Memory => { m.num_imported_mems += 1 }
+                                    ExternalKind.Global => { m.num_imported_globals += 1 }
+                                    ExternalKind.Tag => { m.num_imported_tags += 1 }
+                                }
+                                m.imports.push(ImportDecl { ..template, field_name = fnm })
+                                gi += 1
+                            }
+                        }
+                    } else {
+                        let imp = decode_import_desc(sr, features, mod_name, field_name, m)?
+                        m.imports.push(imp)
+                    }
+                    i += 1
+                }
+            } else if sec_id == 3 { // Function Section
+                let n = sr.read_u32_leb()? as Int
+                if n > limits.max_funcs {
+                    return Err(WasmError.resource_limit("function count exceeds limit"))
+                }
+                var i = 0
+                while i < n {
+                    m.func_type_indices.push(sr.read_u32_leb()? as Int)
+                    i += 1
+                }
+            } else if sec_id == 4 { // Table Section
+                let n = sr.read_u32_leb()? as Int
+                if n > limits.max_tables {
+                    return Err(WasmError.resource_limit("table count exceeds limit"))
+                }
+                var i = 0
+                while i < n {
+                    let b = sr.peek_byte()? as Int
+                    if b == 0x40 {
+                        if !features.has(FEAT_FUNCTION_REFERENCES) {
+                            return Err(WasmError.unsupported(sr.position(), "table init expression requires function-references"))
+                        }
+                        discard sr.read_byte()?
+                        let z = sr.read_byte()?
+                        if z != 0u8 {
+                            return Err(WasmError.decode(sr.position(), "expected 0x00 in table init header"))
+                        }
+                        let elem = decode_ref_type(sr, features)?
+                        let lim = decode_limits(sr, features, false)?
+                        let init_e = decode_const_expr(sr, features)?
+                        m.tables.push(TableDecl { ty = TableType { elem = elem, limits = lim }, has_init = true, init_expr = init_e })
+                    } else {
+                        let elem = decode_ref_type(sr, features)?
+                        let lim = decode_limits(sr, features, false)?
+                        m.tables.push(TableDecl { ty = TableType { elem = elem, limits = lim }, has_init = false, init_expr = [] })
+                    }
+                    i += 1
+                }
+            } else if sec_id == 5 { // Memory Section
+                let n = sr.read_u32_leb()? as Int
+                if n > limits.max_mems {
+                    return Err(WasmError.resource_limit("memory count exceeds limit"))
+                }
+                var i = 0
+                while i < n {
+                    let lim = decode_limits(sr, features, true)?
+                    m.memories.push(MemType { limits = lim })
+                    i += 1
+                }
+            } else if sec_id == 13 { // Tag Section (EH)
+                if !features.has(FEAT_EXCEPTION_HANDLING) {
+                    return Err(WasmError.unsupported(sec_off, "tag section requires exception-handling"))
+                }
+                let n = sr.read_u32_leb()? as Int
+                if n > limits.max_tags {
+                    return Err(WasmError.resource_limit("tag count exceeds limit"))
+                }
+                var i = 0
+                while i < n {
+                    let attr = sr.read_byte()?
+                    if attr != 0u8 {
+                        return Err(WasmError.decode(sr.position(), "tag attribute must be 0"))
+                    }
+                    let tidx = sr.read_u32_leb()? as Int
+                    m.tags.push(TagType { attribute = attr, type_idx = tidx })
+                    i += 1
+                }
+            } else if sec_id == 6 { // Global Section
+                let n = sr.read_u32_leb()? as Int
+                if n > limits.max_globals {
+                    return Err(WasmError.resource_limit("global count exceeds limit"))
+                }
+                var i = 0
+                while i < n {
+                    let vt = decode_val_type(sr, features)?
+                    let mut_b = sr.read_byte()? as Int
+                    if mut_b != 0 && mut_b != 1 {
+                        return Err(WasmError.decode(sr.position(), "malformed global mutability"))
+                    }
+                    let init_e = decode_const_expr(sr, features)?
+                    m.globals.push(GlobalDecl { ty = GlobalType { val_ty = vt, mutable = mut_b == 1 }, init_expr = init_e })
+                    i += 1
+                }
+            } else if sec_id == 7 { // Export Section
+                let n = sr.read_u32_leb()? as Int
+                if n > limits.max_exports {
+                    return Err(WasmError.resource_limit("export count exceeds limit"))
+                }
+                var i = 0
+                while i < n {
+                    let ename = sr.read_name(limits.max_name_bytes)?
+                    let kb = sr.read_byte()? as Int
+                    let ek = match ExternalKind.from_int(kb) {
+                        Some(k) => k
+                        None => return Err(WasmError.decode(sr.position(), f"malformed export kind {kb}"))
+                    }
+                    if (ek as Int) == (ExternalKind.Tag as Int) && !features.has(FEAT_EXCEPTION_HANDLING) {
+                        return Err(WasmError.unsupported(sr.position(), "tag export requires exception-handling"))
+                    }
+                    let idx = sr.read_u32_leb()? as Int
+                    m.exports.push(ExportDecl { name = ename, kind = ek, index = idx })
+                    i += 1
+                }
+            } else if sec_id == 8 { // Start Section
+                m.has_start = true
+                m.start_func = sr.read_u32_leb()? as Int
+            } else if sec_id == 9 { // Element Section (flags 0..7)
+                let n = sr.read_u32_leb()? as Int
+                if n > limits.max_elems {
+                    return Err(WasmError.resource_limit("element segment count exceeds limit"))
+                }
+                var i = 0
+                while i < n {
+                    let seg = decode_elem_segment(sr, features)?
+                    m.elems.push(seg)
+                    i += 1
+                }
+            } else if sec_id == 12 { // DataCount Section
+                if !features.has(FEAT_BULK_MEMORY) {
+                    return Err(WasmError.unsupported(sec_off, "data count section requires bulk-memory"))
+                }
+                m.has_data_count = true
+                m.data_count = sr.read_u32_leb()? as Int
+            } else if sec_id == 10 { // Code Section
+                let n = sr.read_u32_leb()? as Int
+                if n != m.func_type_indices.len() {
+                    return Err(WasmError.decode(sec_off, "function and code section have inconsistent lengths"))
+                }
+                var i = 0
+                while i < n {
+                    let body_sz = sr.read_u32_leb()? as Int
+                    var br = sr.sub_reader(body_sz)?
+                    let ldecl_n = br.read_u32_leb()? as Int
+                    var fb = FuncBody.empty(m.func_type_indices[i])
+                    var li = 0
+                    while li < ldecl_n {
+                        let lcnt = br.read_u32_leb()? as Int
+                        if fb.local_types.len() + lcnt > limits.max_locals {
+                            return Err(WasmError.resource_limit("too many locals"))
+                        }
+                        let lvt = decode_val_type(br, features)?
+                        var k = 0
+                        while k < lcnt {
+                            fb.local_types.push(lvt)
+                            k += 1
+                        }
+                        li += 1
+                    }
+                    discard decode_expr_into(br, features, fb, limits.max_instrs_per_func)?
+                    if !br.is_eof() {
+                        return Err(WasmError.decode(br.position(), "section size mismatch: trailing bytes in function body"))
+                    }
+                    m.bodies.push(fb)
+                    i += 1
+                }
+            } else if sec_id == 11 { // Data Section
+                let n = sr.read_u32_leb()? as Int
+                if n > limits.max_datas {
+                    return Err(WasmError.resource_limit("data segment count exceeds limit"))
+                }
+                if m.has_data_count && n != m.data_count {
+                    return Err(WasmError.decode(sec_off, "data count and data section have inconsistent lengths"))
+                }
+                var i = 0
+                while i < n {
+                    let seg = decode_data_segment(sr, features)?
+                    m.datas.push(seg)
+                    i += 1
+                }
+            }
+
+            if !sr.is_eof() {
+                return Err(WasmError.decode(sr.position(), "section size mismatch: trailing bytes"))
+            }
+        }
+    }
+
+    if m.func_type_indices.len() != m.bodies.len() {
+        return Err(WasmError.decode(r.position(), "function and code section have inconsistent lengths"))
+    }
+    if m.has_data_count && m.data_count != m.datas.len() {
+        return Err(WasmError.decode(r.position(), "data count and data section have inconsistent lengths"))
+    }
+    Ok(UnvalidatedModule.wrap(m))
+}
+
+pure fn decode_elem_segment(inout r Reader, features FeatureSet) Result[ElemSegment, WasmError] {
+    let off = r.position()
+    let flags = r.read_u32_leb()? as Int
+    if flags > 7 {
+        return Err(WasmError.decode(off, f"malformed elem segment flags {flags}"))
+    }
+    if flags != 0 && !features.has(FEAT_BULK_MEMORY) && !features.has(FEAT_REFERENCE_TYPES) {
+        return Err(WasmError.unsupported(off, "non-zero elem flags require bulk-memory or reference-types"))
+    }
+    let is_passive_or_decl = (flags & 1) != 0
+    let has_table_or_decl = (flags & 2) != 0
+    let uses_exprs = (flags & 4) != 0
+
+    let mode = if !is_passive_or_decl {
+        SegmentMode.Active
+    } else if has_table_or_decl {
+        SegmentMode.Declarative
+    } else {
+        SegmentMode.Passive
+    }
+
+    var table_idx = 0
+    var offset_expr List[Instr] = []
+    if !is_passive_or_decl {
+        if has_table_or_decl {
+            table_idx = r.read_u32_leb()? as Int
+        }
+        offset_expr = decode_const_expr(r, features)?
+    }
+
+    var elem_type = RefType.funcref()
+    if is_passive_or_decl || has_table_or_decl {
+        if uses_exprs {
+            elem_type = decode_ref_type(r, features)?
+        } else {
+            let ek = r.read_byte()?
+            if ek != 0x00u8 {
+                return Err(WasmError.decode(r.position(), "expected elemkind 0x00"))
+            }
+        }
+    }
+
+    let cnt = r.read_u32_leb()? as Int
+    var func_indices List[Int] = []
+    var init_exprs List[List[Instr]] = []
+    var i = 0
+    if uses_exprs {
+        while i < cnt {
+            init_exprs.push(decode_const_expr(r, features)?)
+            i += 1
+        }
+    } else {
+        while i < cnt {
+            func_indices.push(r.read_u32_leb()? as Int)
+            i += 1
+        }
+    }
+
+    Ok(ElemSegment {
+        mode = mode,
+        table_idx = table_idx,
+        offset_expr = offset_expr,
+        elem_type = elem_type,
+        func_indices = func_indices,
+        init_exprs = init_exprs,
+        uses_exprs = uses_exprs,
+    })
+}
+
+pure fn decode_data_segment(inout r Reader, features FeatureSet) Result[DataSegment, WasmError] {
+    let off = r.position()
+    let flags = r.read_u32_leb()? as Int
+    if flags == 0 {
+        let expr = decode_const_expr(r, features)?
+        let n = r.read_u32_leb()? as Int
+        let bytes = r.read_bytes(n)?
+        Ok(DataSegment { mode = SegmentMode.Active, mem_idx = 0, offset_expr = expr, bytes = bytes })
+    } else if flags == 1 {
+        if !features.has(FEAT_BULK_MEMORY) {
+            return Err(WasmError.unsupported(off, "passive data segment requires bulk-memory"))
+        }
+        let n = r.read_u32_leb()? as Int
+        let bytes = r.read_bytes(n)?
+        Ok(DataSegment { mode = SegmentMode.Passive, mem_idx = 0, offset_expr = [], bytes = bytes })
+    } else if flags == 2 {
+        let mem_idx = r.read_u32_leb()? as Int
+        let expr = decode_const_expr(r, features)?
+        let n = r.read_u32_leb()? as Int
+        let bytes = r.read_bytes(n)?
+        Ok(DataSegment { mode = SegmentMode.Active, mem_idx = mem_idx, offset_expr = expr, bytes = bytes })
+    } else {
+        Err(WasmError.decode(off, f"malformed data segment flags {flags}"))
+    }
+}

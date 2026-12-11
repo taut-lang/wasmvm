@@ -1,0 +1,243 @@
+// Formally Enforced W^X Native Code Publication & Execution Context (`linear record` Typestate!).
+// `WritableCodeBuf` -> `seal_and_publish(self)` -> `PublishedCode` -> `unpublish(self)`.
+// Compile-time `E0821` prevents executing unsealed code OR leaking executable mappings!
+
+import std.collections
+import std.ffi
+import wasmvm.wasm.{WasmError}
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_wx_publish(src Ptr[UInt8], size Int) Int
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_wx_unpublish(addr Int, size Int)
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_jit_call2(fn_addr Int, a0 UInt64, a1 UInt64, ctx_addr Int) UInt64
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_ctx_new(mem_bytes Int, num_globals Int, gc_obj_cap Int, gc_word_cap Int) Int
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_ctx_new_ex(mem_bytes Int, mem_max_bytes Int, page_bytes Int, num_globals Int, need_gc Int) Int
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_ctx_gc_reset_if_single_slab(ctx_addr Int)
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_host_argc() Int
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_host_argv_len(idx Int) Int
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_host_argv_copy(idx Int, dst Ptr[UInt8], cap Int)
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_ctx_free(ctx_addr Int)
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_ctx_write_mem(ctx_addr Int, off Int, src Ptr[UInt8], len Int)
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_ctx_load_u32(ctx_addr Int, off Int) UInt32
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_ctx_store_u32(ctx_addr Int, off Int, val UInt32)
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_ctx_set_global(ctx_addr Int, idx Int, lo UInt64, hi UInt64)
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_ctx_get_global_lo(ctx_addr Int, idx Int) UInt64
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_ctx_get_trap(ctx_addr Int) UInt64
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_ctx_clear_trap(ctx_addr Int)
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_ctx_gc_alloc(ctx_addr Int, tag UInt32, type_id UInt32, fields Ptr[UInt64], count Int) UInt64
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_host_arch() Int
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_arm64_has_lse() Int
+
+pub fn host_arch() Int {
+    unsafe { taut_wasm_host_arch() }
+}
+
+pub fn arm64_has_lse() Bool {
+    unsafe { taut_wasm_arm64_has_lse() != 0 }
+}
+
+// Retrieve host process CLI arguments (excluding argv[0] program name).
+pub fn host_argv() List[Text] {
+    let argc = unsafe { taut_wasm_host_argc() }
+    var out List[Text] = []
+    var i = 1
+    while i < argc {
+        let slen = unsafe { taut_wasm_host_argv_len(i) }
+        if slen <= 0 {
+            out.push("")
+        } else {
+            var buf = Bytes.zeroed(slen)
+            discard ffi.with_bytes_slice(buf, |ptr, cap| {
+                unsafe { taut_wasm_host_argv_copy(i, ptr, cap) }
+                0
+            })
+            out.push(buf.to_text())
+        }
+        i += 1
+    }
+    out
+}
+
+// Linear typestate Stage 1: Writable non-executable code buffer.
+// Supports `inout self` emission before mandatory `seal_and_publish(self)` or `discard_buf(self)`.
+pub linear record WritableCodeBuf {
+    bytes Bytes
+}
+
+// Linear typestate Stage 2: Sealed immutable executable mapping (strict W^X).
+// Must be explicitly released via `unpublish(self)` (zero executable-memory leaks!).
+pub linear record PublishedCode {
+    addr Int
+    size Int
+}
+
+impl WritableCodeBuf {
+    pub pure fn with_capacity(cap Int) WritableCodeBuf {
+        let c = if cap < 64 { 64 } else { cap }
+        WritableCodeBuf { bytes = Bytes.with_capacity(c) }
+    }
+
+    pub pure fn len(inout self) Int {
+        len(self.bytes)
+    }
+
+    pub pure fn emit_u8(inout self, b UInt8) {
+        self.bytes.push(b)
+    }
+
+    pub pure fn emit_u32_le(inout self, word UInt32) {
+        self.bytes.push((word & 0xFFu32) as UInt8)
+        self.bytes.push(((word >> 8) & 0xFFu32) as UInt8)
+        self.bytes.push(((word >> 16) & 0xFFu32) as UInt8)
+        self.bytes.push(((word >> 24) & 0xFFu32) as UInt8)
+    }
+
+    pub pure fn patch_u32_le(inout self, byte_off Int, word UInt32) {
+        if byte_off >= 0 && byte_off + 4 <= len(self.bytes) {
+            self.bytes.write_u32_le(byte_off, word)
+        }
+    }
+
+    pub fn seal_and_publish(self) Result[PublishedCode, WasmError] {
+        let n = len(self.bytes)
+        if n <= 0 {
+            return Err(WasmError.native_unavailable("cannot publish empty code buffer"))
+        }
+        let addr = ffi.with_bytes_slice(self.bytes, |ptr, sz| {
+            unsafe { taut_wasm_wx_publish(ptr, sz) }
+        })
+        if addr == 0 {
+            return Err(WasmError.native_unavailable("W^X JIT memory publication failed"))
+        }
+        Ok(PublishedCode { addr = addr, size = n })
+    }
+
+    pub pure fn discard_buf(self) {}
+}
+
+impl PublishedCode {
+    pub fn call2(inout self, entry_byte_off Int, a0 UInt64, a1 UInt64, ctx_addr Int) UInt64 {
+        unsafe { taut_wasm_jit_call2(self.addr + entry_byte_off, a0, a1, ctx_addr) }
+    }
+
+    pub fn base_addr(inout self) Int {
+        self.addr
+    }
+
+    pub fn byte_size(inout self) Int {
+        self.size
+    }
+
+    pub fn unpublish(self) {
+        unsafe { taut_wasm_wx_unpublish(self.addr, self.size) }
+    }
+}
+
+// Linear typestate off-heap Native Execution Context (guarantees deterministic C heap free!).
+pub linear record NativeCtx {
+    addr Int
+}
+
+impl NativeCtx {
+    pub fn new(mem_bytes Int, num_globals Int, gc_obj_cap Int, gc_word_cap Int) Result[NativeCtx, WasmError] {
+        let addr = unsafe { taut_wasm_ctx_new(mem_bytes, num_globals, gc_obj_cap, gc_word_cap) }
+        if addr == 0 {
+            return Err(WasmError.resource_limit("failed to allocate native execution context"))
+        }
+        Ok(NativeCtx { addr = addr })
+    }
+
+    pub fn new_ex(mem_bytes Int, mem_max_bytes Int, page_bytes Int, num_globals Int, need_gc Bool) Result[NativeCtx, WasmError] {
+        let ng = if need_gc { 1 } else { 0 }
+        let addr = unsafe { taut_wasm_ctx_new_ex(mem_bytes, mem_max_bytes, page_bytes, num_globals, ng) }
+        if addr == 0 {
+            return Err(WasmError.resource_limit("failed to allocate native execution context"))
+        }
+        Ok(NativeCtx { addr = addr })
+    }
+
+    pub fn gc_reset_if_single_slab(inout self) {
+        unsafe { taut_wasm_ctx_gc_reset_if_single_slab(self.addr) }
+    }
+
+    pub fn raw_addr(inout self) Int { self.addr }
+
+    pub fn write_mem(inout self, off Int, data Bytes) {
+        discard ffi.with_bytes_slice(data, |ptr, sz| {
+            unsafe { taut_wasm_ctx_write_mem(self.addr, off, ptr, sz) }
+            0
+        })
+    }
+
+    pub fn load_u32(inout self, off Int) UInt32 {
+        unsafe { taut_wasm_ctx_load_u32(self.addr, off) }
+    }
+
+    pub fn store_u32(inout self, off Int, val UInt32) {
+        unsafe { taut_wasm_ctx_store_u32(self.addr, off, val) }
+    }
+
+    pub fn set_global(inout self, idx Int, lo UInt64, hi UInt64) {
+        unsafe { taut_wasm_ctx_set_global(self.addr, idx, lo, hi) }
+    }
+
+    pub fn get_global_lo(inout self, idx Int) UInt64 {
+        unsafe { taut_wasm_ctx_get_global_lo(self.addr, idx) }
+    }
+
+    pub fn trap_code(inout self) UInt64 {
+        unsafe { taut_wasm_ctx_get_trap(self.addr) }
+    }
+
+    pub fn clear_trap(inout self) {
+        unsafe { taut_wasm_ctx_clear_trap(self.addr) }
+    }
+
+    pub fn gc_alloc(inout self, tag UInt32, type_id UInt32, fields List[UInt64]) UInt64 {
+        ffi.with_list_u64_slice(fields, |ptr, cnt| {
+            unsafe { taut_wasm_ctx_gc_alloc(self.addr, tag, type_id, ptr, cnt) }
+        })
+    }
+
+    pub fn close(self) {
+        unsafe { taut_wasm_ctx_free(self.addr) }
+    }
+}
