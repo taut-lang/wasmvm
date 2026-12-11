@@ -428,6 +428,16 @@ void taut_wasm_ctx_clear_trap(int64_t ctx_addr) {
     if (ctx) { ctx->trap_code = 0; ctx->trap_offset = 0; }
 }
 
+void taut_wasm_ctx_set_fuel(int64_t ctx_addr, int64_t fuel) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    if (ctx) { ctx->fuel_remaining = fuel; }
+}
+
+int64_t taut_wasm_ctx_get_fuel(int64_t ctx_addr) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    return ctx ? ctx->fuel_remaining : 0;
+}
+
 // Allocate a direct bump-slab WasmGC object (header at +0 = (len<<32)|type_id, fields at +8..).
 uint64_t taut_wasm_ctx_gc_alloc(int64_t ctx_addr, uint32_t tag, uint32_t type_id, const uint64_t *fields, int64_t count) {
     (void)tag;

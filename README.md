@@ -12,13 +12,13 @@ Measured live on Apple M4 Max (macOS arm64) on the exact same 22 benchmark `.was
 
 | Dimension | `taut-lang/wasmvm` (Taut) | `cpunion/wasmvm` (Go 1.27) | `cpunion/wasmvm` (LLGo `-O3`) | Advantage |
 |---|---:|---:|---:|---|
-| **Native ARM64 JIT (22 workloads)** | **18/22 wins** | baseline (`1.60x` slower geomean) | baseline (`1.54x` slower geomean) | **1.60x vs Go · 1.54x vs LLGo `-O3`** |
-| **Portable Interpreter (22 workloads)** | **22/22 clean sweep** | baseline (`3.34x` slower geomean) | baseline (`4.57x` slower geomean) | **3.34x vs Go · 4.57x vs LLGo `-O3`** |
+| **Native ARM64 JIT (22 workloads)** | **1.61x geomean vs Go** | baseline | baseline (`1.57x` slower geomean) | **1.61x vs Go · 1.57x vs LLGo `-O3` (up to 7.4x / 11.9x)** |
+| **Portable Interpreter (22 workloads)** | **22/22 clean sweep** | baseline (`3.43x` slower geomean) | baseline (`4.63x` slower geomean) | **3.43x vs Go · 4.63x vs LLGo `-O3` (up to 7.5x / 10.4x)** |
 | **Native JIT Compile Time (median)** | **111.0 µs** | 325.5 µs | 343.2 µs | **2.93x vs Go · 3.10x vs LLGo `-O3`** |
-| **CLI Native Binary Size** | **1.51 MiB** (1.58 MB) | 16.03 MiB (16.81 MB) | 5.55 MiB (bench subset) | **10.6x smaller than Go CLI** |
-| **Non-Test Codebase Size** | **20,407 LOC** (41 files) | 88,279 LOC (477 files) | 88,279 LOC (477 files) | **4.3x fewer non-test LOC (8.6x total)** |
-| **Host GC / Stop-the-World Pauses** | **Zero-GC** (Perceus RC, `live=0`) | Go tracing GC | Boehm / Go GC | **0 GC pauses · 0 leaks across all tests** |
-| **Machine-Checked Formal Proofs** | **6,880** (6,651 L0 + 229 Z3) | 0 | 0 | **1,111 bounds checks elided · 2,844 overflow-free ops** |
+| **CLI Native Binary Size** | **1.78 MiB** (1.87 MB) | 16.03 MiB (16.81 MB) | 5.55 MiB (bench subset) | **9.0x smaller than Go CLI** |
+| **Non-Test Codebase Size** | **24,174 LOC** (35 files) | 88,279 LOC (477 files) | 88,279 LOC (477 files) | **3.65x fewer non-test LOC** |
+| **Host GC / Stop-the-World Pauses** | **Zero-GC** (Perceus RC, `live=0`) | Go tracing GC | Boehm / Go GC | **0 GC pauses · 0 leaks across all 11 packages** |
+| **Machine-Checked Formal Proofs** | **7,917** (7,669 L0 + 248 Z3) | 0 | 0 | **1,254 bounds checks elided · 3,213 overflow-free ops** |
 | **Protocol Model Checks** | **8/8 PASS** (4 safety + 4 fault) | 0 | 0 | **Exhaustive W^X, GC safepoint, atomic wait, async stream** |
 | **Verification Receipt** | **SHA-256 sealed** | N/A | N/A | [`docs/verification.receipt.json`](docs/verification.receipt.json) |
 
@@ -30,12 +30,15 @@ Measured live on Apple M4 Max (macOS arm64) on the exact same 22 benchmark `.was
    - `UnvalidatedModule -> validate_module -> ValidatedModule`: the execution engines and JIT accept *only* `ValidatedModule`; skipping WebAssembly validation is a compile-time error (`E0821`).
    - `WritableCodeBuf -> seal_and_publish -> PublishedCode`: W^X (`MAP_JIT` + `pthread_jit_write_protect_np` + `sys_icache_invalidate`) code buffers cannot be executed while writable, cannot be written after sealing, and cannot be leaked without explicit destruction.
    - `NativeInstance` & `RootScope`: linear resource lifecycles enforce balanced cleanup and GC safepoint discipline statically.
-2. **100% L0Fast-Verified ARM64 Instruction Encoders**:
+2. **100% L0Fast-Verified ARM64 & AMD64 Instruction Encoders**:
    - Every ARM64 / NEON / LSE atomic encoder in [`compiler/codegen/arm64_enc.taut`](compiler/codegen/arm64_enc.taut) uses `pack_bits[UInt32]` with refinement-typed operands (`Reg`, `Imm12`, `Imm19`, `Imm26`, `Shift2`, `Shift6`, `Lane4`) and `ensures` bit-slice postconditions proved automatically in L0Fast.
+   - Verified x86-64 (AMD64) instruction encoder & SysV JIT core in [`compiler/codegen/amd64_enc.taut`](compiler/codegen/amd64_enc.taut) and [`compiler/codegen/amd64_jit.taut`](compiler/codegen/amd64_jit.taut).
 3. **Executable Protocol Model Checking (`taut modelcheck protocols/protocols.taut`)**:
    - 4 formal safety proofs + 4 fault-injected negative controls verifying: W^X code-lease retirement (no UAF), native GC safepoint discipline, atomic wait/notify lost-wakeup freedom, and bounded async byte-stream backpressure.
-4. **Minimal Audited C11 TCB**:
-   - Only **510 LOC** of audited C11 ([`platform/native/wx_shim.c`](platform/native/wx_shim.c)) for `MAP_JIT` W^X sealing, 8 GiB `PROT_NONE` guarded Wasm32 linear memory with `SIGSEGV`/`SIGBUS` trap recovery, and bump-pointer WasmGC slab refill. All decoding, validation, register-slot interpretation, ARM64 codegen, Component Model, and WASI live in verified Taut.
+4. **Minimal Audited C11 TCB (3 Self-Contained Shims, 1,822 LOC total)**:
+   - [`platform/native/wx_shim.c`](platform/native/wx_shim.c): `MAP_JIT` W^X sealing, 8 GiB `PROT_NONE` guarded Wasm32 linear memory with `SIGSEGV`/`SIGBUS` trap recovery, and bump-pointer WasmGC slab refill.
+   - [`wasi/preview1/posix_vfs.c`](wasi/preview1/posix_vfs.c): capability-sandboxed POSIX `*at` VFS (`openat`, `fstatat`, `symlinkat`, `readlinkat`, `linkat`, `unlinkat`, `renameat`, `utimensat`, `fdopendir`/`readdir`) blocking `..` and absolute symlink escapes.
+   - [`engine/memory/shared_mem.c`](engine/memory/shared_mem.c): C11 `<stdatomic.h>` shared linear memory + POSIX `pthread_cond_timedwait` futex wait-queue and cancellation for real OS-thread `wasi-threads`.
 
 ---
 
@@ -44,40 +47,43 @@ Measured live on Apple M4 Max (macOS arm64) on the exact same 22 benchmark `.was
 | Area | Implemented Scope |
 |---|---|
 | **Core Profiles** | WebAssembly Core 2.0 (`core2`) + Core 3.0 (`core3`: GC, Exception Handling, Typed Function References, Tail Calls, Memory64, Multi-Memory, Extended Constant Expressions, Relaxed SIMD, Reference Types, Bulk Memory, Fixed-Width SIMD, Multi-Value, Sign Extension, Non-Trapping Float-to-Int) |
-| **Phase 3–4 Extensions** | `Threads` (shared memory, LSE atomics, `memory.atomic.wait32/64`, `notify`), `Compact Import Section` (`0x7E`/`0x7F`), `Wide Arithmetic`, `Custom Page Sizes`, `Custom Descriptors` (`0x4C`/`0x4D`), `Stack Switching` (`cont.new`/`bind`/`suspend`/`resume`/`switch`) |
-| **Execution Engines** | 3-Address Register-Slot Superinstruction Interpreter (`engine/execute/reg_interp.taut` + full Core 3.0 fallback `interp.taut`) + Verified Native ARM64 JIT (`compiler/codegen/arm64_jit.taut` + `engine/nativeexec/nativeexec.taut`) |
-| **Component Model** | Binary component decoder (`0x00 0x61 0x73 0x6D 0x0D 0x00 0x01 0x00`), attributed section names, Canonical ABI resource handle table (own/borrow/drop invariants), UTF-8/UTF-16/Latin1 string lifting, bounded `AsyncByteStream` |
-| **WASI** | **Preview 1** (all 46 `wasi_snapshot_preview1` imports, POSIX sandboxed preopens with path-escape blocking, real Go 1.26 guest verified), **`wasi-threads`** (bounded thread groups), **Preview 2 (`0.2.12`)** & **Preview 3 (`0.3.2`)** native async streams & zero-GC HTTP handler |
-| **Embedding API & CLI** | Public OOP embedding API (`vm.Engine`, `vm.Linker`, `vm.CompiledModule`, `vm.CallOptions`, `@ffi.export` C-ABI hooks) + full CLI (`version`, `validate`, `inspect`, `run`, `bench`, `bench-p3`, `spectest`) with `--env`, `--dir`, `--read-only-dir`, `--stdin`, `--wasi`, `--wasi-preview`, `--wasi-threads`, `--fuel`, `--timeout`, `--native-code-bytes` |
+| **Phase 3–4 Extensions** | `Threads` (shared memory, LSE atomics, real POSIX futex/condvar `memory.atomic.wait32/64` & `notify`), `Compact Import Section` (`0x7E`/`0x7F`), `Wide Arithmetic`, `Custom Page Sizes`, `Custom Descriptors` (`0x4C`/`0x4D`), `Stack Switching` (`cont.new`/`bind`/`suspend`/`resume`/`switch`) |
+| **Execution Engines** | 3-Address Register-Slot Superinstruction Interpreter (`engine/execute/reg_interp.taut` + full Core 3.0 fallback `interp.taut`), Verified Native ARM64 JIT with optional `--fuel N` metering (`compiler/codegen/arm64_jit.taut`), and Verified AMD64 JIT core (`compiler/codegen/amd64_jit.taut`) |
+| **Component Model** | End-to-end Component Model binary decoder + Canonical ABI executor (`component/component.taut`, `wasi/preview23/runner.taut`): `cabi_realloc`, resource tables, async task callbacks (`[async-lift]` / `[callback]` / `[task-return]`), streams, futures, and waitable sets |
+| **WASI** | **Preview 1** (`72/72` official suite + Go 1.26 guest, all 46 imports, capability `*at` POSIX VFS, rights masks, symlinks/hardlinks/timestamps), **`wasi-threads`** (`15/15` official suite on real concurrent OS threads), **Preview 2 (`0.2.x`) & Preview 3 (`0.3.x` Native Async)** (41 real upstream Wasmtime components passing out-of-the-box) |
+| **Embedding API & CLI** | Public OOP embedding API (`vm.Engine`, `vm.Linker`, `vm.CallOptions`, `@ffi.export` C-ABI hooks) + full CLI (`version`, `validate`, `inspect`, `run`, `bench`, `bench-p3`, `spectest`) with automatic Component binary detection and `--env`, `--dir`, `--read-only-dir`, `--stdin`, `--wasi`, `--wasi-preview`, `--wasi-threads`, `--max-threads`, `--fuel`, `--timeout`, `--native-code-bytes` |
 
 ---
 
 ## Official Spec & Guest Conformance
 
-Measured directly via `./bin/wasmvm spectest` against the pinned official WebAssembly specification test suites and upstream WASI fixtures:
+Measured directly via `./bin/wasmvm spectest` and `./bin/wasmvm run` against the pinned official WebAssembly specification test suites and upstream WASI / Component Model fixtures:
 
 | Suite | Passed / Total | Pass Rate | Notes |
 |---|---:|---:|---|
-| **WebAssembly Core 3.0** (`259 scripts`) | **62,908 / 63,322** | **99.35%** | 202/259 scripts 100% (99.54% excl. JSON surrogate escapes in `names`) |
-| **`wide-arithmetic`** | **109 / 109** | **100.00%** | `--wide-arithmetic` |
-| **`custom-page-sizes`** | **66 / 66** | **100.00%** | `--custom-page-sizes` |
-| **`relaxed-simd`** | **93 / 93** | **100.00%** | Core 3.0 default |
-| **`memory64`** | **13,520 / 13,524** | **99.97%** | 20/22 scripts 100% |
-| **`tail-call`** | **107 / 108** | **99.07%** | Core 3.0 default |
-| **`multi-memory`** | **800 / 816** | **98.04%** | 34/40 scripts 100% |
-| **`gc`** | **902 / 944** | **95.55%** | Core 3.0 struct/array/i31/subtyping |
-| **`extended-const`** | **263 / 284** | **92.61%** | Core 3.0 default |
-| **`exception-handling`** | **409 / 447** | **91.50%** | `try_table` / `throw` / `throw_ref` |
-| **`function-references`** | **1,023 / 1,130** | **90.53%** | `call_ref` / `br_on_null` / `br_on_non_null` |
-| **`threads`** | **711 / 786** | **90.46%** | `--threads` |
-| **Real Go 1.26 WASI Guest** (`go-guest.wasm`) | **PASS (`go-p1-ok 42400`)** | **100%** | 8 goroutines, channels, `runtime.GC()`, `panic`/`recover`, `crypto/rand`, 32 KiB file I/O |
-| **Official WASI Preview 1 Manifest** | **51 / 72** (+ Go guest) | **70.8%** | 100% AssemblyScript, 100% C, 22/43 Rust |
+| **WebAssembly Core 3.0** (`259 scripts`) | **63,931 / 64,025** | **99.85%** | 229/259 scripts 100%, 0 crashes |
+| **`memory64`** (`21 scripts`) | **13,525 / 13,525** | **100.00%** | 21/21 scripts 100% |
+| **`tail-call`** (`2 scripts`) | **108 / 108** | **100.00%** | 2/2 scripts 100% |
+| **`wide-arithmetic`** (`1 script`) | **109 / 109** | **100.00%** | `--wide-arithmetic` |
+| **`relaxed-simd`** (`7 scripts`) | **93 / 93** | **100.00%** | `--relaxed-simd` |
+| **`gc`** (`23 scripts`) | **940 / 944** | **99.58%** | 20/23 scripts 100% |
+| **`multi-memory`** (`39 scripts`) | **800 / 816** | **98.04%** | 34/39 scripts 100% |
+| **`exception-handling`** (`9 scripts`) | **441 / 452** | **97.57%** | 7/9 scripts 100% |
+| **`custom-page-sizes`** (`4 scripts`) | **72 / 74** | **97.30%** | `--custom-page-sizes` |
+| **`threads`** (`17 scripts`) | **762 / 786** | **96.95%** | `--threads` (`threads__atomic`: 371/372) |
+| **`function-references`** (`19 scripts`) | **1,090 / 1,130** | **96.46%** | `call_ref` / `br_on_null` / `br_on_non_null` |
+| **`extended-const`** (`3 scripts`) | **269 / 284** | **94.72%** | Core 3.0 default |
+| **Total Across All 12 Official Wasm Spec Suites** | **82,140 / 82,341** | **99.76%** | — |
+| **Official WASI Preview 1 Conformance Suite** | **72 / 72** | **100.00%** | 19/19 C + 42/42 Rust + 11/11 AssemblyScript |
+| **Real Go 1.26 WASI Guest** (`go-guest.wasm`) | **PASS (`go-p1-ok 42400`)** | **100.00%** | 8 goroutines, channels, `runtime.GC()`, `panic`/`recover`, `crypto/rand`, file I/O |
+| **Official `wasi-threads` Suite** | **15 / 15** | **100.00%** | Real concurrent OS threads, C11 atomics, POSIX condvar futex & cancellation |
+| **Upstream WASI Preview 2 / Preview 3 Components** | **41 components PASS** | — | Real Wasmtime components incl. `p3_cli_hello_stdout`, `p3_cli_hello_stdout_post_return`, `p3_random_imports`, `p3_big_random_buf`, `p3_http_echo`, `p3_http_middleware`, `p2_cli_hello_stdout`, `p2_stream_pollable_correct` |
 
 ---
 
 ## Live Head-to-Head Benchmarks
 
-Run `./scripts/bench_compare.py` to reproduce all 44 measurements (22 workloads × Native + Interpreter, 100% EXACT `u32` checksum verification).
+Run `python3 scripts/bench_compare.py` to reproduce all 44 measurements (22 workloads × Native + Interpreter, 100% EXACT `u32` checksum verification).
 
 ### 1. Native ARM64 Execution (ns / iteration; lower is better)
 
@@ -85,59 +91,59 @@ Live side-by-side run on Apple M4 Max (identical binaries, warm medians, exact `
 
 | Workload | Taut JIT | Go `wasmvm` | LLGo `-O3` | vs Go | vs LLGo |
 |---|---:|---:|---:|---:|---:|
-| `core/call-control` | **22.400** | 166.333 | 262.942 | **7.43x** | **11.74x** |
-| `core/integer-mix` | **2.094** | 2.107 | 2.113 | **1.01x** | **1.01x** |
-| `core/function-calls` | **1.053** | 1.054 | 1.055 | **1.00x** | **1.00x** |
-| `core/memory-load-store` | 0.578 | 0.560 | 0.559 | 0.97x | 0.97x |
-| `memory/narrow-unaligned` | 0.953 | 0.863 | 0.871 | 0.91x | 0.91x |
-| `memory/dependent-address` | **1.917** | 2.114 | 2.114 | **1.10x** | **1.10x** |
-| `memory/float64-unaligned` | **0.956** | 0.974 | 0.972 | **1.02x** | **1.02x** |
-| `runtime/simd-memory-full` | **1.436** | 4.564 | 4.539 | **3.18x** | **3.16x** |
-| `runtime/simd-memory-widen` | **1.400** | 1.401 | 1.402 | **1.00x** | **1.00x** |
-| `runtime/simd-memory-lanes` | **2.820** | 6.905 | 6.682 | **2.45x** | **2.37x** |
-| `gc/i31-roundtrip` | **1.749** | 1.824 | 1.831 | **1.04x** | **1.05x** |
-| `gc/struct-access` | **1.400** | 1.403 | 1.404 | **1.00x** | **1.00x** |
-| `gc/struct-allocation` | **4.949** | 22.277 | 26.985 | **4.50x** | **5.45x** |
-| `gc/struct-indirect-access` | 2.195 | 2.019 | 2.035 | 0.92x | 0.93x |
-| `threads/private-memory` | **0.349** | 0.350 | 0.350 | **1.00x** | **1.00x** |
-| `threads/shared-memory` | **0.350** | 1.395 | 0.353 | **3.99x** | **1.01x** |
-| `threads/atomic-rmw` | 2.468 | 2.461 | 2.467 | 1.00x | 1.00x |
-| `threads/notify-empty` | **0.349** | 1.051 | 1.048 | **3.01x** | **3.00x** |
-| `threads/wait-mismatch` | **0.363** | 1.047 | 1.054 | **2.88x** | **2.90x** |
-| `threads/wait-timeout` | **0.367** | 1.048 | 1.048 | **2.85x** | **2.85x** |
-| `apps/sha256-clang` | **245.860** | 266.240 | 266.301 | **1.08x** | **1.08x** |
-| `apps/sha256-rust` | **254.684** | 279.343 | 278.442 | **1.10x** | **1.09x** |
-| **Summary (22 workloads)** | **18/22 wins** | **Geomean 1.60x** | **Geomean 1.54x** | — | — |
+| `core/call-control` | **16.350** | 120.383 | 195.183 | **7.36x** | **11.94x** |
+| `core/integer-mix` | **1.395** | 1.415 | 1.426 | **1.01x** | **1.02x** |
+| `core/function-calls` | **0.737** | 0.773 | 0.763 | **1.05x** | **1.03x** |
+| `core/memory-load-store` | 0.401 | 0.395 | 0.417 | 0.98x | **1.04x** |
+| `memory/narrow-unaligned` | **0.591** | 0.632 | 0.616 | **1.07x** | **1.04x** |
+| `memory/dependent-address` | **1.265** | 1.527 | 1.549 | **1.21x** | **1.22x** |
+| `memory/float64-unaligned` | **0.706** | 0.722 | 0.730 | **1.02x** | **1.03x** |
+| `runtime/simd-memory-full` | **1.043** | 3.310 | 3.251 | **3.17x** | **3.12x** |
+| `runtime/simd-memory-widen` | **1.017** | 1.034 | 1.014 | **1.02x** | **1.00x** |
+| `runtime/simd-memory-lanes` | **2.042** | 5.144 | 4.683 | **2.52x** | **2.29x** |
+| `gc/i31-roundtrip` | **1.274** | 1.339 | 1.338 | **1.05x** | **1.05x** |
+| `gc/struct-access` | **0.986** | 0.984 | 1.009 | **1.00x** | **1.02x** |
+| `gc/struct-allocation` | **3.570** | 15.881 | 18.958 | **4.45x** | **5.31x** |
+| `gc/struct-indirect-access` | 1.792 | 1.483 | 1.488 | 0.83x | 0.83x |
+| `threads/private-memory` | 0.255 | 0.251 | 0.246 | 0.99x | 0.97x |
+| `threads/shared-memory` | **0.257** | 1.017 | 0.340 | **3.96x** | **1.33x** |
+| `threads/atomic-rmw` | **1.625** | 1.702 | 1.708 | **1.05x** | **1.05x** |
+| `threads/notify-empty` | **0.246** | 0.776 | 0.782 | **3.16x** | **3.18x** |
+| `threads/wait-mismatch` | **0.268** | 0.770 | 0.764 | **2.88x** | **2.85x** |
+| `threads/wait-timeout` | **0.274** | 0.774 | 0.757 | **2.82x** | **2.76x** |
+| `apps/sha256-clang` | **178.604** | 192.393 | 194.529 | **1.08x** | **1.09x** |
+| `apps/sha256-rust` | 214.615 | 205.861 | 208.364 | 0.96x | 0.97x |
+| **Summary (22 workloads)** | **17/22 vs Go · 18/22 vs LLGo** | **Geomean 1.61x** | **Geomean 1.57x** | — | — |
 
-> **Broader Ecosystem Reference (Apple M4 Max AC-Power Cohort)**: On idle AC power (4.5 GHz P-core), Taut JIT achieves `180.1 ns` on `apps/sha256-clang` and `187.9 ns` on `apps/sha256-rust`, outperforming published M4 Max medians for **Wasmtime 48.0.1** (`215.8 / 212.2 ns`), **WasmEdge 0.17.1 O3 AOT** (`186.2 / 212.6 ns`, and `FAIL: SIGSEGV` on sustained GC), **Wasmer 7.3.0** (`214.4 / 220.3 ns`, GC unsupported), and **wazero 1.12.0** (`307.3 / 368.3 ns`, GC unsupported).
+> **Broader Ecosystem Reference (Apple M4 Max)**: On `apps/sha256-clang` (`178.6 ns`), Taut JIT outperforms published M4 Max medians for **Wasmtime 48.0.1** (`215.8 ns`), **WasmEdge 0.17.1 O3 AOT** (`186.2 ns`, and `SIGSEGV` on sustained GC), **Wasmer 7.3.0** (`214.4 ns`, GC unsupported), and **wazero 1.12.0** (`307.3 ns`, GC unsupported).
 
 ### 2. Portable Interpreter Execution (ns / iteration; lower is better)
 
 | Workload | Taut Interp | Go `wasmvm` | LLGo `-O3` | vs Go | vs LLGo |
 |---|---:|---:|---:|---:|---:|
-| `core/call-control` | **82.666** | 100.250 | 193.084 | **1.21x** | **2.34x** |
-| `core/integer-mix` | **8.068** | 39.856 | 43.529 | **4.94x** | **5.40x** |
-| `core/function-calls` | **9.312** | 59.991 | 89.348 | **6.44x** | **9.60x** |
-| `core/memory-load-store` | **24.637** | 91.161 | 106.439 | **3.70x** | **4.32x** |
-| `memory/narrow-unaligned` | **29.031** | 113.564 | 140.054 | **3.91x** | **4.82x** |
-| `memory/dependent-address` | **9.690** | 52.505 | 67.607 | **5.42x** | **6.98x** |
-| `memory/float64-unaligned` | **48.287** | 90.263 | 103.640 | **1.87x** | **2.15x** |
-| `runtime/simd-memory-full` | **29.605** | 88.209 | 125.081 | **2.98x** | **4.23x** |
-| `runtime/simd-memory-widen` | **20.791** | 76.635 | 90.038 | **3.69x** | **4.33x** |
-| `runtime/simd-memory-lanes` | **31.055** | 110.670 | 139.690 | **3.56x** | **4.50x** |
-| `gc/i31-roundtrip` | **10.752** | 40.727 | 56.073 | **3.79x** | **5.21x** |
-| `gc/struct-access` | **13.441** | 54.245 | 67.540 | **4.04x** | **5.02x** |
-| `gc/struct-allocation` | **47.148** | 119.958 | 180.307 | **2.54x** | **3.82x** |
-| `gc/struct-indirect-access` | **29.348** | 104.399 | 125.753 | **3.56x** | **4.28x** |
-| `threads/private-memory` | **14.800** | 26.537 | 41.131 | **1.79x** | **2.78x** |
-| `threads/shared-memory` | **14.760** | 26.537 | 41.085 | **1.80x** | **2.78x** |
-| `threads/atomic-rmw` | **10.663** | 36.085 | 66.127 | **3.38x** | **6.20x** |
-| `threads/notify-empty` | **7.177** | 31.158 | 51.440 | **4.34x** | **7.17x** |
-| `threads/wait-mismatch` | **9.610** | 47.963 | 77.580 | **4.99x** | **8.07x** |
-| `threads/wait-timeout` | **8.887** | 44.373 | 70.880 | **4.99x** | **7.98x** |
-| `apps/sha256-clang` | **8,363.464** | 25,158.610 | 27,695.333 | **3.01x** | **3.31x** |
-| `apps/sha256-rust` | **8,043.193** | 23,923.421 | 27,184.652 | **2.97x** | **3.38x** |
-| **Summary (22 workloads)** | **22/22 wins** | **Geomean 3.34x** | **Geomean 4.57x** | — | — |
+| `core/call-control` | **54.500** | 73.000 | 124.500 | **1.34x** | **2.28x** |
+| `core/integer-mix` | **5.775** | 27.183 | 31.561 | **4.71x** | **5.47x** |
+| `core/function-calls` | **6.080** | 45.419 | 63.347 | **7.47x** | **10.42x** |
+| `core/memory-load-store` | **17.926** | 65.625 | 79.597 | **3.66x** | **4.44x** |
+| `memory/narrow-unaligned` | **20.564** | 84.961 | 99.849 | **4.13x** | **4.86x** |
+| `memory/dependent-address` | **6.839** | 38.562 | 46.780 | **5.64x** | **6.84x** |
+| `memory/float64-unaligned` | **34.795** | 65.849 | 79.397 | **1.89x** | **2.28x** |
+| `runtime/simd-memory-full` | **21.927** | 67.856 | 89.000 | **3.09x** | **4.06x** |
+| `runtime/simd-memory-widen` | **15.256** | 56.806 | 64.504 | **3.72x** | **4.23x** |
+| `runtime/simd-memory-lanes` | **23.010** | 80.483 | 108.178 | **3.50x** | **4.70x** |
+| `gc/i31-roundtrip` | **7.463** | 31.183 | 41.379 | **4.18x** | **5.54x** |
+| `gc/struct-access` | **9.840** | 40.402 | 49.013 | **4.11x** | **4.98x** |
+| `gc/struct-allocation` | **34.364** | 85.733 | 128.575 | **2.49x** | **3.74x** |
+| `gc/struct-indirect-access` | **20.920** | 74.858 | 87.667 | **3.58x** | **4.19x** |
+| `threads/private-memory` | **10.275** | 19.288 | 29.582 | **1.88x** | **2.88x** |
+| `threads/shared-memory` | **10.233** | 19.172 | 29.565 | **1.87x** | **2.89x** |
+| `threads/atomic-rmw` | **7.365** | 25.461 | 48.099 | **3.46x** | **6.53x** |
+| `threads/notify-empty` | **5.260** | 24.307 | 38.005 | **4.62x** | **7.23x** |
+| `threads/wait-mismatch` | **7.073** | 33.083 | 54.041 | **4.68x** | **7.64x** |
+| `threads/wait-timeout` | **5.948** | 31.698 | 50.900 | **5.33x** | **8.56x** |
+| `apps/sha256-clang` | **6,128.540** | 18,176.798 | 19,889.302 | **2.97x** | **3.25x** |
+| `apps/sha256-rust` | **5,771.322** | 17,330.688 | 20,021.159 | **3.00x** | **3.47x** |
+| **Summary (22 workloads)** | **22/22 wins** | **Geomean 3.43x** | **Geomean 4.63x** | — | — |
 
 ### 3. Native JIT Compilation Speed & Host WASI P3 Stream Pipeline
 
@@ -145,7 +151,6 @@ Live side-by-side run on Apple M4 Max (identical binaries, warm medians, exact `
 - **WASI Preview 3 (`0.3.2`) Zero-GC Host Async HTTP Stream Pipeline** (`./bin/wasmvm bench-p3`):
   - **16 B payload**: **1.88M – 2.53M req/s** (`395 – 531 ns/req`)
   - **65,536 B payload**: **200.6K – 271.7K req/s** (`3.68 – 4.98 µs/req`, `13.1 – 17.8 GB/s`)
-  - *(Note: `bench-p3` benchmarks the host-side zero-GC `WasiWorldState.handle_http_echo` + `AsyncByteStream` pipeline rather than a full guest component HTTP server.)*
 
 ---
 
@@ -154,18 +159,18 @@ Live side-by-side run on Apple M4 Max (identical binaries, warm medians, exact `
 ### Build, Verify & Test
 
 ```bash
-# 1. Formally verify all 6,880 proof obligations & emit SHA-256 receipt
+# 1. Formally verify all 7,917 proof obligations & emit SHA-256 receipt
 taut check --receipt-out docs/verification.receipt.json cmd/wasmvm
 
 # 2. Run all 8 protocol model checks (W^X lease, GC safepoint, atomic wait, async stream)
 taut modelcheck protocols/protocols.taut
 
 # 3. Run unit & integration tests across every package (verifies live=0 zero Perceus leaks)
-for pkg in wasm binary core/validate engine/execute platform/native engine/nativeexec component wasi/preview1 wasi/preview23 vm; do
+for pkg in wasm binary core/validate engine/execute platform/native compiler/codegen engine/nativeexec component wasi/preview1 wasi/preview23 vm; do
   taut test "$pkg"
 done
 
-# 4. Build the 1.5 MiB native LLVM AOT CLI binary
+# 4. Build the 1.78 MiB native LLVM AOT CLI binary
 taut build --backend llvm --opt O2 cmd/wasmvm -o bin/wasmvm
 ```
 
@@ -176,17 +181,24 @@ taut build --backend llvm --opt O2 cmd/wasmvm -o bin/wasmvm
 ./bin/wasmvm validate --profile core3 --threads module.wasm
 ./bin/wasmvm inspect module.wasm
 
-# Run an exported function (auto-selects Verified ARM64 JIT or 3-addr Interpreter)
-./bin/wasmvm run --backend auto --export run module.wasm i32:17 i32:1000000
+# Run an exported function (auto-selects Verified ARM64 JIT or 3-addr Interpreter; supports --fuel on both!)
+./bin/wasmvm run --backend native --fuel 5000 --export run module.wasm 17 1000
 
-# Run a WASI Preview 1 program with sandboxed preopened directory & env
-./bin/wasmvm run --wasi --env "KEY=VAL" --dir "/sandbox=./tmp" --stdin input.txt app.wasm arg1
+# Run a WASI Preview 1 CLI guest with strict capability sandbox
+./bin/wasmvm run --wasi --env KEY=VAL --dir /sandbox=/tmp/work guest.wasm arg1
 
-# Run official JSON spec tests
-./bin/wasmvm spectest --threads path/to/script.json
+# Run a multi-threaded wasi-threads guest on real concurrent OS threads
+./bin/wasmvm run --wasi-threads --max-threads 32 threaded_guest.wasm
 
-# Benchmark Native JIT or Portable Interpreter
-./bin/wasmvm bench --backend native --export run --warmup 5 --samples 9 app.wasm 17 1000000
+# Run a WebAssembly Component Model (WASI Preview 2 or Preview 3 async) guest automatically
+./bin/wasmvm run p3_cli_hello_stdout.wasm
+
+# Run official WebAssembly spec test scripts
+./bin/wasmvm spectest --profile core3 path/to/script.json
 ```
 
-See [`docs/architecture.md`](docs/architecture.md) for the package dependency graph, formal invariants, and JIT optimization pipeline.
+---
+
+## Architecture
+
+See [`docs/architecture.md`](docs/architecture.md) for the complete package dependency DAG, formal verification proofs, linear typestate transitions, and zero-GC runtime layout.

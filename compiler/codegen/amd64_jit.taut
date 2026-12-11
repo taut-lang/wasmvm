@@ -1,0 +1,277 @@
+// Verified x86-64 (AMD64) Native JIT Compiler Core (`SysV AMD64 ABI`: rdi=a0, rsi=a1, rdx=ctx -> rax).
+// Compiles WebAssembly Core arithmetic, locals, control flow (block/loop/if/else/br/br_if/return),
+// and 8 GiB guard-page linear memory loads/stores using L0Fast-verified `amd64_enc.taut` encoders.
+// Linear typestate `WritableCodeBuf` guarantees W^X code sealing on x86-64 hosts.
+
+import wasmvm.wasm.{WasmError}
+import wasmvm.core.module.{
+    ValidatedModule, ValidatedFunc,
+    OP_NOP, OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE, OP_END, OP_BR, OP_BR_IF, OP_RETURN, OP_DROP, OP_SELECT,
+    OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE,
+    OP_I32_LOAD, OP_I32_STORE, OP_I64_LOAD, OP_I64_STORE,
+    OP_I32_CONST, OP_I64_CONST,
+    OP_I32_EQZ, OP_I32_EQ, OP_I32_NE, OP_I32_LT_S, OP_I32_LT_U, OP_I32_GT_S, OP_I32_GT_U, OP_I32_LE_S, OP_I32_LE_U, OP_I32_GE_S, OP_I32_GE_U,
+    OP_I32_ADD, OP_I32_SUB, OP_I32_MUL, OP_I32_AND, OP_I32_OR, OP_I32_XOR,
+    OP_I64_ADD, OP_I64_SUB, OP_I64_MUL, OP_I64_AND, OP_I64_OR, OP_I64_XOR,
+}
+import wasmvm.platform.native.{WritableCodeBuf}
+
+record X64Block {
+    opcode UInt16
+    start_byte Int
+    else_patch Int
+    end_patches List[Int]
+}
+
+pub record CompiledAmd64Result {
+    func_offsets List[Int]
+    supported List[Bool]
+    code_bytes Bytes
+}
+
+pure fn patch_x64_rel32(inout buf WritableCodeBuf, patch_off Int, target_off Int) {
+    let rel = (target_off - (patch_off + 4)) as Int32
+    buf.patch_u32_le(patch_off, rel as UInt32)
+}
+
+// Compile a validated module to verified x86-64 machine code (SysV ABI, R12=mem0_base, R13=ctx).
+pub pure fn compile_module_amd64_bytes(vm ValidatedModule) CompiledAmd64Result {
+    var buf = WritableCodeBuf.with_capacity(1024)
+    var offs List[Int] = []
+    var supported List[Bool] = []
+    var fi = 0
+    while fi < vm.funcs.len() {
+        let start = buf.len()
+        offs.push(start)
+        let ok = compile_func_amd64(vm, fi, buf)
+        supported.push(ok)
+        fi += 1
+    }
+    let out_bytes = buf.bytes
+    buf.discard_buf()
+    CompiledAmd64Result {
+        func_offsets = offs,
+        supported = supported,
+        code_bytes = out_bytes,
+    }
+}
+
+pure fn compile_func_amd64(vm ValidatedModule, local_fidx Int, inout buf WritableCodeBuf) Bool {
+    let vf = vm.funcs[local_fidx]
+    let ft = vm.raw.types[vf.body.type_idx].func_ty
+    let nparams = ft.params.len()
+    let nlocals = nparams + vf.body.local_types.len()
+    if nparams > 2 || ft.results.len() > 1 || nlocals > 64 {
+        return false
+    }
+
+    // SysV AMD64 prologue: save rbp, rbx, r12, r13; allocate local slots at [rsp + slot*8]
+    emit_x64_push(buf, RBP)
+    emit_x64_push(buf, RBX)
+    emit_x64_push(buf, R12)
+    emit_x64_push(buf, R13)
+    let frame_sz = (((nlocals + 2) * 8 + 15) / 16) * 16
+    emit_x64_sub_rsp_imm32(buf, frame_sz as UInt32)
+
+    // r13 = ctx (rdx), r12 = ctx->mem0_base ([r13 + 0])
+    emit_x64_mov_rr(buf, true, R13, RDX)
+    emit_x64_load_disp32(buf, true, R12, R13, 0u32)
+
+    // Store params (rdi, rsi) into local slots and zero remaining locals
+    if nparams >= 1 { emit_x64_store_disp32(buf, true, RSP, 0u32, RDI) }
+    if nparams >= 2 { emit_x64_store_disp32(buf, true, RSP, 8u32, RSI) }
+    var li = nparams
+    if li < nlocals {
+        emit_x64_xor_rr(buf, false, RAX, RAX)
+        while li < nlocals {
+            emit_x64_store_disp32(buf, true, RSP, (li * 8) as UInt32, RAX)
+            li += 1
+        }
+    }
+
+    var blocks List[X64Block] = [
+        X64Block { opcode = OP_BLOCK, start_byte = buf.len(), else_patch = -1, end_patches = [] }
+    ]
+    var ret_patches List[Int] = []
+    var vdepth = 0
+    let code = vf.body.code
+    var pc = 0
+    while pc < code.len() {
+        let ins = code[pc]
+        let op = ins.op
+        if op == OP_NOP {
+            // no-op
+        } else if op == OP_I32_CONST {
+            emit_x64_mov_ri32(buf, RAX, ins.imm_a as UInt32)
+            emit_x64_push(buf, RAX)
+            vdepth += 1
+        } else if op == OP_I64_CONST {
+            emit_x64_mov_ri32(buf, RAX, ins.imm_a as UInt32)
+            emit_x64_push(buf, RAX)
+            vdepth += 1
+        } else if op == OP_LOCAL_GET {
+            let idx = ins.imm_a as Int
+            emit_x64_load_disp32(buf, true, RAX, RSP, (idx * 8) as UInt32)
+            emit_x64_push(buf, RAX)
+            vdepth += 1
+        } else if op == OP_LOCAL_SET {
+            let idx = ins.imm_a as Int
+            emit_x64_pop(buf, RAX)
+            vdepth -= 1
+            emit_x64_store_disp32(buf, true, RSP, (idx * 8) as UInt32, RAX)
+        } else if op == OP_LOCAL_TEE {
+            let idx = ins.imm_a as Int
+            emit_x64_load_disp32(buf, true, RAX, RSP, 0u32)
+            // Keep value on operand stack (pushed above locals frame -> pop+push)
+            emit_x64_pop(buf, RAX)
+            emit_x64_store_disp32(buf, true, RSP, (idx * 8) as UInt32, RAX)
+            emit_x64_push(buf, RAX)
+        } else if op == OP_DROP {
+            emit_x64_pop(buf, RAX)
+            vdepth -= 1
+        } else if op == OP_I32_ADD || op == OP_I32_SUB || op == OP_I32_MUL || op == OP_I32_AND || op == OP_I32_OR || op == OP_I32_XOR {
+            emit_x64_pop(buf, RCX)
+            emit_x64_pop(buf, RAX)
+            vdepth -= 1
+            if op == OP_I32_ADD { emit_x64_add_rr(buf, false, RAX, RCX) }
+            else if op == OP_I32_SUB { emit_x64_sub_rr(buf, false, RAX, RCX) }
+            else if op == OP_I32_MUL { emit_x64_imul_rr(buf, false, RAX, RCX) }
+            else if op == OP_I32_AND { emit_x64_and_rr(buf, false, RAX, RCX) }
+            else if op == OP_I32_OR { emit_x64_or_rr(buf, false, RAX, RCX) }
+            else { emit_x64_xor_rr(buf, false, RAX, RCX) }
+            emit_x64_push(buf, RAX)
+        } else if op == OP_I64_ADD || op == OP_I64_SUB || op == OP_I64_MUL || op == OP_I64_AND || op == OP_I64_OR || op == OP_I64_XOR {
+            emit_x64_pop(buf, RCX)
+            emit_x64_pop(buf, RAX)
+            vdepth -= 1
+            if op == OP_I64_ADD { emit_x64_add_rr(buf, true, RAX, RCX) }
+            else if op == OP_I64_SUB { emit_x64_sub_rr(buf, true, RAX, RCX) }
+            else if op == OP_I64_MUL { emit_x64_imul_rr(buf, true, RAX, RCX) }
+            else if op == OP_I64_AND { emit_x64_and_rr(buf, true, RAX, RCX) }
+            else if op == OP_I64_OR { emit_x64_or_rr(buf, true, RAX, RCX) }
+            else { emit_x64_xor_rr(buf, true, RAX, RCX) }
+            emit_x64_push(buf, RAX)
+        } else if op == OP_I32_EQZ {
+            emit_x64_pop(buf, RAX)
+            emit_x64_test_rr(buf, false, RAX, RAX)
+            emit_x64_setcc_eax(buf, 0x94u8) // SETE
+            emit_x64_push(buf, RAX)
+        } else if op >= OP_I32_EQ && op <= OP_I32_GE_U {
+            emit_x64_pop(buf, RCX)
+            emit_x64_pop(buf, RAX)
+            vdepth -= 1
+            emit_x64_cmp_rr(buf, false, RAX, RCX)
+            let cc = if op == OP_I32_EQ { 0x94u8 }
+                else if op == OP_I32_NE { 0x95u8 }
+                else if op == OP_I32_LT_S { 0x9Cu8 }
+                else if op == OP_I32_LT_U { 0x92u8 }
+                else if op == OP_I32_GT_S { 0x9Fu8 }
+                else if op == OP_I32_GT_U { 0x97u8 }
+                else if op == OP_I32_LE_S { 0x9Eu8 }
+                else if op == OP_I32_LE_U { 0x96u8 }
+                else if op == OP_I32_GE_S { 0x9Du8 }
+                else { 0x93u8 }
+            emit_x64_setcc_eax(buf, cc)
+            emit_x64_push(buf, RAX)
+        } else if op == OP_I32_LOAD || op == OP_I64_LOAD {
+            emit_x64_pop(buf, RAX)
+            // Zero-extend 32-bit addr (`mov eax, eax`), add mem0_base (R12)
+            emit_x64_mov_rr(buf, false, RAX, RAX)
+            emit_x64_add_rr(buf, true, RAX, R12)
+            emit_x64_load_disp32(buf, op == OP_I64_LOAD, RAX, RAX, ins.imm_a as UInt32)
+            emit_x64_push(buf, RAX)
+        } else if op == OP_I32_STORE || op == OP_I64_STORE {
+            emit_x64_pop(buf, RCX) // val
+            emit_x64_pop(buf, RAX) // addr
+            vdepth -= 2
+            emit_x64_mov_rr(buf, false, RAX, RAX)
+            emit_x64_add_rr(buf, true, RAX, R12)
+            emit_x64_store_disp32(buf, op == OP_I64_STORE, RAX, ins.imm_a as UInt32, RCX)
+        } else if op == OP_BLOCK || op == OP_LOOP {
+            blocks.push(X64Block { opcode = op, start_byte = buf.len(), else_patch = -1, end_patches = [] })
+        } else if op == OP_IF {
+            emit_x64_pop(buf, RAX)
+            vdepth -= 1
+            emit_x64_test_rr(buf, false, RAX, RAX)
+            let ep = emit_x64_jcc_rel32(buf, 0x84u8, 0i32) // JE else/end
+            blocks.push(X64Block { opcode = OP_IF, start_byte = buf.len(), else_patch = ep, end_patches = [] })
+        } else if op == OP_ELSE {
+            let bi = blocks.len() - 1
+            let ep = emit_x64_jmp_rel32(buf, 0i32)
+            var b = blocks[bi]
+            b.end_patches.push(ep)
+            if b.else_patch >= 0 {
+                patch_x64_rel32(buf, b.else_patch, buf.len())
+            }
+            blocks[bi] = X64Block { ..b, else_patch = -1 }
+        } else if op == OP_BR || op == OP_BR_IF {
+            let depth = ins.imm_a as Int
+            if depth < 0 || depth >= blocks.len() { return false }
+            let ti = blocks.len() - 1 - depth
+            let tb = blocks[ti]
+            if op == OP_BR_IF {
+                emit_x64_pop(buf, RAX)
+                vdepth -= 1
+                emit_x64_test_rr(buf, false, RAX, RAX)
+                if tb.opcode == OP_LOOP {
+                    let rel = (tb.start_byte - (buf.len() + 6)) as Int32
+                    discard emit_x64_jcc_rel32(buf, 0x85u8, rel) // JNE loop_head
+                } else {
+                    let p = emit_x64_jcc_rel32(buf, 0x85u8, 0i32)
+                    var tb2 = blocks[ti]
+                    tb2.end_patches.push(p)
+                    blocks[ti] = tb2
+                }
+            } else {
+                if tb.opcode == OP_LOOP {
+                    let rel = (tb.start_byte - (buf.len() + 5)) as Int32
+                    discard emit_x64_jmp_rel32(buf, rel)
+                } else {
+                    let p = emit_x64_jmp_rel32(buf, 0i32)
+                    var tb2 = blocks[ti]
+                    tb2.end_patches.push(p)
+                    blocks[ti] = tb2
+                }
+            }
+        } else if op == OP_RETURN {
+            if ft.results.len() == 1 && vdepth > 0 {
+                emit_x64_pop(buf, RAX)
+            }
+            ret_patches.push(emit_x64_jmp_rel32(buf, 0i32))
+        } else if op == OP_END {
+            if blocks.len() == 0 { return false }
+            let b = blocks[blocks.len() - 1]
+            discard blocks.pop()
+            if b.else_patch >= 0 {
+                patch_x64_rel32(buf, b.else_patch, buf.len())
+            }
+            var pi = 0
+            while pi < b.end_patches.len() {
+                patch_x64_rel32(buf, b.end_patches[pi], buf.len())
+                pi += 1
+            }
+        } else {
+            return false
+        }
+        pc += 1
+    }
+
+    if ft.results.len() == 1 && vdepth > 0 {
+        emit_x64_pop(buf, RAX)
+    } else if ft.results.len() == 0 {
+        emit_x64_xor_rr(buf, false, RAX, RAX)
+    }
+    let epi = buf.len()
+    var rpi = 0
+    while rpi < ret_patches.len() {
+        patch_x64_rel32(buf, ret_patches[rpi], epi)
+        rpi += 1
+    }
+    emit_x64_add_rsp_imm32(buf, frame_sz as UInt32)
+    emit_x64_pop(buf, R13)
+    emit_x64_pop(buf, R12)
+    emit_x64_pop(buf, RBX)
+    emit_x64_pop(buf, RBP)
+    emit_x64_ret(buf)
+    true
+}

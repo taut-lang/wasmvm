@@ -1,0 +1,939 @@
+// End-to-End WebAssembly Component Model + WASI Preview 2 (0.2.x) & Preview 3 (0.3.x Async) Runner!
+// Executes real upstream Rust/wit-component WASI P2 and P3 `.wasm` components directly on Taut's
+// resumable core engine with zero-GC Canonical ABI streams, futures, waitable sets, and `cabi_realloc`.
+
+import std.collections
+import std.os.io
+import std.time
+import wasmvm.wasm.{WasmError, ErrorKind, FeatureSet, Value}
+import wasmvm.core.module.{ExternalKind}
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.engine.state.{Instance, StoreConfig}
+import wasmvm.engine.execute.{ExecSession, StepOutcome, instantiate_no_start, resume_session, call_func}
+import wasmvm.component.{is_component_binary, decode_component}
+
+const CM_BLOCKED UInt32 = 0xFFFFFFFFu32
+const CM_STATUS_COMPLETED UInt32 = 0u32
+const CM_STATUS_DROPPED UInt32 = 1u32
+const CM_STATUS_CANCELLED UInt32 = 2u32
+
+const CM_EVENT_NONE UInt32 = 0u32
+const CM_EVENT_STREAM_READ UInt32 = 2u32
+const CM_EVENT_STREAM_WRITE UInt32 = 3u32
+const CM_EVENT_FUTURE_READ UInt32 = 4u32
+const CM_EVENT_FUTURE_WRITE UInt32 = 5u32
+
+pub record ComponentRunConfig {
+    args List[Text]
+    env List[(Text, Text)]
+    stdin_buf Bytes
+    capture_stdio Bool
+    deterministic_seed UInt64
+}
+
+impl ComponentRunConfig {
+    pub pure fn sandboxed(args List[Text]) ComponentRunConfig {
+        ComponentRunConfig {
+            args = args,
+            env = [],
+            stdin_buf = Bytes.new(0),
+            capture_stdio = false,
+            deterministic_seed = 0u64,
+        }
+    }
+}
+
+record CmEvent {
+    code UInt32
+    waitable UInt32
+    payload UInt32
+}
+
+record CmStream {
+    read_handle Int
+    write_handle Int
+    read_open Bool
+    write_open Bool
+    sink Int // 0=pipe, 1=stdout, 2=stderr
+    buf Bytes
+    linked_future_idx Int // >= 0 when host stdout/stderr write-via-stream owns completion future
+    read_ws Int
+    write_ws Int
+    has_pending_read Bool
+    pending_read_ptr UInt32
+    pending_read_cap Int
+    has_pending_write Bool
+    pending_write_ptr UInt32
+    pending_write_len Int
+}
+
+record CmFuture {
+    read_handle Int
+    write_handle Int
+    read_open Bool
+    write_open Bool
+    ready Bool
+    val_byte UInt8
+    read_ws Int
+    write_ws Int
+    has_pending_read Bool
+    pending_read_ptr UInt32
+}
+
+record CmWaitSet {
+    active Bool
+    events List[CmEvent]
+}
+
+pub record ComponentRuntime {
+    config ComponentRunConfig
+    realloc_idx Int
+    rng_state UInt64
+    insecure_seed_a UInt64
+    insecure_seed_b UInt64
+    context_0 UInt32
+    stdout_captured Bytes
+    stderr_captured Bytes
+    stdin_pos Int
+    exited Bool
+    exit_code Int
+    task_returned Bool
+    task_exit_code Int
+    // Handle table: index 0 unused; handles 1..
+    // kind: 1=stream_r, 2=stream_w, 3=future_r, 4=future_w, 5=pollable, 6=p2_stdin, 7=p2_stdout, 8=p2_stderr
+    h_kind List[Int]
+    h_idx List[Int]
+    streams List[CmStream]
+    futures List[CmFuture]
+    wait_sets List[CmWaitSet]
+}
+
+pure fn strip_version(mod_name Text) Text {
+    match mod_name.find("@") {
+        Some(at) => mod_name[..at]
+        None => mod_name
+    }
+}
+
+pure fn str_contains(s Text, sub Text) Bool {
+    match s.find(sub) {
+        Some(_) => true
+        None => false
+    }
+}
+
+impl ComponentRuntime {
+    pub pure fn new(config ComponentRunConfig, realloc_idx Int) ComponentRuntime {
+        let seed = if config.deterministic_seed != 0u64 { config.deterministic_seed } else { 0x9E3779B97F4A7C15u64 }
+        // Pre-populate handle 0 (unused), 1 (p2_stdin), 2 (p2_stdout), 3 (p2_stderr)
+        ComponentRuntime {
+            config = config,
+            realloc_idx = realloc_idx,
+            rng_state = seed,
+            insecure_seed_a = seed ^ 0xA5A5A5A55A5A5A5Au64,
+            insecure_seed_b = seed.wrapping_mul(0xBF58476D1CE4E5B9u64) ^ 0x123456789ABCDEF0u64,
+            context_0 = 0u32,
+            stdout_captured = Bytes.new(0),
+            stderr_captured = Bytes.new(0),
+            stdin_pos = 0,
+            exited = false,
+            exit_code = 0,
+            task_returned = false,
+            task_exit_code = 0,
+            h_kind = [0, 6, 7, 8],
+            h_idx = [0, 0, 0, 0],
+            streams = [],
+            futures = [],
+            wait_sets = [CmWaitSet { active = false, events = [] }], // index 0 unused
+        }
+    }
+
+    fn alloc_handle(inout self, kind Int, idx Int) Int {
+        let h = self.h_kind.len()
+        self.h_kind.push(kind)
+        self.h_idx.push(idx)
+        h
+    }
+
+    fn push_event(inout self, ws Int, code UInt32, waitable Int, payload UInt32) {
+        if ws > 0 && ws < self.wait_sets.len() && self.wait_sets[ws].active {
+            var evs = self.wait_sets[ws].events
+            evs.push(CmEvent { code = code, waitable = waitable as UInt32, payload = payload })
+            self.wait_sets[ws] = CmWaitSet { active = true, events = evs }
+        }
+    }
+
+    fn pop_event(inout self, ws Int) Option[CmEvent] {
+        if ws <= 0 || ws >= self.wait_sets.len() || !self.wait_sets[ws].active {
+            return None
+        }
+        let evs = self.wait_sets[ws].events
+        if evs.len() == 0 { return None }
+        let first = evs[0]
+        var rest List[CmEvent] = []
+        var i = 1
+        while i < evs.len() {
+            rest.push(evs[i])
+            i += 1
+        }
+        self.wait_sets[ws] = CmWaitSet { active = true, events = rest }
+        Some(first)
+    }
+
+    fn emit_stdout(inout self, data Bytes) {
+        if self.config.capture_stdio {
+            self.stdout_captured.append(data)
+        } else {
+            io.print(data.to_text())
+        }
+    }
+
+    fn emit_stderr(inout self, data Bytes) {
+        if self.config.capture_stdio {
+            self.stderr_captured.append(data)
+        } else {
+            io.eprint(data.to_text())
+        }
+    }
+
+    fn next_rand_u64(inout self) UInt64 {
+        var z = self.rng_state.wrapping_add(0x9E3779B97F4A7C15u64)
+        self.rng_state = z
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EBu64)
+        z ^ (z >> 31)
+    }
+
+    fn cabi_alloc(inout self, inout inst Instance, align Int, size Int) Result[UInt32, WasmError] {
+        if size == 0 { return Ok(0u32) }
+        if self.realloc_idx < 0 {
+            return Err(WasmError.link("component missing cabi_realloc export"))
+        }
+        // Isolate suspended caller's operand stack & locals while keeping linear memory/globals mutations!
+        let saved_slo = inst.stack_lo
+        let saved_shi = inst.stack_hi
+        let saved_llo = inst.locals_lo
+        let saved_lhi = inst.locals_hi
+        inst.stack_lo = []
+        inst.stack_hi = []
+        inst.locals_lo = []
+        inst.locals_hi = []
+        let res_r = call_func(inst, self.realloc_idx, [
+            Value.i32(0i32),
+            Value.i32(0i32),
+            Value.i32(align as Int32),
+            Value.i32(size as Int32),
+        ])
+        inst.stack_lo = saved_slo
+        inst.stack_hi = saved_shi
+        inst.locals_lo = saved_llo
+        inst.locals_hi = saved_lhi
+        let res = res_r?
+        if res.len() == 0 {
+            return Err(WasmError.link("cabi_realloc returned no value"))
+        }
+        Ok(res[0].lo as UInt32)
+    }
+
+    fn new_stream_pair(inout self) UInt64 {
+        let sidx = self.streams.len()
+        let rh = self.alloc_handle(1, sidx)
+        let wh = self.alloc_handle(2, sidx)
+        self.streams.push(CmStream {
+            read_handle = rh,
+            write_handle = wh,
+            read_open = true,
+            write_open = true,
+            sink = 0,
+            buf = Bytes.new(0),
+            linked_future_idx = -1,
+            read_ws = 0,
+            write_ws = 0,
+            has_pending_read = false,
+            pending_read_ptr = 0u32,
+            pending_read_cap = 0,
+            has_pending_write = false,
+            pending_write_ptr = 0u32,
+            pending_write_len = 0,
+        })
+        (((wh as UInt64) & 0xFFFFFFFFu64) << 32) | ((rh as UInt64) & 0xFFFFFFFFu64)
+    }
+
+    fn new_future_pair(inout self) UInt64 {
+        let fidx = self.futures.len()
+        let rh = self.alloc_handle(3, fidx)
+        let wh = self.alloc_handle(4, fidx)
+        self.futures.push(CmFuture {
+            read_handle = rh,
+            write_handle = wh,
+            read_open = true,
+            write_open = true,
+            ready = false,
+            val_byte = 0u8,
+            read_ws = 0,
+            write_ws = 0,
+            has_pending_read = false,
+            pending_read_ptr = 0u32,
+        })
+        (((wh as UInt64) & 0xFFFFFFFFu64) << 32) | ((rh as UInt64) & 0xFFFFFFFFu64)
+    }
+
+    fn resolve_future(inout self, fidx Int, val UInt8, inout inst Instance) Result[Int, WasmError] {
+        if fidx < 0 || fidx >= self.futures.len() { return Ok(0) }
+        var f = self.futures[fidx]
+        f = CmFuture { ..f, ready = true, val_byte = val }
+        if f.has_pending_read {
+            var mem = inst.memories[0]
+            discard mem.store_u8(f.pending_read_ptr as UInt64, 0u64, val, -1)?
+            inst.memories[0] = mem
+            let rws = f.read_ws
+            let rh = f.read_handle
+            f = CmFuture { ..f, has_pending_read = false }
+            self.futures[fidx] = f
+            self.push_event(rws, CM_EVENT_FUTURE_READ, rh, CM_STATUS_COMPLETED)
+        } else {
+            self.futures[fidx] = f
+        }
+        Ok(0)
+    }
+
+    pub fn dispatch(inout self, mod_name Text, fn_name Text, args List[Value], inout inst Instance) Result[List[Value], WasmError] {
+        let base_mod = strip_version(mod_name)
+
+        // --- Component Model Async Canonical Builtins ---
+        if str_contains(fn_name, "[task-return]") {
+            let disc = if args.len() > 0 { args[0].lo as UInt32 } else { 0u32 }
+            self.task_returned = true
+            self.task_exit_code = if disc == 0u32 { 0 } else { 1 }
+            return Ok([])
+        }
+        if fn_name == "[task-cancel]" {
+            self.task_returned = true
+            self.task_exit_code = 1
+            return Ok([])
+        }
+        if fn_name == "[context-get-0]" {
+            return Ok([Value.i32(self.context_0 as Int32)])
+        }
+        if fn_name == "[context-set-0]" {
+            self.context_0 = if args.len() > 0 { args[0].lo as UInt32 } else { 0u32 }
+            return Ok([])
+        }
+        if fn_name == "[waitable-set-new]" {
+            let ws = self.wait_sets.len()
+            self.wait_sets.push(CmWaitSet { active = true, events = [] })
+            return Ok([Value.i32(ws as Int32)])
+        }
+        if fn_name == "[waitable-set-drop]" {
+            let ws = if args.len() > 0 { (args[0].lo as UInt32) as Int } else { 0 }
+            if ws > 0 && ws < self.wait_sets.len() {
+                self.wait_sets[ws] = CmWaitSet { active = false, events = [] }
+            }
+            return Ok([])
+        }
+        if fn_name == "[waitable-join]" {
+            let wh = (args[0].lo as UInt32) as Int
+            let ws = (args[1].lo as UInt32) as Int
+            if wh > 0 && wh < self.h_kind.len() {
+                let k = self.h_kind[wh]
+                let idx = self.h_idx[wh]
+                if k == 1 { self.streams[idx] = CmStream { ..self.streams[idx], read_ws = ws } }
+                else if k == 2 { self.streams[idx] = CmStream { ..self.streams[idx], write_ws = ws } }
+                else if k == 3 { self.futures[idx] = CmFuture { ..self.futures[idx], read_ws = ws } }
+                else if k == 4 { self.futures[idx] = CmFuture { ..self.futures[idx], write_ws = ws } }
+            }
+            return Ok([])
+        }
+        if fn_name == "[waitable-set-poll]" || fn_name == "[waitable-set-wait]" {
+            let ws = (args[0].lo as UInt32) as Int
+            let retptr = args[1].lo as UInt32
+            match self.pop_event(ws) {
+                Some(ev) => {
+                    var mem = inst.memories[0]
+                    discard mem.store_u32(retptr as UInt64, 0u64, ev.waitable, -1)?
+                    discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, ev.payload, -1)?
+                    inst.memories[0] = mem
+                    return Ok([Value.i32(ev.code as Int32)])
+                }
+                None => {
+                    var mem = inst.memories[0]
+                    discard mem.store_u32(retptr as UInt64, 0u64, 0u32, -1)?
+                    discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, 0u32, -1)?
+                    inst.memories[0] = mem
+                    return Ok([Value.i32(CM_EVENT_NONE as Int32)])
+                }
+            }
+        }
+        if str_contains(fn_name, "[stream-new-") {
+            let packed = self.new_stream_pair()
+            return Ok([Value.i64(packed as Int64)])
+        }
+        if str_contains(fn_name, "[future-new-") {
+            let packed = self.new_future_pair()
+            return Ok([Value.i64(packed as Int64)])
+        }
+        if str_contains(fn_name, "[stream-write-") {
+            let h = (args[0].lo as UInt32) as Int
+            let ptr = args[1].lo as UInt32
+            let cnt = (args[2].lo as UInt32) as Int
+            if h <= 0 || h >= self.h_kind.len() || self.h_kind[h] != 2 {
+                return Ok([Value.i32(CM_STATUS_DROPPED as Int32)])
+            }
+            let sidx = self.h_idx[h]
+            var st = self.streams[sidx]
+            if !st.read_open && st.sink == 0 {
+                return Ok([Value.i32(CM_STATUS_DROPPED as Int32)])
+            }
+            let is_unit = str_contains(fn_name, "-unit]")
+            if st.sink == 1 || st.sink == 2 {
+                if cnt > 0 && !is_unit {
+                    let chunk = inst.memories[0].read_slice(ptr as UInt64, cnt, -1)?
+                    if st.sink == 1 { self.emit_stdout(chunk) } else { self.emit_stderr(chunk) }
+                }
+                let code = ((cnt as UInt32) << 4) | CM_STATUS_COMPLETED
+                return Ok([Value.i32(code as Int32)])
+            }
+            // Pipe stream: deliver to pending reader or buffer!
+            if st.has_pending_read {
+                let take = if cnt < st.pending_read_cap { cnt } else { st.pending_read_cap }
+                if take > 0 && !is_unit {
+                    let chunk = inst.memories[0].read_slice(ptr as UInt64, take, -1)?
+                    var mem = inst.memories[0]
+                    discard mem.write_bytes_at(st.pending_read_ptr as UInt64, chunk, 0, take, -1)?
+                    inst.memories[0] = mem
+                }
+                let rws = st.read_ws
+                let rh = st.read_handle
+                self.streams[sidx] = CmStream { ..st, has_pending_read = false }
+                let ev_pay = ((take as UInt32) << 4) | CM_STATUS_COMPLETED
+                self.push_event(rws, CM_EVENT_STREAM_READ, rh, ev_pay)
+                return Ok([Value.i32(ev_pay as Int32)])
+            }
+            if cnt > 0 && !is_unit {
+                let chunk = inst.memories[0].read_slice(ptr as UInt64, cnt, -1)?
+                var b = st.buf
+                b.append(chunk)
+                self.streams[sidx] = CmStream { ..st, buf = b }
+                let code = ((cnt as UInt32) << 4) | CM_STATUS_COMPLETED
+                return Ok([Value.i32(code as Int32)])
+            }
+            let code = ((cnt as UInt32) << 4) | CM_STATUS_COMPLETED
+            return Ok([Value.i32(code as Int32)])
+        }
+        if str_contains(fn_name, "[stream-read-") {
+            let h = (args[0].lo as UInt32) as Int
+            let ptr = args[1].lo as UInt32
+            let cap = (args[2].lo as UInt32) as Int
+            if h <= 0 || h >= self.h_kind.len() || self.h_kind[h] != 1 {
+                return Ok([Value.i32(CM_STATUS_DROPPED as Int32)])
+            }
+            let sidx = self.h_idx[h]
+            var st = self.streams[sidx]
+            if len(st.buf) > 0 {
+                let take = if cap < len(st.buf) { cap } else { len(st.buf) }
+                if take > 0 {
+                    var mem = inst.memories[0]
+                    discard mem.write_bytes_at(ptr as UInt64, st.buf, 0, take, -1)?
+                    inst.memories[0] = mem
+                    var rem = Bytes.zeroed(len(st.buf) - take)
+                    var k = 0
+                    while k < len(rem) { rem[k] = st.buf[take + k]; k += 1 }
+                    self.streams[sidx] = CmStream { ..st, buf = rem }
+                }
+                let code = ((take as UInt32) << 4) | CM_STATUS_COMPLETED
+                return Ok([Value.i32(code as Int32)])
+            }
+            if !st.write_open {
+                return Ok([Value.i32(CM_STATUS_DROPPED as Int32)])
+            }
+            self.streams[sidx] = CmStream { ..st, has_pending_read = true, pending_read_ptr = ptr, pending_read_cap = cap }
+            return Ok([Value.i32(CM_BLOCKED as Int32)])
+        }
+        if str_contains(fn_name, "[stream-cancel-read-") || str_contains(fn_name, "[stream-cancel-write-") {
+            let h = (args[0].lo as UInt32) as Int
+            if h > 0 && h < self.h_kind.len() {
+                let sidx = self.h_idx[h]
+                if self.h_kind[h] == 1 {
+                    self.streams[sidx] = CmStream { ..self.streams[sidx], has_pending_read = false }
+                } else if self.h_kind[h] == 2 {
+                    self.streams[sidx] = CmStream { ..self.streams[sidx], has_pending_write = false }
+                }
+            }
+            return Ok([Value.i32(CM_STATUS_CANCELLED as Int32)])
+        }
+        if str_contains(fn_name, "[stream-drop-writable-") {
+            let h = (args[0].lo as UInt32) as Int
+            if h > 0 && h < self.h_kind.len() && self.h_kind[h] == 2 {
+                let sidx = self.h_idx[h]
+                let st = self.streams[sidx]
+                self.streams[sidx] = CmStream { ..st, write_open = false }
+                if st.has_pending_read {
+                    self.streams[sidx] = CmStream { ..self.streams[sidx], has_pending_read = false }
+                    self.push_event(st.read_ws, CM_EVENT_STREAM_READ, st.read_handle, CM_STATUS_DROPPED)
+                }
+                if st.linked_future_idx >= 0 {
+                    discard self.resolve_future(st.linked_future_idx, 0u8, inst)?
+                }
+            }
+            return Ok([])
+        }
+        if str_contains(fn_name, "[stream-drop-readable-") {
+            let h = (args[0].lo as UInt32) as Int
+            if h > 0 && h < self.h_kind.len() && self.h_kind[h] == 1 {
+                let sidx = self.h_idx[h]
+                self.streams[sidx] = CmStream { ..self.streams[sidx], read_open = false }
+            }
+            return Ok([])
+        }
+        if str_contains(fn_name, "[future-read-") {
+            let h = (args[0].lo as UInt32) as Int
+            let ptr = args[1].lo as UInt32
+            if h <= 0 || h >= self.h_kind.len() || self.h_kind[h] != 3 {
+                return Ok([Value.i32(CM_STATUS_DROPPED as Int32)])
+            }
+            let fidx = self.h_idx[h]
+            let f = self.futures[fidx]
+            if f.ready {
+                var mem = inst.memories[0]
+                discard mem.store_u8(ptr as UInt64, 0u64, f.val_byte, -1)?
+                inst.memories[0] = mem
+                return Ok([Value.i32(CM_STATUS_COMPLETED as Int32)])
+            }
+            if !f.write_open {
+                return Ok([Value.i32(CM_STATUS_DROPPED as Int32)])
+            }
+            self.futures[fidx] = CmFuture { ..f, has_pending_read = true, pending_read_ptr = ptr }
+            return Ok([Value.i32(CM_BLOCKED as Int32)])
+        }
+        if str_contains(fn_name, "[future-write-") {
+            let h = (args[0].lo as UInt32) as Int
+            let ptr = args[1].lo as UInt32
+            if h <= 0 || h >= self.h_kind.len() || self.h_kind[h] != 4 {
+                return Ok([Value.i32(CM_STATUS_DROPPED as Int32)])
+            }
+            let fidx = self.h_idx[h]
+            let v = inst.memories[0].load_u8(ptr as UInt64, 0u64, -1)?
+            discard self.resolve_future(fidx, v, inst)?
+            return Ok([Value.i32(CM_STATUS_COMPLETED as Int32)])
+        }
+        if str_contains(fn_name, "[future-cancel-") {
+            return Ok([Value.i32(CM_STATUS_CANCELLED as Int32)])
+        }
+        if str_contains(fn_name, "[future-drop-") || str_contains(fn_name, "[resource-drop]") || fn_name == "[subtask-drop]" {
+            return Ok([])
+        }
+
+        // --- WASI CLI 0.2 & 0.3 ---
+        if base_mod == "wasi:cli/stdout" && fn_name == "write-via-stream" {
+            let rh = (args[0].lo as UInt32) as Int
+            let fpack = self.new_future_pair()
+            let f_rh = (fpack & 0xFFFFFFFFu64) as Int
+            let fidx = self.h_idx[f_rh]
+            if rh > 0 && rh < self.h_kind.len() && self.h_kind[rh] == 1 {
+                let sidx = self.h_idx[rh]
+                let st = self.streams[sidx]
+                // Flush any already-buffered bytes immediately!
+                if len(st.buf) > 0 {
+                    self.emit_stdout(st.buf)
+                }
+                self.streams[sidx] = CmStream { ..st, sink = 1, buf = Bytes.new(0), linked_future_idx = fidx }
+                if !st.write_open {
+                    discard self.resolve_future(fidx, 0u8, inst)?
+                }
+            } else {
+                discard self.resolve_future(fidx, 0u8, inst)?
+            }
+            return Ok([Value.i32(f_rh as Int32)])
+        }
+        if base_mod == "wasi:cli/stderr" && fn_name == "write-via-stream" {
+            let rh = (args[0].lo as UInt32) as Int
+            let fpack = self.new_future_pair()
+            let f_rh = (fpack & 0xFFFFFFFFu64) as Int
+            let fidx = self.h_idx[f_rh]
+            if rh > 0 && rh < self.h_kind.len() && self.h_kind[rh] == 1 {
+                let sidx = self.h_idx[rh]
+                let st = self.streams[sidx]
+                if len(st.buf) > 0 { self.emit_stderr(st.buf) }
+                self.streams[sidx] = CmStream { ..st, sink = 2, buf = Bytes.new(0), linked_future_idx = fidx }
+                if !st.write_open {
+                    discard self.resolve_future(fidx, 0u8, inst)?
+                }
+            } else {
+                discard self.resolve_future(fidx, 0u8, inst)?
+            }
+            return Ok([Value.i32(f_rh as Int32)])
+        }
+        if base_mod == "wasi:cli/stdin" && fn_name == "get-stdin" {
+            return Ok([Value.i32(1i32)])
+        }
+        if base_mod == "wasi:cli/stdout" && fn_name == "get-stdout" {
+            return Ok([Value.i32(2i32)])
+        }
+        if base_mod == "wasi:cli/stderr" && fn_name == "get-stderr" {
+            return Ok([Value.i32(3i32)])
+        }
+        if base_mod == "wasi:cli/terminal-stdin" || base_mod == "wasi:cli/terminal-stdout" || base_mod == "wasi:cli/terminal-stderr" {
+            let retptr = args[0].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)? // Option::None
+            inst.memories[0] = mem
+            return Ok([])
+        }
+        if base_mod == "wasi:cli/environment" && fn_name == "get-arguments" {
+            let retptr = args[0].lo as UInt32
+            let n = self.config.args.len()
+            let arr_ptr = if n > 0 { self.cabi_alloc(inst, 4, n * 8)? } else { 0u32 }
+            var i = 0
+            while i < n {
+                let b = Bytes.from_text(self.config.args[i])
+                let sp = if len(b) > 0 { self.cabi_alloc(inst, 1, len(b))? } else { 0u32 }
+                var mem = inst.memories[0]
+                if len(b) > 0 {
+                    discard mem.write_bytes_at(sp as UInt64, b, 0, len(b), -1)?
+                }
+                discard mem.store_u32((arr_ptr as UInt64) + ((i * 8) as UInt64), 0u64, sp, -1)?
+                discard mem.store_u32((arr_ptr as UInt64) + ((i * 8 + 4) as UInt64), 0u64, len(b) as UInt32, -1)?
+                inst.memories[0] = mem
+                i += 1
+            }
+            var mem2 = inst.memories[0]
+            discard mem2.store_u32(retptr as UInt64, 0u64, arr_ptr, -1)?
+            discard mem2.store_u32((retptr as UInt64) + 4u64, 0u64, n as UInt32, -1)?
+            inst.memories[0] = mem2
+            return Ok([])
+        }
+        if base_mod == "wasi:cli/environment" && fn_name == "get-environment" {
+            let retptr = args[0].lo as UInt32
+            let n = self.config.env.len()
+            let arr_ptr = if n > 0 { self.cabi_alloc(inst, 4, n * 16)? } else { 0u32 }
+            var i = 0
+            while i < n {
+                let (ek, ev) = self.config.env[i]
+                let kb = Bytes.from_text(ek)
+                let vb = Bytes.from_text(ev)
+                let kp = if len(kb) > 0 { self.cabi_alloc(inst, 1, len(kb))? } else { 0u32 }
+                let vp = if len(vb) > 0 { self.cabi_alloc(inst, 1, len(vb))? } else { 0u32 }
+                var mem = inst.memories[0]
+                if len(kb) > 0 { discard mem.write_bytes_at(kp as UInt64, kb, 0, len(kb), -1)? }
+                if len(vb) > 0 { discard mem.write_bytes_at(vp as UInt64, vb, 0, len(vb), -1)? }
+                let off = (arr_ptr as UInt64) + ((i * 16) as UInt64)
+                discard mem.store_u32(off + 0u64, 0u64, kp, -1)?
+                discard mem.store_u32(off + 4u64, 0u64, len(kb) as UInt32, -1)?
+                discard mem.store_u32(off + 8u64, 0u64, vp, -1)?
+                discard mem.store_u32(off + 12u64, 0u64, len(vb) as UInt32, -1)?
+                inst.memories[0] = mem
+                i += 1
+            }
+            var mem2 = inst.memories[0]
+            discard mem2.store_u32(retptr as UInt64, 0u64, arr_ptr, -1)?
+            discard mem2.store_u32((retptr as UInt64) + 4u64, 0u64, n as UInt32, -1)?
+            inst.memories[0] = mem2
+            return Ok([])
+        }
+        if base_mod == "wasi:cli/environment" && (fn_name == "initial-cwd" || fn_name == "get-initial-cwd") {
+            let retptr = args[0].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)? // None
+            inst.memories[0] = mem
+            return Ok([])
+        }
+        if base_mod == "wasi:cli/exit" && (fn_name == "exit" || fn_name == "exit-with-code") {
+            let status = if args.len() > 0 { (args[0].lo as UInt32) as Int } else { 0 }
+            self.exited = true
+            self.exit_code = if fn_name == "exit" { if status == 0 { 0 } else { 1 } } else { status & 0xFF }
+            return Err(WasmError.exit_err(self.exit_code))
+        }
+
+        // --- WASI I/O Streams & Poll (0.2) ---
+        if base_mod == "wasi:io/streams" {
+            if fn_name == "[method]output-stream.check-write" {
+                let retptr = args[1].lo as UInt32
+                var mem = inst.memories[0]
+                discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
+                discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)? // Result::Ok
+                discard mem.store_u64((retptr as UInt64) + 8u64, 0u64, 65536u64, -1)?
+                inst.memories[0] = mem
+                return Ok([])
+            }
+            if fn_name == "[method]output-stream.write" || fn_name == "[method]output-stream.blocking-write-and-flush" {
+                let h = (args[0].lo as UInt32) as Int
+                let ptr = args[1].lo as UInt32
+                let n = (args[2].lo as UInt32) as Int
+                let retptr = args[3].lo as UInt32
+                if n > 0 {
+                    let chunk = inst.memories[0].read_slice(ptr as UInt64, n, -1)?
+                    if h == 3 { self.emit_stderr(chunk) } else { self.emit_stdout(chunk) }
+                }
+                var mem = inst.memories[0]
+                discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)? // Result::Ok
+                inst.memories[0] = mem
+                return Ok([])
+            }
+            if fn_name == "[method]output-stream.flush" || fn_name == "[method]output-stream.blocking-flush" {
+                let retptr = args[1].lo as UInt32
+                var mem = inst.memories[0]
+                discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)? // Result::Ok
+                inst.memories[0] = mem
+                return Ok([])
+            }
+            if fn_name == "[method]output-stream.subscribe" || fn_name == "[method]input-stream.subscribe" {
+                let ph = self.alloc_handle(5, 0)
+                return Ok([Value.i32(ph as Int32)])
+            }
+            if fn_name == "[method]input-stream.read" || fn_name == "[method]input-stream.blocking-read" {
+                let max_n = args[1].lo as Int
+                let retptr = args[2].lo as UInt32
+                let rem = len(self.config.stdin_buf) - self.stdin_pos
+                if rem <= 0 {
+                    var mem = inst.memories[0]
+                    discard mem.fill(retptr as UInt64, 0u8, 12u64, -1)?
+                    discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)? // Err(StreamError::Closed)
+                    discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, 1u8, -1)?
+                    inst.memories[0] = mem
+                    return Ok([])
+                }
+                let take = if max_n < rem { max_n } else { rem }
+                let dp = self.cabi_alloc(inst, 1, take)?
+                var mem = inst.memories[0]
+                discard mem.write_bytes_at(dp as UInt64, self.config.stdin_buf, self.stdin_pos, take, -1)?
+                self.stdin_pos += take
+                discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)? // Ok(list<u8>)
+                discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, dp, -1)?
+                discard mem.store_u32((retptr as UInt64) + 8u64, 0u64, take as UInt32, -1)?
+                inst.memories[0] = mem
+                return Ok([])
+            }
+        }
+        if base_mod == "wasi:io/poll" {
+            if fn_name == "[method]pollable.block" {
+                return Ok([])
+            }
+            if fn_name == "[method]pollable.ready" {
+                return Ok([Value.i32(1i32)])
+            }
+            if fn_name == "poll" {
+                let n = (args[1].lo as UInt32) as Int
+                let retptr = args[2].lo as UInt32
+                let arr_p = if n > 0 { self.cabi_alloc(inst, 4, n * 4)? } else { 0u32 }
+                var mem = inst.memories[0]
+                var i = 0
+                while i < n {
+                    discard mem.store_u32((arr_p as UInt64) + ((i * 4) as UInt64), 0u64, i as UInt32, -1)?
+                    i += 1
+                }
+                discard mem.store_u32(retptr as UInt64, 0u64, arr_p, -1)?
+                discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, n as UInt32, -1)?
+                inst.memories[0] = mem
+                return Ok([])
+            }
+        }
+
+        // --- WASI Random (0.2 & 0.3) ---
+        if base_mod == "wasi:random/random" || base_mod == "wasi:random/insecure" || base_mod == "wasi:random/insecure-seed" {
+            if fn_name == "get-random-u64" || fn_name == "get-insecure-random-u64" {
+                return Ok([Value.i64(self.next_rand_u64() as Int64)])
+            }
+            if fn_name == "get-random-bytes" || fn_name == "get-insecure-random-bytes" {
+                let req_len = args[0].lo as Int
+                let retptr = args[1].lo as UInt32
+                if req_len < 0 || req_len > 67108864 {
+                    return Err(WasmError.resource_limit("random byte request out of bounds"))
+                }
+                let bp = if req_len > 0 { self.cabi_alloc(inst, 1, req_len)? } else { 0u32 }
+                var buf = Bytes.zeroed(req_len)
+                var i = 0
+                while i < req_len {
+                    let v = self.next_rand_u64()
+                    var k = 0
+                    while k < 8 && i < req_len {
+                        buf[i] = ((v >> ((k * 8) as UInt64)) & 0xFFu64) as UInt8
+                        i += 1
+                        k += 1
+                    }
+                }
+                var mem = inst.memories[0]
+                if req_len > 0 {
+                    discard mem.write_bytes_at(bp as UInt64, buf, 0, req_len, -1)?
+                }
+                discard mem.store_u32(retptr as UInt64, 0u64, bp, -1)?
+                discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, req_len as UInt32, -1)?
+                inst.memories[0] = mem
+                return Ok([])
+            }
+            if fn_name == "get-insecure-seed" || fn_name == "insecure-seed" {
+                let retptr = args[0].lo as UInt32
+                var mem = inst.memories[0]
+                discard mem.store_u64(retptr as UInt64, 0u64, self.insecure_seed_a, -1)?
+                discard mem.store_u64((retptr as UInt64) + 8u64, 0u64, self.insecure_seed_b, -1)?
+                inst.memories[0] = mem
+                return Ok([])
+            }
+        }
+
+        // --- WASI Clocks (0.2 & 0.3) ---
+        if base_mod == "wasi:clocks/monotonic-clock" {
+            if fn_name == "now" {
+                return Ok([Value.i64(time.monotonic_ns() as Int64)])
+            }
+            if fn_name == "resolution" || fn_name == "get-resolution" {
+                return Ok([Value.i64(1000i64)])
+            }
+            if fn_name == "subscribe-duration" || fn_name == "subscribe-instant" {
+                let ph = self.alloc_handle(5, 0)
+                return Ok([Value.i32(ph as Int32)])
+            }
+        }
+        if base_mod == "wasi:clocks/wall-clock" {
+            if fn_name == "now" {
+                let retptr = args[0].lo as UInt32
+                let ns = time.monotonic_ns() as UInt64
+                var mem = inst.memories[0]
+                discard mem.store_u64(retptr as UInt64, 0u64, 1735689600u64 + (ns / 1000000000u64), -1)?
+                discard mem.store_u32((retptr as UInt64) + 8u64, 0u64, (ns % 1000000000u64) as UInt32, -1)?
+                inst.memories[0] = mem
+                return Ok([])
+            }
+            if fn_name == "resolution" || fn_name == "get-resolution" {
+                let retptr = args[0].lo as UInt32
+                var mem = inst.memories[0]
+                discard mem.store_u64(retptr as UInt64, 0u64, 0u64, -1)?
+                discard mem.store_u32((retptr as UInt64) + 8u64, 0u64, 1000u32, -1)?
+                inst.memories[0] = mem
+                return Ok([])
+            }
+        }
+
+        // --- WASI Filesystem Preopens (0.2) ---
+        if base_mod == "wasi:filesystem/preopens" && fn_name == "get-directories" {
+            let retptr = args[0].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.store_u32(retptr as UInt64, 0u64, 0u32, -1)?
+            discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, 0u32, -1)?
+            inst.memories[0] = mem
+            return Ok([])
+        }
+
+        Err(WasmError.link(f"unsupported component import `{mod_name}.{fn_name}`"))
+    }
+}
+
+fn call_component_export(inout rt ComponentRuntime, inout inst Instance, func_idx Int, args List[Value]) Result[List[Value], WasmError] {
+    var session = ExecSession.start(inst, func_idx, args)?
+    var host_res List[Value] = []
+    while true {
+        match resume_session(inst, session, host_res)? {
+            StepOutcome.Done(res) => return Ok(res)
+            StepOutcome.HostCall(_, mod_name, fn_name, call_args) => {
+                host_res = rt.dispatch(mod_name, fn_name, call_args, inst)?
+            }
+        }
+    }
+    Ok([])
+}
+
+// Run any WASI Preview 2 (`wasi:cli/run@0.2.*`) or Preview 3 (`[async-lift]wasi:cli/run@0.3.*`) Component!
+pub fn run_wasi_component(comp_bytes Bytes, cfg ComponentRunConfig) Result[(Int, Bytes, Bytes), WasmError] {
+    if !is_component_binary(comp_bytes) {
+        return Err(WasmError.decode(0, "input is not a WebAssembly Component binary"))
+    }
+    let dec = decode_component(comp_bytes)?
+    if dec.core_modules.len() == 0 {
+        return Err(WasmError.decode(0, "component contains no embedded core modules"))
+    }
+    let feats = FeatureSet.core3()
+    let unval = decode_module(dec.core_modules[0], feats, DecodeLimits.standard())?
+    let vm = validate_module(unval, feats)?
+    var inst = instantiate_no_start(vm, StoreConfig.standard())?
+
+    // Locate `cabi_realloc`, Preview 3 async run + callback, and Preview 2 sync run exports.
+    var realloc_idx = -1
+    var p3_run_idx = -1
+    var p3_cb_idx = -1
+    var p2_run_idx = -1
+    var ei = 0
+    while ei < vm.raw.exports.len() {
+        let ex = vm.raw.exports[ei]
+        if (ex.kind as Int) == (ExternalKind.Func as Int) {
+            if ex.name == "cabi_realloc" { realloc_idx = ex.index }
+            else if str_contains(ex.name, "[callback][async-lift]wasi:cli/run@0.3") { p3_cb_idx = ex.index }
+            else if str_contains(ex.name, "[async-lift]wasi:cli/run@0.3") { p3_run_idx = ex.index }
+            else if str_contains(ex.name, "wasi:cli/run@0.2") && str_contains(ex.name, "#run") { p2_run_idx = ex.index }
+        }
+        ei += 1
+    }
+
+    var rt = ComponentRuntime.new(cfg, realloc_idx)
+
+    // Prefer WASI Preview 3 native async entrypoint if present!
+    if p3_run_idx >= 0 {
+        let start_out = call_component_export(rt, inst, p3_run_idx, [])
+        match start_out {
+            Err(e) => {
+                if (e.kind as Int) == (ErrorKind.Exit as Int) {
+                    return Ok((e.exit_code, rt.stdout_captured, rt.stderr_captured))
+                }
+                return Err(e)
+            }
+            Ok(vals) => {
+                var status = if vals.len() > 0 { vals[0].lo as UInt32 } else { 0u32 }
+                var steps = 0
+                while (status & 0xFu32) != 0u32 && steps < 1000000 {
+                    steps += 1
+                    let kind = status & 0xFu32
+                    let ws = (status >> 4) as Int
+                    var ev = CmEvent { code = CM_EVENT_NONE, waitable = 0u32, payload = 0u32 }
+                    if kind == 2u32 || kind == 3u32 {
+                        match rt.pop_event(ws) {
+                            Some(e) => { ev = e }
+                            None => {
+                                if kind == 2u32 {
+                                    // Nothing left to wake -> break cleanly
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if p3_cb_idx < 0 { break }
+                    let cb_out = call_component_export(rt, inst, p3_cb_idx, [
+                        Value.i32(ev.code as Int32),
+                        Value.i32(ev.waitable as Int32),
+                        Value.i32(ev.payload as Int32),
+                    ])
+                    match cb_out {
+                        Err(e) => {
+                            if (e.kind as Int) == (ErrorKind.Exit as Int) {
+                                return Ok((e.exit_code, rt.stdout_captured, rt.stderr_captured))
+                            }
+                            return Err(e)
+                        }
+                        Ok(cv) => {
+                            status = if cv.len() > 0 { cv[0].lo as UInt32 } else { 0u32 }
+                        }
+                    }
+                }
+                let code = if rt.exited { rt.exit_code } else if rt.task_returned { rt.task_exit_code } else { 0 }
+                return Ok((code, rt.stdout_captured, rt.stderr_captured))
+            }
+        }
+    }
+
+    // Fallback to WASI Preview 2 sync CLI entrypoint!
+    if p2_run_idx >= 0 {
+        let p2_out = call_component_export(rt, inst, p2_run_idx, [])
+        match p2_out {
+            Err(e) => {
+                if (e.kind as Int) == (ErrorKind.Exit as Int) {
+                    return Ok((e.exit_code, rt.stdout_captured, rt.stderr_captured))
+                }
+                return Err(e)
+            }
+            Ok(vals) => {
+                let rc = if rt.exited { rt.exit_code } else if vals.len() > 0 && (vals[0].lo as UInt32) != 0u32 { 1 } else { 0 }
+                return Ok((rc, rt.stdout_captured, rt.stderr_captured))
+            }
+        }
+    }
+
+    Err(WasmError.link("component exports neither `wasi:cli/run@0.3.*` nor `wasi:cli/run@0.2.*`"))
+}

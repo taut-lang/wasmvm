@@ -1,36 +1,171 @@
-// WASI Preview 1 Resumable Execution Runner (bridges `ExecSession` with `WasiP1Process`).
-// Runs any WASI Preview 1 command (`_start`) or reactor export with strict capability isolation.
+// WASI Preview 1 & Real OS-Thread `wasi-threads` Resumable Execution Runner.
+// Bridges `ExecSession` with `WasiP1Process` and C11 shared memory + `std.sync.thread_start`.
 
 import std.collections
-import wasmvm.wasm.{WasmError, ErrorKind, Value}
+import std.sync
+import wasmvm.wasm.{WasmError, ErrorKind, FeatureSet, FEAT_THREADS, Limits, Value}
 import wasmvm.core.module.{ExternalKind}
-import wasmvm.engine.state.{Instance}
-import wasmvm.engine.execute.{ExecSession, StepOutcome, resume_session}
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.engine.memory.{
+    LinearMemory, shm_create, shm_free, shm_try_spawn, shm_thread_done,
+    shm_request_exit, shm_is_cancelled, shm_exit_code, shm_wait_cancel, shm_wait_all_workers,
+    shm_copy_module_bytes,
+}
+import wasmvm.engine.state.{Instance, StoreConfig}
+import wasmvm.engine.execute.{ExecSession, StepOutcome, LinkImports, instantiate_with_imports_no_start, resume_session}
 
-pub fn run_wasi_export(inout proc WasiP1Process, inout inst Instance, export_name Text, args List[Value]) Result[Int, WasmError] {
-    var entry_idx = -1
+fn find_func_export_idx(inst Instance, export_name Text) Int {
     var ei = 0
     while ei < inst.module.raw.exports.len() {
         let ex = inst.module.raw.exports[ei]
         if ex.name == export_name && (ex.kind as Int) == (ExternalKind.Func as Int) {
-            entry_idx = ex.index
-            break
+            return ex.index
         }
         ei += 1
     }
+    -1
+}
+
+fn wasi_thread_worker_entry(
+    shm_handle Int,
+    tid Int,
+    arg_i32 Int,
+    mem_min Int,
+    mem_max Int,
+    mem_has_max Int,
+    mem_page_log2 Int,
+) Int {
+    let mod_bytes = shm_copy_module_bytes(shm_handle)
+    let feats = FeatureSet.core3().with(FEAT_THREADS)
+    let unval_r = decode_module(mod_bytes, feats, DecodeLimits.standard())
+    let unval = match unval_r {
+        Ok(u) => u
+        Err(_) => {
+            shm_thread_done(shm_handle)
+            return 1
+        }
+    }
+    let vm = match validate_module(unval, feats) {
+        Ok(v) => v
+        Err(_) => {
+            shm_thread_done(shm_handle)
+            return 1
+        }
+    }
+    var lim = match Limits.new(1, 256, true, false, true, 16) {
+        Ok(l) => l
+        Err(_) => {
+            shm_thread_done(shm_handle)
+            return 1
+        }
+    }
+    var found_m = false
+    var ii = 0
+    while ii < vm.raw.imports.len() {
+        let imp = vm.raw.imports[ii]
+        if (imp.kind as Int) == (ExternalKind.Memory as Int) {
+            lim = imp.mem_ty.limits
+            found_m = true
+            break
+        }
+        ii += 1
+    }
+    if !found_m && vm.raw.memories.len() > 0 {
+        lim = vm.raw.memories[0].limits
+    }
+    let smem = LinearMemory.from_shared(shm_handle, lim, 256 * 1024 * 1024)
+    let imps = LinkImports {
+        memories = [smem],
+        tables = [],
+        globals = [],
+        func_count = vm.raw.num_imported_funcs,
+        check_imports = false,
+        skip_active_data = true,
+    }
+    var inst = match instantiate_with_imports_no_start(vm, StoreConfig.standard(), imps) {
+        Ok(i) => i
+        Err(_) => {
+            shm_thread_done(shm_handle)
+            return 1
+        }
+    }
+    var proc = WasiP1Process.new(WasiP1Config.sandboxed())
+    discard run_wasi_export_shared(
+        proc, inst, "wasi_thread_start",
+        [Value.i32(tid as Int32), Value.i32(arg_i32 as Int32)],
+        shm_handle, mem_min, mem_max, mem_has_max, mem_page_log2,
+    )
+    proc.close_all_fds()
+    shm_thread_done(shm_handle)
+    0
+}
+
+fn run_wasi_export_shared(
+    inout proc WasiP1Process,
+    inout inst Instance,
+    export_name Text,
+    args List[Value],
+    shm_handle Int,
+    mem_min Int,
+    mem_max Int,
+    mem_has_max Int,
+    mem_page_log2 Int,
+) Result[Int, WasmError] {
+    let entry_idx = find_func_export_idx(inst, export_name)
     if entry_idx < 0 {
         return Err(WasmError.link(f"WASI export `{export_name}` not found"))
     }
     var session = ExecSession.start(inst, entry_idx, args)?
     var host_res List[Value] = []
     while true {
-        match resume_session(inst, session, host_res)? {
-            StepOutcome.Done(_) => return Ok(if proc.exited { proc.exit_code } else { 0 })
-            StepOutcome.HostCall(_, mod_name, fn_name, call_args) => {
+        if shm_handle != 0 && shm_is_cancelled(shm_handle) {
+            proc.close_all_fds()
+            return Ok(shm_exit_code(shm_handle))
+        }
+        let step_r = resume_session(inst, session, host_res)
+        match step_r {
+            Err(e) => {
+                proc.close_all_fds()
+                if (e.kind as Int) == (ErrorKind.Exit as Int) {
+                    return Ok(e.exit_code)
+                }
+                return Err(e)
+            }
+            Ok(StepOutcome.Done(_)) => {
+                proc.close_all_fds()
+                return Ok(if proc.exited { proc.exit_code } else { 0 })
+            }
+            Ok(StepOutcome.HostCall(_, mod_name, fn_name, call_args)) => {
+                if mod_name == "wasi" && fn_name == "thread-spawn" {
+                    if shm_handle == 0 {
+                        host_res = [Value.i32(-1i32)]
+                        continue
+                    }
+                    let tid = shm_try_spawn(shm_handle)
+                    if tid < 0 {
+                        host_res = [Value.i32(-1i32)]
+                        continue
+                    }
+                    let arg_v = if call_args.len() > 0 { (call_args[0].lo as UInt32) as Int } else { 0 }
+                    // Spawn genuine concurrent OS thread sharing `shm_handle` (captures ONLY plain Ints -> zero shared Perceus RC!)
+                    let h_cap = shm_handle
+                    let t_cap = tid
+                    let a_cap = arg_v
+                    let mn_cap = mem_min
+                    let mx_cap = mem_max
+                    let hm_cap = mem_has_max
+                    let pl_cap = mem_page_log2
+                    discard sync.thread_start(|| wasi_thread_worker_entry(h_cap, t_cap, a_cap, mn_cap, mx_cap, hm_cap, pl_cap))
+                    host_res = [Value.i32(tid as Int32)]
+                    continue
+                }
                 if mod_name != "wasi_snapshot_preview1" && mod_name != "wasi_unstable" {
+                    proc.close_all_fds()
                     return Err(WasmError.link(f"unsupported WASI import module `{mod_name}.{fn_name}`"))
                 }
                 if inst.memories.len() == 0 {
+                    proc.close_all_fds()
                     return Err(WasmError.link("WASI guest missing exported linear memory 0"))
                 }
                 var u64_args List[UInt64] = []
@@ -39,21 +174,48 @@ pub fn run_wasi_export(inout proc WasiP1Process, inout inst Instance, export_nam
                     u64_args.push(call_args[ai].lo)
                     ai += 1
                 }
-                // Borrow linear memory 0 for the WASI syscall
                 var mem = inst.memories[0]
+                if shm_handle != 0 && fn_name == "poll_oneoff" && u64_args.len() >= 4 {
+                    let in_ptr = u64_args[0] as UInt32
+                    let nsubs = (u64_args[2] as UInt32) as Int
+                    if nsubs > 0 {
+                        let etype = mem.load_u8((in_ptr as UInt64) + 8u64, 0u64, -1)?
+                        if etype == 0u8 {
+                            let dur = mem.load_u64((in_ptr as UInt64) + 24u64, 0u64, -1)? as Int
+                            let wait_ns = if dur > 0 && dur < 5000000000 { dur } else { 5000000000 }
+                            if shm_wait_cancel(shm_handle, wait_ns) {
+                                inst.memories[0] = mem
+                                proc.close_all_fds()
+                                return Ok(shm_exit_code(shm_handle))
+                            }
+                        }
+                    }
+                }
+                if shm_handle != 0 && fn_name == "fd_read" && u64_args.len() >= 4 && (u64_args[0] as UInt32) == 0u32 && len(proc.fds[0].data) == 0 {
+                    if shm_wait_cancel(shm_handle, 5000000000) {
+                        inst.memories[0] = mem
+                        proc.close_all_fds()
+                        return Ok(shm_exit_code(shm_handle))
+                    }
+                }
                 let call_out = proc.dispatch(fn_name, u64_args, mem)
                 inst.memories[0] = mem
                 match call_out {
                     Ok(errno) => {
                         if fn_name == "proc_exit" {
+                            if shm_handle != 0 { shm_request_exit(shm_handle, proc.exit_code) }
+                            proc.close_all_fds()
                             return Ok(proc.exit_code)
                         }
                         host_res = [Value.i32(errno as Int32)]
                     }
                     Err(e) => {
                         if (e.kind as Int) == (ErrorKind.Exit as Int) {
+                            if shm_handle != 0 { shm_request_exit(shm_handle, e.exit_code) }
+                            proc.close_all_fds()
                             return Ok(e.exit_code)
                         }
+                        proc.close_all_fds()
                         return Err(e)
                     }
                 }
@@ -63,6 +225,78 @@ pub fn run_wasi_export(inout proc WasiP1Process, inout inst Instance, export_nam
     Ok(0)
 }
 
+pub fn run_wasi_export(inout proc WasiP1Process, inout inst Instance, export_name Text, args List[Value]) Result[Int, WasmError] {
+    run_wasi_export_shared(proc, inst, export_name, args, 0, 0, 0, 0, 16)
+}
+
 pub fn run_wasi_start(inout proc WasiP1Process, inout inst Instance) Result[Int, WasmError] {
     run_wasi_export(proc, inst, "_start", [])
+}
+
+// Run a `wasi-threads` module with real concurrent OS threads and C11 shared memory + futex wait/notify!
+pub fn run_wasi_threads(wasm_bytes Bytes, wasi_cfg WasiP1Config, max_threads Int) Result[(Int, Bytes, Bytes), WasmError] {
+    let feats = FeatureSet.core3().with(FEAT_THREADS)
+    let unval = decode_module(wasm_bytes, feats, DecodeLimits.standard())?
+    let vm = validate_module(unval, feats)?
+
+    // Find shared memory limits (from imported memory or defined memory 0).
+    var mem_lim = Limits.new(1, 256, true, false, true, 16)?
+    var found_mem = false
+    var ii = 0
+    while ii < vm.raw.imports.len() {
+        let imp = vm.raw.imports[ii]
+        if (imp.kind as Int) == (ExternalKind.Memory as Int) {
+            mem_lim = imp.mem_ty.limits
+            found_mem = true
+            break
+        }
+        ii += 1
+    }
+    if !found_mem && vm.raw.memories.len() > 0 {
+        mem_lim = vm.raw.memories[0].limits
+        found_mem = true
+    }
+
+    let page_sz = mem_lim.page_bytes()
+    let init_bytes = mem_lim.min * page_sz
+    let max_pages = if mem_lim.has_max { mem_lim.max } else { if mem_lim.min > 256 { mem_lim.min } else { 256 } }
+    let max_bytes = max_pages * page_sz
+    let mt = if max_threads > 0 { max_threads } else { 256 }
+
+    let shm_h = shm_create(init_bytes, max_bytes, page_sz, wasm_bytes, mt)
+    if shm_h == 0 {
+        return Err(WasmError.resource_limit("failed to allocate shared linear memory"))
+    }
+    let smem = LinearMemory.from_shared(shm_h, mem_lim, if max_bytes > 0 { max_bytes } else { 65536 })
+    let imps = LinkImports {
+        memories = [smem],
+        tables = [],
+        globals = [],
+        func_count = vm.raw.num_imported_funcs,
+        check_imports = false,
+        skip_active_data = false,
+    }
+    var inst = match instantiate_with_imports_no_start(vm, StoreConfig.standard(), imps) {
+        Ok(i) => i
+        Err(e) => {
+            shm_free(shm_h)
+            return Err(e)
+        }
+    }
+    var proc = WasiP1Process.new(wasi_cfg)
+    let hm_int = if mem_lim.has_max { 1 } else { 0 }
+    let res = run_wasi_export_shared(proc, inst, "_start", [], shm_h, mem_lim.min, mem_lim.max, hm_int, mem_lim.page_size_log2)
+    // Main thread finished or exited -> signal all workers to stop, wait for clean join, then free shared memory!
+    let main_code = match res {
+        Ok(c) => c
+        Err(_) => 1
+    }
+    shm_request_exit(shm_h, main_code)
+    shm_wait_all_workers(shm_h)
+    let final_code = shm_exit_code(shm_h)
+    shm_free(shm_h)
+    match res {
+        Ok(_) => Ok((final_code, proc.stdout_captured, proc.stderr_captured))
+        Err(e) => Err(e)
+    }
 }

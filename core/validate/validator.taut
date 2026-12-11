@@ -4,7 +4,7 @@
 import std.collections.{Set}
 import wasmvm.wasm.{
     WasmError, FeatureSet, ValType, ValKind, RefType, HeapType, HeapKind,
-    SubType, CompKind, FuncType, StorageKind, Limits,
+    SubType, CompKind, FuncType, FieldType, StorageKind, Limits,
     FEAT_MULTI_MEMORY, FEAT_EXTENDED_CONST, FEAT_GC, FEAT_MEMORY64, FEAT_THREADS,
 }
 import wasmvm.core.module.{
@@ -70,16 +70,113 @@ record ValCtx {
     declared_funcs List[Bool]
 }
 
+pure fn check_reftype_bounds(rt RefType, limit Int) Result[Int, WasmError] {
+    if (rt.heap.kind as Int) == (HeapKind.Concrete as Int) {
+        if rt.heap.type_idx < 0 || rt.heap.type_idx >= limit {
+            return Err(WasmError.validate(-1, "unknown type index in reference type"))
+        }
+    }
+    Ok(0)
+}
+
+pure fn check_valtype_bounds(vt ValType, limit Int) Result[Int, WasmError] {
+    if (vt.kind as Int) == (ValKind.Ref as Int) {
+        discard check_reftype_bounds(vt.ref_ty, limit)?
+    }
+    Ok(0)
+}
+
+pure fn check_return_results_match(actual List[ValType], expected List[ValType], ctx ValCtx, off Int) Result[Int, WasmError] {
+    if actual.len() != expected.len() {
+        return Err(WasmError.validate(off, "return_call result arity mismatch"))
+    }
+    var i = 0
+    while i < actual.len() {
+        if !val_is_subtype(actual[i], expected[i], ctx.raw.types, ctx.canon_ids) {
+            return Err(WasmError.validate(off, "return_call result type mismatch"))
+        }
+        i += 1
+    }
+    Ok(0)
+}
+
+pure fn field_is_subtype(sub_f FieldType, sup_f FieldType, types List[SubType], canon_ids List[Int]) Bool {
+    if sub_f.mutable != sup_f.mutable { return false }
+    if (sub_f.storage as Int) != (sup_f.storage as Int) { return false }
+    if (sub_f.storage as Int) != (StorageKind.Val as Int) { return true }
+    if sub_f.mutable {
+        return val_is_subtype(sub_f.val_ty, sup_f.val_ty, types, canon_ids) &&
+            val_is_subtype(sup_f.val_ty, sub_f.val_ty, types, canon_ids)
+    }
+    val_is_subtype(sub_f.val_ty, sup_f.val_ty, types, canon_ids)
+}
+
+pure fn check_declared_subtype(st SubType, sup SubType, types List[SubType], canon_ids List[Int]) Result[Int, WasmError] {
+    if (st.comp_kind as Int) != (sup.comp_kind as Int) {
+        return Err(WasmError.validate(-1, "sub type composite kind mismatch"))
+    }
+    match st.comp_kind {
+        CompKind.Func => {
+            let fa = st.func_ty
+            let fb = sup.func_ty
+            if fa.params.len() != fb.params.len() || fa.results.len() != fb.results.len() {
+                return Err(WasmError.validate(-1, "sub type func arity mismatch"))
+            }
+            var pi = 0
+            while pi < fa.params.len() {
+                if !val_is_subtype(fb.params[pi], fa.params[pi], types, canon_ids) {
+                    return Err(WasmError.validate(-1, "sub type func param mismatch"))
+                }
+                pi += 1
+            }
+            var ri = 0
+            while ri < fa.results.len() {
+                if !val_is_subtype(fa.results[ri], fb.results[ri], types, canon_ids) {
+                    return Err(WasmError.validate(-1, "sub type func result mismatch"))
+                }
+                ri += 1
+            }
+        }
+        CompKind.Struct => {
+            if st.fields.len() < sup.fields.len() {
+                return Err(WasmError.validate(-1, "sub type struct has fewer fields than supertype"))
+            }
+            var fi = 0
+            while fi < sup.fields.len() {
+                if !field_is_subtype(st.fields[fi], sup.fields[fi], types, canon_ids) {
+                    return Err(WasmError.validate(-1, "sub type struct field mismatch"))
+                }
+                fi += 1
+            }
+        }
+        CompKind.Array => {
+            if !field_is_subtype(st.elem_field, sup.elem_field, types, canon_ids) {
+                return Err(WasmError.validate(-1, "sub type array element mismatch"))
+            }
+        }
+        CompKind.Cont => {
+            if st.cont_func_type != sup.cont_func_type {
+                return Err(WasmError.validate(-1, "sub type cont mismatch"))
+            }
+        }
+    }
+    Ok(0)
+}
+
 // Primary linear-typestate entry point: consumes `UnvalidatedModule` -> returns `ValidatedModule`.
 pub pure fn validate_module(unval UnvalidatedModule, features FeatureSet) Result[ValidatedModule, WasmError] {
     let raw = unval.unwrap_for_validation()
     let canon_ids = canonicalize_types(raw.types)
 
-    // 1. Validate Types (supertype bounds, finality, field validity)
+    // 1. Validate Types (supertype bounds, finality, concrete heap-type bounds within rec group!)
     let nt = raw.types.len()
     var ti = 0
     while ti < nt {
         let st = raw.types[ti]
+        var group_end = ti + 1
+        while group_end < nt && raw.types[group_end].rec_group_id == st.rec_group_id {
+            group_end += 1
+        }
         var si = 0
         while si < st.supers.len() {
             let sup = st.supers[si]
@@ -89,7 +186,28 @@ pub pure fn validate_module(unval UnvalidatedModule, features FeatureSet) Result
             if raw.types[sup].is_final {
                 return Err(WasmError.validate(-1, "sub type cannot extend final type"))
             }
+            discard check_declared_subtype(st, raw.types[sup], raw.types, canon_ids)?
             si += 1
+        }
+        match st.comp_kind {
+            CompKind.Func => {
+                var pi = 0
+                while pi < st.func_ty.params.len() { discard check_valtype_bounds(st.func_ty.params[pi], group_end)?; pi += 1 }
+                var ri = 0
+                while ri < st.func_ty.results.len() { discard check_valtype_bounds(st.func_ty.results[ri], group_end)?; ri += 1 }
+            }
+            CompKind.Struct => {
+                var fi_s = 0
+                while fi_s < st.fields.len() { discard check_valtype_bounds(st.fields[fi_s].val_ty, group_end)?; fi_s += 1 }
+            }
+            CompKind.Array => {
+                discard check_valtype_bounds(st.elem_field.val_ty, group_end)?
+            }
+            CompKind.Cont => {
+                if st.cont_func_type < 0 || st.cont_func_type >= group_end {
+                    return Err(WasmError.validate(-1, "unknown continuation func type"))
+                }
+            }
         }
         ti += 1
     }
@@ -116,6 +234,7 @@ pub pure fn validate_module(unval UnvalidatedModule, features FeatureSet) Result
             }
             ExternalKind.Table => {
                 validate_table_limits(imp.table_ty.limits)?
+                discard check_reftype_bounds(imp.table_ty.elem, nt)?
                 table_types.push(imp.table_ty.elem)
                 table_is64.push(imp.table_ty.limits.is_memory64)
             }
@@ -125,6 +244,7 @@ pub pure fn validate_module(unval UnvalidatedModule, features FeatureSet) Result
                 mem_is_shared.push(imp.mem_ty.limits.is_shared)
             }
             ExternalKind.Global => {
+                discard check_valtype_bounds(imp.global_ty.val_ty, nt)?
                 global_types.push(imp.global_ty.val_ty)
                 global_mut.push(imp.global_ty.mutable)
             }
@@ -155,6 +275,7 @@ pub pure fn validate_module(unval UnvalidatedModule, features FeatureSet) Result
     while tbi < raw.tables.len() {
         let td = raw.tables[tbi]
         validate_table_limits(td.ty.limits)?
+        discard check_reftype_bounds(td.ty.elem, nt)?
         if !td.ty.elem.nullable && !td.has_init {
             return Err(WasmError.validate(-1, "non-nullable table requires initializer"))
         }
@@ -232,6 +353,7 @@ pub pure fn validate_module(unval UnvalidatedModule, features FeatureSet) Result
     var gi = 0
     while gi < raw.globals.len() {
         let gd = raw.globals[gi]
+        discard check_valtype_bounds(gd.ty.val_ty, nt)?
         validate_const_expr(gd.init_expr, gd.ty.val_ty, global_types, global_mut, raw.num_imported_globals, func_types, features, raw.types, canon_ids)?
         global_types.push(gd.ty.val_ty)
         global_mut.push(gd.ty.mutable)
@@ -272,6 +394,7 @@ pub pure fn validate_module(unval UnvalidatedModule, features FeatureSet) Result
     var elv = 0
     while elv < raw.elems.len() {
         let seg = raw.elems[elv]
+        discard check_reftype_bounds(seg.elem_type, nt)?
         if (seg.mode as Int) == (SegmentMode.Active as Int) {
             if seg.table_idx < 0 || seg.table_idx >= table_types.len() {
                 return Err(WasmError.validate(-1, "unknown table in active elem segment"))
@@ -288,6 +411,11 @@ pub pure fn validate_module(unval UnvalidatedModule, features FeatureSet) Result
                 return Err(WasmError.validate(-1, "unknown function in elem segment"))
             }
             fk += 1
+        }
+        var ek_v = 0
+        while ek_v < seg.init_exprs.len() {
+            validate_const_expr(seg.init_exprs[ek_v], ValType.ref_of(seg.elem_type), global_types, global_mut, raw.num_imported_globals, func_types, features, raw.types, canon_ids)?
+            ek_v += 1
         }
         elv += 1
     }
@@ -558,6 +686,7 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
     }
     var li = 0
     while li < body.local_types.len() {
+        discard check_valtype_bounds(body.local_types[li], ctx.raw.types.len())?
         locals.push(body.local_types[li])
         li += 1
     }
@@ -607,6 +736,52 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
         } else if op == OP_BLOCK || op == OP_LOOP || op == OP_IF || op == OP_TRY_TABLE {
             if op == OP_IF {
                 discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
+            }
+            if op == OP_TRY_TABLE {
+                let packed_c = ins.imm_b as UInt64
+                let cstart = (packed_c & 0xFFFFFFFFu64) as Int
+                let ccnt = (packed_c >> 32) as Int
+                var ci = 0
+                while ci < ccnt {
+                    if cstart + ci >= body.catch_pool.len() {
+                        return Err(WasmError.validate(off, "invalid catch clause range"))
+                    }
+                    let cc = body.catch_pool[cstart + ci]
+                    let lbl = cc.label_idx as Int
+                    if lbl < 0 || lbl >= ctrls.len() {
+                        return Err(WasmError.validate(off, "unknown label in try_table catch"))
+                    }
+                    let tframe = ctrls[ctrls.len() - 1 - lbl]
+                    let expected_ts = if tframe.opcode == OP_LOOP { tframe.params } else { tframe.results }
+                    var catch_ts List[ValType] = []
+                    let ck = cc.kind as Int
+                    if ck == 0 || ck == 1 {
+                        let tid = cc.tag_idx as Int
+                        if tid < 0 || tid >= ctx.tag_types.len() {
+                            return Err(WasmError.validate(off, "unknown tag in try_table catch"))
+                        }
+                        let tparams = ctx.raw.types[ctx.tag_types[tid]].func_ty.params
+                        var tp = 0
+                        while tp < tparams.len() {
+                            catch_ts.push(tparams[tp])
+                            tp += 1
+                        }
+                    }
+                    if ck == 1 || ck == 3 {
+                        catch_ts.push(ValType.ref_of(RefType { nullable = false, exact = false, heap = HeapType.abstract(HeapKind.Exn) }))
+                    }
+                    if catch_ts.len() != expected_ts.len() {
+                        return Err(WasmError.validate(off, "type mismatch in try_table catch label"))
+                    }
+                    var tk = 0
+                    while tk < catch_ts.len() {
+                        if !val_is_subtype(catch_ts[tk], expected_ts[tk], ctx.raw.types, ctx.canon_ids) {
+                            return Err(WasmError.validate(off, "type mismatch in try_table catch label"))
+                        }
+                        tk += 1
+                    }
+                    ci += 1
+                }
             }
             let (bparams, bresults) = resolve_block_sig(ins.imm_a, ctx, body)?
             discard pop_types(vals, cur, bparams, ctx, off)?
@@ -766,9 +941,7 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
             let callee = ctx.raw.types[ctx.func_types[fidx]].func_ty
             discard pop_types(vals, cur, callee.params, ctx, off)?
             if op == OP_RETURN_CALL {
-                if callee.results.len() != ctrls[0].results.len() {
-                    return Err(WasmError.validate(off, "return_call result mismatch"))
-                }
+                discard check_return_results_match(callee.results, ctrls[0].results, ctx, off)?
                 mark_unreachable(vals, ctrls)
             } else {
                 push_types(vals, callee.results)
@@ -782,11 +955,15 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
             if tidx < 0 || tidx >= ctx.raw.types.len() || (ctx.raw.types[tidx].comp_kind as Int) != (CompKind.Func as Int) {
                 return Err(WasmError.validate(off, "unknown type in call_indirect"))
             }
+            if !ref_is_subtype(ctx.table_types[tbl_idx], RefType.funcref(), ctx.raw.types, ctx.canon_ids) {
+                return Err(WasmError.validate(off, "call_indirect table must have funcref subtype"))
+            }
             let idx_ty = if ctx.table_is64[tbl_idx] { ValType.i64() } else { ValType.i32() }
             discard pop_expect(vals, cur, idx_ty, ctx, off)?
             let callee = ctx.raw.types[tidx].func_ty
             discard pop_types(vals, cur, callee.params, ctx, off)?
             if op == OP_RETURN_CALL_INDIRECT {
+                discard check_return_results_match(callee.results, ctrls[0].results, ctx, off)?
                 mark_unreachable(vals, ctrls)
             } else {
                 push_types(vals, callee.results)
@@ -801,6 +978,7 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
             let callee = ctx.raw.types[tidx].func_ty
             discard pop_types(vals, cur, callee.params, ctx, off)?
             if op == OP_RETURN_CALL_REF {
+                discard check_return_results_match(callee.results, ctrls[0].results, ctx, off)?
                 mark_unreachable(vals, ctrls)
             } else {
                 push_types(vals, callee.results)
@@ -1197,18 +1375,25 @@ pure fn validate_simd_op(ins Instr, body FuncBody, inout vals List[ValType], cur
     if sub <= 10 || sub == 92 || sub == 93 {
         let midx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64) as Int
         if midx < 0 || midx >= ctx.mem_is64.len() { return Err(WasmError.validate(off, "unknown memory")) }
+        let align_log2 = (ins.imm_b & 0xFFi64) as Int
+        let max_al = if sub == 0 { 4 } else if sub == 7 { 0 } else if sub == 8 { 1 } else if sub == 9 || sub == 92 { 2 } else { 3 }
+        if align_log2 > max_al { return Err(WasmError.validate(off, "alignment must not be larger than natural")) }
         let aty = if ctx.mem_is64[midx] { ValType.i64() } else { ValType.i32() }
         discard pop_expect(vals, cur, aty, ctx, off)?
         vals.push(ValType.v128())
     } else if sub == 11 { // v128.store
         let midx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64) as Int
         if midx < 0 || midx >= ctx.mem_is64.len() { return Err(WasmError.validate(off, "unknown memory")) }
+        let align_log2 = (ins.imm_b & 0xFFi64) as Int
+        if align_log2 > 4 { return Err(WasmError.validate(off, "alignment must not be larger than natural")) }
         let aty = if ctx.mem_is64[midx] { ValType.i64() } else { ValType.i32() }
         discard pop_expect(vals, cur, ValType.v128(), ctx, off)?
         discard pop_expect(vals, cur, aty, ctx, off)?
     } else if sub >= 84 && sub <= 87 { // v128.load{8,16,32,64}_lane
         let midx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64) as Int
         if midx < 0 || midx >= ctx.mem_is64.len() { return Err(WasmError.validate(off, "unknown memory")) }
+        let align_log2 = (ins.imm_b & 0xFFi64) as Int
+        if align_log2 > (sub - 84) { return Err(WasmError.validate(off, "alignment must not be larger than natural")) }
         let max_l = if sub == 84 { 16 } else if sub == 85 { 8 } else if sub == 86 { 4 } else { 2 }
         if (ins.aux as Int) >= max_l { return Err(WasmError.validate(off, "invalid lane index")) }
         let aty = if ctx.mem_is64[midx] { ValType.i64() } else { ValType.i32() }
@@ -1218,6 +1403,8 @@ pure fn validate_simd_op(ins Instr, body FuncBody, inout vals List[ValType], cur
     } else if sub >= 88 && sub <= 91 { // v128.store{8,16,32,64}_lane
         let midx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64) as Int
         if midx < 0 || midx >= ctx.mem_is64.len() { return Err(WasmError.validate(off, "unknown memory")) }
+        let align_log2 = (ins.imm_b & 0xFFi64) as Int
+        if align_log2 > (sub - 88) { return Err(WasmError.validate(off, "alignment must not be larger than natural")) }
         let max_l = if sub == 88 { 16 } else if sub == 89 { 8 } else if sub == 90 { 4 } else { 2 }
         if (ins.aux as Int) >= max_l { return Err(WasmError.validate(off, "invalid lane index")) }
         let aty = if ctx.mem_is64[midx] { ValType.i64() } else { ValType.i32() }
@@ -1287,11 +1474,25 @@ pure fn validate_simd_op(ins Instr, body FuncBody, inout vals List[ValType], cur
     Ok(0)
 }
 
+pure fn atomic_natural_align_log2(sub Int) Int {
+    if sub == 0x00 || sub == 0x01 { return 2 }
+    if sub == 0x02 { return 3 }
+    let r = (sub - 0x10) % 7
+    if r == 0 || r == 6 { return 2 }
+    if r == 1 { return 3 }
+    if r == 2 || r == 4 { return 0 }
+    1
+}
+
 pure fn validate_atomic_op(ins Instr, inout vals List[ValType], cur ControlFrame, ctx ValCtx, off Int) Result[Int, WasmError] {
     let sub = (ins.op as Int) - (OP_BASE_FE as Int)
     if sub == 0x03 { return Ok(0) } // atomic.fence
     let midx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64) as Int
     if midx < 0 || midx >= ctx.mem_is64.len() { return Err(WasmError.validate(off, "unknown memory in atomic op")) }
+    let align_log2 = (ins.imm_b & 0xFFi64) as Int
+    if align_log2 != atomic_natural_align_log2(sub) {
+        return Err(WasmError.validate(off, "atomic alignment must be natural"))
+    }
     let aty = if ctx.mem_is64[midx] { ValType.i64() } else { ValType.i32() }
     if sub == 0x00 { // notify
         discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
