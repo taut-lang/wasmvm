@@ -50,7 +50,7 @@ Taut's linear type system (`E0821`) enforces four runtime security invariants at
 ## 3. Formal Verification & Minimal TCB
 
 - **Static Proof Surface (`docs/verification.receipt.json`)**:
-  - **13,061 machine-checked proofs** (`12,781 L0Fast` + `280 L1-Z3`, `0` diagnostics, `0` taint) across `cmd/wasmvm` and all transitive packages.
+  - **13,491 machine-checked proofs** (`13,211 L0Fast` + `280 L1-Z3`, `0` diagnostics, `0` taint) across `cmd/wasmvm` and all transitive packages.
   - **100% of ARM64 / NEON / LSE encoders** in `compiler/codegen/arm64_enc.taut` are `pure fn` using `pack_bits[UInt32]` with L0Fast-proved bit-layout `ensures` contracts; verified AMD64 encoders in `compiler/codegen/amd64_enc.taut`.
 - **Executable Protocol Model Checking (`protocols/protocols.taut`)**:
   - `CodeLeaseProtocol`: proves W^X code pages are never unmapped while an active execution lease exists; fault-injected negative control catches UAF in 12 states.
@@ -76,7 +76,7 @@ Taut's linear type system (`E0821`) enforces four runtime security invariants at
 
 ### Multi-Function ARM64 WASI JIT & Symmetric Fiber Trampoline (`compiler/codegen/arm64_wasi_jit.taut`)
 - Compiles multi-thousand-function WASI modules into a single contiguous W^X code buffer with direct `BL` intra-module calls, tail-calls (`B`), indirect table dispatch (`call_indirect` with canonical type-id validation), bulk memory (`memory.copy` / `memory.fill`), and live linear-memory growth (`memory.grow`).
-- Host WASI imports yield cleanly to the Taut `WasiP1Process` runtime via a symmetric ARM64 callee-saved fiber switch (`wx_shim.c`), executing all 46 WASI P1 syscalls on live guarded memory without copying, achieving **72/72** official WASI P1 tests in `1.78s` (`4.6 MB` RSS) and **`0.212s`–`0.258s`** on a real 1,948-function Go 1.26 guest (**`27.5×`–`28.6×`** faster than interpreter).
+- Host WASI imports yield cleanly to the Taut `WasiP1Process` runtime via a symmetric ARM64 callee-saved fiber switch (`wx_shim.c`), executing all 46 WASI P1 syscalls on live guarded memory without copying, achieving **72/72** official WASI P1 tests (`4.4 MB` LLVM / `6.6 MB` Kova RSS) and **`0.252s`–`0.330s`** on a real 1,948-function Go guest (`go-guest.wasm`).
 
 ### Complete Verified AMD64 (`x86_64`) JIT (`compiler/codegen/amd64_enc.taut`, `amd64_jit.taut`)
 - Full SysV x86-64 code generator with REX/VEX/SSE/SIMD encoders, 8 GiB guarded linear memory, register-cached locals, WasmGC structs/arrays/`i31`, atomic RMW (`LOCK XADD`/`CMPXCHG`), `call`/`call_indirect`, and `--fuel` metering, validated by `amd64_jit_test.taut`.
@@ -85,4 +85,4 @@ Taut's linear type system (`E0821`) enforces four runtime security invariants at
 - Lowers validated Core 3.0 stack bytecode into compact flat register-addressable instructions (`RegOp`), eliminating operand-stack pushes/pops and boxing overhead.
 - Specialized `exec_reg_i32_i32` leaf fast path avoids per-call heap allocations while maintaining Perceus `RC == 1` in-place mutation of hot arrays (`mem0`, `locals`, `gc_hdrs`, `gc_words`).
 - Integrated **precise, zero-recursion Cheney copying compacting GC (`gc_compact_roots`)** traces `ValKind.Ref` globals, tables, descriptors, and return handles by `CompKind.Struct`/`CompKind.Array` field metadata, keeping GC heap memory strictly bounded across arbitrary long-running allocations.
-- Achieves **22/22 clean sweep** over both Go (`3.68x` geomean) and LLGo `-O3` (`5.02x` geomean) interpreters while retaining full Core 3.0 fallback (`interp.taut`) with enforced `max_call_depth` and `max_stack_slots` exhaustion guards.
+- Achieves **22/22 clean sweep** over both Go (`4.25x` Kova / `3.73x` LLVM geomean) and LLGo `-O3` (`5.77x` Kova / `5.07x` LLVM geomean) interpreters while retaining full Core 3.0 fallback (`interp.taut`) with enforced `max_call_depth` and `max_stack_slots` exhaustion guards.
