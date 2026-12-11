@@ -5,6 +5,7 @@
 
 import std.collections
 import std.os.fs
+import std.os.net
 import wasmvm.wasm.{WasmError, Value}
 import wasmvm.engine.state.{Instance}
 
@@ -21,6 +22,7 @@ const HK_HTTP_FUTURE_RESP Int = 17
 const HK_HTTP_OUT_STREAM Int = 18
 const HK_NET Int = 19
 const HK_IO_ERR Int = 20
+const HK_HTTP_IN_STREAM Int = 28
 
 // WASI P2 filesystem error-code enum values
 const FS_ERR_ACCESS UInt8 = 0u8
@@ -46,9 +48,6 @@ const FS_TYPE_DIR UInt8 = 3u8
 const FS_TYPE_SYMLINK UInt8 = 5u8
 const FS_TYPE_FILE UInt8 = 6u8
 
-// WASI P2 sockets error-code: AccessDenied = 1
-const SOCK_ERR_ACCESS_DENIED UInt8 = 1u8
-
 record CmFsDesc {
     open Bool
     host_fd Int
@@ -59,7 +58,9 @@ record CmFsDesc {
 }
 
 record CmDirStream {
-    names List[Text]
+    names_blob Bytes
+    name_offs List[Int]
+    name_lens List[Int]
     types List[UInt8]
     pos Int
 }
@@ -89,6 +90,8 @@ record CmHttpReq {
     path_query Text
     body_taken Bool
     body_h Int
+    p3_body_stream_h Int
+    p3_trailers_fut_h Int
 }
 
 record CmHttpResp {
@@ -96,10 +99,13 @@ record CmHttpResp {
     status UInt16
     body_taken Bool
     body_h Int
+    p3_body_stream_h Int
+    p3_trailers_fut_h Int
 }
 
 record CmHttpBody {
     buf Bytes
+    read_pos Int
     has_content_len Bool
     expected_len Int64
     written Int64
@@ -113,6 +119,7 @@ record CmHttpFutureResp {
     err_tag UInt8
     err_msg Text
     resp_h Int
+    pending_req_idx Int
 }
 
 pure fn cm_posix_err_to_fs(err fs.PosixError) UInt8 {
@@ -140,6 +147,14 @@ pure fn cm_stat_to_dtype(st fs.PosixStat) UInt8 {
     if st.is_file { return FS_TYPE_FILE }
     if st.is_symlink { return FS_TYPE_SYMLINK }
     FS_TYPE_UNKNOWN
+}
+
+pure fn cm_stat_to_dtype_p3(st fs.PosixStat) UInt8 {
+    // P3 `variant descriptor-type`: 0=block, 1=char, 2=dir, 3=fifo, 4=symlink, 5=file, 6=socket, 7=other(None)
+    if st.is_dir { return 2u8 }
+    if st.is_file { return 5u8 }
+    if st.is_symlink { return 4u8 }
+    7u8
 }
 
 pure fn cm_ascii_lower(s Text) Text {
@@ -174,9 +189,26 @@ pure fn cm_is_valid_header_name(name Text) Bool {
     true
 }
 
+pure fn cm_fs_err_for(p2_code UInt8, is_p3 Bool) UInt8 {
+    if !is_p3 { return p2_code }
+    // P3 removed `would-block` (tag 2 in P2), shifting tags >= 3 down by 1!
+    if p2_code >= 3u8 { p2_code - 1u8 } else { p2_code }
+}
+
 pure fn cm_is_forbidden_header_name(name Text) Bool {
     let low = cm_ascii_lower(name)
     low == "connection" || low == "keep-alive" || low == "proxy-authenticate" || low == "proxy-authorization" || low == "proxy-connection" || low == "te" || low == "transfer-encoding" || low == "upgrade" || low == "host"
+}
+
+pure fn cm_is_forbidden_header_cfg(forbidden List[Text], name Text) Bool {
+    if cm_is_forbidden_header_name(name) { return true }
+    let low = cm_ascii_lower(name)
+    var i = 0
+    while i < forbidden.len() {
+        if cm_ascii_lower(forbidden[i]) == low { return true }
+        i += 1
+    }
+    false
 }
 
 pure fn cm_is_valid_header_value(val Bytes) Bool {
@@ -403,6 +435,34 @@ fn cm_resolve_at_sandboxed(base_fd Int, rel Bytes, follow_final Bool) Result[CmR
     })
 }
 
+fn write_fs_descriptor_stat_p3(inout inst Instance, retptr UInt32, st fs.PosixStat) Result[Int, WasmError] {
+    let base = retptr as UInt64
+    var mem = inst.memories[0]
+    discard mem.fill(base, 0u8, 112u64, -1)?
+    discard mem.store_u8(base + 0u64, 0u64, 0u8, -1)? // Result::Ok
+    discard mem.store_u8(base + 8u64, 0u64, cm_stat_to_dtype_p3(st), -1)? // descriptor-type (16B at +8..+23)
+    discard mem.store_u64(base + 24u64, 0u64, st.nlink as UInt64, -1)?
+    let sz = if st.is_dir { 0u64 } else { st.size as UInt64 }
+    discard mem.store_u64(base + 32u64, 0u64, sz, -1)?
+    let a_sec = (st.atime_ns as UInt64) / 1000000000u64
+    let a_ns = ((st.atime_ns as UInt64) % 1000000000u64) as UInt32
+    discard mem.store_u8(base + 40u64, 0u64, 1u8, -1)?
+    discard mem.store_u64(base + 48u64, 0u64, a_sec, -1)?
+    discard mem.store_u32(base + 56u64, 0u64, a_ns, -1)?
+    let m_sec = (st.mtime_ns as UInt64) / 1000000000u64
+    let m_ns = ((st.mtime_ns as UInt64) % 1000000000u64) as UInt32
+    discard mem.store_u8(base + 64u64, 0u64, 1u8, -1)?
+    discard mem.store_u64(base + 72u64, 0u64, m_sec, -1)?
+    discard mem.store_u32(base + 80u64, 0u64, m_ns, -1)?
+    let c_sec = (st.ctime_ns as UInt64) / 1000000000u64
+    let c_ns = ((st.ctime_ns as UInt64) % 1000000000u64) as UInt32
+    discard mem.store_u8(base + 88u64, 0u64, 1u8, -1)?
+    discard mem.store_u64(base + 96u64, 0u64, c_sec, -1)?
+    discard mem.store_u32(base + 104u64, 0u64, c_ns, -1)?
+    inst.memories[0] = mem
+    Ok(0)
+}
+
 fn write_fs_descriptor_stat(inout inst Instance, retptr UInt32, st fs.PosixStat) Result[Int, WasmError] {
     let base = retptr as UInt64
     var mem = inst.memories[0]
@@ -434,13 +494,42 @@ fn write_fs_descriptor_stat(inout inst Instance, retptr UInt32, st fs.PosixStat)
     Ok(0)
 }
 
+fn cm_fs_ret_vals(is_async Bool) List[Value] {
+    if is_async { [Value.i32(2i32)] } else { [] }
+}
+
+fn cm_write_fs_unit_result(inout inst Instance, retptr UInt32, err_p2 Int, is_p3 Bool) Result[Int, WasmError] {
+    var mem = inst.memories[0]
+    let sz = if is_p3 { 16u64 } else { 2u64 }
+    discard mem.fill(retptr as UInt64, 0u8, sz, -1)?
+    if err_p2 >= 0 {
+        let eoff = if is_p3 { 4u64 } else { 1u64 }
+        discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+        discard mem.store_u8((retptr as UInt64) + eoff, 0u64, cm_fs_err_for(err_p2 as UInt8, is_p3), -1)?
+    }
+    inst.memories[0] = mem
+    Ok(0)
+}
+
+fn cm_make_p3_fs_err_bytes(err_p2 UInt8) Bytes {
+    var b = Bytes.zeroed(16)
+    b[0] = 1u8
+    b[4] = cm_fs_err_for(err_p2, true)
+    b
+}
+
 fn dispatch_wasi_fs(
     inout rt ComponentRuntime,
+    mod_name Text,
     base_mod Text,
-    fn_name Text,
+    raw_fn_name Text,
     args List[Value],
     inout inst Instance,
 ) Result[Option[List[Value]], WasmError] {
+    let is_p3 = str_contains(mod_name, "@0.3")
+    let is_async = raw_fn_name.starts_with("[async-lower]")
+    let fn_name = if is_async { raw_fn_name[13..] } else { raw_fn_name }
+
     if base_mod == "wasi:filesystem/preopens" && fn_name == "get-directories" {
         let retptr = args[0].lo as UInt32
         var handles List[Int] = []
@@ -452,7 +541,7 @@ fn dispatch_wasi_fs(
                 Ok(hfd) => {
                     let didx = rt.fs_descs.len()
                     rt.fs_descs.push(CmFsDesc { open = true, host_fd = hfd, is_dir = true, read_only = ro, guest_path = gp, host_path = hp })
-                    let dh = rt.alloc_handle(HK_FS_DESC, didx)
+                    let dh = rt.alloc_handle(HK_FS_DESC, didx)?
                     handles.push(dh)
                     paths.push(gp)
                 }
@@ -514,7 +603,7 @@ fn dispatch_wasi_fs(
         }
         let ds_idx = rt.h_idx[sh]
         let ds = rt.dir_streams[ds_idx]
-        if ds.pos >= ds.names.len() {
+        if ds.pos >= ds.types.len() {
             var mem = inst.memories[0]
             discard mem.fill(retptr as UInt64, 0u8, 20u64, -1)?
             discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)? // Ok(None)
@@ -522,138 +611,189 @@ fn dispatch_wasi_fs(
             inst.memories[0] = mem
             return Ok(Some([]))
         }
-        let nm = ds.names[ds.pos]
+        let noff = ds.name_offs[ds.pos]
+        let nlen = ds.name_lens[ds.pos]
         let ty = ds.types[ds.pos]
         rt.dir_streams[ds_idx] = CmDirStream { ..ds, pos = ds.pos + 1 }
-        let nb = Bytes.from_text(nm)
-        let np = if len(nb) > 0 { rt.cabi_alloc(inst, 1, len(nb))? } else { 0u32 }
+        let np = if nlen > 0 { rt.cabi_alloc(inst, 1, nlen)? } else { 0u32 }
         var mem = inst.memories[0]
-        if len(nb) > 0 { discard mem.write_bytes_at(np as UInt64, nb, 0, len(nb), -1)? }
+        if nlen > 0 { discard mem.write_bytes_at(np as UInt64, ds.names_blob, noff, nlen, -1)? }
         discard mem.fill(retptr as UInt64, 0u8, 20u64, -1)?
         discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)? // Ok
         discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, 1u8, -1)? // Some
         discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, ty, -1)?
         discard mem.store_u32((retptr as UInt64) + 12u64, 0u64, np, -1)?
-        discard mem.store_u32((retptr as UInt64) + 16u64, 0u64, len(nb) as UInt32, -1)?
+        discard mem.store_u32((retptr as UInt64) + 16u64, 0u64, nlen as UInt32, -1)?
         inst.memories[0] = mem
         return Ok(Some([]))
     }
 
-    // All remaining `wasi:filesystem/types` calls take `self: descriptor` in `args[0]`!
-    let dh = (args[0].lo as UInt32) as Int
+    // For P3 async calls with packed `params_ptr` (`args.len() == 2` on multi-arg calls), `self` is at `params_ptr + 0`.
+    let packed_params = is_async && args.len() == 2 && (
+        fn_name == "[method]descriptor.open-at" ||
+        fn_name == "[method]descriptor.stat-at" ||
+        fn_name == "[method]descriptor.rename-at" ||
+        fn_name == "[method]descriptor.link-at" ||
+        fn_name == "[method]descriptor.symlink-at" ||
+        fn_name == "[method]descriptor.metadata-hash-at"
+    )
+    let dh = if packed_params {
+        (inst.memories[0].load_u32((args[0].lo as UInt32) as UInt64, 0u64, -1)?) as Int
+    } else {
+        (args[0].lo as UInt32) as Int
+    }
     let valid_d = dh > 0 && dh < rt.h_kind.len() && rt.h_kind[dh] == HK_FS_DESC
     let didx = if valid_d { rt.h_idx[dh] } else { -1 }
 
     if fn_name == "[method]descriptor.get-flags" {
         let retptr = args[1].lo as UInt32
         var mem = inst.memories[0]
+        let eoff = if is_p3 { 4u64 } else { 1u64 }
+        if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
         if !valid_d || !rt.fs_descs[didx].open {
             discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, FS_ERR_BAD_DESC, -1)?
+            discard mem.store_u8((retptr as UInt64) + eoff, 0u64, cm_fs_err_for(FS_ERR_BAD_DESC, is_p3), -1)?
         } else {
             let d = rt.fs_descs[didx]
             let fl = if d.read_only { 1u8 } else if d.is_dir { 33u8 } else { 3u8 } // read | write | mutate-dir
             discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, fl, -1)?
+            discard mem.store_u8((retptr as UInt64) + eoff, 0u64, fl, -1)?
         }
         inst.memories[0] = mem
-        return Ok(Some([]))
+        return Ok(Some(cm_fs_ret_vals(is_async)))
     }
 
     if fn_name == "[method]descriptor.get-type" {
         let retptr = args[1].lo as UInt32
         var mem = inst.memories[0]
+        let eoff = if is_p3 { 4u64 } else { 1u64 }
+        if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
         if !valid_d || !rt.fs_descs[didx].open {
             discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, FS_ERR_BAD_DESC, -1)?
+            discard mem.store_u8((retptr as UInt64) + eoff, 0u64, cm_fs_err_for(FS_ERR_BAD_DESC, is_p3), -1)?
         } else {
             match fs.fstat(rt.fs_descs[didx].host_fd) {
                 Ok(st) => {
                     discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
-                    discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, cm_stat_to_dtype(st), -1)?
+                    discard mem.store_u8((retptr as UInt64) + eoff, 0u64, if is_p3 { cm_stat_to_dtype_p3(st) } else { cm_stat_to_dtype(st) }, -1)?
                 }
                 Err(e) => {
                     discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                    discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, cm_posix_err_to_fs(e), -1)?
+                    discard mem.store_u8((retptr as UInt64) + eoff, 0u64, cm_fs_err_for(cm_posix_err_to_fs(e), is_p3), -1)?
                 }
             }
         }
         inst.memories[0] = mem
-        return Ok(Some([]))
+        return Ok(Some(cm_fs_ret_vals(is_async)))
     }
 
     if fn_name == "[method]descriptor.stat" {
         let retptr = args[1].lo as UInt32
         if !valid_d || !rt.fs_descs[didx].open {
             var mem = inst.memories[0]
-            discard mem.fill(retptr as UInt64, 0u8, 104u64, -1)?
+            discard mem.fill(retptr as UInt64, 0u8, if is_p3 { 112u64 } else { 104u64 }, -1)?
             discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, FS_ERR_BAD_DESC, -1)?
+            discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, cm_fs_err_for(FS_ERR_BAD_DESC, is_p3), -1)?
             inst.memories[0] = mem
-            return Ok(Some([]))
+            return Ok(Some(cm_fs_ret_vals(is_async)))
         }
         match fs.fstat(rt.fs_descs[didx].host_fd) {
-            Ok(st) => { discard write_fs_descriptor_stat(inst, retptr, st)? }
+            Ok(st) => {
+                if is_p3 { discard write_fs_descriptor_stat_p3(inst, retptr, st)? }
+                else { discard write_fs_descriptor_stat(inst, retptr, st)? }
+            }
             Err(e) => {
                 var mem = inst.memories[0]
-                discard mem.fill(retptr as UInt64, 0u8, 104u64, -1)?
+                discard mem.fill(retptr as UInt64, 0u8, if is_p3 { 112u64 } else { 104u64 }, -1)?
                 discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, cm_posix_err_to_fs(e), -1)?
+                discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, cm_fs_err_for(cm_posix_err_to_fs(e), is_p3), -1)?
                 inst.memories[0] = mem
             }
         }
-        return Ok(Some([]))
+        return Ok(Some(cm_fs_ret_vals(is_async)))
     }
 
     if fn_name == "[method]descriptor.stat-at" {
-        let path_flags = (args[1].lo as UInt32) as Int
-        let pptr = args[2].lo as UInt32
-        let plen = (args[3].lo as UInt32) as Int
-        let retptr = args[4].lo as UInt32
+        var path_flags = 0
+        var pptr = 0u32
+        var plen = 0
+        var retptr = 0u32
+        if packed_params {
+            let pp = (args[0].lo as UInt32) as UInt64
+            path_flags = (inst.memories[0].load_u8(pp + 4u64, 0u64, -1)?) as Int
+            pptr = inst.memories[0].load_u32(pp + 8u64, 0u64, -1)?
+            plen = (inst.memories[0].load_u32(pp + 12u64, 0u64, -1)?) as Int
+            retptr = args[1].lo as UInt32
+        } else {
+            path_flags = (args[1].lo as UInt32) as Int
+            pptr = args[2].lo as UInt32
+            plen = (args[3].lo as UInt32) as Int
+            retptr = args[4].lo as UInt32
+        }
         if !valid_d || !rt.fs_descs[didx].open || !rt.fs_descs[didx].is_dir {
             var mem = inst.memories[0]
-            discard mem.fill(retptr as UInt64, 0u8, 104u64, -1)?
+            discard mem.fill(retptr as UInt64, 0u8, if is_p3 { 112u64 } else { 104u64 }, -1)?
             discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, if valid_d { FS_ERR_NOT_DIR } else { FS_ERR_BAD_DESC }, -1)?
+            discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, cm_fs_err_for(if valid_d { FS_ERR_NOT_DIR } else { FS_ERR_BAD_DESC }, is_p3), -1)?
             inst.memories[0] = mem
-            return Ok(Some([]))
+            return Ok(Some(cm_fs_ret_vals(is_async)))
         }
         let rel = inst.memories[0].read_slice(pptr as UInt64, plen, -1)?
         match cm_resolve_at_sandboxed(rt.fs_descs[didx].host_fd, rel, (path_flags & 1) != 0) {
             Err(ec) => {
                 var mem = inst.memories[0]
-                discard mem.fill(retptr as UInt64, 0u8, 104u64, -1)?
+                discard mem.fill(retptr as UInt64, 0u8, if is_p3 { 112u64 } else { 104u64 }, -1)?
                 discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, ec, -1)?
+                discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, cm_fs_err_for(ec, is_p3), -1)?
                 inst.memories[0] = mem
             }
             Ok(r) => {
                 let st_r = fs.fstatat(r.parent_fd, r.leaf, fs.AT_SYMLINK_NOFOLLOW)
                 if r.parent_owned { discard fs.close_fd(r.parent_fd) }
                 match st_r {
-                    Ok(st) => { discard write_fs_descriptor_stat(inst, retptr, st)? }
+                    Ok(st) => {
+                        if is_p3 { discard write_fs_descriptor_stat_p3(inst, retptr, st)? }
+                        else { discard write_fs_descriptor_stat(inst, retptr, st)? }
+                    }
                     Err(e) => {
                         var mem = inst.memories[0]
-                        discard mem.fill(retptr as UInt64, 0u8, 104u64, -1)?
+                        discard mem.fill(retptr as UInt64, 0u8, if is_p3 { 112u64 } else { 104u64 }, -1)?
                         discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                        discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, cm_posix_err_to_fs(e), -1)?
+                        discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, cm_fs_err_for(cm_posix_err_to_fs(e), is_p3), -1)?
                         inst.memories[0] = mem
                     }
                 }
             }
         }
-        return Ok(Some([]))
+        return Ok(Some(cm_fs_ret_vals(is_async)))
     }
 
     if fn_name == "[method]descriptor.metadata-hash" || fn_name == "[method]descriptor.metadata-hash-at" {
-        let retptr = (if fn_name == "[method]descriptor.metadata-hash" { args[1] } else { args[4] }).lo as UInt32
+        var retptr = 0u32
+        var path_flags = 0
+        var pptr = 0u32
+        var plen = 0
+        if fn_name == "[method]descriptor.metadata-hash" {
+            retptr = args[1].lo as UInt32
+        } else if packed_params {
+            let pp = (args[0].lo as UInt32) as UInt64
+            path_flags = (inst.memories[0].load_u8(pp + 4u64, 0u64, -1)?) as Int
+            pptr = inst.memories[0].load_u32(pp + 8u64, 0u64, -1)?
+            plen = (inst.memories[0].load_u32(pp + 12u64, 0u64, -1)?) as Int
+            retptr = args[1].lo as UInt32
+        } else {
+            path_flags = (args[1].lo as UInt32) as Int
+            pptr = args[2].lo as UInt32
+            plen = (args[3].lo as UInt32) as Int
+            retptr = args[4].lo as UInt32
+        }
         var mem = inst.memories[0]
         discard mem.fill(retptr as UInt64, 0u8, 24u64, -1)?
         if !valid_d || !rt.fs_descs[didx].open {
             discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, FS_ERR_BAD_DESC, -1)?
+            discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, cm_fs_err_for(FS_ERR_BAD_DESC, is_p3), -1)?
             inst.memories[0] = mem
-            return Ok(Some([]))
+            return Ok(Some(cm_fs_ret_vals(is_async)))
         }
         var st_res Result[fs.PosixStat, UInt8] = Err(FS_ERR_IO)
         if fn_name == "[method]descriptor.metadata-hash" {
@@ -662,8 +802,8 @@ fn dispatch_wasi_fs(
                 Err(e) => { st_res = Err(cm_posix_err_to_fs(e)) }
             }
         } else {
-            let rel = inst.memories[0].read_slice((args[2].lo as UInt32) as UInt64, (args[3].lo as UInt32) as Int, -1)?
-            match cm_resolve_at_sandboxed(rt.fs_descs[didx].host_fd, rel, ((args[1].lo as UInt32) & 1u32) != 0u32) {
+            let rel = inst.memories[0].read_slice(pptr as UInt64, plen, -1)?
+            match cm_resolve_at_sandboxed(rt.fs_descs[didx].host_fd, rel, (path_flags & 1) != 0) {
                 Ok(r) => {
                     let sr = fs.fstatat(r.parent_fd, r.leaf, fs.AT_SYMLINK_NOFOLLOW)
                     if r.parent_owned { discard fs.close_fd(r.parent_fd) }
@@ -680,26 +820,43 @@ fn dispatch_wasi_fs(
             }
             Err(ec) => {
                 discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, ec, -1)?
+                discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, cm_fs_err_for(ec, is_p3), -1)?
             }
         }
         inst.memories[0] = mem
-        return Ok(Some([]))
+        return Ok(Some(cm_fs_ret_vals(is_async)))
     }
 
     if fn_name == "[method]descriptor.open-at" {
-        let path_flags = (args[1].lo as UInt32) as Int
-        let pptr = args[2].lo as UInt32
-        let plen = (args[3].lo as UInt32) as Int
-        let oflags = (args[4].lo as UInt32) as Int
-        let dflags = (args[5].lo as UInt32) as Int
-        let retptr = args[6].lo as UInt32
+        var path_flags = 0
+        var pptr = 0u32
+        var plen = 0
+        var oflags = 0
+        var dflags = 0
+        var retptr = 0u32
+        if packed_params {
+            let pp = (args[0].lo as UInt32) as UInt64
+            path_flags = (inst.memories[0].load_u8(pp + 4u64, 0u64, -1)?) as Int
+            pptr = inst.memories[0].load_u32(pp + 8u64, 0u64, -1)?
+            plen = (inst.memories[0].load_u32(pp + 12u64, 0u64, -1)?) as Int
+            oflags = (inst.memories[0].load_u8(pp + 16u64, 0u64, -1)?) as Int
+            dflags = (inst.memories[0].load_u8(pp + 17u64, 0u64, -1)?) as Int
+            retptr = args[1].lo as UInt32
+        } else {
+            path_flags = (args[1].lo as UInt32) as Int
+            pptr = args[2].lo as UInt32
+            plen = (args[3].lo as UInt32) as Int
+            oflags = (args[4].lo as UInt32) as Int
+            dflags = (args[5].lo as UInt32) as Int
+            retptr = args[6].lo as UInt32
+        }
         if !valid_d || !rt.fs_descs[didx].open || !rt.fs_descs[didx].is_dir {
             var mem = inst.memories[0]
+            if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
             discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, if valid_d { FS_ERR_NOT_DIR } else { FS_ERR_BAD_DESC }, -1)?
+            discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, cm_fs_err_for(if valid_d { FS_ERR_NOT_DIR } else { FS_ERR_BAD_DESC }, is_p3), -1)?
             inst.memories[0] = mem
-            return Ok(Some([]))
+            return Ok(Some(cm_fs_ret_vals(is_async)))
         }
         let parent_d = rt.fs_descs[didx]
         let want_creat = (oflags & 1) != 0
@@ -710,20 +867,22 @@ fn dispatch_wasi_fs(
         let want_write = (dflags & 2) != 0
         if parent_d.read_only && (want_creat || want_trunc || want_write) {
             var mem = inst.memories[0]
+            if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
             discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, FS_ERR_NOT_PERMITTED, -1)?
+            discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, cm_fs_err_for(FS_ERR_NOT_PERMITTED, is_p3), -1)?
             inst.memories[0] = mem
-            return Ok(Some([]))
+            return Ok(Some(cm_fs_ret_vals(is_async)))
         }
         let rel = inst.memories[0].read_slice(pptr as UInt64, plen, -1)?
         let r = match cm_resolve_at_sandboxed(parent_d.host_fd, rel, (path_flags & 1) != 0) {
             Ok(x) => x
             Err(ec) => {
                 var mem = inst.memories[0]
+                if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
                 discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, ec, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, cm_fs_err_for(ec, is_p3), -1)?
                 inst.memories[0] = mem
-                return Ok(Some([]))
+                return Ok(Some(cm_fs_ret_vals(is_async)))
             }
         }
         var exists = false
@@ -738,26 +897,29 @@ fn dispatch_wasi_fs(
             if !exists {
                 if r.parent_owned { discard fs.close_fd(r.parent_fd) }
                 var mem = inst.memories[0]
+                if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
                 discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, FS_ERR_NO_ENTRY, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, cm_fs_err_for(FS_ERR_NO_ENTRY, is_p3), -1)?
                 inst.memories[0] = mem
-                return Ok(Some([]))
+                return Ok(Some(cm_fs_ret_vals(is_async)))
             }
             if !is_dir {
                 if r.parent_owned { discard fs.close_fd(r.parent_fd) }
                 var mem = inst.memories[0]
+                if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
                 discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, FS_ERR_NOT_DIR, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, cm_fs_err_for(FS_ERR_NOT_DIR, is_p3), -1)?
                 inst.memories[0] = mem
-                return Ok(Some([]))
+                return Ok(Some(cm_fs_ret_vals(is_async)))
             }
             if want_write || want_creat || want_trunc {
                 if r.parent_owned { discard fs.close_fd(r.parent_fd) }
                 var mem = inst.memories[0]
+                if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
                 discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, FS_ERR_IS_DIR, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, cm_fs_err_for(FS_ERR_IS_DIR, is_p3), -1)?
                 inst.memories[0] = mem
-                return Ok(Some([]))
+                return Ok(Some(cm_fs_ret_vals(is_async)))
             }
             flags = fs.O_RDONLY | fs.O_DIRECTORY | fs.O_NOFOLLOW
             open_is_dir = true
@@ -773,25 +935,80 @@ fn dispatch_wasi_fs(
         let open_r = fs.openat(r.parent_fd, r.leaf, flags, 438)
         if r.parent_owned { discard fs.close_fd(r.parent_fd) }
         var mem = inst.memories[0]
+        if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
         match open_r {
             Ok(hfd) => {
                 let new_didx = rt.fs_descs.len()
                 rt.fs_descs.push(CmFsDesc { open = true, host_fd = hfd, is_dir = open_is_dir, read_only = parent_d.read_only || (!open_is_dir && !want_write), guest_path = rel.to_text(), host_path = "" })
-                let nh = rt.alloc_handle(HK_FS_DESC, new_didx)
+                let nh = rt.alloc_handle(HK_FS_DESC, new_didx)?
                 discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
                 discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, nh as UInt32, -1)?
             }
             Err(e) => {
                 discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, cm_posix_err_to_fs(e), -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, cm_fs_err_for(cm_posix_err_to_fs(e), is_p3), -1)?
             }
         }
         inst.memories[0] = mem
-        return Ok(Some([]))
+        return Ok(Some(cm_fs_ret_vals(is_async)))
     }
 
     if fn_name == "[method]descriptor.read-directory" {
         let retptr = args[1].lo as UInt32
+        if is_p3 {
+            // P3: returns `(stream<directory-entry>, future<result<_, error-code>>)` at retptr
+            let spack = rt.new_stream_pair()?
+            let s_rh = (spack & 0xFFFFFFFFu64) as Int
+            let st_idx = rt.h_idx[s_rh]
+            let fpack = rt.new_future_pair()?
+            let f_rh = (fpack & 0xFFFFFFFFu64) as Int
+            let fidx = rt.h_idx[f_rh]
+            if !valid_d || !rt.fs_descs[didx].open || !rt.fs_descs[didx].is_dir {
+                rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], write_open = false }
+                let eb = cm_make_p3_fs_err_bytes(if valid_d { FS_ERR_NOT_DIR } else { FS_ERR_BAD_DESC })
+                discard rt.resolve_future_bytes(fidx, eb, inst)?
+            } else {
+                let hfd = rt.fs_descs[didx].host_fd
+                match fs.readdir_fd(hfd) {
+                    Ok(raw_names) => {
+                        var names_blob = Bytes.new(0)
+                        var name_offs List[Int] = []
+                        var name_lens List[Int] = []
+                        var types List[UInt8] = []
+                        var i = 0
+                        while i < raw_names.len() {
+                            let nm = raw_names[i]
+                            if nm != "." && nm != ".." {
+                                var dt = 7u8
+                                match fs.fstatat(hfd, nm, fs.AT_SYMLINK_NOFOLLOW) {
+                                    Ok(st) => { dt = cm_stat_to_dtype_p3(st) }
+                                    Err(_) => {}
+                                }
+                                let nb = Bytes.from_text(nm)
+                                name_offs.push(len(names_blob))
+                                name_lens.push(len(nb))
+                                names_blob.append(nb)
+                                types.push(dt)
+                            }
+                            i += 1
+                        }
+                        let ds_idx = rt.dir_streams.len()
+                        rt.dir_streams.push(CmDirStream { names_blob = names_blob, name_offs = name_offs, name_lens = name_lens, types = types, pos = 0 })
+                        rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], sink = 4, dir_stream_idx = ds_idx, write_open = false, linked_future_idx = fidx }
+                        discard rt.resolve_future_bytes(fidx, Bytes.zeroed(16), inst)?
+                    }
+                    Err(e) => {
+                        rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], write_open = false }
+                        discard rt.resolve_future_bytes(fidx, cm_make_p3_fs_err_bytes(cm_posix_err_to_fs(e)), inst)?
+                    }
+                }
+            }
+            var mem = inst.memories[0]
+            discard mem.store_u32(retptr as UInt64, 0u64, s_rh as UInt32, -1)?
+            discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, f_rh as UInt32, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
         var mem = inst.memories[0]
         if !valid_d || !rt.fs_descs[didx].open || !rt.fs_descs[didx].is_dir {
             discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
@@ -802,7 +1019,9 @@ fn dispatch_wasi_fs(
         let hfd = rt.fs_descs[didx].host_fd
         match fs.readdir_fd(hfd) {
             Ok(raw_names) => {
-                var names List[Text] = []
+                var names_blob = Bytes.new(0)
+                var name_offs List[Int] = []
+                var name_lens List[Int] = []
                 var types List[UInt8] = []
                 var i = 0
                 while i < raw_names.len() {
@@ -813,14 +1032,17 @@ fn dispatch_wasi_fs(
                             Ok(st) => { dt = cm_stat_to_dtype(st) }
                             Err(_) => {}
                         }
-                        names.push(nm)
+                        let nb = Bytes.from_text(nm)
+                        name_offs.push(len(names_blob))
+                        name_lens.push(len(nb))
+                        names_blob.append(nb)
                         types.push(dt)
                     }
                     i += 1
                 }
                 let ds_idx = rt.dir_streams.len()
-                rt.dir_streams.push(CmDirStream { names = names, types = types, pos = 0 })
-                let sh = rt.alloc_handle(HK_FS_DIR_STREAM, ds_idx)
+                rt.dir_streams.push(CmDirStream { names_blob = names_blob, name_offs = name_offs, name_lens = name_lens, types = types, pos = 0 })
+                let sh = rt.alloc_handle(HK_FS_DIR_STREAM, ds_idx)?
                 discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
                 discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, sh as UInt32, -1)?
             }
@@ -836,12 +1058,86 @@ fn dispatch_wasi_fs(
     if fn_name == "[method]descriptor.read-via-stream" || fn_name == "[method]descriptor.write-via-stream" || fn_name == "[method]descriptor.append-via-stream" {
         let is_append = fn_name == "[method]descriptor.append-via-stream"
         let is_write = fn_name != "[method]descriptor.read-via-stream"
+        if is_p3 {
+            if !is_write {
+                // P3 read-via-stream: (self, offset: i64, retptr) -> writes `(stream<u8>, future<result<_, error-code>>)`
+                let off = args[1].lo as Int
+                let retptr = args[2].lo as UInt32
+                let spack = rt.new_stream_pair()?
+                let s_rh = (spack & 0xFFFFFFFFu64) as Int
+                let st_idx = rt.h_idx[s_rh]
+                let fpack = rt.new_future_pair()?
+                let f_rh = (fpack & 0xFFFFFFFFu64) as Int
+                let fidx = rt.h_idx[f_rh]
+                if !valid_d || !rt.fs_descs[didx].open {
+                    rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], write_open = false }
+                    discard rt.resolve_future_bytes(fidx, cm_make_p3_fs_err_bytes(FS_ERR_BAD_DESC), inst)?
+                } else if rt.fs_descs[didx].is_dir {
+                    rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], write_open = false }
+                    discard rt.resolve_future_bytes(fidx, cm_make_p3_fs_err_bytes(FS_ERR_IS_DIR), inst)?
+                } else {
+                    rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], sink = 8, fs_desc_idx = didx, fs_offset = off, linked_future_idx = fidx }
+                }
+                var mem = inst.memories[0]
+                discard mem.store_u32(retptr as UInt64, 0u64, s_rh as UInt32, -1)?
+                discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, f_rh as UInt32, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
+            // P3 write-via-stream: (self, data: stream<u8>, offset: i64) -> future<result<_, error-code>>
+            // P3 append-via-stream: (self, data: stream<u8>) -> future<result<_, error-code>>
+            let s_rh = (args[1].lo as UInt32) as Int
+            let off = if is_append { 0 } else { args[2].lo as Int }
+            let fpack = rt.new_future_pair()?
+            let f_rh = (fpack & 0xFFFFFFFFu64) as Int
+            let fidx = rt.h_idx[f_rh]
+            if !valid_d || !rt.fs_descs[didx].open {
+                discard rt.resolve_future_bytes(fidx, cm_make_p3_fs_err_bytes(FS_ERR_BAD_DESC), inst)?
+                return Ok(Some([Value.i32(f_rh as Int32)]))
+            }
+            if rt.fs_descs[didx].is_dir {
+                discard rt.resolve_future_bytes(fidx, cm_make_p3_fs_err_bytes(FS_ERR_IS_DIR), inst)?
+                return Ok(Some([Value.i32(f_rh as Int32)]))
+            }
+            if rt.fs_descs[didx].read_only {
+                discard rt.resolve_future_bytes(fidx, cm_make_p3_fs_err_bytes(FS_ERR_NOT_PERMITTED), inst)?
+                return Ok(Some([Value.i32(f_rh as Int32)]))
+            }
+            if s_rh > 0 && s_rh < rt.h_kind.len() && rt.h_kind[s_rh] == 1 {
+                let st_idx = rt.h_idx[s_rh]
+                let st = rt.streams[st_idx]
+                var cur_off = off
+                var err_b = Bytes.zeroed(16)
+                if len(st.buf) > 0 {
+                    let hfd = rt.fs_descs[didx].host_fd
+                    if is_append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) }
+                    else { discard fs.lseek_fd(hfd, cur_off, fs.SEEK_START) }
+                    match fs.write_fd(hfd, st.buf) {
+                        Ok(wn) => { cur_off += wn }
+                        Err(e) => { err_b = cm_make_p3_fs_err_bytes(cm_posix_err_to_fs(e)) }
+                    }
+                }
+                rt.streams[st_idx] = CmStream { ..st, sink = 3, buf = Bytes.new(0), fs_desc_idx = didx, fs_offset = cur_off, fs_append = is_append, linked_future_idx = fidx }
+                if !st.write_open || err_b[0] != 0u8 {
+                    discard rt.resolve_future_bytes(fidx, err_b, inst)?
+                }
+            } else {
+                discard rt.resolve_future_bytes(fidx, Bytes.zeroed(16), inst)?
+            }
+            return Ok(Some([Value.i32(f_rh as Int32)]))
+        }
         let off = if is_append { 0 } else { args[1].lo as Int }
         let retptr = (if is_append { args[1] } else { args[2] }).lo as UInt32
         var mem = inst.memories[0]
         if !valid_d || !rt.fs_descs[didx].open {
             discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
             discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, FS_ERR_BAD_DESC, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if rt.fs_descs[didx].is_dir {
+            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+            discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, FS_ERR_IS_DIR, -1)?
             inst.memories[0] = mem
             return Ok(Some([]))
         }
@@ -853,238 +1149,293 @@ fn dispatch_wasi_fs(
         }
         let fs_idx = rt.file_streams.len()
         rt.file_streams.push(CmFileStream { desc_idx = didx, offset = off, append = is_append, is_write = is_write, closed = false })
-        let sh = rt.alloc_handle(if is_write { HK_FS_OUT_STREAM } else { HK_FS_IN_STREAM }, fs_idx)
+        let sh = rt.alloc_handle(if is_write { HK_FS_OUT_STREAM } else { HK_FS_IN_STREAM }, fs_idx)?
         discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
         discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, sh as UInt32, -1)?
         inst.memories[0] = mem
         return Ok(Some([]))
     }
 
-    if fn_name == "[method]descriptor.sync" || fn_name == "[method]descriptor.sync-data" {
-        let retptr = args[1].lo as UInt32
+    if fn_name == "[method]descriptor.read" {
+        let max_len = args[1].lo as Int
+        let off = args[2].lo as Int
+        let retptr = args[3].lo as UInt32
         var mem = inst.memories[0]
+        discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
         if !valid_d || !rt.fs_descs[didx].open {
             discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, FS_ERR_BAD_DESC, -1)?
-        } else {
-            discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+            discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, FS_ERR_BAD_DESC, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if rt.fs_descs[didx].is_dir {
+            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+            discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, FS_ERR_IS_DIR, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        let want = if max_len > 65536 { 65536 } else if max_len < 0 { 0 } else { max_len }
+        discard fs.lseek_fd(rt.fs_descs[didx].host_fd, off, fs.SEEK_START)
+        match fs.read_fd(rt.fs_descs[didx].host_fd, want) {
+            Ok(chunk) => {
+                let got = len(chunk)
+                let dp = if got > 0 { rt.cabi_alloc(inst, 1, got)? } else { 0u32 }
+                var mem2 = inst.memories[0]
+                if got > 0 { discard mem2.write_bytes_at(dp as UInt64, chunk, 0, got, -1)? }
+                discard mem2.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+                discard mem2.store_u32((retptr as UInt64) + 4u64, 0u64, dp, -1)?
+                discard mem2.store_u32((retptr as UInt64) + 8u64, 0u64, got as UInt32, -1)?
+                discard mem2.store_u8((retptr as UInt64) + 12u64, 0u64, if got == 0 && want > 0 { 1u8 } else { 0u8 }, -1)?
+                inst.memories[0] = mem2
+            }
+            Err(e) => {
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, cm_posix_err_to_fs(e), -1)?
+                inst.memories[0] = mem
+            }
+        }
+        return Ok(Some([]))
+    }
+
+    if fn_name == "[method]descriptor.write" {
+        let bp = args[1].lo as UInt32
+        let bl = (args[2].lo as UInt32) as Int
+        let off = args[3].lo as Int
+        let retptr = args[4].lo as UInt32
+        var mem = inst.memories[0]
+        discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
+        if !valid_d || !rt.fs_descs[didx].open {
+            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+            discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, FS_ERR_BAD_DESC, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if rt.fs_descs[didx].is_dir {
+            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+            discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, FS_ERR_IS_DIR, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if rt.fs_descs[didx].read_only {
+            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+            discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, FS_ERR_NOT_PERMITTED, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        let chunk = if bl > 0 { mem.read_slice(bp as UInt64, bl, -1)? } else { Bytes.new(0) }
+        discard fs.lseek_fd(rt.fs_descs[didx].host_fd, off, fs.SEEK_START)
+        match fs.write_fd(rt.fs_descs[didx].host_fd, chunk) {
+            Ok(wn) => {
+                discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+                discard mem.store_u64((retptr as UInt64) + 8u64, 0u64, wn as UInt64, -1)?
+            }
+            Err(e) => {
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, cm_posix_err_to_fs(e), -1)?
+            }
         }
         inst.memories[0] = mem
         return Ok(Some([]))
     }
 
+    if fn_name == "[method]descriptor.sync" || fn_name == "[method]descriptor.sync-data" {
+        let retptr = args[1].lo as UInt32
+        let ec = if !valid_d || !rt.fs_descs[didx].open { FS_ERR_BAD_DESC as Int } else { -1 }
+        discard cm_write_fs_unit_result(inst, retptr, ec, is_p3)?
+        return Ok(Some(cm_fs_ret_vals(is_async)))
+    }
+
     if fn_name == "[method]descriptor.set-size" {
         let sz = args[1].lo as Int
         let retptr = args[2].lo as UInt32
-        var mem = inst.memories[0]
-        if !valid_d || !rt.fs_descs[didx].open {
-            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, FS_ERR_BAD_DESC, -1)?
-        } else if rt.fs_descs[didx].read_only {
-            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, FS_ERR_NOT_PERMITTED, -1)?
-        } else {
-            match fs.ftruncate(rt.fs_descs[didx].host_fd, sz) {
-                Ok(_) => { discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)? }
-                Err(e) => {
-                    discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                    discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, cm_posix_err_to_fs(e), -1)?
-                }
-            }
-        }
-        inst.memories[0] = mem
-        return Ok(Some([]))
+        var ec = -1
+        if !valid_d || !rt.fs_descs[didx].open { ec = FS_ERR_BAD_DESC as Int }
+        else if rt.fs_descs[didx].read_only { ec = FS_ERR_NOT_PERMITTED as Int }
+        else if let Err(e) = fs.ftruncate(rt.fs_descs[didx].host_fd, sz) { ec = cm_posix_err_to_fs(e) as Int }
+        discard cm_write_fs_unit_result(inst, retptr, ec, is_p3)?
+        return Ok(Some(cm_fs_ret_vals(is_async)))
     }
 
     if fn_name == "[method]descriptor.create-directory-at" || fn_name == "[method]descriptor.unlink-file-at" || fn_name == "[method]descriptor.remove-directory-at" {
         let pptr = args[1].lo as UInt32
         let plen = (args[2].lo as UInt32) as Int
         let retptr = args[3].lo as UInt32
-        var mem = inst.memories[0]
+        var ec = -1
         if !valid_d || !rt.fs_descs[didx].open || !rt.fs_descs[didx].is_dir {
-            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, if valid_d { FS_ERR_NOT_DIR } else { FS_ERR_BAD_DESC }, -1)?
-            inst.memories[0] = mem
-            return Ok(Some([]))
-        }
-        if rt.fs_descs[didx].read_only {
-            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, FS_ERR_NOT_PERMITTED, -1)?
-            inst.memories[0] = mem
-            return Ok(Some([]))
-        }
-        let rel = mem.read_slice(pptr as UInt64, plen, -1)?
-        match cm_resolve_at_sandboxed(rt.fs_descs[didx].host_fd, rel, false) {
-            Err(ec) => {
-                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, ec, -1)?
-            }
-            Ok(r) => {
-                let op_r = if fn_name == "[method]descriptor.create-directory-at" { fs.mkdirat(r.parent_fd, r.leaf, 511) }
-                    else if fn_name == "[method]descriptor.remove-directory-at" { fs.unlinkat(r.parent_fd, r.leaf, fs.AT_REMOVEDIR) }
-                    else { fs.unlinkat(r.parent_fd, r.leaf, 0) }
-                if r.parent_owned { discard fs.close_fd(r.parent_fd) }
-                match op_r {
-                    Ok(_) => { discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)? }
-                    Err(e) => {
-                        discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                        discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, cm_posix_err_to_fs(e), -1)?
-                    }
+            ec = if valid_d { FS_ERR_NOT_DIR as Int } else { FS_ERR_BAD_DESC as Int }
+        } else if rt.fs_descs[didx].read_only {
+            ec = FS_ERR_NOT_PERMITTED as Int
+        } else {
+            let rel = inst.memories[0].read_slice(pptr as UInt64, plen, -1)?
+            match cm_resolve_at_sandboxed(rt.fs_descs[didx].host_fd, rel, false) {
+                Err(e) => { ec = e as Int }
+                Ok(r) => {
+                    let op_r = if fn_name == "[method]descriptor.create-directory-at" { fs.mkdirat(r.parent_fd, r.leaf, 511) }
+                        else if fn_name == "[method]descriptor.remove-directory-at" { fs.unlinkat(r.parent_fd, r.leaf, fs.AT_REMOVEDIR) }
+                        else { fs.unlinkat(r.parent_fd, r.leaf, 0) }
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                    if let Err(e) = op_r { ec = cm_posix_err_to_fs(e) as Int }
                 }
             }
         }
-        inst.memories[0] = mem
-        return Ok(Some([]))
+        discard cm_write_fs_unit_result(inst, retptr, ec, is_p3)?
+        return Ok(Some(cm_fs_ret_vals(is_async)))
     }
 
     if fn_name == "[method]descriptor.rename-at" {
-        let op = args[1].lo as UInt32
-        let ol = (args[2].lo as UInt32) as Int
-        let ndh = (args[3].lo as UInt32) as Int
-        let np = args[4].lo as UInt32
-        let nl = (args[5].lo as UInt32) as Int
-        let retptr = args[6].lo as UInt32
-        var mem = inst.memories[0]
+        var op = 0u32
+        var ol = 0
+        var ndh = 0
+        var np = 0u32
+        var nl = 0
+        var retptr = 0u32
+        if packed_params {
+            let pp = (args[0].lo as UInt32) as UInt64
+            op = inst.memories[0].load_u32(pp + 4u64, 0u64, -1)?
+            ol = (inst.memories[0].load_u32(pp + 8u64, 0u64, -1)?) as Int
+            ndh = (inst.memories[0].load_u32(pp + 12u64, 0u64, -1)?) as Int
+            np = inst.memories[0].load_u32(pp + 16u64, 0u64, -1)?
+            nl = (inst.memories[0].load_u32(pp + 20u64, 0u64, -1)?) as Int
+            retptr = args[1].lo as UInt32
+        } else {
+            op = args[1].lo as UInt32
+            ol = (args[2].lo as UInt32) as Int
+            ndh = (args[3].lo as UInt32) as Int
+            np = args[4].lo as UInt32
+            nl = (args[5].lo as UInt32) as Int
+            retptr = args[6].lo as UInt32
+        }
+        var ec = -1
         let valid_nd = ndh > 0 && ndh < rt.h_kind.len() && rt.h_kind[ndh] == HK_FS_DESC
         if !valid_d || !valid_nd || !rt.fs_descs[didx].open || !rt.fs_descs[rt.h_idx[ndh]].open {
-            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, FS_ERR_BAD_DESC, -1)?
-            inst.memories[0] = mem
-            return Ok(Some([]))
-        }
-        let ndidx = rt.h_idx[ndh]
-        if rt.fs_descs[didx].read_only || rt.fs_descs[ndidx].read_only {
-            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, FS_ERR_NOT_PERMITTED, -1)?
-            inst.memories[0] = mem
-            return Ok(Some([]))
-        }
-        let orel = mem.read_slice(op as UInt64, ol, -1)?
-        let nrel = mem.read_slice(np as UInt64, nl, -1)?
-        match cm_resolve_at_sandboxed(rt.fs_descs[didx].host_fd, orel, false) {
-            Err(ec) => {
-                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, ec, -1)?
-            }
-            Ok(ro) => match cm_resolve_at_sandboxed(rt.fs_descs[ndidx].host_fd, nrel, false) {
-                Err(ec) => {
-                    if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
-                    discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                    discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, ec, -1)?
-                }
-                Ok(rn) => {
-                    let res = fs.renameat(ro.parent_fd, ro.leaf, rn.parent_fd, rn.leaf)
-                    if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
-                    if rn.parent_owned { discard fs.close_fd(rn.parent_fd) }
-                    match res {
-                        Ok(_) => { discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)? }
+            ec = FS_ERR_BAD_DESC as Int
+        } else {
+            let ndidx = rt.h_idx[ndh]
+            if rt.fs_descs[didx].read_only || rt.fs_descs[ndidx].read_only {
+                ec = FS_ERR_NOT_PERMITTED as Int
+            } else {
+                let orel = inst.memories[0].read_slice(op as UInt64, ol, -1)?
+                let nrel = inst.memories[0].read_slice(np as UInt64, nl, -1)?
+                match cm_resolve_at_sandboxed(rt.fs_descs[didx].host_fd, orel, false) {
+                    Err(e) => { ec = e as Int }
+                    Ok(ro) => match cm_resolve_at_sandboxed(rt.fs_descs[ndidx].host_fd, nrel, false) {
                         Err(e) => {
-                            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                            discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, cm_posix_err_to_fs(e), -1)?
+                            if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
+                            ec = e as Int
+                        }
+                        Ok(rn) => {
+                            let res = fs.renameat(ro.parent_fd, ro.leaf, rn.parent_fd, rn.leaf)
+                            if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
+                            if rn.parent_owned { discard fs.close_fd(rn.parent_fd) }
+                            if let Err(e) = res { ec = cm_posix_err_to_fs(e) as Int }
                         }
                     }
                 }
             }
         }
-        inst.memories[0] = mem
-        return Ok(Some([]))
+        discard cm_write_fs_unit_result(inst, retptr, ec, is_p3)?
+        return Ok(Some(cm_fs_ret_vals(is_async)))
     }
 
     if fn_name == "[method]descriptor.link-at" {
-        let old_flags = (args[1].lo as UInt32) as Int
-        let op = args[2].lo as UInt32
-        let ol = (args[3].lo as UInt32) as Int
-        let ndh = (args[4].lo as UInt32) as Int
-        let np = args[5].lo as UInt32
-        let nl = (args[6].lo as UInt32) as Int
-        let retptr = args[7].lo as UInt32
-        var mem = inst.memories[0]
+        var old_flags = 0
+        var op = 0u32
+        var ol = 0
+        var ndh = 0
+        var np = 0u32
+        var nl = 0
+        var retptr = 0u32
+        if packed_params {
+            let pp = (args[0].lo as UInt32) as UInt64
+            old_flags = (inst.memories[0].load_u8(pp + 4u64, 0u64, -1)?) as Int
+            op = inst.memories[0].load_u32(pp + 8u64, 0u64, -1)?
+            ol = (inst.memories[0].load_u32(pp + 12u64, 0u64, -1)?) as Int
+            ndh = (inst.memories[0].load_u32(pp + 16u64, 0u64, -1)?) as Int
+            np = inst.memories[0].load_u32(pp + 20u64, 0u64, -1)?
+            nl = (inst.memories[0].load_u32(pp + 24u64, 0u64, -1)?) as Int
+            retptr = args[1].lo as UInt32
+        } else {
+            old_flags = (args[1].lo as UInt32) as Int
+            op = args[2].lo as UInt32
+            ol = (args[3].lo as UInt32) as Int
+            ndh = (args[4].lo as UInt32) as Int
+            np = args[5].lo as UInt32
+            nl = (args[6].lo as UInt32) as Int
+            retptr = args[7].lo as UInt32
+        }
+        var ec = -1
         let valid_nd = ndh > 0 && ndh < rt.h_kind.len() && rt.h_kind[ndh] == HK_FS_DESC
         if !valid_d || !valid_nd || !rt.fs_descs[didx].open || !rt.fs_descs[rt.h_idx[ndh]].open {
-            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, FS_ERR_BAD_DESC, -1)?
-            inst.memories[0] = mem
-            return Ok(Some([]))
-        }
-        let ndidx = rt.h_idx[ndh]
-        if rt.fs_descs[didx].read_only || rt.fs_descs[ndidx].read_only {
-            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, FS_ERR_NOT_PERMITTED, -1)?
-            inst.memories[0] = mem
-            return Ok(Some([]))
-        }
-        let orel = mem.read_slice(op as UInt64, ol, -1)?
-        let nrel = mem.read_slice(np as UInt64, nl, -1)?
-        match cm_resolve_at_sandboxed(rt.fs_descs[didx].host_fd, orel, (old_flags & 1) != 0) {
-            Err(ec) => {
-                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, ec, -1)?
-            }
-            Ok(ro) => match cm_resolve_at_sandboxed(rt.fs_descs[ndidx].host_fd, nrel, false) {
-                Err(ec) => {
-                    if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
-                    discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                    discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, ec, -1)?
-                }
-                Ok(rn) => {
-                    let res = fs.linkat(ro.parent_fd, ro.leaf, rn.parent_fd, rn.leaf, 0)
-                    if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
-                    if rn.parent_owned { discard fs.close_fd(rn.parent_fd) }
-                    match res {
-                        Ok(_) => { discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)? }
+            ec = FS_ERR_BAD_DESC as Int
+        } else {
+            let ndidx = rt.h_idx[ndh]
+            if rt.fs_descs[didx].read_only || rt.fs_descs[ndidx].read_only {
+                ec = FS_ERR_NOT_PERMITTED as Int
+            } else {
+                let orel = inst.memories[0].read_slice(op as UInt64, ol, -1)?
+                let nrel = inst.memories[0].read_slice(np as UInt64, nl, -1)?
+                match cm_resolve_at_sandboxed(rt.fs_descs[didx].host_fd, orel, (old_flags & 1) != 0) {
+                    Err(e) => { ec = e as Int }
+                    Ok(ro) => match cm_resolve_at_sandboxed(rt.fs_descs[ndidx].host_fd, nrel, false) {
                         Err(e) => {
-                            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                            discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, cm_posix_err_to_fs(e), -1)?
+                            if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
+                            ec = e as Int
+                        }
+                        Ok(rn) => {
+                            let res = fs.linkat(ro.parent_fd, ro.leaf, rn.parent_fd, rn.leaf, 0)
+                            if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
+                            if rn.parent_owned { discard fs.close_fd(rn.parent_fd) }
+                            if let Err(e) = res { ec = cm_posix_err_to_fs(e) as Int }
                         }
                     }
                 }
             }
         }
-        inst.memories[0] = mem
-        return Ok(Some([]))
+        discard cm_write_fs_unit_result(inst, retptr, ec, is_p3)?
+        return Ok(Some(cm_fs_ret_vals(is_async)))
     }
 
     if fn_name == "[method]descriptor.symlink-at" {
-        let op = args[1].lo as UInt32
-        let ol = (args[2].lo as UInt32) as Int
-        let np = args[3].lo as UInt32
-        let nl = (args[4].lo as UInt32) as Int
-        let retptr = args[5].lo as UInt32
-        var mem = inst.memories[0]
-        if !valid_d || !rt.fs_descs[didx].open {
-            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, FS_ERR_BAD_DESC, -1)?
-        } else if rt.fs_descs[didx].read_only {
-            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-            discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, FS_ERR_NOT_PERMITTED, -1)?
+        var op = 0u32
+        var ol = 0
+        var np = 0u32
+        var nl = 0
+        var retptr = 0u32
+        if packed_params {
+            let pp = (args[0].lo as UInt32) as UInt64
+            op = inst.memories[0].load_u32(pp + 4u64, 0u64, -1)?
+            ol = (inst.memories[0].load_u32(pp + 8u64, 0u64, -1)?) as Int
+            np = inst.memories[0].load_u32(pp + 12u64, 0u64, -1)?
+            nl = (inst.memories[0].load_u32(pp + 16u64, 0u64, -1)?) as Int
+            retptr = args[1].lo as UInt32
         } else {
-            let target = mem.read_slice(op as UInt64, ol, -1)?
-            let nrel = mem.read_slice(np as UInt64, nl, -1)?
+            op = args[1].lo as UInt32
+            ol = (args[2].lo as UInt32) as Int
+            np = args[3].lo as UInt32
+            nl = (args[4].lo as UInt32) as Int
+            retptr = args[5].lo as UInt32
+        }
+        var ec = -1
+        if !valid_d || !rt.fs_descs[didx].open { ec = FS_ERR_BAD_DESC as Int }
+        else if rt.fs_descs[didx].read_only { ec = FS_ERR_NOT_PERMITTED as Int }
+        else {
+            let target = inst.memories[0].read_slice(op as UInt64, ol, -1)?
+            let nrel = inst.memories[0].read_slice(np as UInt64, nl, -1)?
             if len(target) > 0 && target[0] == 47u8 {
-                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, FS_ERR_NOT_PERMITTED, -1)?
+                ec = FS_ERR_NOT_PERMITTED as Int
             } else {
                 match cm_resolve_at_sandboxed(rt.fs_descs[didx].host_fd, nrel, false) {
-                    Err(ec) => {
-                        discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                        discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, ec, -1)?
-                    }
+                    Err(e) => { ec = e as Int }
                     Ok(rn) => {
                         let res = fs.symlinkat(target.to_text(), rn.parent_fd, rn.leaf)
                         if rn.parent_owned { discard fs.close_fd(rn.parent_fd) }
-                        match res {
-                            Ok(_) => { discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)? }
-                            Err(e) => {
-                                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
-                                discard mem.store_u8((retptr as UInt64) + 1u64, 0u64, cm_posix_err_to_fs(e), -1)?
-                            }
-                        }
+                        if let Err(e) = res { ec = cm_posix_err_to_fs(e) as Int }
                     }
                 }
             }
         }
-        inst.memories[0] = mem
-        return Ok(Some([]))
+        discard cm_write_fs_unit_result(inst, retptr, ec, is_p3)?
+        return Ok(Some(cm_fs_ret_vals(is_async)))
     }
 
     if fn_name == "[method]descriptor.is-same-object" {
@@ -1098,10 +1449,326 @@ fn dispatch_wasi_fs(
                 }
             }
         }
+        if is_async {
+            let retptr = args[2].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.store_u8(retptr as UInt64, 0u64, if same { 1u8 } else { 0u8 }, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([Value.i32(2i32)]))
+        }
         return Ok(Some([Value.i32(if same { 1i32 } else { 0i32 })]))
     }
 
     Ok(None)
+}
+
+pure fn cm_find_bytes_seq(hay Bytes, start Int, needle Bytes) Int {
+    let hlen = len(hay)
+    let nlen = len(needle)
+    if nlen == 0 { return start }
+    var i = start
+    while i + nlen <= hlen {
+        var ok = true
+        var j = 0
+        while j < nlen {
+            if hay[i + j] != needle[j] { ok = false; break }
+            j += 1
+        }
+        if ok { return i }
+        i += 1
+    }
+    -1
+}
+
+pure fn cm_bytes_slice(b Bytes, s Int, e Int) Bytes {
+    let lo = if s < 0 { 0 } else if s > len(b) { len(b) } else { s }
+    let hi = if e < lo { lo } else if e > len(b) { len(b) } else { e }
+    var out = Bytes.zeroed(hi - lo)
+    var i = 0
+    while i < hi - lo {
+        out[i] = b[lo + i]
+        i += 1
+    }
+    out
+}
+
+pure fn cm_trim_ascii_ws(b Bytes) Bytes {
+    var lo = 0
+    var hi = len(b)
+    while lo < hi && (b[lo] == 32u8 || b[lo] == 9u8 || b[lo] == 13u8 || b[lo] == 10u8) { lo += 1 }
+    while hi > lo && (b[hi - 1] == 32u8 || b[hi - 1] == 9u8 || b[hi - 1] == 13u8 || b[hi - 1] == 10u8) { hi -= 1 }
+    cm_bytes_slice(b, lo, hi)
+}
+
+pure fn cm_parse_hex_int(s Text) Int {
+    var acc = 0
+    var i = 0
+    while i < len(s) {
+        let b = s.byte_at(i)
+        if b == 59 || b == 32 || b == 13 || b == 10 { break } // ';' or whitespace
+        var d = -1
+        if b >= 48 && b <= 57 { d = b - 48 }
+        else if b >= 65 && b <= 70 { d = b - 55 }
+        else if b >= 97 && b <= 102 { d = b - 87 }
+        else { return -1 }
+        acc = (acc << 4) | d
+        i += 1
+    }
+    acc
+}
+
+pure fn cm_decode_chunked_body(raw Bytes) Option[Bytes] {
+    var out = Bytes.new(0)
+    var pos = 0
+    let crlf = Bytes.from_text("\r\n")
+    while pos < len(raw) {
+        let nl = cm_find_bytes_seq(raw, pos, crlf)
+        if nl < 0 { return None }
+        let sz_s = cm_bytes_slice(raw, pos, nl).to_text()
+        let csz = cm_parse_hex_int(sz_s)
+        if csz < 0 { return None }
+        pos = nl + 2
+        if csz == 0 {
+            return Some(out)
+        }
+        if pos + csz + 2 > len(raw) { return None }
+        out.append(cm_bytes_slice(raw, pos, pos + csz))
+        pos += csz + 2
+    }
+    None
+}
+
+// Execute a real HTTP/1.1 outbound request via `std.os.net` when `rt.config.allow_net == true`.
+// Returns `Ok(resp_handle)` or `Err(wasi_http_error_code_tag)`.
+fn cm_http_execute_request(inout rt ComponentRuntime, ridx Int) Result[Int, UInt8] {
+    let req = rt.http_reqs[ridx]
+    if req.has_scheme && req.scheme != "http" && req.scheme != "https" {
+        return Err(35u8) // HTTP-protocol-error (unsupported scheme)
+    }
+    if !req.has_authority || len(req.authority) == 0 {
+        return Err(19u8) // HTTP-request-URI-invalid
+    }
+    if !req.has_path || len(req.path_query) == 0 {
+        return Err(19u8) // HTTP-request-URI-invalid
+    }
+    if !rt.config.allow_net {
+        return Err(1u8) // DNS-error in offline sandbox
+    }
+    // Extract host & port and resolve DNS FIRST (so invalid DNS returns ErrorCode::DnsError = 1!)
+    var host_part = req.authority
+    var port_part = if req.scheme == "https" { "443" } else { "80" }
+    if len(host_part) > 0 && host_part.byte_at(0) == 91 {
+        match host_part.find("]:") {
+            Some(pos) => {
+                port_part = host_part[pos + 2..]
+                host_part = host_part[1..pos]
+            }
+            None => {
+                if host_part.byte_at(len(host_part) - 1) == 93 {
+                    host_part = host_part[1..len(host_part) - 1]
+                }
+            }
+        }
+    } else {
+        match host_part.find(":") {
+            Some(pos) => {
+                port_part = host_part[pos + 1..]
+                host_part = host_part[..pos]
+            }
+            None => {}
+        }
+    }
+    var connect_ip = host_part
+    match cm_parse_ip(host_part) {
+        Some(ip) => {
+            connect_ip = if ip.is_v6 { "127.0.0.1" } else { cm_ip_to_text(ip) }
+        }
+        None => {
+            match cm_resolve_host_ips(host_part) {
+                Ok(ips) => {
+                    if ips.len() == 0 { return Err(1u8) } // DNS-error
+                    var picked = ""
+                    var ii = 0
+                    while ii < ips.len() {
+                        if !ips[ii].is_v6 { picked = cm_ip_to_text(ips[ii]); break }
+                        ii += 1
+                    }
+                    connect_ip = if len(picked) > 0 { picked } else { "127.0.0.1" }
+                }
+                Err(_) => return Err(1u8) // DNS-error!
+            }
+        }
+    }
+    let host_port = connect_ip ++ ":" ++ port_part
+    // Gather request body bytes (either P2 `CmHttpBody` or P3 `CmStream`)
+    var req_body = Bytes.new(0)
+    if req.body_h > 0 && req.body_h < rt.h_kind.len() && rt.h_kind[req.body_h] == HK_HTTP_BODY {
+        let b = rt.http_bodies[rt.h_idx[req.body_h]]
+        if b.has_content_len && b.written != b.expected_len {
+            return Err(17u8) // HTTP-request-body-size
+        }
+        req_body = b.buf
+    } else if req.p3_body_stream_h > 0 && req.p3_body_stream_h < rt.h_kind.len() && rt.h_kind[req.p3_body_stream_h] == 1 {
+        req_body = rt.streams[rt.h_idx[req.p3_body_stream_h]].buf
+    }
+
+    // Check Content-Length mismatch if header was set
+    var has_cl_hdr = false
+    var cl_hdr_val = 0i64
+    if req.fields_h > 0 && req.fields_h < rt.h_kind.len() && rt.h_kind[req.fields_h] == HK_HTTP_FIELDS {
+        let (hc, ev) = cm_parse_content_length(rt.http_fields[rt.h_idx[req.fields_h]])
+        has_cl_hdr = hc
+        cl_hdr_val = ev
+    }
+    if has_cl_hdr && (len(req_body) as Int64) != cl_hdr_val {
+        return Err(17u8) // HTTP-request-body-size
+    }
+
+    // Connect TCP
+    let fd = net.raw_tcp_connect(host_port)
+    if fd < 0 {
+        return Err(6u8) // connection-refused
+    }
+
+    // Build HTTP/1.1 request wire bytes
+    var wire = Bytes.from_text(f"{req.method} {req.path_query} HTTP/1.1\r\nHost: {req.authority}\r\nConnection: close\r\n")
+    if req.fields_h > 0 && req.fields_h < rt.h_kind.len() && rt.h_kind[req.fields_h] == HK_HTTP_FIELDS {
+        let f = rt.http_fields[rt.h_idx[req.fields_h]]
+        var hi = 0
+        while hi < f.names.len() {
+            let low = cm_ascii_lower(f.names[hi])
+            if low != "host" && low != "connection" {
+                wire.append(Bytes.from_text(f"{f.names[hi]}: "))
+                wire.append(f.vals[hi])
+                wire.append(Bytes.from_text("\r\n"))
+            }
+            hi += 1
+        }
+    }
+    if !has_cl_hdr && len(req_body) > 0 {
+        wire.append(Bytes.from_text(f"Content-Length: {len(req_body)}\r\n"))
+    }
+    wire.append(Bytes.from_text("\r\n"))
+    if len(req_body) > 0 {
+        wire.append(req_body)
+    }
+
+    var sent = 0
+    while sent < len(wire) {
+        let slice = if sent == 0 { wire } else { cm_bytes_slice(wire, sent, len(wire)) }
+        let wn = net.raw_write(fd, slice)
+        if wn <= 0 {
+            net.raw_close(fd)
+            return Err(7u8) // connection-terminated
+        }
+        sent += wn
+    }
+
+    // Read full HTTP response until EOF
+    var raw_resp = Bytes.new(0)
+    while true {
+        let chunk = net.raw_read(fd, 65536)
+        if len(chunk) == 0 { break }
+        raw_resp.append(chunk)
+        if len(raw_resp) > 33554432 { break }
+    }
+    net.raw_close(fd)
+
+    if len(raw_resp) < 12 {
+        return Err(35u8) // HTTP-protocol-error
+    }
+    let sep = Bytes.from_text("\r\n\r\n")
+    let hdr_end = cm_find_bytes_seq(raw_resp, 0, sep)
+    if hdr_end < 0 {
+        return Err(35u8) // HTTP-protocol-error
+    }
+    let crlf = Bytes.from_text("\r\n")
+    let first_nl = cm_find_bytes_seq(raw_resp, 0, crlf)
+    let status_line = cm_bytes_slice(raw_resp, 0, if first_nl >= 0 && first_nl < hdr_end { first_nl } else { hdr_end }).to_text()
+    // Strictly validate HTTP/1.0 or HTTP/1.1!
+    if !status_line.starts_with("HTTP/1.1 ") && !status_line.starts_with("HTTP/1.0 ") {
+        return Err(35u8) // HTTP-protocol-error (invalid version!)
+    }
+    if len(status_line) < 12 {
+        return Err(35u8)
+    }
+    let d0 = status_line.byte_at(9)
+    let d1 = status_line.byte_at(10)
+    let d2 = status_line.byte_at(11)
+    if d0 < 48 || d0 > 57 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 {
+        return Err(35u8)
+    }
+    let status_code = ((d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48)) as UInt16
+
+    // Parse response headers
+    var rnames List[Text] = []
+    var rvals List[Bytes] = []
+    var is_chunked = false
+    var resp_has_cl = false
+    var resp_cl = 0i64
+    var hpos = if first_nl >= 0 && first_nl < hdr_end { first_nl + 2 } else { hdr_end }
+    while hpos < hdr_end {
+        let next_nl = cm_find_bytes_seq(raw_resp, hpos, crlf)
+        let lend = if next_nl >= 0 && next_nl <= hdr_end { next_nl } else { hdr_end }
+        var colon = -1
+        var ci = hpos
+        while ci < lend {
+            if raw_resp[ci] == 58u8 { colon = ci; break }
+            ci += 1
+        }
+        if colon > hpos {
+            let hn = cm_trim_ascii_ws(cm_bytes_slice(raw_resp, hpos, colon)).to_text()
+            let hv = cm_trim_ascii_ws(cm_bytes_slice(raw_resp, colon + 1, lend))
+            let low = cm_ascii_lower(hn)
+            if low == "transfer-encoding" && str_contains(cm_ascii_lower(hv.to_text()), "chunked") {
+                is_chunked = true
+            }
+            rnames.push(low)
+            rvals.push(hv)
+        }
+        hpos = lend + 2
+    }
+
+    let rfields = CmHttpFields { names = rnames, vals = rvals, immutable = true }
+    let (rhc, rcl) = cm_parse_content_length(rfields)
+    resp_has_cl = rhc
+    resp_cl = rcl
+
+    var body_bytes = cm_bytes_slice(raw_resp, hdr_end + 4, len(raw_resp))
+    if is_chunked {
+        match cm_decode_chunked_body(body_bytes) {
+            Some(dec) => { body_bytes = dec }
+            None => return Err(25u8) // HTTP-response-incomplete
+        }
+    } else if resp_has_cl && req.method != "HEAD" && (len(body_bytes) as Int64) != resp_cl {
+        return Err(28u8) // HTTP-response-body-size
+    }
+
+    let fidx = rt.http_fields.len()
+    rt.http_fields.push(rfields)
+    let fh = match rt.alloc_handle(HK_HTTP_FIELDS, fidx) { Ok(h) => h, Err(_) => return Err(38u8) }
+    let bidx = rt.http_bodies.len()
+    rt.http_bodies.push(CmHttpBody {
+        buf = body_bytes,
+        read_pos = 0,
+        has_content_len = resp_has_cl,
+        expected_len = resp_cl,
+        written = len(body_bytes) as Int64,
+        stream_taken = false,
+        finished = true,
+    })
+    let bh = match rt.alloc_handle(HK_HTTP_BODY, bidx) { Ok(h) => h, Err(_) => return Err(38u8) }
+    let resp_idx = rt.http_resps.len()
+    rt.http_resps.push(CmHttpResp {
+        fields_h = fh,
+        status = status_code,
+        body_taken = false,
+        body_h = bh,
+        p3_body_stream_h = -1,
+        p3_trailers_fut_h = -1,
+    })
+    let resp_h = match rt.alloc_handle(HK_HTTP_RESP, resp_idx) { Ok(h) => h, Err(_) => return Err(38u8) }
+    Ok(resp_h)
 }
 
 fn dispatch_wasi_http(
@@ -1115,10 +1782,31 @@ fn dispatch_wasi_http(
     let is_p3 = str_contains(mod_name, "@0.3")
     let herr_off = if is_p3 { 4u64 } else { 1u64 }
     if base_mod == "wasi:http/types" {
+        if fn_name == "http-error-code" {
+            let err_h = (args[0].lo as UInt32) as Int
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 40u64, -1)?
+            if err_h > 0 && err_h < rt.h_kind.len() && rt.h_kind[err_h] == HK_IO_ERR {
+                let code = rt.h_idx[err_h]
+                if code >= 1000 {
+                    // HTTP error code encoded as 1000 + tag
+                    let tag = (code - 1000) as UInt8
+                    discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)? // Some
+                    discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, tag, -1)?
+                    if tag == 17u8 && err_h < rt.h_extra.len() {
+                        discard mem.store_u8((retptr as UInt64) + 16u64, 0u64, 1u8, -1)? // Some(u64)
+                        discard mem.store_u64((retptr as UInt64) + 24u64, 0u64, rt.h_extra[err_h] as UInt64, -1)?
+                    }
+                }
+            }
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
         if fn_name == "[constructor]fields" {
             let idx = rt.http_fields.len()
             rt.http_fields.push(CmHttpFields { names = [], vals = [], immutable = false })
-            let h = rt.alloc_handle(HK_HTTP_FIELDS, idx)
+            let h = rt.alloc_handle(HK_HTTP_FIELDS, idx)?
             return Ok(Some([Value.i32(h as Int32)]))
         }
         if fn_name == "[static]fields.from-list" {
@@ -1141,7 +1829,7 @@ fn dispatch_wasi_http(
                     err_code = 0 // invalid-syntax
                     break
                 }
-                if cm_is_forbidden_header_name(nm) {
+                if cm_is_forbidden_header_cfg(rt.config.forbidden_headers, nm) {
                     err_code = 1 // forbidden
                     break
                 }
@@ -1150,13 +1838,14 @@ fn dispatch_wasi_http(
                 i += 1
             }
             var mem = inst.memories[0]
+            if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
             if err_code >= 0 {
                 discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
                 discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, err_code as UInt8, -1)?
             } else {
                 let idx = rt.http_fields.len()
                 rt.http_fields.push(CmHttpFields { names = names, vals = vals, immutable = false })
-                let fh = rt.alloc_handle(HK_HTTP_FIELDS, idx)
+                let fh = rt.alloc_handle(HK_HTTP_FIELDS, idx)?
                 discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
                 discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, fh as UInt32, -1)?
             }
@@ -1179,7 +1868,7 @@ fn dispatch_wasi_http(
                 err_code = 2
             } else if !cm_is_valid_header_name(nm) {
                 err_code = 0
-            } else if cm_is_forbidden_header_name(nm) {
+            } else if cm_is_forbidden_header_cfg(rt.config.forbidden_headers, nm) {
                 err_code = 1
             } else {
                 var vi = 0
@@ -1194,6 +1883,7 @@ fn dispatch_wasi_http(
                 }
             }
             var mem = inst.memories[0]
+            if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
             if err_code >= 0 {
                 discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
                 discard mem.store_u8((retptr as UInt64) + herr_off, 0u64, err_code as UInt8, -1)?
@@ -1237,10 +1927,11 @@ fn dispatch_wasi_http(
                 err_code = 2
             } else if !cm_is_valid_header_name(nm) || !cm_is_valid_header_value(vb) {
                 err_code = 0
-            } else if cm_is_forbidden_header_name(nm) {
+            } else if cm_is_forbidden_header_cfg(rt.config.forbidden_headers, nm) {
                 err_code = 1
             }
             var mem = inst.memories[0]
+            if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
             if err_code >= 0 {
                 discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
                 discard mem.store_u8((retptr as UInt64) + herr_off, 0u64, err_code as UInt8, -1)?
@@ -1266,10 +1957,11 @@ fn dispatch_wasi_http(
                 err_code = 2
             } else if !cm_is_valid_header_name(nm) {
                 err_code = 0
-            } else if cm_is_forbidden_header_name(nm) {
+            } else if cm_is_forbidden_header_cfg(rt.config.forbidden_headers, nm) {
                 err_code = 1
             }
             var mem = inst.memories[0]
+            if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
             if err_code >= 0 {
                 discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
                 discard mem.store_u8((retptr as UInt64) + herr_off, 0u64, err_code as UInt8, -1)?
@@ -1292,6 +1984,21 @@ fn dispatch_wasi_http(
             }
             inst.memories[0] = mem
             return Ok(Some([]))
+        }
+        if fn_name == "[method]fields.has" {
+            let fh = (args[0].lo as UInt32) as Int
+            let nm = (inst.memories[0].read_slice((args[1].lo as UInt32) as UInt64, (args[2].lo as UInt32) as Int, -1)?).to_text()
+            let low = cm_ascii_lower(nm)
+            var has_it = false
+            if fh > 0 && fh < rt.h_kind.len() && rt.h_kind[fh] == HK_HTTP_FIELDS {
+                let f = rt.http_fields[rt.h_idx[fh]]
+                var k = 0
+                while k < f.names.len() {
+                    if cm_ascii_lower(f.names[k]) == low { has_it = true; break }
+                    k += 1
+                }
+            }
+            return Ok(Some([Value.i32(if has_it { 1i32 } else { 0i32 })]))
         }
         if fn_name == "[method]fields.get" {
             let fh = (args[0].lo as UInt32) as Int
@@ -1326,6 +2033,41 @@ fn dispatch_wasi_http(
             inst.memories[0] = mem2
             return Ok(Some([]))
         }
+        if fn_name == "[method]fields.entries" || fn_name == "[method]fields.copy-all" {
+            let fh = (args[0].lo as UInt32) as Int
+            let retptr = args[1].lo as UInt32
+            var enames List[Text] = []
+            var evals List[Bytes] = []
+            if fh > 0 && fh < rt.h_kind.len() && rt.h_kind[fh] == HK_HTTP_FIELDS {
+                let f = rt.http_fields[rt.h_idx[fh]]
+                enames = f.names
+                evals = f.vals
+            }
+            let n = enames.len()
+            let arr_p = if n > 0 { rt.cabi_alloc(inst, 4, n * 16)? } else { 0u32 }
+            var i = 0
+            while i < n {
+                let nb = Bytes.from_text(enames[i])
+                let vb = evals[i]
+                let np = if len(nb) > 0 { rt.cabi_alloc(inst, 1, len(nb))? } else { 0u32 }
+                let vp = if len(vb) > 0 { rt.cabi_alloc(inst, 1, len(vb))? } else { 0u32 }
+                var mem = inst.memories[0]
+                if len(nb) > 0 { discard mem.write_bytes_at(np as UInt64, nb, 0, len(nb), -1)? }
+                if len(vb) > 0 { discard mem.write_bytes_at(vp as UInt64, vb, 0, len(vb), -1)? }
+                let off = (arr_p as UInt64) + ((i * 16) as UInt64)
+                discard mem.store_u32(off + 0u64, 0u64, np, -1)?
+                discard mem.store_u32(off + 4u64, 0u64, len(nb) as UInt32, -1)?
+                discard mem.store_u32(off + 8u64, 0u64, vp, -1)?
+                discard mem.store_u32(off + 12u64, 0u64, len(vb) as UInt32, -1)?
+                inst.memories[0] = mem
+                i += 1
+            }
+            var mem2 = inst.memories[0]
+            discard mem2.store_u32(retptr as UInt64, 0u64, arr_p, -1)?
+            discard mem2.store_u32((retptr as UInt64) + 4u64, 0u64, n as UInt32, -1)?
+            inst.memories[0] = mem2
+            return Ok(Some([]))
+        }
         if fn_name == "[method]fields.clone" {
             let fh = (args[0].lo as UInt32) as Int
             let idx = rt.http_fields.len()
@@ -1335,7 +2077,7 @@ fn dispatch_wasi_http(
             } else {
                 rt.http_fields.push(CmHttpFields { names = [], vals = [], immutable = false })
             }
-            let nh = rt.alloc_handle(HK_HTTP_FIELDS, idx)
+            let nh = rt.alloc_handle(HK_HTTP_FIELDS, idx)?
             return Ok(Some([Value.i32(nh as Int32)]))
         }
         if fn_name == "[constructor]outgoing-request" {
@@ -1345,23 +2087,27 @@ fn dispatch_wasi_http(
                 rt.http_fields[fidx] = CmHttpFields { ..rt.http_fields[fidx], immutable = true }
             }
             let idx = rt.http_reqs.len()
-            rt.http_reqs.push(CmHttpReq { fields_h = fh, method = "GET", has_scheme = false, scheme = "", has_authority = false, authority = "", has_path = false, path_query = "", body_taken = false, body_h = 0 })
-            let rh = rt.alloc_handle(HK_HTTP_REQ, idx)
+            rt.http_reqs.push(CmHttpReq { fields_h = fh, method = "GET", has_scheme = false, scheme = "", has_authority = false, authority = "", has_path = false, path_query = "", body_taken = false, body_h = 0, p3_body_stream_h = -1, p3_trailers_fut_h = -1 })
+            let rh = rt.alloc_handle(HK_HTTP_REQ, idx)?
             return Ok(Some([Value.i32(rh as Int32)]))
         }
         if fn_name == "[static]request.new" {
+            // (headers, has_body, body_stream_r, trailers_fut_r, has_opts, opts_h, retptr)
             let fh = (args[0].lo as UInt32) as Int
+            let has_body = (args[1].lo as UInt32) != 0u32
+            let body_sh = if has_body { (args[2].lo as UInt32) as Int } else { -1 }
+            let trailers_fh = (args[3].lo as UInt32) as Int
             let retptr = args[6].lo as UInt32
             if fh > 0 && fh < rt.h_kind.len() && rt.h_kind[fh] == HK_HTTP_FIELDS {
                 let fidx = rt.h_idx[fh]
                 rt.http_fields[fidx] = CmHttpFields { ..rt.http_fields[fidx], immutable = true }
             }
             let idx = rt.http_reqs.len()
-            rt.http_reqs.push(CmHttpReq { fields_h = fh, method = "GET", has_scheme = false, scheme = "", has_authority = false, authority = "", has_path = false, path_query = "", body_taken = false, body_h = 0 })
-            let rh = rt.alloc_handle(HK_HTTP_REQ, idx)
-            let fpack = rt.new_future_pair()
+            rt.http_reqs.push(CmHttpReq { fields_h = fh, method = "GET", has_scheme = false, scheme = "", has_authority = false, authority = "", has_path = false, path_query = "", body_taken = false, body_h = 0, p3_body_stream_h = body_sh, p3_trailers_fut_h = trailers_fh })
+            let rh = rt.alloc_handle(HK_HTTP_REQ, idx)?
+            let fpack = rt.new_future_pair()?
             let f_rh = (fpack & 0xFFFFFFFFu64) as Int
-            discard rt.resolve_future(rt.h_idx[f_rh], 0u8, inst)?
+            discard rt.resolve_future_bytes(rt.h_idx[f_rh], Bytes.zeroed(40), inst)?
             var mem = inst.memories[0]
             discard mem.store_u32(retptr as UInt64, 0u64, rh as UInt32, -1)?
             discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, f_rh as UInt32, -1)?
@@ -1476,8 +2222,8 @@ fn dispatch_wasi_http(
                     exp_cl = ec
                 }
                 let bidx = rt.http_bodies.len()
-                rt.http_bodies.push(CmHttpBody { buf = Bytes.new(0), has_content_len = has_cl, expected_len = exp_cl, written = 0i64, stream_taken = false, finished = false })
-                let bh = rt.alloc_handle(HK_HTTP_BODY, bidx)
+                rt.http_bodies.push(CmHttpBody { buf = Bytes.new(0), read_pos = 0, has_content_len = has_cl, expected_len = exp_cl, written = 0i64, stream_taken = false, finished = false })
+                let bh = rt.alloc_handle(HK_HTTP_BODY, bidx)?
                 rt.http_reqs[ridx] = CmHttpReq { ..rt.http_reqs[ridx], body_taken = true, body_h = bh }
                 discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
                 discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, bh as UInt32, -1)?
@@ -1488,21 +2234,140 @@ fn dispatch_wasi_http(
         if fn_name == "[constructor]outgoing-response" {
             let fh = (args[0].lo as UInt32) as Int
             let idx = rt.http_resps.len()
-            rt.http_resps.push(CmHttpResp { fields_h = fh, status = 200u16, body_taken = false, body_h = 0 })
-            let rh = rt.alloc_handle(HK_HTTP_RESP, idx)
+            rt.http_resps.push(CmHttpResp { fields_h = fh, status = 200u16, body_taken = false, body_h = 0, p3_body_stream_h = -1, p3_trailers_fut_h = -1 })
+            let rh = rt.alloc_handle(HK_HTTP_RESP, idx)?
             return Ok(Some([Value.i32(rh as Int32)]))
         }
         if fn_name == "[static]response.new" {
+            // (headers, has_body, body_stream_r, trailers_fut_r, retptr)
             let fh = (args[0].lo as UInt32) as Int
+            let has_body = (args[1].lo as UInt32) != 0u32
+            let body_sh = if has_body { (args[2].lo as UInt32) as Int } else { -1 }
+            let trailers_fh = (args[3].lo as UInt32) as Int
             let retptr = args[4].lo as UInt32
             let idx = rt.http_resps.len()
-            rt.http_resps.push(CmHttpResp { fields_h = fh, status = 200u16, body_taken = false, body_h = 0 })
-            let rh = rt.alloc_handle(HK_HTTP_RESP, idx)
-            let fpack = rt.new_future_pair()
+            rt.http_resps.push(CmHttpResp { fields_h = fh, status = 200u16, body_taken = false, body_h = 0, p3_body_stream_h = body_sh, p3_trailers_fut_h = trailers_fh })
+            let rh = rt.alloc_handle(HK_HTTP_RESP, idx)?
+            let fpack = rt.new_future_pair()?
             let f_rh = (fpack & 0xFFFFFFFFu64) as Int
-            discard rt.resolve_future(rt.h_idx[f_rh], 0u8, inst)?
+            discard rt.resolve_future_bytes(rt.h_idx[f_rh], Bytes.zeroed(40), inst)?
             var mem = inst.memories[0]
             discard mem.store_u32(retptr as UInt64, 0u64, rh as UInt32, -1)?
+            discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, f_rh as UInt32, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]incoming-response.status" || fn_name == "[method]response.get-status-code" {
+            let rh = (args[0].lo as UInt32) as Int
+            let st = if rh > 0 && rh < rt.h_kind.len() && rt.h_kind[rh] == HK_HTTP_RESP { rt.http_resps[rt.h_idx[rh]].status as Int } else { 200 }
+            return Ok(Some([Value.i32(st as Int32)]))
+        }
+        if fn_name == "[method]outgoing-response.set-status-code" || fn_name == "[method]response.set-status-code" {
+            let rh = (args[0].lo as UInt32) as Int
+            let code = (args[1].lo as UInt32) as Int
+            if code < 100 || code > 599 {
+                return Ok(Some([Value.i32(1i32)]))
+            }
+            if rh > 0 && rh < rt.h_kind.len() && rt.h_kind[rh] == HK_HTTP_RESP {
+                let ridx = rt.h_idx[rh]
+                rt.http_resps[ridx] = CmHttpResp { ..rt.http_resps[ridx], status = code as UInt16 }
+            }
+            return Ok(Some([Value.i32(0i32)]))
+        }
+        if fn_name == "[method]incoming-response.headers" || fn_name == "[method]response.get-headers" || fn_name == "[method]outgoing-response.headers" {
+            let rh = (args[0].lo as UInt32) as Int
+            let fh = if rh > 0 && rh < rt.h_kind.len() && rt.h_kind[rh] == HK_HTTP_RESP { rt.http_resps[rt.h_idx[rh]].fields_h } else { 0 }
+            return Ok(Some([Value.i32(fh as Int32)]))
+        }
+        if fn_name == "[method]incoming-response.consume" {
+            let rh = (args[0].lo as UInt32) as Int
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            if rh <= 0 || rh >= rt.h_kind.len() || rt.h_kind[rh] != HK_HTTP_RESP || rt.http_resps[rt.h_idx[rh]].body_taken {
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+            } else {
+                let ridx = rt.h_idx[rh]
+                let resp = rt.http_resps[ridx]
+                rt.http_resps[ridx] = CmHttpResp { ..resp, body_taken = true }
+                discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+                discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, resp.body_h as UInt32, -1)?
+            }
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]incoming-body.stream" {
+            let bh = (args[0].lo as UInt32) as Int
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            if bh <= 0 || bh >= rt.h_kind.len() || rt.h_kind[bh] != HK_HTTP_BODY || rt.http_bodies[rt.h_idx[bh]].stream_taken {
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+            } else {
+                let bidx = rt.h_idx[bh]
+                rt.http_bodies[bidx] = CmHttpBody { ..rt.http_bodies[bidx], stream_taken = true }
+                let sh = rt.alloc_handle(HK_HTTP_IN_STREAM, bidx)?
+                discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+                discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, sh as UInt32, -1)?
+            }
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[static]incoming-body.finish" {
+            let fpack = rt.new_future_pair()?
+            let f_rh = (fpack & 0xFFFFFFFFu64) as Int
+            discard rt.resolve_future_bytes(rt.h_idx[f_rh], Bytes.zeroed(40), inst)?
+            return Ok(Some([Value.i32(f_rh as Int32)]))
+        }
+        if fn_name == "[static]response.consume-body" {
+            // P3: (this: response, res_fut: future<result<_, error-code>>, retptr) -> (stream<u8>, future<result<option<trailers>, error-code>>)
+            let rh = (args[0].lo as UInt32) as Int
+            let retptr = args[2].lo as UInt32
+            let spack = rt.new_stream_pair()?
+            var s_rh = (spack & 0xFFFFFFFFu64) as Int
+            let st_idx = rt.h_idx[s_rh]
+            if rh > 0 && rh < rt.h_kind.len() && rt.h_kind[rh] == HK_HTTP_RESP {
+                let resp = rt.http_resps[rt.h_idx[rh]]
+                if resp.p3_body_stream_h > 0 {
+                    s_rh = resp.p3_body_stream_h
+                } else if resp.body_h > 0 && resp.body_h < rt.h_kind.len() && rt.h_kind[resp.body_h] == HK_HTTP_BODY {
+                    let b = rt.http_bodies[rt.h_idx[resp.body_h]]
+                    rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], buf = b.buf, write_open = false }
+                } else {
+                    rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], write_open = false }
+                }
+            } else {
+                rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], write_open = false }
+            }
+            let fpack = rt.new_future_pair()?
+            let f_rh = (fpack & 0xFFFFFFFFu64) as Int
+            // Ok(None) for option<trailers>: tag 0 (Ok), tag 0 (None)
+            discard rt.resolve_future_bytes(rt.h_idx[f_rh], Bytes.zeroed(40), inst)?
+            var mem = inst.memories[0]
+            discard mem.store_u32(retptr as UInt64, 0u64, s_rh as UInt32, -1)?
+            discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, f_rh as UInt32, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[static]request.consume-body" {
+            let rh = (args[0].lo as UInt32) as Int
+            let retptr = args[2].lo as UInt32
+            let spack = rt.new_stream_pair()?
+            var s_rh = (spack & 0xFFFFFFFFu64) as Int
+            let st_idx = rt.h_idx[s_rh]
+            if rh > 0 && rh < rt.h_kind.len() && rt.h_kind[rh] == HK_HTTP_REQ {
+                let req = rt.http_reqs[rt.h_idx[rh]]
+                if req.p3_body_stream_h > 0 {
+                    s_rh = req.p3_body_stream_h
+                } else {
+                    rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], write_open = false }
+                }
+            } else {
+                rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], write_open = false }
+            }
+            let fpack = rt.new_future_pair()?
+            let f_rh = (fpack & 0xFFFFFFFFu64) as Int
+            discard rt.resolve_future_bytes(rt.h_idx[f_rh], Bytes.zeroed(40), inst)?
+            var mem = inst.memories[0]
+            discard mem.store_u32(retptr as UInt64, 0u64, s_rh as UInt32, -1)?
             discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, f_rh as UInt32, -1)?
             inst.memories[0] = mem
             return Ok(Some([]))
@@ -1516,8 +2381,8 @@ fn dispatch_wasi_http(
             } else {
                 let ridx = rt.h_idx[rh]
                 let bidx = rt.http_bodies.len()
-                rt.http_bodies.push(CmHttpBody { buf = Bytes.new(0), has_content_len = false, expected_len = 0i64, written = 0i64, stream_taken = false, finished = false })
-                let bh = rt.alloc_handle(HK_HTTP_BODY, bidx)
+                rt.http_bodies.push(CmHttpBody { buf = Bytes.new(0), read_pos = 0, has_content_len = false, expected_len = 0i64, written = 0i64, stream_taken = false, finished = false })
+                let bh = rt.alloc_handle(HK_HTTP_BODY, bidx)?
                 rt.http_resps[ridx] = CmHttpResp { ..rt.http_resps[ridx], body_taken = true, body_h = bh }
                 discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
                 discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, bh as UInt32, -1)?
@@ -1534,7 +2399,7 @@ fn dispatch_wasi_http(
             } else {
                 let bidx = rt.h_idx[bh]
                 rt.http_bodies[bidx] = CmHttpBody { ..rt.http_bodies[bidx], stream_taken = true }
-                let sh = rt.alloc_handle(HK_HTTP_OUT_STREAM, bidx)
+                let sh = rt.alloc_handle(HK_HTTP_OUT_STREAM, bidx)?
                 discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
                 discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, sh as UInt32, -1)?
             }
@@ -1565,19 +2430,42 @@ fn dispatch_wasi_http(
             return Ok(Some([]))
         }
         if fn_name == "[constructor]request-options" {
-            let h = rt.alloc_handle(HK_NET, 0)
+            let h = rt.alloc_handle(HK_NET, 0)?
             return Ok(Some([Value.i32(h as Int32)]))
         }
         if fn_name == "[method]request-options.set-connect-timeout" || fn_name == "[method]request-options.set-first-byte-timeout" || fn_name == "[method]request-options.set-between-bytes-timeout" {
+            if is_p3 && args.len() >= 4 {
+                let retptr = args[3].lo as UInt32
+                var mem = inst.memories[0]
+                discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
             return Ok(Some([Value.i32(0i32)])) // Ok
         }
         if fn_name == "[method]future-incoming-response.subscribe" {
-            let ph = rt.alloc_handle(5, 0)
+            let ph = rt.alloc_handle(5, 0)?
             return Ok(Some([Value.i32(ph as Int32)]))
         }
         if fn_name == "[method]future-incoming-response.get" {
             let fh = (args[0].lo as UInt32) as Int
             let retptr = args[1].lo as UInt32
+            if fh > 0 && fh < rt.h_kind.len() && rt.h_kind[fh] == HK_HTTP_FUTURE_RESP {
+                let fidx = rt.h_idx[fh]
+                var fr = rt.http_future_resps[fidx]
+                if !fr.consumed && fr.pending_req_idx >= 0 {
+                    // Execute real HTTP/1.1 request now (after body has been written & finished!)
+                    match cm_http_execute_request(rt, fr.pending_req_idx) {
+                        Ok(rh_out) => {
+                            fr = CmHttpFutureResp { ..fr, is_err = false, resp_h = rh_out, pending_req_idx = -1 }
+                        }
+                        Err(etag) => {
+                            fr = CmHttpFutureResp { ..fr, is_err = true, err_tag = etag, pending_req_idx = -1 }
+                        }
+                    }
+                    rt.http_future_resps[fidx] = fr
+                }
+            }
             var mem = inst.memories[0]
             discard mem.fill(retptr as UInt64, 0u8, 48u64, -1)?
             if fh > 0 && fh < rt.h_kind.len() && rt.h_kind[fh] == HK_HTTP_FUTURE_RESP {
@@ -1589,7 +2477,6 @@ fn dispatch_wasi_http(
                     discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, 1u8, -1)?
                 } else {
                     rt.http_future_resps[fidx] = CmHttpFutureResp { ..fr, consumed = true }
-                    // Some(Ok(Err(error-code)))
                     discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)? // Some
                     discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, 0u8, -1)? // Ok
                     if fr.is_err {
@@ -1611,8 +2498,10 @@ fn dispatch_wasi_http(
         let retptr = args[3].lo as UInt32
         var err_tag = 1u8 // DNS-error by default in sandboxed offline mode
         var immediate_err = false
+        var req_idx = -1
         if rh > 0 && rh < rt.h_kind.len() && rt.h_kind[rh] == HK_HTTP_REQ {
-            let req = rt.http_reqs[rt.h_idx[rh]]
+            req_idx = rt.h_idx[rh]
+            let req = rt.http_reqs[req_idx]
             if req.has_scheme && req.scheme != "http" && req.scheme != "https" {
                 err_tag = 35u8 // HTTP-protocol-error (unsupported scheme)
                 immediate_err = true
@@ -1631,8 +2520,15 @@ fn dispatch_wasi_http(
             discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, err_tag, -1)?
         } else {
             let fidx = rt.http_future_resps.len()
-            rt.http_future_resps.push(CmHttpFutureResp { consumed = false, is_err = true, err_tag = err_tag, err_msg = "dns error", resp_h = 0 })
-            let fh = rt.alloc_handle(HK_HTTP_FUTURE_RESP, fidx)
+            rt.http_future_resps.push(CmHttpFutureResp {
+                consumed = false,
+                is_err = true,
+                err_tag = err_tag,
+                err_msg = "dns error",
+                resp_h = 0,
+                pending_req_idx = if rt.config.allow_net { req_idx } else { -1 },
+            })
+            let fh = rt.alloc_handle(HK_HTTP_FUTURE_RESP, fidx)?
             discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)? // Ok(future-incoming-response)
             discard mem.store_u32((retptr as UInt64) + 8u64, 0u64, fh as UInt32, -1)?
         }
@@ -1640,44 +2536,35 @@ fn dispatch_wasi_http(
         return Ok(Some([]))
     }
 
-    Ok(None)
-}
+    if base_mod == "wasi:http/client" && (fn_name == "[async-lower]send" || fn_name == "send") {
+        let rh = (args[0].lo as UInt32) as Int
+        let retptr = args[1].lo as UInt32
+        var mem = inst.memories[0]
+        discard mem.fill(retptr as UInt64, 0u8, 40u64, -1)?
+        if rh <= 0 || rh >= rt.h_kind.len() || rt.h_kind[rh] != HK_HTTP_REQ {
+            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+            discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, 38u8, -1)? // internal-error
+            inst.memories[0] = mem
+            return Ok(Some(if fn_name == "[async-lower]send" { [Value.i32(2i32)] } else { [] }))
+        }
+        let ridx = rt.h_idx[rh]
+        inst.memories[0] = mem
+        match cm_http_execute_request(rt, ridx) {
+            Ok(resp_h) => {
+                var mem2 = inst.memories[0]
+                discard mem2.store_u8(retptr as UInt64, 0u64, 0u8, -1)? // Ok(response)
+                discard mem2.store_u32((retptr as UInt64) + 8u64, 0u64, resp_h as UInt32, -1)?
+                inst.memories[0] = mem2
+            }
+            Err(etag) => {
+                var mem2 = inst.memories[0]
+                discard mem2.store_u8(retptr as UInt64, 0u64, 1u8, -1)? // Err(error-code)
+                discard mem2.store_u8((retptr as UInt64) + 8u64, 0u64, etag, -1)?
+                inst.memories[0] = mem2
+            }
+        }
+        return Ok(Some(if fn_name == "[async-lower]send" { [Value.i32(2i32)] } else { [] }))
+    }
 
-fn dispatch_wasi_sockets(
-    inout rt ComponentRuntime,
-    base_mod Text,
-    fn_name Text,
-    args List[Value],
-    inout inst Instance,
-) Result[Option[List[Value]], WasmError] {
-    if base_mod == "wasi:sockets/instance-network" && fn_name == "instance-network" {
-        let nh = rt.alloc_handle(HK_NET, 0)
-        return Ok(Some([Value.i32(nh as Int32)]))
-    }
-    if (base_mod == "wasi:sockets/tcp-create-socket" && fn_name == "create-tcp-socket") ||
-       (base_mod == "wasi:sockets/udp-create-socket" && fn_name == "create-udp-socket") {
-        let retptr = args[1].lo as UInt32
-        var mem = inst.memories[0]
-        discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)? // Err
-        discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, SOCK_ERR_ACCESS_DENIED, -1)?
-        inst.memories[0] = mem
-        return Ok(Some([]))
-    }
-    if base_mod == "wasi:sockets/ip-name-lookup" && fn_name == "resolve-addresses" {
-        let retptr = args[3].lo as UInt32
-        var mem = inst.memories[0]
-        discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)? // Err
-        discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, SOCK_ERR_ACCESS_DENIED, -1)?
-        inst.memories[0] = mem
-        return Ok(Some([]))
-    }
-    if base_mod == "wasi:sockets/types" && (fn_name == "[static]tcp-socket.create" || fn_name == "[static]udp-socket.create") {
-        let retptr = args[1].lo as UInt32
-        var mem = inst.memories[0]
-        discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)? // Err
-        discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, SOCK_ERR_ACCESS_DENIED, -1)?
-        inst.memories[0] = mem
-        return Ok(Some([]))
-    }
     Ok(None)
 }

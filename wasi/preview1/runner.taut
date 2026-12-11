@@ -3,10 +3,15 @@
 
 import std.collections
 import std.sync
-import wasmvm.wasm.{WasmError, ErrorKind, FeatureSet, FEAT_THREADS, Limits, Value}
-import wasmvm.core.module.{ExternalKind}
+import wasmvm.wasm.{WasmError, ErrorKind, TrapCode, FeatureSet, FEAT_THREADS, Limits, Value}
+import wasmvm.core.module.{
+    ValidatedModule, ExternalKind, SegmentMode, Instr,
+    OP_END, OP_I32_CONST, OP_I64_CONST, OP_F32_CONST, OP_F64_CONST, OP_GLOBAL_GET, OP_REF_FUNC,
+}
 import wasmvm.core.decode.{decode_module, DecodeLimits}
 import wasmvm.core.validate.{validate_module}
+import wasmvm.platform.native.{NativeCtx, PublishedCode, host_arch}
+import wasmvm.compiler.codegen.{CompiledWasiModule, compile_module_arm64_wasi}
 import wasmvm.engine.memory.{
     LinearMemory, shm_create, shm_free, shm_try_spawn, shm_thread_done,
     shm_request_exit, shm_is_cancelled, shm_exit_code, shm_wait_cancel, shm_wait_all_workers,
@@ -236,6 +241,229 @@ pub fn run_wasi_export(inout proc WasiP1Process, inout inst Instance, export_nam
 
 pub fn run_wasi_start(inout proc WasiP1Process, inout inst Instance) Result[Int, WasmError] {
     run_wasi_export(proc, inst, "_start", [])
+}
+
+fn eval_wasi_const_u64(code List[Instr], inout ctx NativeCtx) UInt64 {
+    var val = 0u64
+    var i = 0
+    while i < code.len() {
+        let ins = code[i]
+        let op = ins.op
+        if op == OP_END { break }
+        else if op == OP_I32_CONST || op == OP_F32_CONST { val = (ins.imm_a as UInt64) & 0xFFFFFFFFu64 }
+        else if op == OP_I64_CONST || op == OP_F64_CONST { val = ins.imm_a as UInt64 }
+        else if op == OP_GLOBAL_GET { val = ctx.get_global_lo(ins.imm_a as Int) }
+        else if op == OP_REF_FUNC { val = ins.imm_a as UInt64 }
+        i += 1
+    }
+    val
+}
+
+fn run_wasi_native_fiber_call(
+    inout ctx NativeCtx,
+    entry_addr Int,
+    imp_mods List[Text],
+    imp_names List[Text],
+    inout proc WasiP1Process,
+    inout nmem LinearMemory,
+) Result[(Bool, Int), WasmError] {
+    var status = ctx.wasi_start(entry_addr)
+    while status == 1 {
+        let imp_idx = ctx.host_imp_idx()
+        if imp_idx < 0 || imp_idx >= imp_mods.len() {
+            return Err(WasmError.link(f"invalid WASI native import index {imp_idx}"))
+        }
+        let nargs = ctx.host_nargs()
+        var u64_args List[UInt64] = []
+        var ai = 0
+        while ai < nargs {
+            u64_args.push(ctx.host_arg(ai))
+            ai += 1
+        }
+        let mname = imp_mods[imp_idx]
+        let fname = imp_names[imp_idx]
+        if mname != "wasi_snapshot_preview1" && mname != "wasi_unstable" {
+            return Err(WasmError.link(f"unsupported WASI import module `{mname}.{fname}`"))
+        }
+        match proc.dispatch(fname, u64_args, nmem) {
+            Ok(errno) => {
+                if fname == "proc_exit" {
+                    return Ok((true, proc.exit_code))
+                }
+                ctx.host_set_ret((errno as UInt32) as UInt64)
+            }
+            Err(e) => {
+                if (e.kind as Int) == (ErrorKind.Exit as Int) {
+                    return Ok((true, e.exit_code))
+                }
+                return Err(e)
+            }
+        }
+        status = ctx.wasi_resume()
+    }
+    if status == 2 {
+        let tc = ctx.trap_code()
+        let trap = match TrapCode.from_int(tc as Int) {
+            Some(t) => t
+            None => TrapCode.Unreachable
+        }
+        return Err(WasmError.trap_err(trap, -1, f"native WASI trap: {trap.name()}"))
+    }
+    Ok((false, if proc.exited { proc.exit_code } else { 0 }))
+}
+
+// Execute a complete multi-function WASI Preview 1 module natively on ARM64 JIT with symmetric fiber host trampoline!
+pub fn run_wasi_native_arm64(vm ValidatedModule, inout proc WasiP1Process) Result[Int, WasmError] {
+    if host_arch() != 1 {
+        return Err(WasmError.native_unavailable("ARM64 WASI JIT requires ARM64 host"))
+    }
+    // Find `_start` export index
+    var entry_idx = -1
+    var ei = 0
+    while ei < vm.raw.exports.len() {
+        let ex = vm.raw.exports[ei]
+        if ex.name == "_start" && (ex.kind as Int) == (ExternalKind.Func as Int) {
+            entry_idx = ex.index
+            break
+        }
+        ei += 1
+    }
+    if entry_idx < 0 {
+        return Err(WasmError.link("WASI export `_start` not found"))
+    }
+    if vm.raw.memories.len() == 0 {
+        return Err(WasmError.native_unavailable("WASI native JIT requires defined linear memory 0"))
+    }
+    if vm.raw.num_imported_mems > 0 || vm.raw.num_imported_tables > 0 || vm.raw.num_imported_globals > 0 {
+        return Err(WasmError.native_unavailable("WASI native JIT requires only function imports"))
+    }
+
+    let (meta, pub_code) = compile_module_arm64_wasi(vm)?
+    var pcode = pub_code
+    let mem_lim = vm.raw.memories[0].limits
+    let mem_bytes = mem_lim.min * 65536
+    let mem_max_bytes = if mem_lim.has_max { mem_lim.max * 65536 } else { 65536 * 65536 }
+    let num_globals = vm.raw.globals.len()
+
+    var ctx = match NativeCtx.new_ex(mem_bytes, mem_max_bytes, 65536, num_globals, false) {
+        Ok(c) => c
+        Err(e) => {
+            pcode.unpublish()
+            return Err(e)
+        }
+    }
+
+    // Collect imported function names
+    var imp_mods List[Text] = []
+    var imp_names List[Text] = []
+    var ii = 0
+    while ii < vm.raw.imports.len() {
+        let imp = vm.raw.imports[ii]
+        if (imp.kind as Int) == (ExternalKind.Func as Int) {
+            imp_mods.push(imp.module_name)
+            imp_names.push(imp.field_name)
+        }
+        ii += 1
+    }
+
+    // Initialize defined globals
+    var gi = 0
+    while gi < vm.raw.globals.len() {
+        let gv = eval_wasi_const_u64(vm.raw.globals[gi].init_expr, ctx)
+        ctx.set_global(gi, gv, 0u64)
+        gi += 1
+    }
+
+    // Initialize active data segments into 8 GiB guarded memory 0
+    var di = 0
+    while di < vm.raw.datas.len() {
+        let seg = vm.raw.datas[di]
+        if (seg.mode as Int) == (SegmentMode.Active as Int) && seg.mem_idx == 0 {
+            let off = (eval_wasi_const_u64(seg.offset_expr, ctx) as UInt32) as Int
+            if off < 0 || off + len(seg.bytes) > mem_bytes {
+                ctx.close()
+                pcode.unpublish()
+                return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "data segment out of bounds"))
+            }
+            ctx.write_mem(off, seg.bytes)
+        }
+        di += 1
+    }
+
+    // Initialize table 0 for fast `call_indirect`
+    if vm.raw.tables.len() > 0 {
+        let tlen = vm.raw.tables[0].ty.limits.min
+        if tlen > 0 {
+            ctx.table0_init(tlen)
+        }
+        let base_addr = pcode.base_addr()
+        var eli = 0
+        while eli < vm.raw.elems.len() {
+            let es = vm.raw.elems[eli]
+            if (es.mode as Int) == (SegmentMode.Active as Int) && es.table_idx == 0 {
+                let toff = (eval_wasi_const_u64(es.offset_expr, ctx) as UInt32) as Int
+                if es.uses_exprs {
+                    var k = 0
+                    while k < es.init_exprs.len() {
+                        let fidx = eval_wasi_const_u64(es.init_exprs[k], ctx) as Int
+                        if toff + k >= 0 && toff + k < tlen && fidx >= 0 && fidx < meta.func_code_offs.len() {
+                            let tidx = vm.func_type_index(fidx)
+                            let cid = if tidx >= 0 && tidx < meta.canon_type_ids.len() { meta.canon_type_ids[tidx] } else { 0 }
+                            ctx.table0_set(toff + k, base_addr + meta.func_code_offs[fidx], cid)
+                        }
+                        k += 1
+                    }
+                } else {
+                    var k = 0
+                    while k < es.func_indices.len() {
+                        let fidx = es.func_indices[k]
+                        if toff + k >= 0 && toff + k < tlen && fidx >= 0 && fidx < meta.func_code_offs.len() {
+                            let tidx = vm.func_type_index(fidx)
+                            let cid = if tidx >= 0 && tidx < meta.canon_type_ids.len() { meta.canon_type_ids[tidx] } else { 0 }
+                            ctx.table0_set(toff + k, base_addr + meta.func_code_offs[fidx], cid)
+                        }
+                        k += 1
+                    }
+                }
+            }
+            eli += 1
+        }
+    }
+
+    var nmem = LinearMemory.from_native_ctx(ctx.raw_addr(), mem_lim, 4294967296)
+    let code_base = pcode.base_addr()
+
+    // Execute optional module `start` function first
+    if vm.raw.has_start && vm.raw.start_func >= 0 && vm.raw.start_func < meta.func_code_offs.len() {
+        let st_addr = code_base + meta.func_code_offs[vm.raw.start_func]
+        match run_wasi_native_fiber_call(ctx, st_addr, imp_mods, imp_names, proc, nmem) {
+            Ok((exited_now, ec)) => {
+                if exited_now {
+                    proc.close_all_fds()
+                    ctx.close()
+                    pcode.unpublish()
+                    return Ok(ec)
+                }
+            }
+            Err(e) => {
+                proc.close_all_fds()
+                ctx.close()
+                pcode.unpublish()
+                return Err(e)
+            }
+        }
+    }
+
+    // Execute `_start` on ARM64 Native JIT fiber!
+    let start_addr = code_base + meta.func_code_offs[entry_idx]
+    let run_res = run_wasi_native_fiber_call(ctx, start_addr, imp_mods, imp_names, proc, nmem)
+    proc.close_all_fds()
+    ctx.close()
+    pcode.unpublish()
+    match run_res {
+        Ok((_, ec)) => Ok(ec)
+        Err(e) => Err(e)
+    }
 }
 
 // Run a `wasi-threads` module with real concurrent OS threads and C11 shared memory + futex wait/notify!

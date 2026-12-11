@@ -1,0 +1,1885 @@
+// WASI Preview 2 (`0.2.x`) & Preview 3 (`0.3.x`) Sockets Host Provider.
+// 100% Pure Taut on `std.os.net` (zero C shims) with capability-enforced default-deny sandbox (`--allow-net`).
+
+import std.collections
+import std.os.net
+import wasmvm.wasm.{WasmError, Value}
+import wasmvm.engine.state.{Instance}
+
+// Handle kind tags shared with `runner.taut` and `fs_http_sockets.taut`
+const HK_TCP_SOCK Int = 21
+const HK_TCP_IN_STREAM Int = 22
+const HK_TCP_OUT_STREAM Int = 23
+const HK_UDP_SOCK Int = 24
+const HK_UDP_IN_STREAM Int = 25
+const HK_UDP_OUT_STREAM Int = 26
+const HK_DNS_STREAM Int = 27
+
+// WASI P2 sockets error-code enum values
+const SOCK_ERR_UNKNOWN UInt8 = 0u8
+const SOCK_ERR_ACCESS_DENIED UInt8 = 1u8
+const SOCK_ERR_NOT_SUPPORTED UInt8 = 2u8
+const SOCK_ERR_INVALID_ARG UInt8 = 3u8
+const SOCK_ERR_OUT_OF_MEM UInt8 = 4u8
+const SOCK_ERR_TIMEOUT UInt8 = 5u8
+const SOCK_ERR_CONCURRENCY UInt8 = 6u8
+const SOCK_ERR_NOT_IN_PROGRESS UInt8 = 7u8
+const SOCK_ERR_WOULD_BLOCK UInt8 = 8u8
+const SOCK_ERR_INVALID_STATE UInt8 = 9u8
+const SOCK_ERR_NEW_SOCKET_LIMIT UInt8 = 10u8
+const SOCK_ERR_ADDR_NOT_BINDABLE UInt8 = 11u8
+const SOCK_ERR_ADDR_IN_USE UInt8 = 12u8
+const SOCK_ERR_REMOTE_UNREACHABLE UInt8 = 13u8
+const SOCK_ERR_CONN_REFUSED UInt8 = 14u8
+const SOCK_ERR_CONN_RESET UInt8 = 15u8
+const SOCK_ERR_CONN_ABORTED UInt8 = 16u8
+const SOCK_ERR_DATAGRAM_TOO_LARGE UInt8 = 17u8
+const SOCK_ERR_NAME_UNRESOLVABLE UInt8 = 18u8
+const SOCK_ERR_TEMP_RESOLVER UInt8 = 19u8
+const SOCK_ERR_PERM_RESOLVER UInt8 = 20u8
+
+// WASI P3 sockets error-code variant tags
+const P3_SOCK_ERR_ACCESS_DENIED UInt8 = 0u8
+const P3_SOCK_ERR_NOT_SUPPORTED UInt8 = 1u8
+const P3_SOCK_ERR_INVALID_ARG UInt8 = 2u8
+const P3_SOCK_ERR_TIMEOUT UInt8 = 4u8
+const P3_SOCK_ERR_INVALID_STATE UInt8 = 5u8
+const P3_SOCK_ERR_ADDR_NOT_BINDABLE UInt8 = 6u8
+const P3_SOCK_ERR_ADDR_IN_USE UInt8 = 7u8
+const P3_SOCK_ERR_CONN_REFUSED UInt8 = 9u8
+const P3_SOCK_ERR_DATAGRAM_TOO_LARGE UInt8 = 13u8
+
+// WASI P3 ip-name-lookup error-code variant tags
+const P3_DNS_ERR_ACCESS_DENIED UInt8 = 0u8
+const P3_DNS_ERR_INVALID_ARG UInt8 = 1u8
+const P3_DNS_ERR_NAME_UNRESOLVABLE UInt8 = 2u8
+const P3_DNS_ERR_TEMP_RESOLVER UInt8 = 3u8
+const P3_DNS_ERR_PERM_RESOLVER UInt8 = 4u8
+
+// TCP socket states
+const TCP_ST_UNBOUND Int = 0
+const TCP_ST_BIND_PENDING Int = 1
+const TCP_ST_BOUND Int = 2
+const TCP_ST_LISTEN_PENDING Int = 3
+const TCP_ST_LISTENING Int = 4
+const TCP_ST_CONNECT_PENDING Int = 5
+const TCP_ST_CONNECTED Int = 6
+const TCP_ST_CLOSED Int = 7
+
+// UDP socket states
+const UDP_ST_UNBOUND Int = 0
+const UDP_ST_BIND_PENDING Int = 1
+const UDP_ST_BOUND Int = 2
+const UDP_ST_CONNECTED Int = 3
+
+record CmIpAddr {
+    is_v6 Bool
+    v4_0 UInt8
+    v4_1 UInt8
+    v4_2 UInt8
+    v4_3 UInt8
+    v6_0 UInt16
+    v6_1 UInt16
+    v6_2 UInt16
+    v6_3 UInt16
+    v6_4 UInt16
+    v6_5 UInt16
+    v6_6 UInt16
+    v6_7 UInt16
+}
+
+record CmSockAddr {
+    ip CmIpAddr
+    port UInt16
+    flow_info UInt32
+    scope_id UInt32
+}
+
+record CmDnsStream {
+    addrs List[CmIpAddr]
+    pos Int
+    err_code Int // -1 = ok, >=0 = error tag
+}
+
+record CmTcpSocket {
+    family Int // 0=ipv4, 1=ipv6
+    state Int
+    fd Int // raw OS fd (-1 if not yet created)
+    peer_idx Int = -1 // linked loopback peer index for instant shutdown/remote_addr accuracy
+    local_addr CmSockAddr
+    remote_addr CmSockAddr
+    pending_err Int // -1 = ok, >=0 = P2 err code
+    backlog UInt64
+    keep_alive_enabled Bool
+    keep_alive_idle_ns UInt64
+    keep_alive_interval_ns UInt64
+    keep_alive_count UInt32
+    hop_limit UInt8
+    rcv_buf_size UInt64
+    snd_buf_size UInt64
+    rx_shutdown Bool
+    tx_shutdown Bool
+}
+
+record CmUdpMeta {
+    family Int // 0=ipv4, 1=ipv6
+    state Int
+    has_sock Bool
+    sock_idx Int // index into rt.udp_socks
+    local_addr CmSockAddr
+    has_remote Bool
+    remote_addr CmSockAddr
+    pending_err Int
+    hop_limit UInt8
+    rcv_buf_size UInt64
+    snd_buf_size UInt64
+}
+
+pure fn cm_zero_ip(is_v6 Bool) CmIpAddr {
+    CmIpAddr {
+        is_v6 = is_v6,
+        v4_0 = 0u8, v4_1 = 0u8, v4_2 = 0u8, v4_3 = 0u8,
+        v6_0 = 0u16, v6_1 = 0u16, v6_2 = 0u16, v6_3 = 0u16,
+        v6_4 = 0u16, v6_5 = 0u16, v6_6 = 0u16, v6_7 = 0u16,
+    }
+}
+
+pure fn cm_zero_sock_addr(is_v6 Bool) CmSockAddr {
+    CmSockAddr { ip = cm_zero_ip(is_v6), port = 0u16, flow_info = 0u32, scope_id = 0u32 }
+}
+
+pure fn cm_ipv4_addr(a UInt8, b UInt8, c UInt8, d UInt8) CmIpAddr {
+    CmIpAddr {
+        is_v6 = false,
+        v4_0 = a, v4_1 = b, v4_2 = c, v4_3 = d,
+        v6_0 = 0u16, v6_1 = 0u16, v6_2 = 0u16, v6_3 = 0u16,
+        v6_4 = 0u16, v6_5 = 0u16, v6_6 = 0u16, v6_7 = 0u16,
+    }
+}
+
+pure fn cm_ipv6_loopback() CmIpAddr {
+    CmIpAddr {
+        is_v6 = true,
+        v4_0 = 0u8, v4_1 = 0u8, v4_2 = 0u8, v4_3 = 0u8,
+        v6_0 = 0u16, v6_1 = 0u16, v6_2 = 0u16, v6_3 = 0u16,
+        v6_4 = 0u16, v6_5 = 0u16, v6_6 = 0u16, v6_7 = 1u16,
+    }
+}
+
+pure fn cm_ip_is_unspecified(ip CmIpAddr) Bool {
+    if !ip.is_v6 {
+        return ip.v4_0 == 0u8 && ip.v4_1 == 0u8 && ip.v4_2 == 0u8 && ip.v4_3 == 0u8
+    }
+    ip.v6_0 == 0u16 && ip.v6_1 == 0u16 && ip.v6_2 == 0u16 && ip.v6_3 == 0u16 &&
+    ip.v6_4 == 0u16 && ip.v6_5 == 0u16 && ip.v6_6 == 0u16 && ip.v6_7 == 0u16
+}
+
+pure fn cm_ip_is_multicast(ip CmIpAddr) Bool {
+    if !ip.is_v6 {
+        return (ip.v4_0 & 0xF0u8) == 0xE0u8
+    }
+    (ip.v6_0 & 0xFF00u16) == 0xFF00u16
+}
+
+pure fn cm_ip_is_ipv4_mapped_v6(ip CmIpAddr) Bool {
+    ip.is_v6 &&
+    ip.v6_0 == 0u16 && ip.v6_1 == 0u16 && ip.v6_2 == 0u16 && ip.v6_3 == 0u16 &&
+    ip.v6_4 == 0u16 && ip.v6_5 == 0xFFFFu16
+}
+
+pure fn cm_ip_is_broadcast(ip CmIpAddr) Bool {
+    !ip.is_v6 && ip.v4_0 == 255u8 && ip.v4_1 == 255u8 && ip.v4_2 == 255u8 && ip.v4_3 == 255u8
+}
+
+pure fn cm_ip_is_loopback(ip CmIpAddr) Bool {
+    if !ip.is_v6 { return ip.v4_0 == 127u8 }
+    ip.v6_0 == 0u16 && ip.v6_1 == 0u16 && ip.v6_2 == 0u16 && ip.v6_3 == 0u16 &&
+    ip.v6_4 == 0u16 && ip.v6_5 == 0u16 && ip.v6_6 == 0u16 && ip.v6_7 == 1u16
+}
+
+pure fn cm_ip_is_bindable_local(ip CmIpAddr) Bool {
+    cm_ip_is_unspecified(ip) || cm_ip_is_loopback(ip)
+}
+
+// Convert guest `CmSockAddr` to OS IPv4 `host:port` for `std.os.net` (maps IPv6 `::`/`::1` to `0.0.0.0`/`127.0.0.1`!).
+pure fn cm_os_host_port(sa CmSockAddr) Text {
+    if !sa.ip.is_v6 {
+        return f"{sa.ip.v4_0 as Int}.{sa.ip.v4_1 as Int}.{sa.ip.v4_2 as Int}.{sa.ip.v4_3 as Int}:{sa.port as Int}"
+    }
+    if cm_ip_is_unspecified(sa.ip) {
+        return f"0.0.0.0:{sa.port as Int}"
+    }
+    f"127.0.0.1:{sa.port as Int}"
+}
+
+pure fn cm_ip_to_text(ip CmIpAddr) Text {
+    if !ip.is_v6 {
+        return f"{ip.v4_0 as Int}.{ip.v4_1 as Int}.{ip.v4_2 as Int}.{ip.v4_3 as Int}"
+    }
+    if cm_ip_is_unspecified(ip) { return "::" }
+    if ip.v6_0 == 0u16 && ip.v6_1 == 0u16 && ip.v6_2 == 0u16 && ip.v6_3 == 0u16 &&
+       ip.v6_4 == 0u16 && ip.v6_5 == 0u16 && ip.v6_6 == 0u16 && ip.v6_7 == 1u16 {
+        return "::1"
+    }
+    f"{ip.v6_0:x}:{ip.v6_1:x}:{ip.v6_2:x}:{ip.v6_3:x}:{ip.v6_4:x}:{ip.v6_5:x}:{ip.v6_6:x}:{ip.v6_7:x}"
+}
+
+pure fn cm_sock_addr_to_host_port(sa CmSockAddr) Text {
+    let ip_s = cm_ip_to_text(sa.ip)
+    if sa.ip.is_v6 {
+        f"[{ip_s}]:{sa.port as Int}"
+    } else {
+        f"{ip_s}:{sa.port as Int}"
+    }
+}
+
+pure fn cm_parse_u8_dec(s Text) Option[UInt8] {
+    if len(s) == 0 || len(s) > 3 { return None }
+    if len(s) > 1 && s.byte_at(0) == 48 { return None }
+    var acc = 0
+    var i = 0
+    while i < len(s) {
+        let b = s.byte_at(i)
+        if b < 48 || b > 57 { return None }
+        acc = acc * 10 + (b - 48)
+        i += 1
+    }
+    if acc > 255 { return None }
+    Some(acc as UInt8)
+}
+
+pure fn cm_parse_ipv4(s Text) Option[CmIpAddr] {
+    var parts List[Text] = []
+    var start = 0
+    var i = 0
+    while i <= len(s) {
+        if i == len(s) || s.byte_at(i) == 46 {
+            parts.push(s[start..i])
+            start = i + 1
+        }
+        i += 1
+    }
+    if parts.len() != 4 { return None }
+    let a = match cm_parse_u8_dec(parts[0]) { Some(v) => v, None => return None }
+    let b = match cm_parse_u8_dec(parts[1]) { Some(v) => v, None => return None }
+    let c = match cm_parse_u8_dec(parts[2]) { Some(v) => v, None => return None }
+    let d = match cm_parse_u8_dec(parts[3]) { Some(v) => v, None => return None }
+    Some(cm_ipv4_addr(a, b, c, d))
+}
+
+pure fn cm_parse_hex_u16(s Text) Option[UInt16] {
+    if len(s) == 0 || len(s) > 4 { return None }
+    var acc = 0
+    var i = 0
+    while i < len(s) {
+        let b = s.byte_at(i)
+        var d = -1
+        if b >= 48 && b <= 57 { d = b - 48 }
+        else if b >= 65 && b <= 70 { d = b - 55 }
+        else if b >= 97 && b <= 102 { d = b - 87 }
+        else { return None }
+        acc = (acc << 4) | d
+        i += 1
+    }
+    Some(acc as UInt16)
+}
+
+pure fn cm_parse_ipv6(raw Text) Option[CmIpAddr] {
+    var s = raw
+    if len(s) >= 2 && s.byte_at(0) == 91 && s.byte_at(len(s) - 1) == 93 {
+        s = s[1..len(s) - 1]
+    }
+    if !str_contains(s, ":") { return None }
+    if s == "::" { return Some(cm_zero_ip(true)) }
+    if s == "::1" { return Some(cm_ipv6_loopback()) }
+    var left_segs List[UInt16] = []
+    var right_segs List[UInt16] = []
+    var has_dc = false
+    match s.find("::") {
+        Some(dc) => {
+            has_dc = true
+            let lhs = s[..dc]
+            let rhs = s[dc + 2..]
+            if str_contains(rhs, "::") { return None }
+            if len(lhs) > 0 {
+                var st = 0
+                var i = 0
+                while i <= len(lhs) {
+                    if i == len(lhs) || lhs.byte_at(i) == 58 {
+                        match cm_parse_hex_u16(lhs[st..i]) { Some(v) => left_segs.push(v), None => return None }
+                        st = i + 1
+                    }
+                    i += 1
+                }
+            }
+            if len(rhs) > 0 {
+                var st = 0
+                var i = 0
+                while i <= len(rhs) {
+                    if i == len(rhs) || rhs.byte_at(i) == 58 {
+                        match cm_parse_hex_u16(rhs[st..i]) { Some(v) => right_segs.push(v), None => return None }
+                        st = i + 1
+                    }
+                    i += 1
+                }
+            }
+        }
+        None => {
+            var st = 0
+            var i = 0
+            while i <= len(s) {
+                if i == len(s) || s.byte_at(i) == 58 {
+                    match cm_parse_hex_u16(s[st..i]) { Some(v) => left_segs.push(v), None => return None }
+                    st = i + 1
+                }
+                i += 1
+            }
+        }
+    }
+    var segs List[UInt16] = []
+    if has_dc {
+        if left_segs.len() + right_segs.len() >= 8 { return None }
+        var i = 0
+        while i < left_segs.len() { segs.push(left_segs[i]); i += 1 }
+        var z = 8 - left_segs.len() - right_segs.len()
+        while z > 0 { segs.push(0u16); z -= 1 }
+        var j = 0
+        while j < right_segs.len() { segs.push(right_segs[j]); j += 1 }
+    } else {
+        if left_segs.len() != 8 { return None }
+        segs = left_segs
+    }
+    Some(CmIpAddr {
+        is_v6 = true,
+        v4_0 = 0u8, v4_1 = 0u8, v4_2 = 0u8, v4_3 = 0u8,
+        v6_0 = segs[0], v6_1 = segs[1], v6_2 = segs[2], v6_3 = segs[3],
+        v6_4 = segs[4], v6_5 = segs[5], v6_6 = segs[6], v6_7 = segs[7],
+    })
+}
+
+pure fn cm_parse_ip(s Text) Option[CmIpAddr] {
+    if let Some(v4) = cm_parse_ipv4(s) { return Some(v4) }
+    cm_parse_ipv6(s)
+}
+
+pure fn cm_parse_peer_addr(peer Text, fallback_v6 Bool) CmSockAddr {
+    var host = peer
+    var port = 0u16
+    if len(peer) > 0 && peer.byte_at(0) == 91 {
+        match peer.find("]:") {
+            Some(pos) => {
+                host = peer[1..pos]
+                port = cm_parse_port_dec(peer[pos + 2..])
+            }
+            None => {}
+        }
+    } else {
+        var last_c = -1
+        var i = 0
+        while i < len(peer) {
+            if peer.byte_at(i) == 58 { last_c = i }
+            i += 1
+        }
+        if last_c >= 0 {
+            host = peer[..last_c]
+            port = cm_parse_port_dec(peer[last_c + 1..])
+        }
+    }
+    var ip = match cm_parse_ip(host) { Some(a) => a, None => cm_zero_ip(fallback_v6) }
+    if fallback_v6 && !ip.is_v6 {
+        ip = if cm_ip_is_unspecified(ip) { cm_zero_ip(true) } else { cm_ipv6_loopback() }
+    }
+    CmSockAddr { ip = ip, port = port, flow_info = 0u32, scope_id = 0u32 }
+}
+
+pure fn cm_parse_port_dec(s Text) UInt16 {
+    var acc = 0
+    var i = 0
+    while i < len(s) {
+        let b = s.byte_at(i)
+        if b < 48 || b > 57 { return 0u16 }
+        acc = acc * 10 + (b - 48)
+        i += 1
+    }
+    if acc > 65535 { 0u16 } else { acc as UInt16 }
+}
+
+pure fn cm_is_valid_hostname(name Text) Bool {
+    let n = len(name)
+    if n == 0 || n > 253 { return false }
+    if str_contains(name, ":") || str_contains(name, "/") || str_contains(name, " ") || str_contains(name, "@") {
+        return false
+    }
+    var i = 0
+    while i < n {
+        let b = name.byte_at(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+// Parse flat Canonical ABI `ip-socket-address` starting at `args[base]` (12 flat i32 slots: tag + 11 payload values)
+pure fn cm_read_flat_sock_addr(args List[Value], base Int) CmSockAddr {
+    let tag = (args[base].lo as UInt32) as Int
+    let port = (args[base + 1].lo as UInt32) as UInt16
+    if tag == 0 {
+        let a = (args[base + 2].lo as UInt32) as UInt8
+        let b = (args[base + 3].lo as UInt32) as UInt8
+        let c = (args[base + 4].lo as UInt32) as UInt8
+        let d = (args[base + 5].lo as UInt32) as UInt8
+        return CmSockAddr { ip = cm_ipv4_addr(a, b, c, d), port = port, flow_info = 0u32, scope_id = 0u32 }
+    }
+    let flow = args[base + 2].lo as UInt32
+    let s0 = (args[base + 3].lo as UInt32) as UInt16
+    let s1 = (args[base + 4].lo as UInt32) as UInt16
+    let s2 = (args[base + 5].lo as UInt32) as UInt16
+    let s3 = (args[base + 6].lo as UInt32) as UInt16
+    let s4 = (args[base + 7].lo as UInt32) as UInt16
+    let s5 = (args[base + 8].lo as UInt32) as UInt16
+    let s6 = (args[base + 9].lo as UInt32) as UInt16
+    let s7 = (args[base + 10].lo as UInt32) as UInt16
+    let scope = args[base + 11].lo as UInt32
+    CmSockAddr {
+        ip = CmIpAddr {
+            is_v6 = true,
+            v4_0 = 0u8, v4_1 = 0u8, v4_2 = 0u8, v4_3 = 0u8,
+            v6_0 = s0, v6_1 = s1, v6_2 = s2, v6_3 = s3,
+            v6_4 = s4, v6_5 = s5, v6_6 = s6, v6_7 = s7,
+        },
+        port = port,
+        flow_info = flow,
+        scope_id = scope,
+    }
+}
+
+// Read 32-byte Canonical ABI `ip-socket-address` from linear memory at `addr`
+fn cm_load_mem_sock_addr(inout inst Instance, addr UInt64) Result[CmSockAddr, WasmError] {
+    let tag = inst.memories[0].load_u8(addr, 0u64, -1)?
+    let port = inst.memories[0].load_u16(addr + 4u64, 0u64, -1)?
+    if tag == 0u8 {
+        let a = inst.memories[0].load_u8(addr + 6u64, 0u64, -1)?
+        let b = inst.memories[0].load_u8(addr + 7u64, 0u64, -1)?
+        let c = inst.memories[0].load_u8(addr + 8u64, 0u64, -1)?
+        let d = inst.memories[0].load_u8(addr + 9u64, 0u64, -1)?
+        return Ok(CmSockAddr { ip = cm_ipv4_addr(a, b, c, d), port = port, flow_info = 0u32, scope_id = 0u32 })
+    }
+    let flow = inst.memories[0].load_u32(addr + 8u64, 0u64, -1)?
+    let s0 = inst.memories[0].load_u16(addr + 12u64, 0u64, -1)?
+    let s1 = inst.memories[0].load_u16(addr + 14u64, 0u64, -1)?
+    let s2 = inst.memories[0].load_u16(addr + 16u64, 0u64, -1)?
+    let s3 = inst.memories[0].load_u16(addr + 18u64, 0u64, -1)?
+    let s4 = inst.memories[0].load_u16(addr + 20u64, 0u64, -1)?
+    let s5 = inst.memories[0].load_u16(addr + 22u64, 0u64, -1)?
+    let s6 = inst.memories[0].load_u16(addr + 24u64, 0u64, -1)?
+    let s7 = inst.memories[0].load_u16(addr + 26u64, 0u64, -1)?
+    let scope = inst.memories[0].load_u32(addr + 28u64, 0u64, -1)?
+    Ok(CmSockAddr {
+        ip = CmIpAddr {
+            is_v6 = true,
+            v4_0 = 0u8, v4_1 = 0u8, v4_2 = 0u8, v4_3 = 0u8,
+            v6_0 = s0, v6_1 = s1, v6_2 = s2, v6_3 = s3,
+            v6_4 = s4, v6_5 = s5, v6_6 = s6, v6_7 = s7,
+        },
+        port = port,
+        flow_info = flow,
+        scope_id = scope,
+    })
+}
+
+// Write 18-byte Canonical ABI `ip-address` at `addr`
+fn cm_store_ip_addr(inout inst Instance, addr UInt64, ip CmIpAddr) Result[Int, WasmError] {
+    var mem = inst.memories[0]
+    discard mem.fill(addr, 0u8, 18u64, -1)?
+    if !ip.is_v6 {
+        discard mem.store_u8(addr + 0u64, 0u64, 0u8, -1)?
+        discard mem.store_u8(addr + 2u64, 0u64, ip.v4_0, -1)?
+        discard mem.store_u8(addr + 3u64, 0u64, ip.v4_1, -1)?
+        discard mem.store_u8(addr + 4u64, 0u64, ip.v4_2, -1)?
+        discard mem.store_u8(addr + 5u64, 0u64, ip.v4_3, -1)?
+    } else {
+        discard mem.store_u8(addr + 0u64, 0u64, 1u8, -1)?
+        discard mem.store_u16(addr + 2u64, 0u64, ip.v6_0, -1)?
+        discard mem.store_u16(addr + 4u64, 0u64, ip.v6_1, -1)?
+        discard mem.store_u16(addr + 6u64, 0u64, ip.v6_2, -1)?
+        discard mem.store_u16(addr + 8u64, 0u64, ip.v6_3, -1)?
+        discard mem.store_u16(addr + 10u64, 0u64, ip.v6_4, -1)?
+        discard mem.store_u16(addr + 12u64, 0u64, ip.v6_5, -1)?
+        discard mem.store_u16(addr + 14u64, 0u64, ip.v6_6, -1)?
+        discard mem.store_u16(addr + 16u64, 0u64, ip.v6_7, -1)?
+    }
+    inst.memories[0] = mem
+    Ok(0)
+}
+
+// Write 32-byte Canonical ABI `ip-socket-address` at `addr`
+fn cm_store_sock_addr(inout inst Instance, addr UInt64, sa CmSockAddr) Result[Int, WasmError] {
+    var mem = inst.memories[0]
+    discard mem.fill(addr, 0u8, 32u64, -1)?
+    if !sa.ip.is_v6 {
+        discard mem.store_u8(addr + 0u64, 0u64, 0u8, -1)?
+        discard mem.store_u16(addr + 4u64, 0u64, sa.port, -1)?
+        discard mem.store_u8(addr + 6u64, 0u64, sa.ip.v4_0, -1)?
+        discard mem.store_u8(addr + 7u64, 0u64, sa.ip.v4_1, -1)?
+        discard mem.store_u8(addr + 8u64, 0u64, sa.ip.v4_2, -1)?
+        discard mem.store_u8(addr + 9u64, 0u64, sa.ip.v4_3, -1)?
+    } else {
+        discard mem.store_u8(addr + 0u64, 0u64, 1u8, -1)?
+        discard mem.store_u16(addr + 4u64, 0u64, sa.port, -1)?
+        discard mem.store_u32(addr + 8u64, 0u64, sa.flow_info, -1)?
+        discard mem.store_u16(addr + 12u64, 0u64, sa.ip.v6_0, -1)?
+        discard mem.store_u16(addr + 14u64, 0u64, sa.ip.v6_1, -1)?
+        discard mem.store_u16(addr + 16u64, 0u64, sa.ip.v6_2, -1)?
+        discard mem.store_u16(addr + 18u64, 0u64, sa.ip.v6_3, -1)?
+        discard mem.store_u16(addr + 20u64, 0u64, sa.ip.v6_4, -1)?
+        discard mem.store_u16(addr + 22u64, 0u64, sa.ip.v6_5, -1)?
+        discard mem.store_u16(addr + 24u64, 0u64, sa.ip.v6_6, -1)?
+        discard mem.store_u16(addr + 26u64, 0u64, sa.ip.v6_7, -1)?
+        discard mem.store_u32(addr + 28u64, 0u64, sa.scope_id, -1)?
+    }
+    inst.memories[0] = mem
+    Ok(0)
+}
+
+fn cm_resolve_host_ips(name Text) Result[List[CmIpAddr], UInt8] {
+    if len(name) == 0 { return Err(SOCK_ERR_INVALID_ARG) }
+    if let Some(ip) = cm_parse_ip(name) {
+        return Ok([ip])
+    }
+    if !cm_is_valid_hostname(name) {
+        return Err(SOCK_ERR_INVALID_ARG)
+    }
+    let low = cm_ascii_lower(name)
+    // RFC 2606: `.invalid` and `.invalid.` MUST NOT resolve (immune to local Fake-IP proxy DNS!)
+    if low == "invalid" || low.ends_with(".invalid") || low.ends_with(".invalid.") || str_contains(low, ".invalid.") {
+        return Err(SOCK_ERR_NAME_UNRESOLVABLE)
+    }
+    let raw = net.dns_lookup(name)
+    var out List[CmIpAddr] = []
+    var i = 0
+    while i < raw.len() {
+        if let Some(ip) = cm_parse_ip(raw[i]) {
+            out.push(ip)
+        }
+        i += 1
+    }
+    if out.len() == 0 {
+        if low == "localhost" {
+            out.push(cm_ipv4_addr(127u8, 0u8, 0u8, 1u8))
+            return Ok(out)
+        }
+        return Err(SOCK_ERR_NAME_UNRESOLVABLE)
+    }
+    Ok(out)
+}
+
+fn cm_write_result_unit(inout inst Instance, retptr UInt32, err Int, is_p3 Bool) Result[Int, WasmError] {
+    var mem = inst.memories[0]
+    let sz = if is_p3 { 16u64 } else { 2u64 }
+    discard mem.fill(retptr as UInt64, 0u8, sz, -1)?
+    if err >= 0 {
+        discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+        let eoff = if is_p3 { 4u64 } else { 1u64 }
+        discard mem.store_u8((retptr as UInt64) + eoff, 0u64, err as UInt8, -1)?
+    }
+    inst.memories[0] = mem
+    Ok(0)
+}
+
+pure fn cm_p2_sock_err_to_p3(p2 UInt8) UInt8 {
+    if p2 == SOCK_ERR_ACCESS_DENIED { return P3_SOCK_ERR_ACCESS_DENIED }
+    if p2 == SOCK_ERR_NOT_SUPPORTED { return P3_SOCK_ERR_NOT_SUPPORTED }
+    if p2 == SOCK_ERR_INVALID_ARG { return P3_SOCK_ERR_INVALID_ARG }
+    if p2 == SOCK_ERR_TIMEOUT { return P3_SOCK_ERR_TIMEOUT }
+    if p2 == SOCK_ERR_INVALID_STATE { return P3_SOCK_ERR_INVALID_STATE }
+    if p2 == SOCK_ERR_ADDR_NOT_BINDABLE { return P3_SOCK_ERR_ADDR_NOT_BINDABLE }
+    if p2 == SOCK_ERR_ADDR_IN_USE { return P3_SOCK_ERR_ADDR_IN_USE }
+    if p2 == SOCK_ERR_CONN_REFUSED { return P3_SOCK_ERR_CONN_REFUSED }
+    if p2 == SOCK_ERR_DATAGRAM_TOO_LARGE { return P3_SOCK_ERR_DATAGRAM_TOO_LARGE }
+    P3_SOCK_ERR_NOT_SUPPORTED
+}
+
+fn cm_validate_bind_addr(family Int, sa CmSockAddr) Int {
+    if (family == 0 && sa.ip.is_v6) || (family == 1 && !sa.ip.is_v6) {
+        return SOCK_ERR_INVALID_ARG as Int
+    }
+    if cm_ip_is_multicast(sa.ip) || cm_ip_is_ipv4_mapped_v6(sa.ip) || cm_ip_is_broadcast(sa.ip) {
+        return SOCK_ERR_INVALID_ARG as Int
+    }
+    if sa.ip.is_v6 && (sa.flow_info != 0u32 || sa.scope_id != 0u32) {
+        return SOCK_ERR_INVALID_ARG as Int
+    }
+    if !cm_ip_is_bindable_local(sa.ip) {
+        return SOCK_ERR_ADDR_NOT_BINDABLE as Int
+    }
+    -1
+}
+
+fn cm_validate_connect_addr(family Int, sa CmSockAddr) Int {
+    if (family == 0 && sa.ip.is_v6) || (family == 1 && !sa.ip.is_v6) {
+        return SOCK_ERR_INVALID_ARG as Int
+    }
+    if sa.port == 0u16 || cm_ip_is_unspecified(sa.ip) || cm_ip_is_multicast(sa.ip) || cm_ip_is_ipv4_mapped_v6(sa.ip) || cm_ip_is_broadcast(sa.ip) {
+        return SOCK_ERR_INVALID_ARG as Int
+    }
+    if sa.ip.is_v6 && (sa.flow_info != 0u32 || sa.scope_id != 0u32) {
+        return SOCK_ERR_INVALID_ARG as Int
+    }
+    -1
+}
+
+pure fn cm_tcp_port_in_use(socks List[CmTcpSocket], self_idx Int, family Int, port UInt16) Bool {
+    if port == 0u16 { return false }
+    var i = 0
+    while i < socks.len() {
+        if i != self_idx {
+            let s = socks[i]
+            if s.fd >= 0 && s.state != TCP_ST_CLOSED && s.state != TCP_ST_UNBOUND && s.family == family && s.local_addr.port == port {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn cm_find_loopback_peer(socks List[CmTcpSocket], listen_port UInt16) Int {
+    var i = socks.len() - 1
+    while i >= 0 {
+        let s = socks[i]
+        if (s.state == TCP_ST_CONNECTED || s.state == TCP_ST_CONNECT_PENDING) && s.peer_idx < 0 && s.remote_addr.port == listen_port {
+            return i
+        }
+        i -= 1
+    }
+    -1
+}
+
+fn dispatch_wasi_sockets(
+    inout rt ComponentRuntime,
+    mod_name Text,
+    base_mod Text,
+    fn_name Text,
+    args List[Value],
+    inout inst Instance,
+) Result[Option[List[Value]], WasmError] {
+    let is_p3 = str_contains(mod_name, "@0.3")
+
+    if base_mod == "wasi:sockets/instance-network" && fn_name == "instance-network" {
+        let nh = rt.alloc_handle(HK_NET, 0)?
+        return Ok(Some([Value.i32(nh as Int32)]))
+    }
+
+    // --- IP Name Lookup (0.2 & 0.3) ---
+    if base_mod == "wasi:sockets/ip-name-lookup" {
+        if fn_name == "resolve-addresses" {
+            // P2: (network, name_ptr, name_len, retptr)
+            let np = args[1].lo as UInt32
+            let nl = (args[2].lo as UInt32) as Int
+            let retptr = args[3].lo as UInt32
+            var mem = inst.memories[0]
+            if !rt.config.allow_net {
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, SOCK_ERR_PERM_RESOLVER, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
+            let name = (mem.read_slice(np as UInt64, nl, -1)?).to_text()
+            match cm_resolve_host_ips(name) {
+                Ok(ips) => {
+                    let didx = rt.dns_streams.len()
+                    rt.dns_streams.push(CmDnsStream { addrs = ips, pos = 0, err_code = -1 })
+                    let dh = rt.alloc_handle(HK_DNS_STREAM, didx)?
+                    discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+                    discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, dh as UInt32, -1)?
+                }
+                Err(ec) => {
+                    if ec == SOCK_ERR_INVALID_ARG {
+                        discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                        discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, ec, -1)?
+                    } else {
+                        let didx = rt.dns_streams.len()
+                        rt.dns_streams.push(CmDnsStream { addrs = [], pos = 0, err_code = ec as Int })
+                        let dh = rt.alloc_handle(HK_DNS_STREAM, didx)?
+                        discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+                        discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, dh as UInt32, -1)?
+                    }
+                }
+            }
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[async-lower]resolve-addresses" {
+            // P3: (name_ptr, name_len, retptr) -> status (2 = RETURNED)
+            let np = args[0].lo as UInt32
+            let nl = (args[1].lo as UInt32) as Int
+            let retptr = args[2].lo as UInt32
+            if !rt.config.allow_net {
+                var mem = inst.memories[0]
+                discard mem.fill(retptr as UInt64, 0u8, 20u64, -1)?
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, P3_DNS_ERR_PERM_RESOLVER, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([Value.i32(2i32)]))
+            }
+            let name = (inst.memories[0].read_slice(np as UInt64, nl, -1)?).to_text()
+            match cm_resolve_host_ips(name) {
+                Ok(ips) => {
+                    let n = ips.len()
+                    let arr_p = if n > 0 { rt.cabi_alloc(inst, 2, n * 18)? } else { 0u32 }
+                    var i = 0
+                    while i < n {
+                        discard cm_store_ip_addr(inst, (arr_p as UInt64) + ((i * 18) as UInt64), ips[i])?
+                        i += 1
+                    }
+                    var mem = inst.memories[0]
+                    discard mem.fill(retptr as UInt64, 0u8, 20u64, -1)?
+                    discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+                    discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, arr_p, -1)?
+                    discard mem.store_u32((retptr as UInt64) + 8u64, 0u64, n as UInt32, -1)?
+                    inst.memories[0] = mem
+                }
+                Err(ec) => {
+                    let p3_e = if ec == SOCK_ERR_INVALID_ARG { P3_DNS_ERR_INVALID_ARG } else { P3_DNS_ERR_NAME_UNRESOLVABLE }
+                    var mem = inst.memories[0]
+                    discard mem.fill(retptr as UInt64, 0u8, 20u64, -1)?
+                    discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                    discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, p3_e, -1)?
+                    inst.memories[0] = mem
+                }
+            }
+            return Ok(Some([Value.i32(2i32)]))
+        }
+        if fn_name == "[method]resolve-address-stream.subscribe" {
+            let ph = rt.alloc_handle(5, 0)?
+            return Ok(Some([Value.i32(ph as Int32)]))
+        }
+        if fn_name == "[method]resolve-address-stream.resolve-next-address" {
+            let dh = (args[0].lo as UInt32) as Int
+            let retptr = args[1].lo as UInt32
+            if dh <= 0 || dh >= rt.h_kind.len() || rt.h_kind[dh] != HK_DNS_STREAM {
+                var mem = inst.memories[0]
+                discard mem.fill(retptr as UInt64, 0u8, 22u64, -1)?
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 2u64, 0u64, SOCK_ERR_INVALID_STATE, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
+            let didx = rt.h_idx[dh]
+            let ds = rt.dns_streams[didx]
+            if ds.err_code >= 0 {
+                var mem = inst.memories[0]
+                discard mem.fill(retptr as UInt64, 0u8, 22u64, -1)?
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 2u64, 0u64, ds.err_code as UInt8, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
+            if ds.pos >= ds.addrs.len() {
+                var mem = inst.memories[0]
+                discard mem.fill(retptr as UInt64, 0u8, 22u64, -1)?
+                discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)? // Ok(None)
+                discard mem.store_u8((retptr as UInt64) + 2u64, 0u64, 0u8, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
+            let ip = ds.addrs[ds.pos]
+            rt.dns_streams[didx] = CmDnsStream { ..ds, pos = ds.pos + 1 }
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 22u64, -1)?
+            discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)? // Ok
+            discard mem.store_u8((retptr as UInt64) + 2u64, 0u64, 1u8, -1)? // Some
+            inst.memories[0] = mem
+            discard cm_store_ip_addr(inst, (retptr as UInt64) + 4u64, ip)?
+            return Ok(Some([]))
+        }
+    }
+
+    // --- Socket Creation (0.2 & 0.3) ---
+    if (base_mod == "wasi:sockets/tcp-create-socket" && fn_name == "create-tcp-socket") ||
+       (base_mod == "wasi:sockets/types" && fn_name == "[static]tcp-socket.create") {
+        let fam = (args[0].lo as UInt32) as Int
+        let retptr = args[1].lo as UInt32
+        var mem = inst.memories[0]
+        if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
+        if !rt.config.allow_net {
+            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+            discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, if is_p3 { P3_SOCK_ERR_ACCESS_DENIED } else { SOCK_ERR_ACCESS_DENIED }, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        let sidx = rt.sockets_tcp.len()
+        rt.sockets_tcp.push(CmTcpSocket {
+            family = fam,
+            state = TCP_ST_UNBOUND,
+            fd = -1,
+            peer_idx = -1,
+            local_addr = cm_zero_sock_addr(fam == 1),
+            remote_addr = cm_zero_sock_addr(fam == 1),
+            pending_err = -1,
+            backlog = 128u64,
+            keep_alive_enabled = false,
+            keep_alive_idle_ns = 7200000000000u64,
+            keep_alive_interval_ns = 75000000000u64,
+            keep_alive_count = 8u32,
+            hop_limit = 64u8,
+            rcv_buf_size = 65536u64,
+            snd_buf_size = 65536u64,
+            rx_shutdown = false,
+            tx_shutdown = false,
+        })
+        let sh = rt.alloc_handle(HK_TCP_SOCK, sidx)?
+        discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+        discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, sh as UInt32, -1)?
+        inst.memories[0] = mem
+        return Ok(Some([]))
+    }
+
+    if (base_mod == "wasi:sockets/udp-create-socket" && fn_name == "create-udp-socket") ||
+       (base_mod == "wasi:sockets/types" && fn_name == "[static]udp-socket.create") {
+        let fam = (args[0].lo as UInt32) as Int
+        let retptr = args[1].lo as UInt32
+        var mem = inst.memories[0]
+        if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
+        if !rt.config.allow_net {
+            discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+            discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, if is_p3 { P3_SOCK_ERR_ACCESS_DENIED } else { SOCK_ERR_ACCESS_DENIED }, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        let uidx = rt.sockets_udp.len()
+        rt.sockets_udp.push(CmUdpMeta {
+            family = fam,
+            state = UDP_ST_UNBOUND,
+            has_sock = false,
+            sock_idx = -1,
+            local_addr = cm_zero_sock_addr(fam == 1),
+            has_remote = false,
+            remote_addr = cm_zero_sock_addr(fam == 1),
+            pending_err = -1,
+            hop_limit = 64u8,
+            rcv_buf_size = 65536u64,
+            snd_buf_size = 65536u64,
+        })
+        let sh = rt.alloc_handle(HK_UDP_SOCK, uidx)?
+        discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+        discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, sh as UInt32, -1)?
+        inst.memories[0] = mem
+        return Ok(Some([]))
+    }
+
+    // --- TCP Socket Methods (`wasi:sockets/tcp@0.2` & `wasi:sockets/types@0.3`) ---
+    if base_mod == "wasi:sockets/tcp" || (base_mod == "wasi:sockets/types" && str_contains(fn_name, "tcp-socket.")) {
+        let sh = (args[0].lo as UInt32) as Int
+        let valid_s = sh > 0 && sh < rt.h_kind.len() && rt.h_kind[sh] == HK_TCP_SOCK
+        let sidx = if valid_s { rt.h_idx[sh] } else { -1 }
+
+        if fn_name == "[method]tcp-socket.subscribe" {
+            let ph = rt.alloc_handle(5, 0)?
+            return Ok(Some([Value.i32(ph as Int32)]))
+        }
+        if fn_name == "[method]tcp-socket.address-family" || fn_name == "[method]tcp-socket.get-address-family" {
+            let fam = if valid_s { rt.sockets_tcp[sidx].family } else { 0 }
+            return Ok(Some([Value.i32(fam as Int32)]))
+        }
+        if fn_name == "[method]tcp-socket.is-listening" || fn_name == "[method]tcp-socket.get-is-listening" {
+            let isl = valid_s && rt.sockets_tcp[sidx].state == TCP_ST_LISTENING
+            return Ok(Some([Value.i32(if isl { 1i32 } else { 0i32 })]))
+        }
+        if fn_name == "[method]tcp-socket.start-bind" || fn_name == "[method]tcp-socket.bind" {
+            let addr_base = if is_p3 { 1 } else { 2 }
+            let retptr = args[addr_base + 12].lo as UInt32
+            if !valid_s {
+                discard cm_write_result_unit(inst, retptr, if is_p3 { P3_SOCK_ERR_INVALID_STATE as Int } else { SOCK_ERR_INVALID_STATE as Int }, is_p3)?
+                return Ok(Some([]))
+            }
+            let s = rt.sockets_tcp[sidx]
+            if s.state != TCP_ST_UNBOUND {
+                let ec = if is_p3 { P3_SOCK_ERR_INVALID_STATE as Int } else { SOCK_ERR_INVALID_STATE as Int }
+                discard cm_write_result_unit(inst, retptr, ec, is_p3)?
+                return Ok(Some([]))
+            }
+            let sa = cm_read_flat_sock_addr(args, addr_base)
+            let verr = cm_validate_bind_addr(s.family, sa)
+            if verr >= 0 {
+                let ec = if is_p3 { cm_p2_sock_err_to_p3(verr as UInt8) as Int } else { verr }
+                discard cm_write_result_unit(inst, retptr, ec, is_p3)?
+                return Ok(Some([]))
+            }
+            // Bind immediately via OS socket (including ephemeral port 0!) so `local-address` immediately returns real port > 0!
+            var next_sa = sa
+            var new_fd = s.fd
+            var err_out = -1
+            if cm_tcp_port_in_use(rt.sockets_tcp, sidx, s.family, sa.port) {
+                err_out = SOCK_ERR_ADDR_IN_USE as Int
+            } else {
+                let bind_str = cm_os_host_port(sa)
+                let lfd = net.raw_tcp_listen(bind_str)
+                if lfd >= 0 {
+                    let lp = net.raw_tcp_local_port(lfd)
+                    if lp > 0 { next_sa = CmSockAddr { ..sa, port = lp as UInt16 } }
+                    new_fd = lfd
+                } else {
+                    err_out = SOCK_ERR_ADDR_IN_USE as Int
+                }
+            }
+            if is_p3 {
+                if err_out >= 0 {
+                    discard cm_write_result_unit(inst, retptr, cm_p2_sock_err_to_p3(err_out as UInt8) as Int, true)?
+                } else {
+                    rt.sockets_tcp[sidx] = CmTcpSocket { ..s, state = TCP_ST_BOUND, fd = new_fd, local_addr = next_sa, pending_err = -1 }
+                    discard cm_write_result_unit(inst, retptr, -1, true)?
+                }
+            } else {
+                rt.sockets_tcp[sidx] = CmTcpSocket { ..s, state = TCP_ST_BIND_PENDING, fd = new_fd, local_addr = next_sa, pending_err = err_out }
+                discard cm_write_result_unit(inst, retptr, -1, false)?
+            }
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.finish-bind" {
+            let retptr = args[1].lo as UInt32
+            if !valid_s || rt.sockets_tcp[sidx].state != TCP_ST_BIND_PENDING {
+                discard cm_write_result_unit(inst, retptr, SOCK_ERR_NOT_IN_PROGRESS as Int, false)?
+                return Ok(Some([]))
+            }
+            let s = rt.sockets_tcp[sidx]
+            if s.pending_err >= 0 {
+                rt.sockets_tcp[sidx] = CmTcpSocket { ..s, state = TCP_ST_UNBOUND, pending_err = -1 }
+                discard cm_write_result_unit(inst, retptr, s.pending_err, false)?
+            } else {
+                rt.sockets_tcp[sidx] = CmTcpSocket { ..s, state = TCP_ST_BOUND, pending_err = -1 }
+                discard cm_write_result_unit(inst, retptr, -1, false)?
+            }
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.start-listen" || fn_name == "[method]tcp-socket.listen" {
+            let retptr = args[1].lo as UInt32
+            if !valid_s {
+                if is_p3 {
+                    var mem = inst.memories[0]
+                    discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
+                    discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                    discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, P3_SOCK_ERR_INVALID_STATE, -1)?
+                    inst.memories[0] = mem
+                } else {
+                    discard cm_write_result_unit(inst, retptr, SOCK_ERR_INVALID_STATE as Int, false)?
+                }
+                return Ok(Some([]))
+            }
+            let s = rt.sockets_tcp[sidx]
+            let can_listen = if is_p3 { s.state == TCP_ST_BOUND || s.state == TCP_ST_UNBOUND } else { s.state == TCP_ST_BOUND }
+            if !can_listen {
+                if is_p3 {
+                    var mem = inst.memories[0]
+                    discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
+                    discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                    discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, P3_SOCK_ERR_INVALID_STATE, -1)?
+                    inst.memories[0] = mem
+                } else {
+                    discard cm_write_result_unit(inst, retptr, SOCK_ERR_INVALID_STATE as Int, false)?
+                }
+                return Ok(Some([]))
+            }
+            var lfd = s.fd
+            var la = s.local_addr
+            var err_out = -1
+            if lfd < 0 {
+                let bind_str = cm_os_host_port(la)
+                lfd = net.raw_tcp_listen(bind_str)
+                if lfd >= 0 {
+                    let lp = net.raw_tcp_local_port(lfd)
+                    if lp > 0 { la = CmSockAddr { ..la, port = lp as UInt16 } }
+                } else {
+                    err_out = SOCK_ERR_ADDR_IN_USE as Int
+                }
+            }
+            if lfd >= 0 {
+                discard net.raw_set_nonblocking(lfd, true)
+            }
+            if is_p3 {
+                var mem = inst.memories[0]
+                discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
+                if err_out >= 0 {
+                    discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                    discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, cm_p2_sock_err_to_p3(err_out as UInt8), -1)?
+                } else {
+                    rt.sockets_tcp[sidx] = CmTcpSocket { ..s, state = TCP_ST_LISTENING, fd = lfd, local_addr = la, pending_err = -1 }
+                    let spack = rt.new_stream_pair()?
+                    let s_rh = (spack & 0xFFFFFFFFu64) as Int
+                    let st_idx = rt.h_idx[s_rh]
+                    rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], sink = 5, tcp_sock_idx = sidx }
+                    discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+                    discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, s_rh as UInt32, -1)?
+                }
+                inst.memories[0] = mem
+            } else {
+                rt.sockets_tcp[sidx] = CmTcpSocket { ..s, state = TCP_ST_LISTEN_PENDING, fd = lfd, local_addr = la, pending_err = err_out }
+                discard cm_write_result_unit(inst, retptr, -1, false)?
+            }
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.finish-listen" {
+            let retptr = args[1].lo as UInt32
+            if !valid_s || rt.sockets_tcp[sidx].state != TCP_ST_LISTEN_PENDING {
+                discard cm_write_result_unit(inst, retptr, SOCK_ERR_NOT_IN_PROGRESS as Int, false)?
+                return Ok(Some([]))
+            }
+            let s = rt.sockets_tcp[sidx]
+            if s.pending_err >= 0 {
+                rt.sockets_tcp[sidx] = CmTcpSocket { ..s, state = TCP_ST_BOUND, pending_err = -1 }
+                discard cm_write_result_unit(inst, retptr, s.pending_err, false)?
+            } else {
+                rt.sockets_tcp[sidx] = CmTcpSocket { ..s, state = TCP_ST_LISTENING, pending_err = -1 }
+                discard cm_write_result_unit(inst, retptr, -1, false)?
+            }
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.accept" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
+            if !valid_s || rt.sockets_tcp[sidx].state != TCP_ST_LISTENING || rt.sockets_tcp[sidx].fd < 0 {
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, SOCK_ERR_INVALID_STATE, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
+            let ls = rt.sockets_tcp[sidx]
+            let cfd = net.raw_tcp_accept(ls.fd)
+            if cfd < 0 {
+                let ec = if net.last_would_block() { SOCK_ERR_WOULD_BLOCK } else { SOCK_ERR_UNKNOWN }
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, ec, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
+            discard net.raw_set_nonblocking(cfd, true)
+            let cidx = rt.sockets_tcp.len()
+            let pidx = cm_find_loopback_peer(rt.sockets_tcp, ls.local_addr.port)
+            let peer_rem = if pidx >= 0 { rt.sockets_tcp[pidx].local_addr } else { CmSockAddr { ip = ls.local_addr.ip, port = 1u16, flow_info = 0u32, scope_id = 0u32 } }
+            let accept_la = if cm_ip_is_unspecified(ls.local_addr.ip) {
+                CmSockAddr { ..ls.local_addr, ip = if ls.family == 1 { cm_ipv6_loopback() } else { cm_ipv4_addr(127u8, 0u8, 0u8, 1u8) } }
+            } else { ls.local_addr }
+            rt.sockets_tcp.push(CmTcpSocket {
+                family = ls.family,
+                state = TCP_ST_CONNECTED,
+                fd = cfd,
+                peer_idx = pidx,
+                local_addr = accept_la,
+                remote_addr = peer_rem,
+                pending_err = -1,
+                backlog = 128u64,
+                keep_alive_enabled = ls.keep_alive_enabled,
+                keep_alive_idle_ns = ls.keep_alive_idle_ns,
+                keep_alive_interval_ns = ls.keep_alive_interval_ns,
+                keep_alive_count = ls.keep_alive_count,
+                hop_limit = ls.hop_limit,
+                rcv_buf_size = ls.rcv_buf_size,
+                snd_buf_size = ls.snd_buf_size,
+                rx_shutdown = false,
+                tx_shutdown = false,
+            })
+            if pidx >= 0 {
+                rt.sockets_tcp[pidx] = CmTcpSocket { ..rt.sockets_tcp[pidx], peer_idx = cidx }
+            }
+            let ch = rt.alloc_handle(HK_TCP_SOCK, cidx)?
+            let in_h = rt.alloc_handle(HK_TCP_IN_STREAM, cidx)?
+            let out_h = rt.alloc_handle(HK_TCP_OUT_STREAM, cidx)?
+            discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+            discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, ch as UInt32, -1)?
+            discard mem.store_u32((retptr as UInt64) + 8u64, 0u64, in_h as UInt32, -1)?
+            discard mem.store_u32((retptr as UInt64) + 12u64, 0u64, out_h as UInt32, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.start-connect" {
+            let sa = cm_read_flat_sock_addr(args, 2)
+            let retptr = args[14].lo as UInt32
+            if !valid_s {
+                discard cm_write_result_unit(inst, retptr, SOCK_ERR_INVALID_STATE as Int, false)?
+                return Ok(Some([]))
+            }
+            let s = rt.sockets_tcp[sidx]
+            if s.state != TCP_ST_UNBOUND && s.state != TCP_ST_BOUND {
+                discard cm_write_result_unit(inst, retptr, SOCK_ERR_INVALID_STATE as Int, false)?
+                return Ok(Some([]))
+            }
+            let verr = cm_validate_connect_addr(s.family, sa)
+            if verr >= 0 {
+                discard cm_write_result_unit(inst, retptr, verr, false)?
+                return Ok(Some([]))
+            }
+            if s.fd >= 0 { net.raw_close(s.fd) }
+            let target = cm_os_host_port(sa)
+            let cfd = net.raw_tcp_connect(target)
+            var la = s.local_addr
+            var err_out = -1
+            if cfd >= 0 {
+                discard net.raw_set_nonblocking(cfd, true)
+                let lp = net.raw_tcp_local_port(cfd)
+                let lip = if s.family == 1 { cm_ipv6_loopback() } else { cm_ipv4_addr(127u8, 0u8, 0u8, 1u8) }
+                la = CmSockAddr { ip = lip, port = if lp > 0 { lp as UInt16 } else { 1u16 }, flow_info = 0u32, scope_id = 0u32 }
+            } else {
+                err_out = SOCK_ERR_CONN_REFUSED as Int
+            }
+            rt.sockets_tcp[sidx] = CmTcpSocket { ..s, state = TCP_ST_CONNECT_PENDING, fd = cfd, local_addr = la, remote_addr = sa, pending_err = err_out }
+            discard cm_write_result_unit(inst, retptr, -1, false)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.finish-connect" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 12u64, -1)?
+            if !valid_s || rt.sockets_tcp[sidx].state != TCP_ST_CONNECT_PENDING {
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, SOCK_ERR_NOT_IN_PROGRESS, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
+            let s = rt.sockets_tcp[sidx]
+            if s.pending_err >= 0 {
+                rt.sockets_tcp[sidx] = CmTcpSocket { ..s, state = TCP_ST_CLOSED, pending_err = -1 }
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, s.pending_err as UInt8, -1)?
+            } else {
+                rt.sockets_tcp[sidx] = CmTcpSocket { ..s, state = TCP_ST_CONNECTED, pending_err = -1 }
+                let in_h = rt.alloc_handle(HK_TCP_IN_STREAM, sidx)?
+                let out_h = rt.alloc_handle(HK_TCP_OUT_STREAM, sidx)?
+                discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+                discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, in_h as UInt32, -1)?
+                discard mem.store_u32((retptr as UInt64) + 8u64, 0u64, out_h as UInt32, -1)?
+            }
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[async-lower][method]tcp-socket.connect" {
+            // P3: (params_ptr, retptr) -> status 2; params_ptr: +0=self(u32), +4=ip-socket-address(32B)
+            let pptr = args[0].lo as UInt32
+            let retptr = args[1].lo as UInt32
+            let p_sh = (inst.memories[0].load_u32(pptr as UInt64, 0u64, -1)?) as Int
+            let ok_s = p_sh > 0 && p_sh < rt.h_kind.len() && rt.h_kind[p_sh] == HK_TCP_SOCK
+            if !ok_s {
+                discard cm_write_result_unit(inst, retptr, P3_SOCK_ERR_INVALID_STATE as Int, true)?
+                return Ok(Some([Value.i32(2i32)]))
+            }
+            let psidx = rt.h_idx[p_sh]
+            let s = rt.sockets_tcp[psidx]
+            if s.state != TCP_ST_UNBOUND && s.state != TCP_ST_BOUND {
+                discard cm_write_result_unit(inst, retptr, P3_SOCK_ERR_INVALID_STATE as Int, true)?
+                return Ok(Some([Value.i32(2i32)]))
+            }
+            let sa = cm_load_mem_sock_addr(inst, (pptr as UInt64) + 4u64)?
+            let verr = cm_validate_connect_addr(s.family, sa)
+            if verr >= 0 {
+                discard cm_write_result_unit(inst, retptr, cm_p2_sock_err_to_p3(verr as UInt8) as Int, true)?
+                return Ok(Some([Value.i32(2i32)]))
+            }
+            if s.fd >= 0 { net.raw_close(s.fd) }
+            let cfd = net.raw_tcp_connect(cm_os_host_port(sa))
+            if cfd < 0 {
+                discard cm_write_result_unit(inst, retptr, P3_SOCK_ERR_CONN_REFUSED as Int, true)?
+                return Ok(Some([Value.i32(2i32)]))
+            }
+            discard net.raw_set_nonblocking(cfd, true)
+            let lp = net.raw_tcp_local_port(cfd)
+            let lip = if s.family == 1 { cm_ipv6_loopback() } else { cm_ipv4_addr(127u8, 0u8, 0u8, 1u8) }
+            let la = CmSockAddr { ip = lip, port = if lp > 0 { lp as UInt16 } else { 1u16 }, flow_info = 0u32, scope_id = 0u32 }
+            rt.sockets_tcp[psidx] = CmTcpSocket { ..s, state = TCP_ST_CONNECTED, fd = cfd, local_addr = la, remote_addr = sa }
+            discard cm_write_result_unit(inst, retptr, -1, true)?
+            return Ok(Some([Value.i32(2i32)]))
+        }
+        if fn_name == "[method]tcp-socket.send" {
+            // P3: (self, stream_r_handle) -> future_r_handle
+            let s_rh = (args[1].lo as UInt32) as Int
+            let fpack = rt.new_future_pair()?
+            let f_rh = (fpack & 0xFFFFFFFFu64) as Int
+            let fidx = rt.h_idx[f_rh]
+            if valid_s && rt.sockets_tcp[sidx].state == TCP_ST_CONNECTED && s_rh > 0 && s_rh < rt.h_kind.len() && rt.h_kind[s_rh] == 1 {
+                let st_idx = rt.h_idx[s_rh]
+                let st = rt.streams[st_idx]
+                if len(st.buf) > 0 && rt.sockets_tcp[sidx].fd >= 0 {
+                    discard net.raw_write(rt.sockets_tcp[sidx].fd, st.buf)
+                }
+                rt.streams[st_idx] = CmStream { ..st, sink = 6, buf = Bytes.new(0), tcp_sock_idx = sidx, linked_future_idx = fidx }
+                if !st.write_open {
+                    discard rt.resolve_future(fidx, 0u8, inst)?
+                }
+            } else {
+                discard rt.resolve_future(fidx, 0u8, inst)?
+            }
+            return Ok(Some([Value.i32(f_rh as Int32)]))
+        }
+        if fn_name == "[method]tcp-socket.receive" {
+            // P3: (self, retptr) -> writes (stream_r, future_r)
+            let retptr = args[1].lo as UInt32
+            let spack = rt.new_stream_pair()?
+            let s_rh = (spack & 0xFFFFFFFFu64) as Int
+            let st_idx = rt.h_idx[s_rh]
+            let fpack = rt.new_future_pair()?
+            let f_rh = (fpack & 0xFFFFFFFFu64) as Int
+            let fidx = rt.h_idx[f_rh]
+            if valid_s && rt.sockets_tcp[sidx].state == TCP_ST_CONNECTED {
+                rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], sink = 7, tcp_sock_idx = sidx, linked_future_idx = fidx }
+            } else {
+                rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], write_open = false }
+                discard rt.resolve_future(fidx, 0u8, inst)?
+            }
+            var mem = inst.memories[0]
+            discard mem.store_u32(retptr as UInt64, 0u64, s_rh as UInt32, -1)?
+            discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, f_rh as UInt32, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.local-address" || fn_name == "[method]tcp-socket.get-local-address" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 36u64, -1)?
+            if !valid_s || rt.sockets_tcp[sidx].state == TCP_ST_UNBOUND || rt.sockets_tcp[sidx].state == TCP_ST_BIND_PENDING {
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, if is_p3 { P3_SOCK_ERR_INVALID_STATE } else { SOCK_ERR_INVALID_STATE }, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
+            var la = rt.sockets_tcp[sidx].local_addr
+            if la.port == 0u16 && rt.sockets_tcp[sidx].fd >= 0 {
+                let lp = net.raw_tcp_local_port(rt.sockets_tcp[sidx].fd)
+                if lp > 0 { la = CmSockAddr { ..la, port = lp as UInt16 } }
+            }
+            discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+            inst.memories[0] = mem
+            discard cm_store_sock_addr(inst, (retptr as UInt64) + 4u64, la)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.remote-address" || fn_name == "[method]tcp-socket.get-remote-address" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 36u64, -1)?
+            if !valid_s || rt.sockets_tcp[sidx].state != TCP_ST_CONNECTED {
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, if is_p3 { P3_SOCK_ERR_INVALID_STATE } else { SOCK_ERR_INVALID_STATE }, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
+            discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+            inst.memories[0] = mem
+            discard cm_store_sock_addr(inst, (retptr as UInt64) + 4u64, rt.sockets_tcp[sidx].remote_addr)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.shutdown" {
+            let stype = (args[1].lo as UInt32) as Int
+            let retptr = args[2].lo as UInt32
+            if !valid_s || rt.sockets_tcp[sidx].state != TCP_ST_CONNECTED {
+                discard cm_write_result_unit(inst, retptr, if is_p3 { P3_SOCK_ERR_INVALID_STATE as Int } else { SOCK_ERR_INVALID_STATE as Int }, is_p3)?
+                return Ok(Some([]))
+            }
+            let s = rt.sockets_tcp[sidx]
+            let rx = s.rx_shutdown || stype == 0 || stype == 2
+            let tx = s.tx_shutdown || stype == 1 || stype == 2
+            rt.sockets_tcp[sidx] = CmTcpSocket { ..s, rx_shutdown = rx, tx_shutdown = tx }
+            if tx && s.peer_idx >= 0 && s.peer_idx < rt.sockets_tcp.len() {
+                let ps = rt.sockets_tcp[s.peer_idx]
+                rt.sockets_tcp[s.peer_idx] = CmTcpSocket { ..ps, rx_shutdown = true }
+            }
+            discard cm_write_result_unit(inst, retptr, -1, is_p3)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.set-listen-backlog-size" {
+            let val = args[1].lo
+            let retptr = args[2].lo as UInt32
+            if !valid_s || val == 0u64 {
+                let ec = if val == 0u64 { if is_p3 { P3_SOCK_ERR_INVALID_ARG as Int } else { SOCK_ERR_INVALID_ARG as Int } } else { if is_p3 { P3_SOCK_ERR_INVALID_STATE as Int } else { SOCK_ERR_INVALID_STATE as Int } }
+                discard cm_write_result_unit(inst, retptr, ec, is_p3)?
+                return Ok(Some([]))
+            }
+            rt.sockets_tcp[sidx] = CmTcpSocket { ..rt.sockets_tcp[sidx], backlog = val }
+            discard cm_write_result_unit(inst, retptr, -1, is_p3)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.keep-alive-enabled" || fn_name == "[method]tcp-socket.get-keep-alive-enabled" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            let eoff = if is_p3 { 4u64 } else { 1u64 }
+            if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
+            discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+            discard mem.store_u8((retptr as UInt64) + eoff, 0u64, if valid_s && rt.sockets_tcp[sidx].keep_alive_enabled { 1u8 } else { 0u8 }, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.set-keep-alive-enabled" {
+            let on = (args[1].lo as UInt32) != 0u32
+            let retptr = args[2].lo as UInt32
+            if valid_s { rt.sockets_tcp[sidx] = CmTcpSocket { ..rt.sockets_tcp[sidx], keep_alive_enabled = on } }
+            discard cm_write_result_unit(inst, retptr, -1, is_p3)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.keep-alive-idle-time" || fn_name == "[method]tcp-socket.get-keep-alive-idle-time" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
+            discard mem.store_u64((retptr as UInt64) + 8u64, 0u64, if valid_s { rt.sockets_tcp[sidx].keep_alive_idle_ns } else { 7200000000000u64 }, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.set-keep-alive-idle-time" {
+            let val = args[1].lo
+            let retptr = args[2].lo as UInt32
+            if val == 0u64 {
+                discard cm_write_result_unit(inst, retptr, if is_p3 { P3_SOCK_ERR_INVALID_ARG as Int } else { SOCK_ERR_INVALID_ARG as Int }, is_p3)?
+                return Ok(Some([]))
+            }
+            if valid_s { rt.sockets_tcp[sidx] = CmTcpSocket { ..rt.sockets_tcp[sidx], keep_alive_idle_ns = val } }
+            discard cm_write_result_unit(inst, retptr, -1, is_p3)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.keep-alive-interval" || fn_name == "[method]tcp-socket.get-keep-alive-interval" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
+            discard mem.store_u64((retptr as UInt64) + 8u64, 0u64, if valid_s { rt.sockets_tcp[sidx].keep_alive_interval_ns } else { 75000000000u64 }, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.set-keep-alive-interval" {
+            let val = args[1].lo
+            let retptr = args[2].lo as UInt32
+            if val == 0u64 {
+                discard cm_write_result_unit(inst, retptr, if is_p3 { P3_SOCK_ERR_INVALID_ARG as Int } else { SOCK_ERR_INVALID_ARG as Int }, is_p3)?
+                return Ok(Some([]))
+            }
+            if valid_s { rt.sockets_tcp[sidx] = CmTcpSocket { ..rt.sockets_tcp[sidx], keep_alive_interval_ns = val } }
+            discard cm_write_result_unit(inst, retptr, -1, is_p3)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.keep-alive-count" || fn_name == "[method]tcp-socket.get-keep-alive-count" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
+            discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, if valid_s { rt.sockets_tcp[sidx].keep_alive_count } else { 8u32 }, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.set-keep-alive-count" {
+            let val = args[1].lo as UInt32
+            let retptr = args[2].lo as UInt32
+            if val == 0u32 {
+                discard cm_write_result_unit(inst, retptr, if is_p3 { P3_SOCK_ERR_INVALID_ARG as Int } else { SOCK_ERR_INVALID_ARG as Int }, is_p3)?
+                return Ok(Some([]))
+            }
+            if valid_s { rt.sockets_tcp[sidx] = CmTcpSocket { ..rt.sockets_tcp[sidx], keep_alive_count = val } }
+            discard cm_write_result_unit(inst, retptr, -1, is_p3)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.hop-limit" || fn_name == "[method]tcp-socket.get-hop-limit" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            let eoff = if is_p3 { 4u64 } else { 1u64 }
+            if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
+            discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+            discard mem.store_u8((retptr as UInt64) + eoff, 0u64, if valid_s { rt.sockets_tcp[sidx].hop_limit } else { 64u8 }, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.set-hop-limit" {
+            let val = (args[1].lo as UInt32) as UInt8
+            let retptr = args[2].lo as UInt32
+            if val == 0u8 {
+                discard cm_write_result_unit(inst, retptr, if is_p3 { P3_SOCK_ERR_INVALID_ARG as Int } else { SOCK_ERR_INVALID_ARG as Int }, is_p3)?
+                return Ok(Some([]))
+            }
+            if valid_s { rt.sockets_tcp[sidx] = CmTcpSocket { ..rt.sockets_tcp[sidx], hop_limit = val } }
+            discard cm_write_result_unit(inst, retptr, -1, is_p3)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.receive-buffer-size" || fn_name == "[method]tcp-socket.get-receive-buffer-size" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
+            discard mem.store_u64((retptr as UInt64) + 8u64, 0u64, if valid_s { rt.sockets_tcp[sidx].rcv_buf_size } else { 65536u64 }, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.set-receive-buffer-size" {
+            let val = args[1].lo
+            let retptr = args[2].lo as UInt32
+            if val == 0u64 {
+                discard cm_write_result_unit(inst, retptr, if is_p3 { P3_SOCK_ERR_INVALID_ARG as Int } else { SOCK_ERR_INVALID_ARG as Int }, is_p3)?
+                return Ok(Some([]))
+            }
+            if valid_s { rt.sockets_tcp[sidx] = CmTcpSocket { ..rt.sockets_tcp[sidx], rcv_buf_size = val } }
+            discard cm_write_result_unit(inst, retptr, -1, is_p3)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.send-buffer-size" || fn_name == "[method]tcp-socket.get-send-buffer-size" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
+            discard mem.store_u64((retptr as UInt64) + 8u64, 0u64, if valid_s { rt.sockets_tcp[sidx].snd_buf_size } else { 65536u64 }, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]tcp-socket.set-send-buffer-size" {
+            let val = args[1].lo
+            let retptr = args[2].lo as UInt32
+            if val == 0u64 {
+                discard cm_write_result_unit(inst, retptr, if is_p3 { P3_SOCK_ERR_INVALID_ARG as Int } else { SOCK_ERR_INVALID_ARG as Int }, is_p3)?
+                return Ok(Some([]))
+            }
+            if valid_s { rt.sockets_tcp[sidx] = CmTcpSocket { ..rt.sockets_tcp[sidx], snd_buf_size = val } }
+            discard cm_write_result_unit(inst, retptr, -1, is_p3)?
+            return Ok(Some([]))
+        }
+    }
+
+    // --- UDP Socket Methods (`wasi:sockets/udp@0.2` & `wasi:sockets/types@0.3`) ---
+    if base_mod == "wasi:sockets/udp" || (base_mod == "wasi:sockets/types" && str_contains(fn_name, "udp-socket.")) {
+        if fn_name == "[method]outgoing-datagram-stream.subscribe" || fn_name == "[method]incoming-datagram-stream.subscribe" {
+            let ph = rt.alloc_handle(5, 0)?
+            return Ok(Some([Value.i32(ph as Int32)]))
+        }
+        if fn_name == "[method]outgoing-datagram-stream.check-send" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
+            discard mem.store_u64((retptr as UInt64) + 8u64, 0u64, 64u64, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]outgoing-datagram-stream.send" {
+            let oh = (args[0].lo as UInt32) as Int
+            let list_ptr = args[1].lo as UInt32
+            let list_len = (args[2].lo as UInt32) as Int
+            let retptr = args[3].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
+            if oh <= 0 || oh >= rt.h_kind.len() || rt.h_kind[oh] != HK_UDP_OUT_STREAM {
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, SOCK_ERR_INVALID_STATE, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
+            let uidx = rt.h_idx[oh]
+            let um = rt.sockets_udp[uidx]
+            if !um.has_sock {
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 8u64, 0u64, SOCK_ERR_INVALID_STATE, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
+            if list_len > 64 {
+                return Err(WasmError.component_err("UDP send exceeds check-send permit"))
+            }
+            var sent = 0
+            var err_out = -1
+            var i = 0
+            while i < list_len {
+                // outgoing-datagram: 44 bytes (+0=data_ptr, +4=data_len, +8=opt_tag, +12=ip_socket_address(32B))
+                let off = (list_ptr as UInt64) + ((i * 44) as UInt64)
+                let dp = inst.memories[0].load_u32(off + 0u64, 0u64, -1)?
+                let dl = (inst.memories[0].load_u32(off + 4u64, 0u64, -1)?) as Int
+                let has_rem = inst.memories[0].load_u8(off + 8u64, 0u64, -1)? != 0u8
+                if dl > 65507 {
+                    err_out = SOCK_ERR_DATAGRAM_TOO_LARGE as Int
+                    break
+                }
+                var dst = um.remote_addr
+                if has_rem {
+                    dst = cm_load_mem_sock_addr(inst, off + 12u64)?
+                    let verr = cm_validate_connect_addr(um.family, dst)
+                    if verr >= 0 { err_out = verr; break }
+                } else if !um.has_remote {
+                    err_out = SOCK_ERR_INVALID_ARG as Int
+                    break
+                }
+                let data = if dl > 0 { inst.memories[0].read_slice(dp as UInt64, dl, -1)? } else { Bytes.new(0) }
+                let n = rt.udp_socks[um.sock_idx].send_to(data, cm_os_host_port(dst))
+                if n < 0 {
+                    if sent == 0 { err_out = SOCK_ERR_UNKNOWN as Int }
+                    break
+                }
+                sent += 1
+                i += 1
+            }
+            var mem2 = inst.memories[0]
+            if err_out >= 0 && sent == 0 {
+                discard mem2.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem2.store_u8((retptr as UInt64) + 8u64, 0u64, err_out as UInt8, -1)?
+            } else {
+                discard mem2.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+                discard mem2.store_u64((retptr as UInt64) + 8u64, 0u64, sent as UInt64, -1)?
+            }
+            inst.memories[0] = mem2
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]incoming-datagram-stream.receive" {
+            let ih = (args[0].lo as UInt32) as Int
+            let max_res = args[1].lo as Int
+            let retptr = args[2].lo as UInt32
+            if ih <= 0 || ih >= rt.h_kind.len() || rt.h_kind[ih] != HK_UDP_IN_STREAM {
+                var mem = inst.memories[0]
+                discard mem.fill(retptr as UInt64, 0u8, 12u64, -1)?
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, SOCK_ERR_INVALID_STATE, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
+            let uidx = rt.h_idx[ih]
+            let um = rt.sockets_udp[uidx]
+            var d_datas List[Bytes] = []
+            var d_peers List[CmSockAddr] = []
+            let cap = if max_res > 64 { 64 } else if max_res < 0 { 0 } else { max_res }
+            var i = 0
+            while i < cap && um.has_sock {
+                let (payload, peer_str) = rt.udp_socks[um.sock_idx].recv_from(65536)
+                if len(payload) == 0 && len(peer_str) == 0 {
+                    break
+                }
+                d_datas.push(payload)
+                d_peers.push(cm_parse_peer_addr(peer_str, um.family == 1))
+                i += 1
+            }
+            let n = d_datas.len()
+            // incoming-datagram: 40 bytes (+0=data_ptr, +4=data_len, +8=ip_socket_address(32B))
+            let arr_p = if n > 0 { rt.cabi_alloc(inst, 4, n * 40)? } else { 0u32 }
+            var k = 0
+            while k < n {
+                let db = d_datas[k]
+                let dp = if len(db) > 0 { rt.cabi_alloc(inst, 1, len(db))? } else { 0u32 }
+                var mem = inst.memories[0]
+                if len(db) > 0 { discard mem.write_bytes_at(dp as UInt64, db, 0, len(db), -1)? }
+                let off = (arr_p as UInt64) + ((k * 40) as UInt64)
+                discard mem.store_u32(off + 0u64, 0u64, dp, -1)?
+                discard mem.store_u32(off + 4u64, 0u64, len(db) as UInt32, -1)?
+                inst.memories[0] = mem
+                discard cm_store_sock_addr(inst, off + 8u64, d_peers[k])?
+                k += 1
+            }
+            var mem2 = inst.memories[0]
+            discard mem2.fill(retptr as UInt64, 0u8, 12u64, -1)?
+            discard mem2.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+            discard mem2.store_u32((retptr as UInt64) + 4u64, 0u64, arr_p, -1)?
+            discard mem2.store_u32((retptr as UInt64) + 8u64, 0u64, n as UInt32, -1)?
+            inst.memories[0] = mem2
+            return Ok(Some([]))
+        }
+
+        let sh = (args[0].lo as UInt32) as Int
+        let valid_u = sh > 0 && sh < rt.h_kind.len() && rt.h_kind[sh] == HK_UDP_SOCK
+        let uidx = if valid_u { rt.h_idx[sh] } else { -1 }
+
+        if fn_name == "[method]udp-socket.subscribe" {
+            let ph = rt.alloc_handle(5, 0)?
+            return Ok(Some([Value.i32(ph as Int32)]))
+        }
+        if fn_name == "[method]udp-socket.address-family" || fn_name == "[method]udp-socket.get-address-family" {
+            let fam = if valid_u { rt.sockets_udp[uidx].family } else { 0 }
+            return Ok(Some([Value.i32(fam as Int32)]))
+        }
+        if fn_name == "[method]udp-socket.start-bind" || fn_name == "[method]udp-socket.bind" {
+            let addr_base = if is_p3 { 1 } else { 2 }
+            let retptr = args[addr_base + 12].lo as UInt32
+            if !valid_u || rt.sockets_udp[uidx].state != UDP_ST_UNBOUND {
+                discard cm_write_result_unit(inst, retptr, if is_p3 { P3_SOCK_ERR_INVALID_STATE as Int } else { SOCK_ERR_INVALID_STATE as Int }, is_p3)?
+                return Ok(Some([]))
+            }
+            let um = rt.sockets_udp[uidx]
+            let sa = cm_read_flat_sock_addr(args, addr_base)
+            let verr = cm_validate_bind_addr(um.family, sa)
+            if verr >= 0 {
+                discard cm_write_result_unit(inst, retptr, if is_p3 { cm_p2_sock_err_to_p3(verr as UInt8) as Int } else { verr }, is_p3)?
+                return Ok(Some([]))
+            }
+            var err_out = -1
+            var next_sa = sa
+            var has_s = false
+            var s_i = -1
+            match net.udp_bind(cm_os_host_port(sa)) {
+                Ok(us) => {
+                    let lp = us.local_port()
+                    discard us.set_nonblocking(true)
+                    if lp > 0 { next_sa = CmSockAddr { ..sa, port = lp as UInt16 } }
+                    s_i = rt.udp_socks.len()
+                    rt.udp_socks.push(us)
+                    has_s = true
+                }
+                Err(_) => {
+                    err_out = SOCK_ERR_ADDR_IN_USE as Int
+                }
+            }
+            if is_p3 {
+                if err_out >= 0 {
+                    discard cm_write_result_unit(inst, retptr, cm_p2_sock_err_to_p3(err_out as UInt8) as Int, true)?
+                } else {
+                    rt.sockets_udp[uidx] = CmUdpMeta { ..um, state = UDP_ST_BOUND, has_sock = has_s, sock_idx = s_i, local_addr = next_sa }
+                    discard cm_write_result_unit(inst, retptr, -1, true)?
+                }
+            } else {
+                rt.sockets_udp[uidx] = CmUdpMeta { ..um, state = UDP_ST_BIND_PENDING, has_sock = has_s, sock_idx = s_i, local_addr = next_sa, pending_err = err_out }
+                discard cm_write_result_unit(inst, retptr, -1, false)?
+            }
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]udp-socket.finish-bind" {
+            let retptr = args[1].lo as UInt32
+            if !valid_u || rt.sockets_udp[uidx].state != UDP_ST_BIND_PENDING {
+                discard cm_write_result_unit(inst, retptr, SOCK_ERR_NOT_IN_PROGRESS as Int, false)?
+                return Ok(Some([]))
+            }
+            let um = rt.sockets_udp[uidx]
+            if um.pending_err >= 0 {
+                rt.sockets_udp[uidx] = CmUdpMeta { ..um, state = UDP_ST_UNBOUND, pending_err = -1 }
+                discard cm_write_result_unit(inst, retptr, um.pending_err, false)?
+            } else {
+                rt.sockets_udp[uidx] = CmUdpMeta { ..um, state = UDP_ST_BOUND, pending_err = -1 }
+                discard cm_write_result_unit(inst, retptr, -1, false)?
+            }
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]udp-socket.stream" {
+            // P2: (self, has_opt, ip_socket_address(12), retptr) -> Result<(in_stream, out_stream), error-code>
+            let has_rem = (args[1].lo as UInt32) != 0u32
+            let retptr = args[14].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 12u64, -1)?
+            if !valid_u || (rt.sockets_udp[uidx].state != UDP_ST_BOUND && rt.sockets_udp[uidx].state != UDP_ST_CONNECTED) {
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, SOCK_ERR_INVALID_STATE, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
+            let um = rt.sockets_udp[uidx]
+            var rem = um.remote_addr
+            var la = um.local_addr
+            if has_rem {
+                rem = cm_read_flat_sock_addr(args, 2)
+                let verr = cm_validate_connect_addr(um.family, rem)
+                if verr >= 0 {
+                    discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                    discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, verr as UInt8, -1)?
+                    inst.memories[0] = mem
+                    return Ok(Some([]))
+                }
+                if cm_ip_is_unspecified(la.ip) {
+                    la = CmSockAddr { ..la, ip = if um.family == 1 { cm_ipv6_loopback() } else { cm_ipv4_addr(127u8, 0u8, 0u8, 1u8) } }
+                }
+            }
+            rt.sockets_udp[uidx] = CmUdpMeta { ..um, state = if has_rem { UDP_ST_CONNECTED } else { UDP_ST_BOUND }, local_addr = la, has_remote = has_rem, remote_addr = rem }
+            let in_h = rt.alloc_handle(HK_UDP_IN_STREAM, uidx)?
+            let out_h = rt.alloc_handle(HK_UDP_OUT_STREAM, uidx)?
+            discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+            discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, in_h as UInt32, -1)?
+            discard mem.store_u32((retptr as UInt64) + 8u64, 0u64, out_h as UInt32, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]udp-socket.connect" {
+            // P3: (self, ip_socket_address(12), retptr)
+            let retptr = args[13].lo as UInt32
+            if !valid_u {
+                discard cm_write_result_unit(inst, retptr, P3_SOCK_ERR_INVALID_STATE as Int, true)?
+                return Ok(Some([]))
+            }
+            let um = rt.sockets_udp[uidx]
+            let rem = cm_read_flat_sock_addr(args, 1)
+            let verr = cm_validate_connect_addr(um.family, rem)
+            if verr >= 0 {
+                discard cm_write_result_unit(inst, retptr, cm_p2_sock_err_to_p3(verr as UInt8) as Int, true)?
+                return Ok(Some([]))
+            }
+            var has_s = um.has_sock
+            var s_i = um.sock_idx
+            var la = um.local_addr
+            if !has_s {
+                if let Ok(us) = net.udp_bind("0.0.0.0:0") {
+                    let lp = us.local_port()
+                    discard us.set_nonblocking(true)
+                    let lip = if um.family == 1 { cm_ipv6_loopback() } else { cm_ipv4_addr(127u8, 0u8, 0u8, 1u8) }
+                    la = CmSockAddr { ip = lip, port = lp as UInt16, flow_info = 0u32, scope_id = 0u32 }
+                    s_i = rt.udp_socks.len()
+                    rt.udp_socks.push(us)
+                    has_s = true
+                }
+            } else if cm_ip_is_unspecified(la.ip) {
+                la = CmSockAddr { ..la, ip = if um.family == 1 { cm_ipv6_loopback() } else { cm_ipv4_addr(127u8, 0u8, 0u8, 1u8) } }
+            }
+            rt.sockets_udp[uidx] = CmUdpMeta { ..um, state = UDP_ST_CONNECTED, has_sock = has_s, sock_idx = s_i, local_addr = la, has_remote = true, remote_addr = rem }
+            discard cm_write_result_unit(inst, retptr, -1, true)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]udp-socket.disconnect" {
+            let retptr = args[1].lo as UInt32
+            if !valid_u || !rt.sockets_udp[uidx].has_remote {
+                discard cm_write_result_unit(inst, retptr, P3_SOCK_ERR_INVALID_STATE as Int, true)?
+                return Ok(Some([]))
+            }
+            rt.sockets_udp[uidx] = CmUdpMeta { ..rt.sockets_udp[uidx], state = UDP_ST_BOUND, has_remote = false }
+            discard cm_write_result_unit(inst, retptr, -1, true)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[async-lower][method]udp-socket.send" {
+            // P3: (params_ptr, retptr) -> status 2
+            // params_ptr: +0=self(u32), +4=data_ptr(u32), +8=data_len(u32), +12=has_rem(u8), +16=ip_socket_address(32B)
+            let pptr = args[0].lo as UInt32
+            let retptr = args[1].lo as UInt32
+            let p_sh = (inst.memories[0].load_u32(pptr as UInt64, 0u64, -1)?) as Int
+            let dp = inst.memories[0].load_u32((pptr as UInt64) + 4u64, 0u64, -1)?
+            let dl = (inst.memories[0].load_u32((pptr as UInt64) + 8u64, 0u64, -1)?) as Int
+            let has_rem = inst.memories[0].load_u8((pptr as UInt64) + 12u64, 0u64, -1)? != 0u8
+            let ok_u = p_sh > 0 && p_sh < rt.h_kind.len() && rt.h_kind[p_sh] == HK_UDP_SOCK
+            if !ok_u {
+                discard cm_write_result_unit(inst, retptr, P3_SOCK_ERR_INVALID_STATE as Int, true)?
+                return Ok(Some([Value.i32(2i32)]))
+            }
+            let puidx = rt.h_idx[p_sh]
+            var um = rt.sockets_udp[puidx]
+            if dl > 65507 {
+                discard cm_write_result_unit(inst, retptr, P3_SOCK_ERR_DATAGRAM_TOO_LARGE as Int, true)?
+                return Ok(Some([Value.i32(2i32)]))
+            }
+            var dst = um.remote_addr
+            if has_rem {
+                dst = cm_load_mem_sock_addr(inst, (pptr as UInt64) + 16u64)?
+                let verr = cm_validate_connect_addr(um.family, dst)
+                if verr >= 0 {
+                    discard cm_write_result_unit(inst, retptr, cm_p2_sock_err_to_p3(verr as UInt8) as Int, true)?
+                    return Ok(Some([Value.i32(2i32)]))
+                }
+            } else if !um.has_remote {
+                discard cm_write_result_unit(inst, retptr, P3_SOCK_ERR_INVALID_ARG as Int, true)?
+                return Ok(Some([Value.i32(2i32)]))
+            }
+            if !um.has_sock {
+                if let Ok(us) = net.udp_bind("0.0.0.0:0") {
+                    let lp = us.local_port()
+                    discard us.set_nonblocking(true)
+                    let s_i = rt.udp_socks.len()
+                    rt.udp_socks.push(us)
+                    let lip = if um.family == 1 { cm_ipv6_loopback() } else { cm_ipv4_addr(127u8, 0u8, 0u8, 1u8) }
+                    um = CmUdpMeta { ..um, state = UDP_ST_BOUND, has_sock = true, sock_idx = s_i, local_addr = CmSockAddr { ip = lip, port = lp as UInt16, flow_info = 0u32, scope_id = 0u32 } }
+                    rt.sockets_udp[puidx] = um
+                }
+            }
+            let data = if dl > 0 { inst.memories[0].read_slice(dp as UInt64, dl, -1)? } else { Bytes.new(0) }
+            if um.has_sock {
+                discard rt.udp_socks[um.sock_idx].send_to(data, cm_os_host_port(dst))
+            }
+            discard cm_write_result_unit(inst, retptr, -1, true)?
+            return Ok(Some([Value.i32(2i32)]))
+        }
+        if fn_name == "[async-lower][method]udp-socket.receive" {
+            // P3: (self, retptr) -> status 2; Result<(list<u8>, ip-socket-address), error-code> (44 bytes at retptr)
+            let retptr = args[1].lo as UInt32
+            if !valid_u || !rt.sockets_udp[uidx].has_sock {
+                var mem = inst.memories[0]
+                discard mem.fill(retptr as UInt64, 0u8, 44u64, -1)?
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, P3_SOCK_ERR_INVALID_STATE, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([Value.i32(2i32)]))
+            }
+            let um = rt.sockets_udp[uidx]
+            let (payload, peer_str) = rt.udp_socks[um.sock_idx].recv_from(65536)
+            let dp = if len(payload) > 0 { rt.cabi_alloc(inst, 1, len(payload))? } else { 0u32 }
+            var mem = inst.memories[0]
+            if len(payload) > 0 { discard mem.write_bytes_at(dp as UInt64, payload, 0, len(payload), -1)? }
+            discard mem.fill(retptr as UInt64, 0u8, 44u64, -1)?
+            discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+            discard mem.store_u32((retptr as UInt64) + 4u64, 0u64, dp, -1)?
+            discard mem.store_u32((retptr as UInt64) + 8u64, 0u64, len(payload) as UInt32, -1)?
+            inst.memories[0] = mem
+            discard cm_store_sock_addr(inst, (retptr as UInt64) + 12u64, cm_parse_peer_addr(peer_str, um.family == 1))?
+            return Ok(Some([Value.i32(2i32)]))
+        }
+        if fn_name == "[method]udp-socket.local-address" || fn_name == "[method]udp-socket.get-local-address" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 36u64, -1)?
+            if !valid_u || rt.sockets_udp[uidx].state == UDP_ST_UNBOUND || rt.sockets_udp[uidx].state == UDP_ST_BIND_PENDING {
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, if is_p3 { P3_SOCK_ERR_INVALID_STATE } else { SOCK_ERR_INVALID_STATE }, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
+            discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+            inst.memories[0] = mem
+            discard cm_store_sock_addr(inst, (retptr as UInt64) + 4u64, rt.sockets_udp[uidx].local_addr)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]udp-socket.remote-address" || fn_name == "[method]udp-socket.get-remote-address" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 36u64, -1)?
+            if !valid_u || !rt.sockets_udp[uidx].has_remote {
+                discard mem.store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+                discard mem.store_u8((retptr as UInt64) + 4u64, 0u64, if is_p3 { P3_SOCK_ERR_INVALID_STATE } else { SOCK_ERR_INVALID_STATE }, -1)?
+                inst.memories[0] = mem
+                return Ok(Some([]))
+            }
+            discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+            inst.memories[0] = mem
+            discard cm_store_sock_addr(inst, (retptr as UInt64) + 4u64, rt.sockets_udp[uidx].remote_addr)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]udp-socket.unicast-hop-limit" || fn_name == "[method]udp-socket.get-unicast-hop-limit" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            let eoff = if is_p3 { 4u64 } else { 1u64 }
+            if is_p3 { discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)? }
+            discard mem.store_u8(retptr as UInt64, 0u64, 0u8, -1)?
+            discard mem.store_u8((retptr as UInt64) + eoff, 0u64, if valid_u { rt.sockets_udp[uidx].hop_limit } else { 64u8 }, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]udp-socket.set-unicast-hop-limit" {
+            let val = (args[1].lo as UInt32) as UInt8
+            let retptr = args[2].lo as UInt32
+            if val == 0u8 {
+                discard cm_write_result_unit(inst, retptr, if is_p3 { P3_SOCK_ERR_INVALID_ARG as Int } else { SOCK_ERR_INVALID_ARG as Int }, is_p3)?
+                return Ok(Some([]))
+            }
+            if valid_u { rt.sockets_udp[uidx] = CmUdpMeta { ..rt.sockets_udp[uidx], hop_limit = val } }
+            discard cm_write_result_unit(inst, retptr, -1, is_p3)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]udp-socket.receive-buffer-size" || fn_name == "[method]udp-socket.get-receive-buffer-size" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
+            discard mem.store_u64((retptr as UInt64) + 8u64, 0u64, if valid_u { rt.sockets_udp[uidx].rcv_buf_size } else { 65536u64 }, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]udp-socket.set-receive-buffer-size" {
+            let val = args[1].lo
+            let retptr = args[2].lo as UInt32
+            if val == 0u64 {
+                discard cm_write_result_unit(inst, retptr, if is_p3 { P3_SOCK_ERR_INVALID_ARG as Int } else { SOCK_ERR_INVALID_ARG as Int }, is_p3)?
+                return Ok(Some([]))
+            }
+            if valid_u { rt.sockets_udp[uidx] = CmUdpMeta { ..rt.sockets_udp[uidx], rcv_buf_size = val } }
+            discard cm_write_result_unit(inst, retptr, -1, is_p3)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]udp-socket.send-buffer-size" || fn_name == "[method]udp-socket.get-send-buffer-size" {
+            let retptr = args[1].lo as UInt32
+            var mem = inst.memories[0]
+            discard mem.fill(retptr as UInt64, 0u8, 16u64, -1)?
+            discard mem.store_u64((retptr as UInt64) + 8u64, 0u64, if valid_u { rt.sockets_udp[uidx].snd_buf_size } else { 65536u64 }, -1)?
+            inst.memories[0] = mem
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]udp-socket.set-send-buffer-size" {
+            let val = args[1].lo
+            let retptr = args[2].lo as UInt32
+            if val == 0u64 {
+                discard cm_write_result_unit(inst, retptr, if is_p3 { P3_SOCK_ERR_INVALID_ARG as Int } else { SOCK_ERR_INVALID_ARG as Int }, is_p3)?
+                return Ok(Some([]))
+            }
+            if valid_u { rt.sockets_udp[uidx] = CmUdpMeta { ..rt.sockets_udp[uidx], snd_buf_size = val } }
+            discard cm_write_result_unit(inst, retptr, -1, is_p3)?
+            return Ok(Some([]))
+        }
+    }
+
+    Ok(None)
+}

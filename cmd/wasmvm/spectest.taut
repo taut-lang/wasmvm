@@ -7,13 +7,16 @@ import std.collections
 import std.encoding.json.{JsonValue}
 import std.os.fs
 import std.os.io.{println}
+import std.sync
 import wasmvm.wasm.{
     WasmError, ErrorKind, TrapCode, FeatureSet, Value, ValKind, ValType, RefType, HeapType, HeapKind, CompKind, Limits,
 }
 import wasmvm.core.module.{ValidatedModule, ExternalKind}
 import wasmvm.core.decode.{decode_module, DecodeLimits}
 import wasmvm.core.validate.{validate_module}
-import wasmvm.engine.memory.{LinearMemory}
+import wasmvm.engine.memory.{
+    LinearMemory, shm_create, shm_free, shm_try_spawn, shm_thread_done, shm_wait_all_workers, shm_copy_module_bytes,
+}
 import wasmvm.engine.state.{Instance, TableInst, GlobalInst, StoreConfig}
 import wasmvm.engine.heap.{handle_tag, TAG_NULL, TAG_FUNC, TAG_I31, TAG_STRUCT, TAG_ARRAY, TAG_EXTERN, TAG_EXN}
 import wasmvm.engine.execute.{
@@ -858,6 +861,167 @@ fn compile_and_instantiate_spec(mbytes Bytes, feats FeatureSet, limits DecodeLim
     Ok(my_idx)
 }
 
+pure fn text_to_bytes_spec(s Text) Bytes {
+    var out = Bytes.with_capacity(len(s))
+    var i = 0
+    while i < len(s) {
+        out.push(s.byte_at(i) as UInt8)
+        i += 1
+    }
+    out
+}
+
+fn spectest_thread_worker(res_shm Int, cmd_idx Int, shared_shm Int, feats_bits Int) Int {
+    if cmd_idx < 0 {
+        shm_thread_done(res_shm)
+        return 1
+    }
+    let script_path = shm_copy_module_bytes(res_shm).to_text()
+    var t_passed = 0
+    var t_failed = 0
+    let ok_run = match fs.read_bytes(script_path) {
+        Ok(raw_b) => match JsonValue.parse(raw_b.to_text()) {
+            Ok(root) => match root.get("commands") {
+                Some(cmds) => match cmds.at(cmd_idx) {
+                    Some(cmd_v) => {
+                        let dir = dirname_of(script_path)
+                        let feats = FeatureSet.from_bits(feats_bits)
+                        let limits = DecodeLimits.standard()
+                        let store_cfg = StoreConfig.standard()
+                        var reg List[NamedInst] = []
+                        let shared_mod = match cmd_v.get_str("shared_module") { Some(t) => t, None => "" }
+                        if shared_mod != "" && shared_shm != 0 {
+                            var si = cmd_idx - 1
+                            while si >= 0 {
+                                if let Some(sc) = cmds.at(si) {
+                                    let st = match sc.get_str("type") { Some(t) => t, None => "" }
+                                    let sn = match sc.get_str("name") { Some(t) => t, None => "" }
+                                    if st == "module" && sn == shared_mod {
+                                        let sf = match sc.get_str("filename") { Some(t) => t, None => "" }
+                                        if let Ok(sb) = fs.read_bytes(dir ++ "/" ++ sf) {
+                                            if let Ok(my_idx) = compile_and_instantiate_spec(sb, feats, limits, store_cfg, reg) {
+                                                var cur = reg[my_idx]
+                                                var cins = cur.inst
+                                                if cins.memories.len() > 0 {
+                                                    let lim = cins.memories[0].limits
+                                                    let mhb = if store_cfg.max_memory_bytes >= 0 { store_cfg.max_memory_bytes } else { 0 }
+                                                    cins.memories[0] = LinearMemory.from_shared(shared_shm, lim, mhb)
+                                                }
+                                                reg[my_idx] = NamedInst { name = shared_mod, reg_as = "", inst = cins, bindings = cur.bindings, active = true }
+                                            }
+                                        }
+                                        break
+                                    }
+                                }
+                                si -= 1
+                            }
+                        }
+                        if let Some(tcmds) = cmd_v.get("commands") {
+                            var ti = 0
+                            while ti < tcmds.len() {
+                                if let Some(tc) = tcmds.at(ti) {
+                                    let ttype = match tc.get_str("type") { Some(t) => t, None => "" }
+                                    if ttype == "register" {
+                                        let as_name = match tc.get_str("as") { Some(t) => t, None => "" }
+                                        let ridx = find_target_inst(reg, tc.get_str("name"))
+                                        if ridx >= 0 && ridx < reg.len() {
+                                            let cur = reg[ridx]
+                                            reg[ridx] = NamedInst { name = cur.name, reg_as = as_name, inst = cur.inst, bindings = cur.bindings, active = cur.active }
+                                        }
+                                    } else if ttype == "module" {
+                                        let fname = match tc.get_str("filename") { Some(t) => t, None => "" }
+                                        let mname = match tc.get_str("name") { Some(t) => t, None => "" }
+                                        match fs.read_bytes(dir ++ "/" ++ fname) {
+                                            Ok(mbytes) => match compile_and_instantiate_spec(mbytes, feats, limits, store_cfg, reg) {
+                                                Ok(my_idx) => {
+                                                    let cur = reg[my_idx]
+                                                    reg[my_idx] = NamedInst { name = mname, reg_as = "", inst = cur.inst, bindings = cur.bindings, active = true }
+                                                    t_passed += 1
+                                                }
+                                                Err(_) => { t_failed += 1 }
+                                            }
+                                            Err(_) => { t_failed += 1 }
+                                        }
+                                    } else if ttype == "action" || ttype == "assert_return" {
+                                        if let Some(act) = tc.get("action") {
+                                            let atype = match act.get_str("type") { Some(t) => t, None => "" }
+                                            let field = match act.get_str("field") { Some(t) => t, None => "" }
+                                            let aidx = find_target_inst(reg, act.get_str("module"))
+                                            if atype == "invoke" && aidx >= 0 && aidx < reg.len() {
+                                                var cargs List[Value] = []
+                                                if let Some(aarr) = act.get("args") {
+                                                    var ai = 0
+                                                    while ai < aarr.len() {
+                                                        if let Some(av) = aarr.at(ai) { cargs.push(parse_arg_json(av)) }
+                                                        ai += 1
+                                                    }
+                                                }
+                                                var cent = reg[aidx]
+                                                var cinst = cent.inst
+                                                if let Some(fidx) = cinst.find_export_func(field) {
+                                                    let res = run_spec_call(cinst, cent.bindings, fidx, cargs, reg)
+                                                    reg[aidx] = NamedInst { name = cent.name, reg_as = cent.reg_as, inst = cinst, bindings = cent.bindings, active = cent.active }
+                                                    if ttype == "assert_return" {
+                                                        match res {
+                                                            Ok(vals) => {
+                                                                var ok_m = true
+                                                                if let Some(exps) = tc.get("expected") {
+                                                                    if vals.len() != exps.len() {
+                                                                        ok_m = false
+                                                                    } else {
+                                                                        var ei = 0
+                                                                        while ei < vals.len() {
+                                                                            if let Some(ev) = exps.at(ei) {
+                                                                                if !value_matches_expected(vals[ei], ev) { ok_m = false; break }
+                                                                            }
+                                                                            ei += 1
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if ok_m { t_passed += 1 } else { t_failed += 1 }
+                                                            }
+                                                            Err(_) => { t_failed += 1 }
+                                                        }
+                                                    }
+                                                } else {
+                                                    reg[aidx] = NamedInst { name = cent.name, reg_as = cent.reg_as, inst = cinst, bindings = cent.bindings, active = cent.active }
+                                                    if ttype == "assert_return" { t_failed += 1 }
+                                                }
+                                            }
+                                        }
+                                    } else if ttype == "assert_unlinkable" || ttype == "assert_uninstantiable" {
+                                        let fname = match tc.get_str("filename") { Some(t) => t, None => "" }
+                                        if let Ok(mbytes) = fs.read_bytes(dir ++ "/" ++ fname) {
+                                            match compile_and_instantiate_spec(mbytes, feats, limits, store_cfg, reg) {
+                                                Ok(_) => { t_failed += 1 }
+                                                Err(_) => { t_passed += 1 }
+                                            }
+                                        }
+                                    }
+                                }
+                                ti += 1
+                            }
+                        }
+                        true
+                    }
+                    None => false
+                }
+                None => false
+            }
+            Err(_) => false
+        }
+        Err(_) => false
+    }
+    if !ok_run { t_failed += 1 }
+    if let Ok(rlim) = Limits.new(1, 1, true, false, true, 16) {
+        var rmem = LinearMemory.from_shared(res_shm, rlim, 65536)
+        discard rmem.store_u32(0u64, 0u64, t_passed as UInt32, -1)
+        discard rmem.store_u32(4u64, 0u64, t_failed as UInt32, -1)
+    }
+    shm_thread_done(res_shm)
+    0
+}
+
 pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int) Int {
     let raw = match fs.read_bytes(script_path) {
         Ok(b) => b.to_text()
@@ -886,6 +1050,8 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
 
     var registry List[NamedInst] = []
     var defs List[NamedDef] = []
+    var active_threads List[(Text, Int)] = []
+    var owned_shms List[Int] = []
     var passed = 0
     var failed = 0
     var skipped = 0
@@ -982,6 +1148,72 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
             if idx >= 0 && idx < registry.len() {
                 let cur = registry[idx]
                 registry[idx] = NamedInst { name = cur.name, reg_as = as_name, inst = cur.inst, bindings = cur.bindings, active = cur.active }
+            }
+        } else if ctype == "thread" {
+            // Spawn genuine concurrent OS thread sharing C11 atomic memory + POSIX futex wait/notify!
+            let tname = match cmd_v.get_str("name") { Some(t) => t, None => "" }
+            let shared_mod = match cmd_v.get_str("shared_module") { Some(t) => t, None => "" }
+            var shared_shm = 0
+            if shared_mod != "" {
+                let ridx = find_target_inst(registry, Some(shared_mod))
+                if ridx >= 0 && ridx < registry.len() {
+                    var cur = registry[ridx]
+                    var cins = cur.inst
+                    if cins.memories.len() > 0 && cins.memories[0].limits.is_shared {
+                        if cins.memories[0].shared_handle == 0 {
+                            let om = cins.memories[0]
+                            let page_b = om.limits.page_bytes()
+                            let init_b = om.byte_len()
+                            let max_pages = if om.limits.has_max { om.limits.max } else { 65536 }
+                            let max_b = max_pages * page_b
+                            let sh = shm_create(init_b, max_b, page_b, Bytes.new(0), 16)
+                            if sh != 0 {
+                                let mhb = if store_cfg.max_memory_bytes >= 0 { store_cfg.max_memory_bytes } else { 0 }
+                                var smem = LinearMemory.from_shared(sh, om.limits, mhb)
+                                if len(om.data) > 0 {
+                                    discard smem.write_bytes_at(0u64, om.data, 0, len(om.data), -1)
+                                }
+                                cins.memories[0] = smem
+                                registry[ridx] = NamedInst { name = cur.name, reg_as = cur.reg_as, inst = cins, bindings = cur.bindings, active = cur.active }
+                                owned_shms.push(sh)
+                            }
+                        }
+                        shared_shm = cins.memories[0].shared_handle
+                    }
+                }
+            }
+            let res_shm = shm_create(4096, 4096, 4096, text_to_bytes_spec(script_path), 4)
+            if res_shm != 0 {
+                discard shm_try_spawn(res_shm)
+                let r_cap = res_shm
+                let c_cap = ci
+                let s_cap = shared_shm
+                let f_cap = feats.bits
+                discard sync.thread_start(|| spectest_thread_worker(r_cap, c_cap, s_cap, f_cap))
+                active_threads.push((tname, res_shm))
+            }
+        } else if ctype == "wait" {
+            let tname = match cmd_v.get_str("thread") { Some(t) => t, None => "" }
+            var wi = 0
+            while wi < active_threads.len() {
+                let (aname, rshm) = active_threads[wi]
+                if aname == tname && rshm != 0 {
+                    shm_wait_all_workers(rshm)
+                    if let Ok(rlim) = Limits.new(1, 1, true, false, true, 16) {
+                        let rmem = LinearMemory.from_shared(rshm, rlim, 65536)
+                        if let Ok(tp) = rmem.load_u32(0u64, 0u64, -1) { passed += tp as Int }
+                        if let Ok(tf) = rmem.load_u32(4u64, 0u64, -1) {
+                            failed += tf as Int
+                            if tf > 0u32 && fail_msgs.len() < max_fail_log {
+                                fail_msgs.push(f"L{line_no} thread {tname} had {tf} failures")
+                            }
+                        }
+                    }
+                    shm_free(rshm)
+                    active_threads[wi] = (aname, 0)
+                    break
+                }
+                wi += 1
             }
         } else if ctype == "assert_invalid" || ctype == "assert_malformed" {
             let mtype = match cmd_v.get_str("module_type") { Some(t) => t, None => "binary" }
@@ -1136,6 +1368,22 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
             }
         }
         ci += 1
+    }
+
+    // Join any unwaited spectest threads and free owned C11 shared memory handles
+    var twi = 0
+    while twi < active_threads.len() {
+        let (_, rshm) = active_threads[twi]
+        if rshm != 0 {
+            shm_wait_all_workers(rshm)
+            shm_free(rshm)
+        }
+        twi += 1
+    }
+    var osi = 0
+    while osi < owned_shms.len() {
+        shm_free(owned_shms[osi])
+        osi += 1
     }
 
     var fj = "["

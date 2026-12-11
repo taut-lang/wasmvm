@@ -2,7 +2,7 @@
 
 ## 1. Layered Package Graph
 
-Every layer has strictly acyclic dependencies and zero host garbage collection (Perceus deterministic reference counting verified at `live=0` across all test suites):
+Every layer has strictly acyclic dependencies and zero host garbage collection (Perceus deterministic reference counting verified at `live=0` across all `11/11` test packages, `23/23` tests):
 
 ```text
 wasm/              Core types, FeatureSet closure, Limits invariants, TrapCode, WasmError
@@ -16,14 +16,14 @@ wasm/              Core types, FeatureSet closure, Limits invariants, TrapCode, 
                     │     ├── simd/      236 Fixed-Width + Relaxed SIMD 128-bit ops
                     │     ├── heap/      GC structs, arrays, i31ref, exception objects, subtyping
                     │     ├── state/     Store, Instance, linear memories, tables, globals, LinkImports
-                    │     ├── execute/   3-address Register-Slot superinstruction VM (`reg_interp.taut`) + full Core 3.0 interpreter (`interp.taut`)
+                    │     ├── execute/   3-address Register-Slot superinstruction VM + Cheney compacting GC (`reg_interp.taut`) + full Core 3.0 interpreter (`interp.taut`)
                     │     └── nativeexec/ Native ARM64 execution driver, trap recovery, WasmGC slab runtime
-                    ├── platform/native/ Linear W^X `WritableCodeBuf -> PublishedCode` + 520 LOC C11 `wx_shim.c`
-                    ├── compiler/codegen/ 100% L0Fast-proved `pack_bits[UInt32]` ARM64 encoders + optimizing JIT
-                    ├── component/       Component Model binary decoder, Canonical ABI, resource tables, `AsyncByteStream`
+                    ├── platform/native/ Linear W^X `WritableCodeBuf -> PublishedCode` + 886 LOC C11 `wx_shim.c` (incl. symmetric WASI fiber trampoline)
+                    ├── compiler/codegen/ 100% L0Fast-proved ARM64 (`arm64_enc`/`arm64_jit`/`arm64_wasi_jit`) + complete AMD64 (`amd64_enc`/`amd64_jit`) JITs
+                    ├── component/       Component Model binary decoder, nested/composed flattening, Canonical ABI, resource tables, `AsyncByteStream`
                     ├── wasi/
-                    │     ├── preview1/  46 `wasi_snapshot_preview1` hostcalls + 100% pure-Taut capability `*at` VFS (`std.os.fs`)
-                    │     └── preview23/ `wasi-threads` + Preview 2 (`0.2.x`) + Preview 3 (`0.3.x`) FS/HTTP/Sockets/async streams
+                    │     ├── preview1/  46 `wasi_snapshot_preview1` hostcalls + 100% pure-Taut capability `*at` VFS (`std.os.fs`) + native ARM64 WASI JIT runner
+                    │     └── preview23/ `wasi-threads` + Preview 2 (`0.2.x`) & Preview 3 (`0.3.x`) async FS/HTTP/1.1/TCP/UDP/DNS (`sockets.taut`, `fs_http_sockets.taut`, `runner.taut`)
                     └── vm/              Public OOP embedding API (`Engine`, `Linker`, `CompiledModule`, `CallOptions`, C-ABI `@ffi.export`)
                           └── cmd/wasmvm/ Unified CLI + in-process JSON `spectest` runner + `bench` / `bench-p3`
 
@@ -39,7 +39,7 @@ Taut's linear type system (`E0821`) enforces four runtime security invariants at
 1. **Validation Gate (`UnvalidatedModule -> ValidatedModule`)**:
    Decoding returns a `linear record UnvalidatedModule`. Only `validate_module` consumes it and produces `ValidatedModule` (or returns `WasmError`). No interpreter or JIT entrypoint accepts raw decoded bytecode.
 2. **W^X Code Publication Gate (`WritableCodeBuf -> PublishedCode`)**:
-   JIT emission appends ARM64 instructions into `linear record WritableCodeBuf`. Only `seal_and_publish()` consumes the writable buffer, copies into `MAP_JIT` memory, switches `pthread_jit_write_protect_np(1)` (RX), flushes I-cache via `sys_icache_invalidate`, and returns an immutable `PublishedCode` handle.
+   JIT emission appends ARM64/AMD64 instructions into `linear record WritableCodeBuf`. Only `seal_and_publish()` consumes the writable buffer, copies into `MAP_JIT` memory, switches `pthread_jit_write_protect_np(1)` (RX), flushes I-cache via `sys_icache_invalidate`, and returns an immutable `PublishedCode` handle.
 3. **Native Instance Lifecycle (`NativeInstance`)**:
    Guarded 8 GiB virtual memory reservations (`PROT_NONE` guard regions) and WasmGC slab buffers are owned linearly and released deterministically via `.close()`.
 4. **GC Safepoint Scope (`RootScope`)**:
@@ -50,18 +50,17 @@ Taut's linear type system (`E0821`) enforces four runtime security invariants at
 ## 3. Formal Verification & Minimal TCB
 
 - **Static Proof Surface (`docs/verification.receipt.json`)**:
-  - **9,273 machine-checked proofs** (`9,000 L0Fast` + `273 L1-Z3`) across `cmd/wasmvm` and all transitive packages.
-  - **1,396 array/list bounds checks statically elided** and **3,640 overflow-free arithmetic operations proved**.
-  - **100% of ARM64 / NEON / LSE encoders** in `compiler/codegen/arm64_enc.taut` are `pure fn` using `pack_bits[UInt32]` with L0Fast-proved bit-layout `ensures` contracts.
+  - **13,061 machine-checked proofs** (`12,781 L0Fast` + `280 L1-Z3`, `0` diagnostics, `0` taint) across `cmd/wasmvm` and all transitive packages.
+  - **100% of ARM64 / NEON / LSE encoders** in `compiler/codegen/arm64_enc.taut` are `pure fn` using `pack_bits[UInt32]` with L0Fast-proved bit-layout `ensures` contracts; verified AMD64 encoders in `compiler/codegen/amd64_enc.taut`.
 - **Executable Protocol Model Checking (`protocols/protocols.taut`)**:
   - `CodeLeaseProtocol`: proves W^X code pages are never unmapped while an active execution lease exists; fault-injected negative control catches UAF in 12 states.
   - `GcSafepointProtocol`: proves GC sweeps never run while a native frame is outside a safepoint; negative control catches unsafe sweep in 12 states.
   - `AtomicWaitProtocol`: proves `memory.atomic.wait` + `notify` cannot drop wakeups under atomic check-and-park ordering; negative control catches lost wakeup in 4 states.
   - `AsyncStreamProtocol`: proves WASI P3 `AsyncByteStream` respects bounded capacity under backpressure; negative control catches buffer overflow in 9 states.
-- **Minimal C11 TCB (`989 LOC` total across 2 shims)**:
-  - `platform/native/wx_shim.c` (`520 LOC`): isolated behind `@ffi.c_src` in `platform/native`. Provides `mmap(MAP_JIT)` W^X publishing, 8 GiB guarded memory allocation with `sigsetjmp`/`SIGSEGV`/`SIGBUS` trap conversion, `BL` dispatch trampoline, and bump-pointer WasmGC slab allocation.
+- **Minimal C11 TCB (`1,355 LOC` total across 2 shims)**:
+  - `platform/native/wx_shim.c` (`886 LOC`): isolated behind `@ffi.c_src` in `platform/native`. Provides `mmap(MAP_JIT)` W^X publishing, 8 GiB guarded memory allocation with `sigsetjmp`/`SIGSEGV`/`SIGBUS` trap conversion, `BL` dispatch trampoline, bump-pointer WasmGC slab allocation, and symmetric ARM64 host-import fiber switching (`wasmvm_wasi_fiber_*`) for native WASI JIT hostcalls.
   - `engine/memory/shared_mem.c` (`469 LOC`): C11 `<stdatomic.h>` shared linear memory + POSIX `pthread_cond_timedwait` futex wait-queue and cancellation for real OS-thread `wasi-threads`.
-  - All WASI capability VFS operations (`openat`, `fstatat`, `symlinkat`, `readlinkat`, `linkat`, `unlinkat`, `mkdirat`, `renameat`, `utimensat`, `ftruncate`, `readdir_fd`) are implemented 100% in pure Taut via `std.os.fs` (zero C VFS shims).
+  - All WASI capability VFS operations (`openat`, `fstatat`, `symlinkat`, `readlinkat`, `linkat`, `unlinkat`, `mkdirat`, `renameat`, `utimensat`, `ftruncate`, `readdir_fd`) and WASI P2/P3 TCP/UDP/DNS/HTTP/1.1 networking are implemented 100% in pure Taut via `std.os.fs` and `std.os.net` (zero C VFS or socket shims).
 
 ---
 
@@ -75,7 +74,15 @@ Taut's linear type system (`E0821`) enforces four runtime security invariants at
 - **Per-Local Base-Pointer CSE & Sound Private Store-to-Load Forwarding**: caches `x17 = x19 + ZeroExt(w_addr)` across sibling accesses; on non-shared memory (`!is_shared`), preserves exact memory writes while forwarding sub-byte scalar loads (`UBFX`), adjacent 16B+1B NEON vector shifts (`INS + EXT`), 32-bit lane reloads (`DUP.S` / `EXT #13 + INS.S`), and single-word private loop counters.
 - **Direct-to-Local & ARM64 Hardware Idiom Fusion**: `REV Wd, Wn` SHA-256 byte-swap, `MADD` fused multiply-add (including direct `MADD + struct.set`), `UBFIZ` masked shift, `VK_SHIFTED` 1-cycle `EOR/ORR/AND` + `ROR/LSR/LSL`, `ref.i31 + i31.get_u` 1-cycle `AND #0x7FFFFFFF`, inline LSE atomics (`LDADDAL`/`LDSETAL`/`LDEORAL`), and inline 0-waiter `notify` / `LDAR+CMP` `wait32`.
 
-### 3-Address Register-Slot Superinstruction Interpreter (`engine/execute/reg_interp.taut`)
+### Multi-Function ARM64 WASI JIT & Symmetric Fiber Trampoline (`compiler/codegen/arm64_wasi_jit.taut`)
+- Compiles multi-thousand-function WASI modules into a single contiguous W^X code buffer with direct `BL` intra-module calls, tail-calls (`B`), indirect table dispatch (`call_indirect` with canonical type-id validation), bulk memory (`memory.copy` / `memory.fill`), and live linear-memory growth (`memory.grow`).
+- Host WASI imports yield cleanly to the Taut `WasiP1Process` runtime via a symmetric ARM64 callee-saved fiber switch (`wx_shim.c`), executing all 46 WASI P1 syscalls on live guarded memory without copying, achieving **72/72** official WASI P1 tests in `1.78s` (`4.6 MB` RSS) and **`0.212s`–`0.258s`** on a real 1,948-function Go 1.26 guest (**`27.5×`–`28.6×`** faster than interpreter).
+
+### Complete Verified AMD64 (`x86_64`) JIT (`compiler/codegen/amd64_enc.taut`, `amd64_jit.taut`)
+- Full SysV x86-64 code generator with REX/VEX/SSE/SIMD encoders, 8 GiB guarded linear memory, register-cached locals, WasmGC structs/arrays/`i31`, atomic RMW (`LOCK XADD`/`CMPXCHG`), `call`/`call_indirect`, and `--fuel` metering, validated by `amd64_jit_test.taut`.
+
+### 3-Address Register-Slot Superinstruction Interpreter & Precise Cheney GC (`engine/execute/reg_interp.taut`)
 - Lowers validated Core 3.0 stack bytecode into compact flat register-addressable instructions (`RegOp`), eliminating operand-stack pushes/pops and boxing overhead.
 - Specialized `exec_reg_i32_i32` leaf fast path avoids per-call heap allocations while maintaining Perceus `RC == 1` in-place mutation of hot arrays (`mem0`, `locals`, `gc_hdrs`, `gc_words`).
-- Achieves **22/22 clean sweep** over both Go (`3.74x` geomean) and LLGo `-O3` (`5.07x` geomean) interpreters while retaining full Core 3.0 fallback (`interp.taut`) for rare instructions.
+- Integrated **precise, zero-recursion Cheney copying compacting GC (`gc_compact_roots`)** traces `ValKind.Ref` globals, tables, descriptors, and return handles by `CompKind.Struct`/`CompKind.Array` field metadata, keeping GC heap memory strictly bounded across arbitrary long-running allocations.
+- Achieves **22/22 clean sweep** over both Go (`3.68x` geomean) and LLGo `-O3` (`5.02x` geomean) interpreters while retaining full Core 3.0 fallback (`interp.taut`) with enforced `max_call_depth` and `max_stack_slots` exhaustion guards.

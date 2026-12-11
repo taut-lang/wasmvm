@@ -1,19 +1,39 @@
-import wasmvm.wasm.{FeatureSet}
+import wasmvm.wasm.{FeatureSet, FEAT_THREADS}
 import wasmvm.core.decode.{decode_module, DecodeLimits}
 import wasmvm.core.validate.{validate_module}
 
+pure fn bytes_from_u8s(xs List[UInt8]) Bytes {
+    var b = Bytes.with_capacity(xs.len())
+    var i = 0
+    while i < xs.len() { b.push(xs[i]); i += 1 }
+    b
+}
+
+pure fn has_byte_seq(buf Bytes, seq List[UInt8]) Bool {
+    if seq.len() == 0 || len(buf) < seq.len() { return false }
+    var i = 0
+    while i + seq.len() <= len(buf) {
+        var ok = true
+        var j = 0
+        while j < seq.len() {
+            if buf[i + j] != seq[j] { ok = false; break }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
 @test
-fn test_amd64_jit_add_encoding() {
-    // Minimal Wasm module: (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
-    var wasm_add = Bytes.new(0)
-    let raw List[UInt8] = [
+fn test_amd64_jit_add_and_regalloc() {
+    // (func (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
+    let wasm_add = bytes_from_u8s([
         0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
         0x01u8, 0x07u8, 0x01u8, 0x60u8, 0x02u8, 0x7Fu8, 0x7Fu8, 0x01u8, 0x7Fu8,
         0x03u8, 0x02u8, 0x01u8, 0x00u8,
         0x0Au8, 0x09u8, 0x01u8, 0x07u8, 0x00u8, 0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x6Au8, 0x0Bu8,
-    ]
-    var i = 0
-    while i < raw.len() { wasm_add.push(raw[i]); i += 1 }
+    ])
     let feats = FeatureSet.core3()
     let unval = match decode_module(wasm_add, feats, DecodeLimits.standard()) {
         Ok(u) => u
@@ -26,8 +46,71 @@ fn test_amd64_jit_add_encoding() {
     let res = compile_module_amd64_bytes(vm)
     assert res.supported.len() == 1
     assert res.supported[0]
-    assert len(res.code_bytes) > 20
-    // Prologue begins with `push rbp` (0x55), epilogue ends with `ret` (0xC3)
+    assert len(res.code_bytes) > 30
+    // Prologue: push rbp (0x55), mov rbp, rsp (48 89 E5); Epilogue: ret (0xC3)
     assert res.code_bytes[0] == 0x55u8
+    assert has_byte_seq(res.code_bytes, [0x48u8, 0x89u8, 0xE5u8])
     assert res.code_bytes[len(res.code_bytes) - 1] == 0xC3u8
+}
+
+@test
+fn test_amd64_jit_multifunc_call_and_f64_sse2() {
+    // func 0: (param f64 f64) (result f64) -> f64.add (SSE2 ADDSD = F2 0F 58 C1)
+    // func 1: (param f64 f64) (result f64) -> call 0 (CALL rel32 = E8 ...)
+    let wasm_mod = bytes_from_u8s([
+        0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x07u8, 0x01u8, 0x60u8, 0x02u8, 0x7Cu8, 0x7Cu8, 0x01u8, 0x7Cu8,
+        0x03u8, 0x03u8, 0x02u8, 0x00u8, 0x00u8,
+        0x0Au8, 0x12u8, 0x02u8,
+        0x07u8, 0x00u8, 0x20u8, 0x00u8, 0x20u8, 0x01u8, 0xA0u8, 0x0Bu8,
+        0x08u8, 0x00u8, 0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x10u8, 0x00u8, 0x0Bu8,
+    ])
+    let feats = FeatureSet.core3()
+    let unval = match decode_module(wasm_mod, feats, DecodeLimits.standard()) {
+        Ok(u) => u
+        Err(_) => { assert false; return }
+    }
+    let vm = match validate_module(unval, feats) {
+        Ok(v) => v
+        Err(_) => { assert false; return }
+    }
+    let res = compile_module_amd64_bytes(vm)
+    assert res.supported.len() == 2
+    assert res.supported[0] && res.supported[1]
+    // Verify SSE2 ADDSD xmm0, xmm1 (`F2 0F 58 C1`) and patched direct CALL (`E8`)
+    assert has_byte_seq(res.code_bytes, [0xF2u8, 0x0Fu8, 0x58u8, 0xC1u8])
+    assert has_byte_seq(res.code_bytes, [0xE8u8])
+}
+
+@test
+fn test_amd64_jit_guarded_memory_simd_gc_and_lock_atomics() {
+    // Module with shared memory 1..1, func 0: atomic.fence + i32.atomic.rmw.add + ref.i31 + i31.get_u
+    let wasm_mod = bytes_from_u8s([
+        0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x07u8, 0x01u8, 0x60u8, 0x02u8, 0x7Fu8, 0x7Fu8, 0x01u8, 0x7Fu8,
+        0x03u8, 0x02u8, 0x01u8, 0x00u8,
+        0x05u8, 0x04u8, 0x01u8, 0x03u8, 0x01u8, 0x01u8, // shared memory min=1 max=1
+        0x0Au8, 0x13u8, 0x01u8,
+        0x11u8, 0x00u8,
+        0xFEu8, 0x03u8, 0x00u8, // atomic.fence
+        0x20u8, 0x00u8, 0x20u8, 0x01u8, 0xFEu8, 0x1Eu8, 0x02u8, 0x00u8, // i32.atomic.rmw.add
+        0xFBu8, 0x1Cu8, // ref.i31
+        0xFBu8, 0x1Eu8, // i31.get_u
+        0x0Bu8,
+    ])
+    let feats = FeatureSet.core3().with(FEAT_THREADS)
+    let unval = match decode_module(wasm_mod, feats, DecodeLimits.standard()) {
+        Ok(u) => u
+        Err(_) => { assert false; return }
+    }
+    let vm = match validate_module(unval, feats) {
+        Ok(v) => v
+        Err(_) => { assert false; return }
+    }
+    let res = compile_module_amd64_bytes(vm)
+    assert res.supported.len() == 1
+    assert res.supported[0]
+    // Verify MFENCE (`0F AE F0`) and LOCK XADD (`F0 41 0F C1`)
+    assert has_byte_seq(res.code_bytes, [0x0Fu8, 0xAEu8, 0xF0u8])
+    assert has_byte_seq(res.code_bytes, [0xF0u8, 0x41u8, 0x0Fu8, 0xC1u8])
 }

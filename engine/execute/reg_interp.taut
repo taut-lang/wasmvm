@@ -3,7 +3,7 @@
 // Compiles validated stack Wasm functions into compact 16-byte POD `RegOp` instructions once on instantiate,
 // eliminating local.get/set/tee/const dispatches and fusing hot loops, LCGs, SHA-256, SIMD, GC, and Threads!
 
-import wasmvm.wasm.{WasmError, TrapCode, Value, ValKind}
+import wasmvm.wasm.{WasmError, TrapCode, Value, ValKind, CompKind, StorageKind, SubType}
 import wasmvm.core.module.{
     ValidatedModule, ValidatedFunc, Instr,
     OP_UNREACHABLE, OP_NOP, OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE, OP_END,
@@ -32,9 +32,9 @@ import wasmvm.engine.numeric.{
     i32_rotl, i32_rotr, i32_shr_s, f64_from_u64, f64_to_u64, i32_trunc_f64_s, i32_trunc_f64_u,
 }
 import wasmvm.engine.memory.{LinearMemory}
-import wasmvm.engine.heap.{GcHeader, make_handle, make_i31, i31_get_s, i31_get_u, TAG_STRUCT, TAG_ARRAY}
+import wasmvm.engine.heap.{GcHeader, make_handle, handle_tag, handle_slot, handle_gen, make_i31, i31_get_s, i31_get_u, TAG_STRUCT, TAG_ARRAY}
 import wasmvm.engine.simd.{V128}
-import wasmvm.engine.state.{Instance, GlobalInst, RegOp, RegFunc}
+import wasmvm.engine.state.{Instance, GlobalInst, TableInst, RegOp, RegFunc}
 
 // Compact dense opcode numbers (0..92 -> single dense LLVM jump table!)
 const ROP_RET UInt16 = 0u16
@@ -1038,6 +1038,134 @@ record RegFrame {
     ret_dst Int32
 }
 
+pure fn gc_copy_one(
+    h UInt64,
+    old_hdrs List[GcHeader],
+    old_words List[UInt64],
+    inout fwd List[Int32],
+    inout new_hdrs List[GcHeader],
+    inout new_words List[UInt64],
+) UInt64 {
+    let tg = handle_tag(h)
+    if tg != TAG_STRUCT && tg != TAG_ARRAY { return h }
+    let sl = handle_slot(h)
+    let gn = handle_gen(h)
+    if sl < 0 || sl >= old_hdrs.len() { return h }
+    let mapped = fwd[sl] as Int
+    if mapped >= 0 {
+        return make_handle(tg, mapped, gn)
+    }
+    let hdr = old_hdrs[sl]
+    if hdr.alive != 1u8 || (hdr.gen as Int) != gn || (hdr.kind as UInt64) != tg { return h }
+    let new_slot = new_hdrs.len()
+    let new_woff = new_words.len()
+    fwd[sl] = new_slot as Int32
+    var k = 0
+    let flen = hdr.len as Int
+    let old_off = hdr.data_off as Int
+    while k < flen {
+        new_words.push(old_words[old_off + k * 2])
+        new_words.push(old_words[old_off + k * 2 + 1])
+        k += 1
+    }
+    new_hdrs.push(GcHeader { ..hdr, data_off = new_woff as Int32 })
+    make_handle(tg, new_slot, gn)
+}
+
+pure fn gc_compact_roots(
+    types List[SubType],
+    inout gc_hdrs List[GcHeader],
+    inout gc_words List[UInt64],
+    inout globs List[GlobalInst],
+    inout tables List[TableInst],
+    ret_h UInt64,
+    ret_is_ref Bool,
+) UInt64 {
+    let old_hdrs = gc_hdrs
+    let old_words = gc_words
+    let old_n = old_hdrs.len()
+    var fwd List[Int32] = []
+    var i = 0
+    while i < old_n { fwd.push(-1i32); i += 1 }
+    var new_hdrs List[GcHeader] = []
+    var new_words List[UInt64] = []
+
+    var gi = 0
+    while gi < globs.len() {
+        if (globs[gi].val_ty.kind as Int) == (ValKind.Ref as Int) {
+            let nh = gc_copy_one(globs[gi].lo, old_hdrs, old_words, fwd, new_hdrs, new_words)
+            if nh != globs[gi].lo {
+                globs[gi] = GlobalInst { ..globs[gi], lo = nh }
+            }
+        }
+        gi += 1
+    }
+    var ti = 0
+    while ti < tables.len() {
+        var elems = tables[ti].elems
+        var changed = false
+        var ei = 0
+        while ei < elems.len() {
+            let eh = elems[ei]
+            let nh = gc_copy_one(eh, old_hdrs, old_words, fwd, new_hdrs, new_words)
+            if nh != eh { elems[ei] = nh; changed = true }
+            ei += 1
+        }
+        if changed { tables[ti] = TableInst { ..tables[ti], elems = elems } }
+        ti += 1
+    }
+    var new_ret = ret_h
+    if ret_is_ref {
+        new_ret = gc_copy_one(ret_h, old_hdrs, old_words, fwd, new_hdrs, new_words)
+    }
+
+    var scan = 0
+    while scan < new_hdrs.len() {
+        let hdr = new_hdrs[scan]
+        if hdr.descriptor != 0u64 {
+            let nd = gc_copy_one(hdr.descriptor, old_hdrs, old_words, fwd, new_hdrs, new_words)
+            if nd != hdr.descriptor {
+                new_hdrs[scan] = GcHeader { ..hdr, descriptor = nd }
+            }
+        }
+        let tidx = hdr.type_idx as Int
+        if tidx >= 0 && tidx < types.len() {
+            let st = types[tidx]
+            let ck = st.comp_kind as Int
+            let woff = hdr.data_off as Int
+            let flen = hdr.len as Int
+            if ck == (CompKind.Struct as Int) {
+                var fk = 0
+                while fk < flen && fk < st.fields.len() {
+                    let ft = st.fields[fk]
+                    if (ft.storage as Int) == (StorageKind.Val as Int) && (ft.val_ty.kind as Int) == (ValKind.Ref as Int) {
+                        let w = new_words[woff + fk * 2]
+                        let nw = gc_copy_one(w, old_hdrs, old_words, fwd, new_hdrs, new_words)
+                        if nw != w { new_words[woff + fk * 2] = nw }
+                    }
+                    fk += 1
+                }
+            } else if ck == (CompKind.Array as Int) {
+                let ef = st.elem_field
+                if (ef.storage as Int) == (StorageKind.Val as Int) && (ef.val_ty.kind as Int) == (ValKind.Ref as Int) {
+                    var ak = 0
+                    while ak < flen {
+                        let w = new_words[woff + ak * 2]
+                        let nw = gc_copy_one(w, old_hdrs, old_words, fwd, new_hdrs, new_words)
+                        if nw != w { new_words[woff + ak * 2] = nw }
+                        ak += 1
+                    }
+                }
+            }
+        }
+        scan += 1
+    }
+
+    gc_hdrs = new_hdrs
+    gc_words = new_words
+    new_ret
+}
+
 // Execute a pre-lowered 3-address Register-Slot function directly on RC == 1 flat buffers!
 pub pure fn exec_reg_func(inout inst Instance, local_entry Int, args List[Value]) Result[List[Value], WasmError] {
     let entry_rf = inst.reg_funcs[local_entry]
@@ -1069,12 +1197,25 @@ pub pure fn exec_reg_func(inout inst Instance, local_entry Int, args List[Value]
     if has_mem0 {
         inst.memories[0] = LinearMemory { ..inst.memories[0], data = mem0_data }
     }
+    var final_res = res
+    if gc_hdrs.len() > 200000 || gc_words.len() > 800000 {
+        let ret_is_ref = entry_ft.results.len() > 0 && (entry_ft.results[0].kind as Int) == (ValKind.Ref as Int)
+        match final_res {
+            Ok((has_val, rlo, rhi)) => {
+                let nrlo = gc_compact_roots(inst.module.raw.types, gc_hdrs, gc_words, globs, inst.tables, rlo, has_val && ret_is_ref)
+                final_res = Ok((has_val, nrlo, rhi))
+            }
+            Err(_) => {
+                discard gc_compact_roots(inst.module.raw.types, gc_hdrs, gc_words, globs, inst.tables, 0u64, false)
+            }
+        }
+    }
     inst.heap.live_objects = gc_hdrs.len()
     inst.heap.headers = gc_hdrs
     inst.heap.words = gc_words
     inst.globals = globs
 
-    match res {
+    match final_res {
         Ok((has_val, rlo, rhi)) => {
             if !has_val || entry_ft.results.len() == 0 { return Ok([]) }
             Ok([Value { kind = entry_ft.results[0].kind, lo = rlo, hi = rhi }])
@@ -1195,6 +1336,9 @@ pub pure fn exec_reg_i32_i32(inout inst Instance, local_entry Int, a Int32, b In
     inst.locals_hi = regs_hi
     if has_mem0 {
         inst.memories[0] = LinearMemory { ..inst.memories[0], data = mem0_data }
+    }
+    if gc_hdrs.len() > 200000 || gc_words.len() > 800000 {
+        discard gc_compact_roots(inst.module.raw.types, gc_hdrs, gc_words, globs, inst.tables, 0u64, false)
     }
     inst.heap.live_objects = gc_hdrs.len()
     inst.heap.headers = gc_hdrs

@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <signal.h>
 #include <setjmp.h>
 #include <sys/mman.h>
@@ -37,6 +38,8 @@ static jit_block_t *g_jit_blocks = NULL;
 
 #define TAUT_WASM_GUARD_RESERVE_BYTES (8ULL * 1024ULL * 1024ULL * 1024ULL)
 #define TAUT_WASM_GC_SLAB_BYTES       (32u * 1024u * 1024u)
+#define TAUT_WASM_JIT_STACK_BYTES     (2u * 1024u * 1024u)
+#define TAUT_WASM_VSTACK_SLOTS        (65536u)
 
 typedef struct gc_slab_node {
     struct gc_slab_node *next;
@@ -85,6 +88,35 @@ typedef struct taut_wasm_jit_ctx {
     uint64_t mem_fill_fn;
     gc_slab_node_t *gc_slab_list;
     uint64_t mem0_is_guarded;
+    // Extended Multi-Function WASI JIT + Symmetric Fiber Host Trampoline fields (offsets +152..):
+    //   +152 (0x98): vstack_base
+    //   +160 (0xA0): table0_ptrs
+    //   +168 (0xA8): table0_types
+    //   +176 (0xB0): table0_len
+    //   +184 (0xB8): host_yield_fn
+    //   +192 (0xC0): trap_yield_fn
+    //   +200 (0xC8): mem_copy_fn
+    //   +208 (0xD0): trunc_sat_fn
+    //   +216 (0xD8): fminmax_fn
+    uint64_t *vstack_base;
+    uint64_t *table0_ptrs;
+    uint32_t *table0_types;
+    uint64_t table0_len;
+    uint64_t host_yield_fn;
+    uint64_t trap_yield_fn;
+    uint64_t mem_copy_fn;
+    uint64_t trunc_sat_fn;
+    uint64_t fminmax_fn;
+    uint64_t pending_imp_idx;
+    uint64_t pending_nargs;
+    uint64_t pending_nrets;
+    uint64_t *pending_vsp;
+    uint64_t host_ret_val;
+    uint64_t host_has_ret;
+    uint64_t fiber_status;
+    uint8_t *jit_stack;
+    uint64_t host_regs[22];
+    uint64_t jit_regs[22];
 } taut_wasm_jit_ctx_t;
 
 // Hardware guard-page SIGSEGV/SIGBUS trap recovery (installed once via pthread_once).
@@ -192,6 +224,169 @@ static void taut_wasm_mem_fill_helper(taut_wasm_jit_ctx_t *ctx, uint64_t dst, ui
         memset(ctx->mem0_base + d, (int)(val & 0xFFu), (size_t)n);
     }
 }
+
+// Native JIT `memory.copy(dst, src, len)` helper (overlap-safe via memmove).
+static void taut_wasm_mem_copy_helper(taut_wasm_jit_ctx_t *ctx, uint64_t dst, uint64_t src, uint64_t len) {
+    if (!ctx) return;
+    uint64_t d = dst & 0xFFFFFFFFull;
+    uint64_t s = src & 0xFFFFFFFFull;
+    uint64_t n = len & 0xFFFFFFFFull;
+    if (d + n < d || d + n > ctx->mem0_len || s + n < s || s + n > ctx->mem0_len) {
+        ctx->trap_code = 5; // TrapCode.OutOfBoundsMemoryAccess
+        return;
+    }
+    if (n > 0) {
+        memmove(ctx->mem0_base + d, ctx->mem0_base + s, (size_t)n);
+    }
+}
+
+// Exact WebAssembly float-to-int conversions (kind 0..7 = saturating; 8..15 = trapping):
+//   0/8: i32_f32_s, 1/9: i32_f32_u, 2/10: i32_f64_s, 3/11: i32_f64_u,
+//   4/12: i64_f32_s, 5/13: i64_f32_u, 6/14: i64_f64_s, 7/15: i64_f64_u.
+static uint64_t taut_wasm_trunc_sat_helper(taut_wasm_jit_ctx_t *ctx, uint64_t kind, uint64_t bits) {
+    int trap = (kind >= 8u);
+    uint64_t k = kind & 7u;
+    double d = 0.0;
+    if (k == 0u || k == 1u || k == 4u || k == 5u) {
+        uint32_t b32 = (uint32_t)bits;
+        float f = 0.0f;
+        memcpy(&f, &b32, 4);
+        d = (double)f;
+    } else {
+        memcpy(&d, &bits, 8);
+    }
+    if (isnan(d)) {
+        if (trap && ctx) ctx->trap_code = 4; // InvalidConversionToInteger
+        return 0;
+    }
+    if (k == 0u || k == 2u) { // i32 signed: [-2147483648, 2147483647]
+        if (d <= -2147483649.0) { if (trap && ctx) ctx->trap_code = 3; return (uint64_t)(uint32_t)INT32_MIN; }
+        if (d >= 2147483648.0)  { if (trap && ctx) ctx->trap_code = 3; return (uint64_t)(uint32_t)INT32_MAX; }
+        double t = trunc(d);
+        if (t < -2147483648.0) { if (trap && ctx) ctx->trap_code = 3; return (uint64_t)(uint32_t)INT32_MIN; }
+        return (uint64_t)(uint32_t)(int32_t)t;
+    }
+    if (k == 1u || k == 3u) { // i32 unsigned: [0, 4294967295]
+        if (d <= -1.0) { if (trap && ctx) ctx->trap_code = 3; return 0; }
+        if (d >= 4294967296.0) { if (trap && ctx) ctx->trap_code = 3; return 0xFFFFFFFFull; }
+        return (uint64_t)(uint32_t)trunc(d);
+    }
+    if (k == 4u || k == 6u) { // i64 signed: [-2^63, 2^63 - 1]
+        if (d < -9223372036854775808.0) { if (trap && ctx) ctx->trap_code = 3; return (uint64_t)INT64_MIN; }
+        if (d >= 9223372036854775808.0) { if (trap && ctx) ctx->trap_code = 3; return (uint64_t)INT64_MAX; }
+        return (uint64_t)(int64_t)trunc(d);
+    }
+    // k == 5 || 7: i64 unsigned: [0, 2^64 - 1]
+    if (d <= -1.0) { if (trap && ctx) ctx->trap_code = 3; return 0; }
+    if (d >= 18446744073709551616.0) { if (trap && ctx) ctx->trap_code = 3; return UINT64_MAX; }
+    return (uint64_t)trunc(d);
+}
+
+// Exact WebAssembly IEEE-754 min/max (kind: 0=f32.min, 1=f32.max, 2=f64.min, 3=f64.max).
+static uint64_t taut_wasm_fminmax_helper(uint64_t kind, uint64_t a_bits, uint64_t b_bits) {
+    if (kind <= 1u) {
+        uint32_t au = (uint32_t)a_bits, bu = (uint32_t)b_bits;
+        float a, b;
+        memcpy(&a, &au, 4); memcpy(&b, &bu, 4);
+        if (isnan(a) || isnan(b)) return 0x7FC00000ull;
+        float r;
+        if (a == 0.0f && b == 0.0f) {
+            uint32_t out = (kind == 0u) ? (au | bu) : (au & bu);
+            return (uint64_t)out;
+        }
+        r = (kind == 0u) ? ((a < b) ? a : b) : ((a > b) ? a : b);
+        uint32_t ru; memcpy(&ru, &r, 4);
+        return (uint64_t)ru;
+    }
+    double a, b;
+    memcpy(&a, &a_bits, 8); memcpy(&b, &b_bits, 8);
+    if (isnan(a) || isnan(b)) return 0x7FF8000000000000ull;
+    if (a == 0.0 && b == 0.0) {
+        return (kind == 2u) ? (a_bits | b_bits) : (a_bits & b_bits);
+    }
+    double r = (kind == 2u) ? ((a < b) ? a : b) : ((a > b) ? a : b);
+    uint64_t ru; memcpy(&ru, &r, 8);
+    return ru;
+}
+
+#if defined(__aarch64__)
+__attribute__((naked))
+static void taut_a64_fiber_swap(uint64_t *save, uint64_t *load) {
+    __asm__ volatile(
+        "stp x19, x20, [x0, #0]\n"
+        "stp x21, x22, [x0, #16]\n"
+        "stp x23, x24, [x0, #32]\n"
+        "stp x25, x26, [x0, #48]\n"
+        "stp x27, x28, [x0, #64]\n"
+        "stp x29, x30, [x0, #80]\n"
+        "mov x9, sp\n"
+        "str x9, [x0, #96]\n"
+        "stp d8, d9, [x0, #104]\n"
+        "stp d10, d11, [x0, #120]\n"
+        "stp d12, d13, [x0, #136]\n"
+        "stp d14, d15, [x0, #152]\n"
+        "ldp x19, x20, [x1, #0]\n"
+        "ldp x21, x22, [x1, #16]\n"
+        "ldp x23, x24, [x1, #32]\n"
+        "ldp x25, x26, [x1, #48]\n"
+        "ldp x27, x28, [x1, #64]\n"
+        "ldp x29, x30, [x1, #80]\n"
+        "ldr x9, [x1, #96]\n"
+        "mov sp, x9\n"
+        "ldp d8, d9, [x1, #104]\n"
+        "ldp d10, d11, [x1, #120]\n"
+        "ldp d12, d13, [x1, #136]\n"
+        "ldp d14, d15, [x1, #152]\n"
+        "ret\n"
+    );
+}
+
+static void taut_wasm_fiber_done(taut_wasm_jit_ctx_t *ctx) {
+    ctx->fiber_status = 0;
+    taut_a64_fiber_swap(ctx->jit_regs, ctx->host_regs);
+}
+
+__attribute__((naked))
+static void taut_a64_fiber_trampoline(void) {
+    __asm__ volatile(
+        "blr x23\n"
+        "mov x0, x21\n"
+        "br x24\n"
+    );
+}
+
+static uint64_t *taut_wasm_fiber_yield_host(taut_wasm_jit_ctx_t *ctx, uint64_t imp_idx, uint64_t nargs, uint64_t nrets, uint64_t *vsp) {
+    ctx->pending_imp_idx = imp_idx;
+    ctx->pending_nargs = nargs;
+    ctx->pending_nrets = nrets;
+    ctx->pending_vsp = vsp;
+    ctx->host_ret_val = 0;
+    ctx->host_has_ret = 0;
+    ctx->fiber_status = 1;
+    taut_a64_fiber_swap(ctx->jit_regs, ctx->host_regs);
+    uint64_t *new_vsp = vsp - nargs;
+    if (nrets > 0) {
+        new_vsp[0] = ctx->host_ret_val;
+        new_vsp += 1;
+    }
+    return new_vsp;
+}
+
+static void taut_wasm_fiber_yield_trap(taut_wasm_jit_ctx_t *ctx, uint64_t trap_code) {
+    if (ctx) {
+        ctx->trap_code = trap_code;
+        ctx->fiber_status = 2;
+        taut_a64_fiber_swap(ctx->jit_regs, ctx->host_regs);
+    }
+}
+#else
+static uint64_t *taut_wasm_fiber_yield_host(taut_wasm_jit_ctx_t *ctx, uint64_t imp_idx, uint64_t nargs, uint64_t nrets, uint64_t *vsp) {
+    (void)ctx; (void)imp_idx; (void)nargs; (void)nrets; return vsp;
+}
+static void taut_wasm_fiber_yield_trap(taut_wasm_jit_ctx_t *ctx, uint64_t trap_code) {
+    if (ctx) ctx->trap_code = trap_code;
+}
+#endif
 
 int64_t taut_wasm_wx_publish(const uint8_t *src, int64_t size) {
     if (!src || size <= 0) return 0;
@@ -340,6 +535,11 @@ int64_t taut_wasm_ctx_new_ex(int64_t mem_bytes, int64_t mem_max_bytes, int64_t p
     ctx->gc_slow_fn = (uint64_t)(uintptr_t)&taut_wasm_gc_slow_alloc_helper;
     ctx->mem_grow_fn = (uint64_t)(uintptr_t)&taut_wasm_mem_grow_helper;
     ctx->mem_fill_fn = (uint64_t)(uintptr_t)&taut_wasm_mem_fill_helper;
+    ctx->host_yield_fn = (uint64_t)(uintptr_t)&taut_wasm_fiber_yield_host;
+    ctx->trap_yield_fn = (uint64_t)(uintptr_t)&taut_wasm_fiber_yield_trap;
+    ctx->mem_copy_fn = (uint64_t)(uintptr_t)&taut_wasm_mem_copy_helper;
+    ctx->trunc_sat_fn = (uint64_t)(uintptr_t)&taut_wasm_trunc_sat_helper;
+    ctx->fminmax_fn = (uint64_t)(uintptr_t)&taut_wasm_fminmax_helper;
     ctx->scratch_buf = (uint64_t *)calloc(256, sizeof(uint64_t));
     return (int64_t)(uintptr_t)ctx;
 }
@@ -369,7 +569,173 @@ void taut_wasm_ctx_free(int64_t ctx_addr) {
         cur = nxt;
     }
     free(ctx->scratch_buf);
+    free(ctx->vstack_base);
+    free(ctx->table0_ptrs);
+    free(ctx->table0_types);
+    if (ctx->jit_stack) {
+        munmap(ctx->jit_stack, TAUT_WASM_JIT_STACK_BYTES);
+    }
     free(ctx);
+}
+
+// --- Multi-Function WASI Fiber Execution, Table 0 & Zero-Copy Native Memory Accessors ---
+
+void taut_wasm_ctx_table0_init(int64_t ctx_addr, int64_t len) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    if (!ctx || len <= 0) return;
+    free(ctx->table0_ptrs);
+    free(ctx->table0_types);
+    ctx->table0_ptrs = (uint64_t *)calloc((size_t)len, sizeof(uint64_t));
+    ctx->table0_types = (uint32_t *)calloc((size_t)len, sizeof(uint32_t));
+    ctx->table0_len = (uint64_t)len;
+}
+
+void taut_wasm_ctx_table0_set(int64_t ctx_addr, int64_t idx, int64_t fn_addr, int64_t type_id) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    if (!ctx || idx < 0 || (uint64_t)idx >= ctx->table0_len) return;
+    ctx->table0_ptrs[idx] = (uint64_t)fn_addr;
+    ctx->table0_types[idx] = (uint32_t)type_id;
+}
+
+int64_t taut_wasm_wasi_start(int64_t ctx_addr, int64_t entry_fn_addr) {
+#if defined(__aarch64__)
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    if (!ctx || entry_fn_addr == 0) return 2;
+    if (!ctx->vstack_base) {
+        ctx->vstack_base = (uint64_t *)calloc(TAUT_WASM_VSTACK_SLOTS, sizeof(uint64_t));
+        if (!ctx->vstack_base) return 2;
+    }
+    if (!ctx->jit_stack) {
+        void *stk = mmap(NULL, TAUT_WASM_JIT_STACK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (stk == MAP_FAILED) return 2;
+        ctx->jit_stack = (uint8_t *)stk;
+    }
+    memset(ctx->jit_regs, 0, sizeof(ctx->jit_regs));
+    ctx->jit_regs[0] = (uint64_t)(uintptr_t)ctx->mem0_base;  // x19
+    ctx->jit_regs[1] = (uint64_t)(uintptr_t)ctx->vstack_base; // x20 (vsp)
+    ctx->jit_regs[2] = (uint64_t)(uintptr_t)ctx;              // x21 (ctx)
+    ctx->jit_regs[3] = (uint64_t)(uintptr_t)ctx->vstack_base; // x22 (fp)
+    ctx->jit_regs[4] = (uint64_t)(uintptr_t)entry_fn_addr;    // x23 (entry)
+    ctx->jit_regs[5] = (uint64_t)(uintptr_t)&taut_wasm_fiber_done; // x24 (done fn)
+    ctx->jit_regs[11] = (uint64_t)(uintptr_t)&taut_a64_fiber_trampoline; // x30 (lr)
+    ctx->jit_regs[12] = (uint64_t)(uintptr_t)(ctx->jit_stack + TAUT_WASM_JIT_STACK_BYTES - 16); // sp
+    ctx->trap_code = 0;
+    ctx->fiber_status = 0;
+
+    taut_wasm_jit_ctx_t *prev = g_wasm_trap_ctx;
+    g_wasm_trap_ctx = ctx;
+    if (_setjmp(g_wasm_trap_env) == 0) {
+        taut_a64_fiber_swap(ctx->host_regs, ctx->jit_regs);
+        g_wasm_trap_ctx = prev;
+        return (int64_t)ctx->fiber_status;
+    }
+    g_wasm_trap_ctx = prev;
+    ctx->fiber_status = 2;
+    return 2;
+#else
+    (void)ctx_addr; (void)entry_fn_addr;
+    return 2;
+#endif
+}
+
+int64_t taut_wasm_wasi_resume(int64_t ctx_addr) {
+#if defined(__aarch64__)
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    if (!ctx) return 2;
+    taut_wasm_jit_ctx_t *prev = g_wasm_trap_ctx;
+    g_wasm_trap_ctx = ctx;
+    if (_setjmp(g_wasm_trap_env) == 0) {
+        taut_a64_fiber_swap(ctx->host_regs, ctx->jit_regs);
+        g_wasm_trap_ctx = prev;
+        return (int64_t)ctx->fiber_status;
+    }
+    g_wasm_trap_ctx = prev;
+    ctx->fiber_status = 2;
+    return 2;
+#else
+    (void)ctx_addr;
+    return 2;
+#endif
+}
+
+int64_t taut_wasm_ctx_host_imp_idx(int64_t ctx_addr) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    return ctx ? (int64_t)ctx->pending_imp_idx : -1;
+}
+
+int64_t taut_wasm_ctx_host_nargs(int64_t ctx_addr) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    return ctx ? (int64_t)ctx->pending_nargs : 0;
+}
+
+uint64_t taut_wasm_ctx_host_arg(int64_t ctx_addr, int64_t idx) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    if (!ctx || !ctx->pending_vsp || idx < 0 || (uint64_t)idx >= ctx->pending_nargs) return 0;
+    return ctx->pending_vsp[idx - (int64_t)ctx->pending_nargs];
+}
+
+void taut_wasm_ctx_host_set_ret(int64_t ctx_addr, uint64_t val) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    if (ctx) { ctx->host_ret_val = val; ctx->host_has_ret = 1; }
+}
+
+int64_t taut_wasm_ctx_mem_len(int64_t ctx_addr) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    return ctx ? (int64_t)ctx->mem0_len : 0;
+}
+
+uint8_t taut_wasm_ctx_load_u8(int64_t ctx_addr, int64_t off) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    if (ctx && off >= 0 && (uint64_t)off < ctx->mem0_len) return ctx->mem0_base[off];
+    return 0;
+}
+
+uint16_t taut_wasm_ctx_load_u16(int64_t ctx_addr, int64_t off) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    uint16_t v = 0;
+    if (ctx && off >= 0 && (uint64_t)off + 2u <= ctx->mem0_len) memcpy(&v, ctx->mem0_base + off, 2);
+    return v;
+}
+
+uint64_t taut_wasm_ctx_load_u64(int64_t ctx_addr, int64_t off) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    uint64_t v = 0;
+    if (ctx && off >= 0 && (uint64_t)off + 8u <= ctx->mem0_len) memcpy(&v, ctx->mem0_base + off, 8);
+    return v;
+}
+
+void taut_wasm_ctx_store_u8(int64_t ctx_addr, int64_t off, uint8_t val) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    if (ctx && off >= 0 && (uint64_t)off < ctx->mem0_len) ctx->mem0_base[off] = val;
+}
+
+void taut_wasm_ctx_store_u16(int64_t ctx_addr, int64_t off, uint16_t val) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    if (ctx && off >= 0 && (uint64_t)off + 2u <= ctx->mem0_len) memcpy(ctx->mem0_base + off, &val, 2);
+}
+
+void taut_wasm_ctx_store_u64(int64_t ctx_addr, int64_t off, uint64_t val) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    if (ctx && off >= 0 && (uint64_t)off + 8u <= ctx->mem0_len) memcpy(ctx->mem0_base + off, &val, 8);
+}
+
+int64_t taut_wasm_ctx_grow_mem(int64_t ctx_addr, int64_t delta_pages) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    if (!ctx || delta_pages < 0) return -1;
+    return taut_wasm_mem_grow_helper(ctx, (uint64_t)delta_pages);
+}
+
+void taut_wasm_ctx_fill_mem(int64_t ctx_addr, int64_t dst, uint8_t val, int64_t len) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    if (!ctx || dst < 0 || len <= 0 || (uint64_t)dst + (uint64_t)len > ctx->mem0_len) return;
+    memset(ctx->mem0_base + dst, (int)val, (size_t)len);
+}
+
+void taut_wasm_ctx_copy_mem(int64_t ctx_addr, int64_t dst, int64_t src, int64_t len) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    if (!ctx || dst < 0 || src < 0 || len <= 0) return;
+    if ((uint64_t)dst + (uint64_t)len > ctx->mem0_len || (uint64_t)src + (uint64_t)len > ctx->mem0_len) return;
+    memmove(ctx->mem0_base + dst, ctx->mem0_base + src, (size_t)len);
 }
 
 void taut_wasm_ctx_write_mem(int64_t ctx_addr, int64_t off, const uint8_t *src, int64_t len) {
