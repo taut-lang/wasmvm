@@ -356,11 +356,18 @@ static void taut_wasm_fiber_done(taut_wasm_jit_ctx_t *ctx) {
 __attribute__((naked))
 static void taut_a64_fiber_trampoline(void) {
     __asm__ volatile(
+        "ldr x0, [x22, #0]\n"
+        "ldr x1, [x22, #8]\n"
+        "ldr x2, [x22, #16]\n"
         "blr x23\n"
+        "ldr x9, [x21, #152]\n"
+        "str x0, [x9, #0]\n"
         "mov x0, x21\n"
         "br x24\n"
     );
 }
+
+_Static_assert(offsetof(taut_wasm_jit_ctx_t, vstack_base) == 152, "vstack_base offset must be 152");
 
 static uint64_t *taut_wasm_fiber_yield_host(taut_wasm_jit_ctx_t *ctx, uint64_t imp_idx, uint64_t nargs, uint64_t nrets, uint64_t *vsp) {
     if (ctx && ctx->in_nested_call) {
@@ -396,22 +403,17 @@ static void taut_wasm_fiber_yield_trap(taut_wasm_jit_ctx_t *ctx, uint64_t trap_c
 
 __attribute__((naked))
 static uint64_t taut_a64_wasi_call_sync(
-    void *mem0_base, uint64_t *vsp_after_args, taut_wasm_jit_ctx_t *ctx,
-    uint64_t *fp_at_args, int64_t fn_addr
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+    void *mem0_base, taut_wasm_jit_ctx_t *ctx, int64_t fn_addr
 ) {
     __asm__ volatile(
-        "stp x29, x30, [sp, #-48]!\n"
-        "stp x19, x20, [sp, #16]\n"
-        "stp x21, x22, [sp, #32]\n"
-        "mov x19, x0\n"
-        "mov x20, x1\n"
-        "mov x21, x2\n"
-        "mov x22, x3\n"
-        "blr x4\n"
-        "ldr x0, [x22]\n"
-        "ldp x21, x22, [sp, #32]\n"
-        "ldp x19, x20, [sp, #16]\n"
-        "ldp x29, x30, [sp], #48\n"
+        "stp x29, x30, [sp, #-32]!\n"
+        "stp x19, x21, [sp, #16]\n"
+        "mov x19, x4\n"
+        "mov x21, x5\n"
+        "blr x6\n"
+        "ldp x19, x21, [sp, #16]\n"
+        "ldp x29, x30, [sp], #32\n"
         "ret\n"
     );
 }
@@ -646,14 +648,14 @@ int64_t taut_wasm_wasi_start_args(int64_t ctx_addr, int64_t entry_fn_addr, uint6
         if (stk == MAP_FAILED) return 2;
         ctx->jit_stack = (uint8_t *)stk;
     }
-    if (nargs >= 1) ctx->vstack_base[0] = a0;
-    if (nargs >= 2) ctx->vstack_base[1] = a1;
-    if (nargs >= 3) ctx->vstack_base[2] = a2;
+    ctx->vstack_base[0] = (nargs >= 1) ? a0 : 0;
+    ctx->vstack_base[1] = (nargs >= 2) ? a1 : 0;
+    ctx->vstack_base[2] = (nargs >= 3) ? a2 : 0;
     memset(ctx->jit_regs, 0, sizeof(ctx->jit_regs));
     ctx->jit_regs[0] = (uint64_t)(uintptr_t)ctx->mem0_base;             // x19
-    ctx->jit_regs[1] = (uint64_t)(uintptr_t)(ctx->vstack_base + nargs); // x20 (vsp)
+    ctx->jit_regs[1] = 0;                                               // x20
     ctx->jit_regs[2] = (uint64_t)(uintptr_t)ctx;                        // x21 (ctx)
-    ctx->jit_regs[3] = (uint64_t)(uintptr_t)ctx->vstack_base;           // x22 (fp)
+    ctx->jit_regs[3] = (uint64_t)(uintptr_t)ctx->vstack_base;           // x22 (entry args ptr)
     ctx->jit_regs[4] = (uint64_t)(uintptr_t)entry_fn_addr;              // x23 (entry)
     ctx->jit_regs[5] = (uint64_t)(uintptr_t)&taut_wasm_fiber_done;      // x24 (done fn)
     ctx->jit_regs[11] = (uint64_t)(uintptr_t)&taut_a64_fiber_trampoline; // x30 (lr)
@@ -691,25 +693,12 @@ uint64_t taut_wasm_wasi_call_nested4(int64_t ctx_addr, int64_t fn_addr, uint64_t
 #if defined(__aarch64__)
     taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
     if (!ctx || fn_addr == 0) return 0;
-    if (!ctx->vstack_base) {
-        ctx->vstack_base = (uint64_t *)calloc(TAUT_WASM_VSTACK_SLOTS, sizeof(uint64_t));
-        if (!ctx->vstack_base) return 0;
-    }
-    uint64_t *nest = ctx->vstack_base + 16;
-    if (ctx->pending_vsp && ctx->pending_vsp >= ctx->vstack_base &&
-        ctx->pending_vsp + 1024 < ctx->vstack_base + TAUT_WASM_VSTACK_SLOTS) {
-        nest = ctx->pending_vsp + 16;
-    }
-    nest[0] = a0;
-    nest[1] = a1;
-    nest[2] = a2;
-    nest[3] = a3;
     ctx->in_nested_call = 1;
     taut_wasm_jit_ctx_t *prev = g_wasm_trap_ctx;
     g_wasm_trap_ctx = ctx;
     uint64_t out = 0;
     if (_setjmp(g_wasm_trap_env) == 0) {
-        out = taut_a64_wasi_call_sync(ctx->mem0_base, nest + 4, ctx, nest, fn_addr);
+        out = taut_a64_wasi_call_sync(a0, a1, a2, a3, ctx->mem0_base, ctx, fn_addr);
     }
     g_wasm_trap_ctx = prev;
     ctx->in_nested_call = 0;

@@ -1,0 +1,1223 @@
+// Unified ARM64 JIT Extension Module (in package `wasmvm.compiler.codegen`):
+//   - Large-frame SP-safe stack-spill helpers & arbitrary-depth `vstack` alloc/push (`VK_SPILL`, `VK_F32_*`, `VK_F64_*`, `VK_V128_*`)
+//   - Sound control-flow canonicalization, block signature resolution, multi-value branch moves, and O(1) `br_table` jump tables
+//   - Complete scalar `f32`/`f64` codegen (all ops, comparisons, conversions, 1-insn `trunc_sat`, inline 6-insn `i32.trunc_*`)
+//   - Unified arbitrary-arity `call`, `call_indirect`, `return_call`, `return_call_indirect`, and WASI host-import yield thunks!
+
+import wasmvm.wasm.{WasmError, TrapCode, ValKind, CompKind}
+import wasmvm.core.module.{
+    ValidatedModule, ValidatedFunc, Instr,
+    OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE, OP_END,
+    OP_BR, OP_BR_IF, OP_BR_TABLE, OP_RETURN,
+    OP_CALL, OP_CALL_INDIRECT, OP_RETURN_CALL, OP_RETURN_CALL_INDIRECT,
+    OP_LOCAL_SET, OP_LOCAL_TEE,
+    OP_F32_CONST, OP_F64_CONST,
+    OP_F32_EQ, OP_F32_NE, OP_F32_LT, OP_F32_GT, OP_F32_LE, OP_F32_GE,
+    OP_F64_EQ, OP_F64_NE, OP_F64_LT, OP_F64_GT, OP_F64_LE, OP_F64_GE,
+    OP_F32_ABS, OP_F32_NEG, OP_F32_CEIL, OP_F32_FLOOR, OP_F32_TRUNC, OP_F32_NEAREST, OP_F32_SQRT,
+    OP_F32_ADD, OP_F32_SUB, OP_F32_MUL, OP_F32_DIV, OP_F32_MIN, OP_F32_MAX, OP_F32_COPYSIGN,
+    OP_F64_ABS, OP_F64_NEG, OP_F64_CEIL, OP_F64_FLOOR, OP_F64_TRUNC, OP_F64_NEAREST, OP_F64_SQRT,
+    OP_F64_ADD, OP_F64_SUB, OP_F64_MUL, OP_F64_DIV, OP_F64_MIN, OP_F64_MAX, OP_F64_COPYSIGN,
+    OP_I32_TRUNC_F32_S, OP_I32_TRUNC_F32_U, OP_I32_TRUNC_F64_S, OP_I32_TRUNC_F64_U,
+    OP_I64_TRUNC_F32_S, OP_I64_TRUNC_F32_U, OP_I64_TRUNC_F64_S, OP_I64_TRUNC_F64_U,
+    OP_F32_CONVERT_I32_S, OP_F32_CONVERT_I32_U, OP_F32_CONVERT_I64_S, OP_F32_CONVERT_I64_U, OP_F32_DEMOTE_F64,
+    OP_F64_CONVERT_I32_S, OP_F64_CONVERT_I32_U, OP_F64_CONVERT_I64_S, OP_F64_CONVERT_I64_U, OP_F64_PROMOTE_F32,
+    OP_I32_REINTERPRET_F32, OP_I64_REINTERPRET_F64, OP_F32_REINTERPRET_I32, OP_F64_REINTERPRET_I64,
+    OP_I32_TRUNC_SAT_F32_S, OP_I32_TRUNC_SAT_F32_U, OP_I32_TRUNC_SAT_F64_S, OP_I32_TRUNC_SAT_F64_U,
+    OP_I64_TRUNC_SAT_F32_S, OP_I64_TRUNC_SAT_F32_U, OP_I64_TRUNC_SAT_F64_S, OP_I64_TRUNC_SAT_F64_U,
+}
+import wasmvm.platform.native.{WritableCodeBuf}
+
+pub record CompiledWasiModule {
+    // Byte offset in `PublishedCode` for EVERY function index `0..total_funcs-1` (imports first, then defined funcs!)
+    func_code_offs List[Int]
+    // Canonical structural type IDs for exact `call_indirect` runtime signature verification
+    canon_type_ids List[Int]
+    code_bytes Int
+}
+
+const MAX_FP_STK_REGS Int = 6 // v0..v5 hold live FP/SIMD stack items; v6 & v7 are strictly reserved scratch!
+
+// Compute canonical structural type IDs so structurally identical func signatures share the same ID (`call_indirect`!).
+pub pure fn compute_canon_type_ids(vm ValidatedModule) List[Int] {
+    var ids List[Int] = []
+    var i = 0
+    while i < vm.raw.types.len() {
+        var found = i + 1 // 1-based non-zero IDs (0 reserved for uninitialized table entries!)
+        let st = vm.raw.types[i]
+        if (st.comp_kind as Int) == (CompKind.Func as Int) {
+            let ft = st.func_ty
+            var j = 0
+            while j < i {
+                let st2 = vm.raw.types[j]
+                if (st2.comp_kind as Int) == (CompKind.Func as Int) {
+                    let ft2 = st2.func_ty
+                    if ft.params.len() == ft2.params.len() && ft.results.len() == ft2.results.len() {
+                        var eq = true
+                        var k = 0
+                        while k < ft.params.len() {
+                            if (ft.params[k].kind as Int) != (ft2.params[k].kind as Int) { eq = false; break }
+                            k += 1
+                        }
+                        if eq {
+                            k = 0
+                            while k < ft.results.len() {
+                                if (ft.results[k].kind as Int) != (ft2.results[k].kind as Int) { eq = false; break }
+                                k += 1
+                            }
+                        }
+                        if eq {
+                            found = ids[j]
+                            break
+                        }
+                    }
+                }
+                j += 1
+            }
+        }
+        ids.push(found)
+        i += 1
+    }
+    ids
+}
+
+// --- SP-Safe Arbitrary-Offset Stack Frame Helpers ---
+
+pure fn emit_sp_add_sub(inout buf WritableCodeBuf, is_sub Bool, bytes Int) {
+    if bytes <= 0 { return }
+    if bytes <= 4095 {
+        if is_sub { buf.emit_u32_le(a64_sub_imm(true, false, 31, 31, bytes, false)) }
+        else { buf.emit_u32_le(a64_add_imm(true, false, 31, 31, bytes, false)) }
+        return
+    }
+    let hi12 = bytes >> 12
+    let lo12 = bytes & 4095
+    if hi12 <= 4095 {
+        if is_sub {
+            buf.emit_u32_le(a64_sub_imm(true, false, 31, 31, hi12, true))
+            if lo12 != 0 { buf.emit_u32_le(a64_sub_imm(true, false, 31, 31, lo12, false)) }
+        } else {
+            buf.emit_u32_le(a64_add_imm(true, false, 31, 31, hi12, true))
+            if lo12 != 0 { buf.emit_u32_le(a64_add_imm(true, false, 31, 31, lo12, false)) }
+        }
+        return
+    }
+    emit_mov_u32(buf, 15, bytes as UInt32)
+    buf.emit_u32_le(a64_add_sub_uxtx(is_sub, 31, 31, 15))
+}
+
+pure fn emit_sp_load64(inout buf WritableCodeBuf, dst Reg, byte_off Int) {
+    if byte_off >= 0 && (byte_off & 7) == 0 && (byte_off / 8) < 4096 {
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, dst, 31, (byte_off / 8) & 4095))
+        return
+    }
+    let tmp = if dst == 15 { 14 } else { 15 }
+    emit_mov_u32(buf, tmp, byte_off as UInt32)
+    buf.emit_u32_le(a64_add_sub_uxtx(false, tmp, 31, tmp))
+    buf.emit_u32_le(a64_ldst_uimm(3, 1, dst, tmp, 0))
+}
+
+pure fn emit_sp_store64(inout buf WritableCodeBuf, src Reg, byte_off Int) {
+    if byte_off >= 0 && (byte_off & 7) == 0 && (byte_off / 8) < 4096 {
+        buf.emit_u32_le(a64_ldst_uimm(3, 0, src, 31, (byte_off / 8) & 4095))
+        return
+    }
+    let tmp = if src == 15 { 14 } else { 15 }
+    emit_mov_u32(buf, tmp, byte_off as UInt32)
+    buf.emit_u32_le(a64_add_sub_uxtx(false, tmp, 31, tmp))
+    buf.emit_u32_le(a64_ldst_uimm(3, 0, src, tmp, 0))
+}
+
+pure fn emit_sp_load_fp(inout buf WritableCodeBuf, size Shift2, is_q Bool, dst Reg, byte_off Int) {
+    let scale = if is_q { 16 } else if size == 3 { 8 } else { 4 }
+    if byte_off >= 0 && (byte_off % scale) == 0 && (byte_off / scale) < 4096 {
+        buf.emit_u32_le(a64_ldst_fp_uimm(size, is_q, true, dst, 31, (byte_off / scale) & 4095))
+        return
+    }
+    emit_mov_u32(buf, 15, byte_off as UInt32)
+    buf.emit_u32_le(a64_add_sub_uxtx(false, 15, 31, 15))
+    buf.emit_u32_le(a64_ldst_fp_uimm(size, is_q, true, dst, 15, 0))
+}
+
+pure fn emit_sp_store_fp(inout buf WritableCodeBuf, size Shift2, is_q Bool, src Reg, byte_off Int) {
+    let scale = if is_q { 16 } else if size == 3 { 8 } else { 4 }
+    if byte_off >= 0 && (byte_off % scale) == 0 && (byte_off / scale) < 4096 {
+        buf.emit_u32_le(a64_ldst_fp_uimm(size, is_q, false, src, 31, (byte_off / scale) & 4095))
+        return
+    }
+    emit_mov_u32(buf, 15, byte_off as UInt32)
+    buf.emit_u32_le(a64_add_sub_uxtx(false, 15, 31, 15))
+    buf.emit_u32_le(a64_ldst_fp_uimm(size, is_q, false, src, 15, 0))
+}
+
+// --- Slot Classification, f32 Helpers & Safe Arbitrary-Depth vstack Allocation ---
+
+pure fn is_f32_slot(s VSlot) Bool {
+    s.kind == VK_F32_REG || s.kind == VK_F32_LOCAL || s.kind == VK_F32_CONST || s.kind == VK_F32_SPILL
+}
+
+pure fn is_f64_slot(s VSlot) Bool {
+    s.kind == VK_F64_REG || s.kind == VK_F64_LOCAL || s.kind == VK_F64_CONST || s.kind == VK_F64_SPILL
+}
+
+pure fn is_v128_slot(s VSlot) Bool {
+    s.kind == VK_V128_REG || s.kind == VK_V128_LOCAL || s.kind == VK_V128_SPILL
+}
+
+pure fn mk_f32_reg_slot(r Reg) VSlot {
+    VSlot { kind = VK_F32_REG, reg = r, const_val = 0u64, is64 = false, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false }
+}
+
+pure fn mk_spill_slot(idx Int, is64 Bool, ub Int64, nonnull Bool) VSlot {
+    VSlot { kind = VK_SPILL, reg = idx, const_val = 0u64, is64 = is64, ubound = ub, shift_kind = 0, shift_amt = 0, nonnull = nonnull }
+}
+
+pure fn vspill_offset(plan LocalPlan, idx Int) Int {
+    plan.vspill_base + idx * plan.vspill_stride
+}
+
+pure fn alloc_gpr_dst(depth Int, plan LocalPlan) Reg {
+    if depth < plan.max_stk_regs { vstack_reg(depth) } else { 14 }
+}
+
+pure fn push_gpr_dst(
+    inout buf WritableCodeBuf,
+    inout vstack List[VSlot],
+    r Reg,
+    is64 Bool,
+    ub Int64,
+    nonnull Bool,
+    plan LocalPlan,
+) {
+    let depth = vstack.len()
+    if depth < plan.max_stk_regs {
+        let dst = vstack_reg(depth)
+        if r != dst { buf.emit_u32_le(a64_mov_reg(true, dst, r)) }
+        vstack.push(VSlot { kind = VK_REG, reg = dst, const_val = 0u64, is64 = is64, ubound = ub, shift_kind = 0, shift_amt = 0, nonnull = nonnull })
+    } else {
+        emit_sp_store64(buf, r, vspill_offset(plan, depth))
+        vstack.push(mk_spill_slot(depth, is64, ub, nonnull))
+    }
+}
+
+pure fn alloc_fp_dst(depth Int) Reg {
+    if depth < MAX_FP_STK_REGS { fstack_reg(depth) } else { 6 }
+}
+
+pure fn push_f32_dst(inout buf WritableCodeBuf, inout vstack List[VSlot], r Reg, plan LocalPlan) {
+    let depth = vstack.len()
+    if depth < MAX_FP_STK_REGS {
+        let dst = fstack_reg(depth)
+        if r != dst { buf.emit_u32_le(a64_fmov_s_s(dst, r)) }
+        vstack.push(mk_f32_reg_slot(dst))
+    } else {
+        emit_sp_store_fp(buf, 2, false, r, vspill_offset(plan, depth))
+        vstack.push(VSlot { kind = VK_F32_SPILL, reg = depth, const_val = 0u64, is64 = false, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+    }
+}
+
+pure fn push_f64_dst(inout buf WritableCodeBuf, inout vstack List[VSlot], r Reg, plan LocalPlan) {
+    let depth = vstack.len()
+    if depth < MAX_FP_STK_REGS {
+        let dst = fstack_reg(depth)
+        if r != dst { buf.emit_u32_le(a64_fmov_d_d(dst, r)) }
+        vstack.push(mk_f64_reg_slot(dst))
+    } else {
+        emit_sp_store_fp(buf, 3, false, r, vspill_offset(plan, depth))
+        vstack.push(VSlot { kind = VK_F64_SPILL, reg = depth, const_val = 0u64, is64 = true, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+    }
+}
+
+pure fn push_v128_dst(inout buf WritableCodeBuf, inout vstack List[VSlot], r Reg, plan LocalPlan) {
+    let depth = vstack.len()
+    if depth < MAX_FP_STK_REGS {
+        let dst = fstack_reg(depth)
+        if r != dst { buf.emit_u32_le(a64_neon_mov_16b(dst, r)) }
+        vstack.push(mk_v128_reg_slot(dst))
+    } else {
+        emit_sp_store_fp(buf, 0, true, r, vspill_offset(plan, depth))
+        vstack.push(VSlot { kind = VK_V128_SPILL, reg = depth, const_val = 0u64, is64 = true, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+    }
+}
+
+pure fn fp_reg_is_live_on_vstack(vstack List[VSlot], reg_id Int, plan LocalPlan) Bool {
+    var i = 0
+    while i < vstack.len() {
+        let s = vstack[i]
+        if (s.kind == VK_F32_REG || s.kind == VK_F64_REG || s.kind == VK_V128_REG) && s.reg == reg_id { return true }
+        if (s.kind == VK_F32_LOCAL || s.kind == VK_F64_LOCAL || s.kind == VK_V128_LOCAL) && s.reg >= 0 && s.reg < plan.hw_reg.len() && plan.hw_reg[s.reg] == reg_id { return true }
+        i += 1
+    }
+    false
+}
+
+pure fn f32_imm8_encode(bits UInt32) Int {
+    if (bits & 0x0007FFFFu32) != 0u32 { return -1 }
+    let exp = ((bits >> 23) & 0xFFu32) as Int
+    let e = exp - 127
+    if e < -3 || e > 4 { return -1 }
+    let a = ((bits >> 31) & 1u32) as Int
+    let b = ((exp >> 7) ^ 1) & 1
+    let cd = exp & 3
+    let efgh = ((bits >> 19) & 15u32) as Int
+    (a << 7) | (b << 6) | (cd << 4) | efgh
+}
+
+pure fn read_f32_reg(inout buf WritableCodeBuf, slot VSlot, tmp_s Reg, plan LocalPlan) Reg {
+    if slot.kind == VK_F32_REG {
+        return slot.reg & 31
+    }
+    if slot.kind == VK_F32_LOCAL && slot.reg >= 0 && slot.reg < plan.hw_reg.len() {
+        let hr = plan.hw_reg[slot.reg]
+        if hr >= 0 { return hr & 31 }
+        emit_sp_load_fp(buf, 2, false, tmp_s, plan.spill_off[slot.reg])
+        return tmp_s
+    }
+    if slot.kind == VK_F32_SPILL {
+        emit_sp_load_fp(buf, 2, false, tmp_s, vspill_offset(plan, slot.reg))
+        return tmp_s
+    }
+    if slot.kind == VK_F32_CONST {
+        let b32 = slot.const_val as UInt32
+        if b32 == 0u32 {
+            buf.emit_u32_le(a64_fmov_s_w(tmp_s, 31))
+            return tmp_s
+        }
+        let imm8 = f32_imm8_encode(b32)
+        if imm8 >= 0 && imm8 <= 255 {
+            buf.emit_u32_le(a64_fmov_s_imm8(tmp_s, imm8))
+            return tmp_s
+        }
+        emit_mov_u32(buf, 15, b32)
+        buf.emit_u32_le(a64_fmov_s_w(tmp_s, 15))
+        return tmp_s
+    }
+    let gr = read_slot_reg(buf, slot, 15, plan)
+    buf.emit_u32_le(a64_fmov_s_w(tmp_s, gr))
+    tmp_s
+}
+
+pure fn store_local_f32(inout buf WritableCodeBuf, lidx Int, src_s Reg, plan LocalPlan) {
+    if lidx < 0 || lidx >= plan.hw_reg.len() { return }
+    let hr = plan.hw_reg[lidx]
+    if hr >= 0 {
+        let lr = hr & 31
+        if lr != src_s { buf.emit_u32_le(a64_fmov_s_s(lr, src_s)) }
+    } else {
+        emit_sp_store_fp(buf, 2, false, src_s, plan.spill_off[lidx])
+    }
+}
+
+pure fn global_val_kind(vm ValidatedModule, gidx Int) ValKind {
+    if gidx < vm.raw.num_imported_globals {
+        var seen = 0
+        var ii = 0
+        while ii < vm.raw.imports.len() {
+            let imp = vm.raw.imports[ii]
+            if (imp.kind as Int) == 3 { // ExternalKind.Global
+                if seen == gidx { return imp.global_ty.val_ty.kind }
+                seen += 1
+            }
+            ii += 1
+        }
+        return ValKind.I64
+    }
+    let lg = gidx - vm.raw.num_imported_globals
+    if lg >= 0 && lg < vm.raw.globals.len() {
+        return vm.raw.globals[lg].ty.val_ty.kind
+    }
+    ValKind.I64
+}
+
+// --- Block Signatures & Sound Control-Flow Canonicalization ---
+
+pure fn val_kind_code(vk ValKind) Int {
+    let k = vk as Int
+    if k == (ValKind.I32 as Int) { 0 }
+    else if k == (ValKind.F32 as Int) { 2 }
+    else if k == (ValKind.F64 as Int) { 3 }
+    else if k == (ValKind.V128 as Int) { 4 }
+    else { 1 } // I64, Ref
+}
+
+pure fn block_sig_kinds(bt Int64, vm ValidatedModule) (List[Int], List[Int]) {
+    if bt == -1i64 { return ([], []) }
+    if bt == -2i64 { return ([], [0]) }
+    if bt == -3i64 { return ([], [1]) }
+    if bt == -4i64 { return ([], [2]) }
+    if bt == -5i64 { return ([], [3]) }
+    if bt == -6i64 { return ([], [4]) }
+    if bt <= -100i64 { return ([], [1]) }
+    let idx = bt as Int
+    if idx >= 0 && idx < vm.raw.types.len() {
+        let ft = vm.raw.types[idx].func_ty
+        var ps List[Int] = []
+        var rs List[Int] = []
+        var i = 0
+        while i < ft.params.len() { ps.push(val_kind_code(ft.params[i].kind)); i += 1 }
+        i = 0
+        while i < ft.results.len() { rs.push(val_kind_code(ft.results[i].kind)); i += 1 }
+        return (ps, rs)
+    }
+    ([], [])
+}
+
+pure fn slot_kind_code(s VSlot) Int {
+    if is_f32_slot(s) { 2 }
+    else if is_f64_slot(s) { 3 }
+    else if is_v128_slot(s) { 4 }
+    else if s.is64 { 1 }
+    else { 0 }
+}
+
+pure fn canonical_slot(idx Int, vk_code Int, force_spill Bool, plan LocalPlan) VSlot {
+    if force_spill {
+        if vk_code == 2 {
+            return VSlot { kind = VK_F32_SPILL, reg = idx, const_val = 0u64, is64 = false, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false }
+        }
+        if vk_code == 3 {
+            return VSlot { kind = VK_F64_SPILL, reg = idx, const_val = 0u64, is64 = true, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false }
+        }
+        if vk_code == 4 {
+            return VSlot { kind = VK_V128_SPILL, reg = idx, const_val = 0u64, is64 = true, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false }
+        }
+        return mk_spill_slot(idx, vk_code == 1, -1i64, false)
+    }
+    if vk_code == 2 {
+        if idx < MAX_FP_STK_REGS { return mk_f32_reg_slot(fstack_reg(idx)) }
+        return VSlot { kind = VK_F32_SPILL, reg = idx, const_val = 0u64, is64 = false, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false }
+    }
+    if vk_code == 3 {
+        if idx < MAX_FP_STK_REGS { return mk_f64_reg_slot(fstack_reg(idx)) }
+        return VSlot { kind = VK_F64_SPILL, reg = idx, const_val = 0u64, is64 = true, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false }
+    }
+    if vk_code == 4 {
+        if idx < MAX_FP_STK_REGS { return mk_v128_reg_slot(fstack_reg(idx)) }
+        return VSlot { kind = VK_V128_SPILL, reg = idx, const_val = 0u64, is64 = true, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false }
+    }
+    if idx < plan.max_stk_regs {
+        return mk_reg_slot(vstack_reg(idx), vk_code == 1, -1i64)
+    }
+    mk_spill_slot(idx, vk_code == 1, -1i64, false)
+}
+
+pure fn emit_move_slot_to_target(inout buf WritableCodeBuf, src VSlot, dst VSlot, plan LocalPlan) {
+    if src.kind == dst.kind && src.reg == dst.reg { return }
+    if dst.kind == VK_REG {
+        materialize_to(buf, src, dst.reg & 31, plan)
+    } else if dst.kind == VK_SPILL {
+        let r = read_slot_reg(buf, src, 14, plan)
+        emit_sp_store64(buf, r, vspill_offset(plan, dst.reg))
+    } else if dst.kind == VK_F32_REG {
+        let dr = dst.reg & 31
+        let sr = read_f32_reg(buf, src, dr, plan)
+        if sr != dr { buf.emit_u32_le(a64_fmov_s_s(dr, sr)) }
+    } else if dst.kind == VK_F32_SPILL {
+        let sr = read_f32_reg(buf, src, 6, plan)
+        emit_sp_store_fp(buf, 2, false, sr, vspill_offset(plan, dst.reg))
+    } else if dst.kind == VK_F64_REG {
+        let dr = dst.reg & 31
+        let sr = read_f64_reg(buf, src, dr, plan)
+        if sr != dr { buf.emit_u32_le(a64_fmov_d_d(dr, sr)) }
+    } else if dst.kind == VK_F64_SPILL {
+        let sr = read_f64_reg(buf, src, 6, plan)
+        emit_sp_store_fp(buf, 3, false, sr, vspill_offset(plan, dst.reg))
+    } else if dst.kind == VK_V128_REG {
+        let dr = dst.reg & 31
+        let vr = read_v128_reg(buf, src, dr, plan)
+        if vr != dr { buf.emit_u32_le(a64_neon_mov_16b(dr, vr)) }
+    } else if dst.kind == VK_V128_SPILL {
+        let vr = read_v128_reg(buf, src, 6, plan)
+        emit_sp_store_fp(buf, 0, true, vr, vspill_offset(plan, dst.reg))
+    }
+}
+
+// Flush `vstack[0..count-1]` to canonical homes (`force_spill=true` keeps outer values safe across calls in `!is_leaf`!).
+pure fn flush_vstack_prefix(inout buf WritableCodeBuf, inout vstack List[VSlot], count Int, force_spill Bool, plan LocalPlan) {
+    var i = 0
+    while i < count && i < vstack.len() {
+        let s = vstack[i]
+        let dst = canonical_slot(i, slot_kind_code(s), force_spill, plan)
+        emit_move_slot_to_target(buf, s, dst, plan)
+        vstack[i] = VSlot { ..dst, ubound = s.ubound, nonnull = s.nonnull }
+        i += 1
+    }
+}
+
+// Move the top `arity` values of `vstack` into canonical slots `dst_base .. dst_base + arity - 1` (parallel-move safe!).
+pure fn emit_move_branch_values(
+    inout buf WritableCodeBuf,
+    vstack List[VSlot],
+    dst_base Int,
+    kinds List[Int],
+    plan LocalPlan,
+) {
+    let arity = kinds.len()
+    if arity <= 0 { return }
+    let src_base = vstack.len() - arity
+    if src_base < 0 { return }
+    if arity == 1 {
+        let dst = canonical_slot(dst_base, kinds[0], false, plan)
+        emit_move_slot_to_target(buf, vstack[src_base], dst, plan)
+        return
+    }
+    // Multi-value (arity >= 2): spill to vspill[dst_base + k] in increasing k order (always src_base + k >= dst_base + k!),
+    // then load into canonical registers — 100% cycle-free and overlap-free!
+    var k = 0
+    while k < arity {
+        let sp_slot = canonical_slot(dst_base + k, kinds[k], true, plan)
+        emit_move_slot_to_target(buf, vstack[src_base + k], sp_slot, plan)
+        k += 1
+    }
+    k = 0
+    while k < arity {
+        let sp_slot = canonical_slot(dst_base + k, kinds[k], true, plan)
+        let dst = canonical_slot(dst_base + k, kinds[k], false, plan)
+        emit_move_slot_to_target(buf, sp_slot, dst, plan)
+        k += 1
+    }
+}
+
+pure fn clone_vslots(src List[VSlot], limit Int) List[VSlot] {
+    var out List[VSlot] = []
+    var i = 0
+    while i < limit && i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    out
+}
+
+pure fn emit_branch_to_block(
+    inout buf WritableCodeBuf,
+    inout st JitEmitState,
+    target_idx Int,
+    plan LocalPlan,
+) Result[Int, WasmError] {
+    let tb = st.blocks[target_idx]
+    let kinds = if tb.opcode == OP_LOOP { tb.param_kinds } else { tb.result_kinds }
+    emit_move_branch_values(buf, st.vstack, tb.stack_base, kinds, plan)
+    if tb.opcode == OP_LOOP {
+        let rel = (tb.start_byte - buf.len()) / 4
+        if rel < -33554432 || rel > 33554431 {
+            return Err(WasmError.native_unavailable("ARM64 loop branch offset out of imm26 range"))
+        }
+        buf.emit_u32_le(a64_b(false, rel))
+    } else {
+        let bp = buf.len()
+        buf.emit_u32_le(a64_b(false, 0))
+        var ep = st.blocks[target_idx].end_patches
+        ep.push(bp)
+        st.blocks[target_idx] = JitBlock { ..st.blocks[target_idx], end_patches = ep, end_reachable = true }
+    }
+    Ok(0)
+}
+
+// Fast O(1) ARM64 PC-relative jump table for `br_table` when `count >= 4` & all targets are 0-arity,
+// with exact compare-and-branch cascade fallback for small tables or value-carrying branches!
+pure fn emit_jit_br_table(
+    inout buf WritableCodeBuf,
+    vf ValidatedFunc,
+    ins Instr,
+    plan LocalPlan,
+    inout st JitEmitState,
+) Result[Int, WasmError] {
+    st.flush_arr_shadow(buf, plan)
+    st.clear_fwd()
+    let idx_s = pop_vslot(st.vstack)
+    let start_t = ins.imm_a as Int
+    let count_t = ins.imm_b as Int
+    if start_t < 0 || count_t < 0 || start_t + count_t >= vf.body.br_table_pool.len() {
+        return Ok(JIT_OP_UNSUPPORTED)
+    }
+
+    // Check if ALL targets are valid and have 0 branch arity -> eligible for O(1) ARM64 jump table!
+    var can_jtbl = count_t >= 4
+    var tk = 0
+    while tk <= count_t {
+        let d = vf.body.br_table_pool[start_t + tk] as Int
+        let tidx = st.blocks.len() - 1 - d
+        if tidx < 0 || tidx >= st.blocks.len() { return Ok(JIT_OP_UNSUPPORTED) }
+        let tb = st.blocks[tidx]
+        let arity = if tb.opcode == OP_LOOP { tb.param_arity } else { tb.result_arity }
+        if arity != 0 { can_jtbl = false }
+        tk += 1
+    }
+
+    let r_idx = read_slot_reg(buf, idx_s, 13, plan)
+    if r_idx != 13 { buf.emit_u32_le(a64_mov_reg(false, 13, r_idx)) }
+
+    if can_jtbl {
+        // Clamp w13 = min_u(w13, count_t)
+        emit_mov_u32(buf, 14, count_t as UInt32)
+        buf.emit_u32_le(a64_cmp_reg(false, 13, 14))
+        buf.emit_u32_le(a64_csel(false, 13, 13, 14, COND_LO))
+        // Dispatch via 32-bit signed PC-relative offset table right after `BR x14` (+16 bytes from ADR)!
+        buf.emit_u32_le(a64_adr(14, 16))
+        buf.emit_u32_le(a64_ldst_reg_scaled(2, 2, 15, 14, 13, true)) // LDRSW x15, [x14, w13, UXTW #2]
+        buf.emit_u32_le(a64_add_reg(true, false, 14, 14, 15))
+        buf.emit_u32_le(a64_br(14))
+        let table_start = buf.len()
+        tk = 0
+        while tk <= count_t {
+            let d = vf.body.br_table_pool[start_t + tk] as Int
+            let tidx = st.blocks.len() - 1 - d
+            let tb = st.blocks[tidx]
+            if tb.opcode == OP_LOOP {
+                let delta = tb.start_byte - table_start
+                buf.emit_u32_le(delta as UInt32)
+            } else {
+                let word_off = buf.len()
+                buf.emit_u32_le(0u32)
+                var tp = st.blocks[tidx].table_patches
+                tp.push(word_off)
+                tp.push(table_start)
+                st.blocks[tidx] = JitBlock { ..st.blocks[tidx], table_patches = tp, end_reachable = true }
+            }
+            tk += 1
+        }
+        st.unreachable = true
+        return Ok(1)
+    }
+
+    // Small table (< 4 cases) or value-carrying branch targets: compact compare-and-branch cascade
+    tk = 0
+    while tk < count_t {
+        let d = vf.body.br_table_pool[start_t + tk] as Int
+        let tidx = st.blocks.len() - 1 - d
+        if tk <= 4095 {
+            buf.emit_u32_le(a64_cmp_imm(false, 13, tk))
+        } else {
+            emit_mov_u32(buf, 14, tk as UInt32)
+            buf.emit_u32_le(a64_cmp_reg(false, 13, 14))
+        }
+        let next_p = buf.len()
+        buf.emit_u32_le(a64_b_cond(COND_NE, 0))
+        discard emit_branch_to_block(buf, st, tidx, plan)?
+        discard patch_b_cond(buf, next_p, buf.len(), COND_NE)?
+        tk += 1
+    }
+    let d_def = vf.body.br_table_pool[start_t + count_t] as Int
+    let tidx_def = st.blocks.len() - 1 - d_def
+    discard emit_branch_to_block(buf, st, tidx_def, plan)?
+    st.unreachable = true
+    Ok(1)
+}
+
+// --- Complete Scalar FP (`f32` & `f64`) Emitter ---
+
+pure fn emit_jit_fp_op(
+    inout buf WritableCodeBuf,
+    ins Instr,
+    code List[Instr],
+    pc Int,
+    n Int,
+    fiber_traps Bool,
+    plan LocalPlan,
+    inout st JitEmitState,
+) Result[Int, WasmError] {
+    let op = ins.op
+    if op == OP_F32_CONST {
+        st.vstack.push(VSlot { kind = VK_F32_CONST, reg = 0, const_val = (ins.imm_a as UInt64) & 0xFFFFFFFFu64, is64 = false, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+        return Ok(1)
+    }
+    if (op >= OP_F32_EQ && op <= OP_F32_GE) || (op >= OP_F64_EQ && op <= OP_F64_GE) {
+        let is_f64 = op >= OP_F64_EQ
+        let b_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        if is_f64 {
+            let da = read_f64_reg(buf, a_s, 6, plan)
+            let db = read_f64_reg(buf, b_s, 7, plan)
+            buf.emit_u32_le(a64_fcmp(true, da, db))
+        } else {
+            let sa = read_f32_reg(buf, a_s, 6, plan)
+            let sb = read_f32_reg(buf, b_s, 7, plan)
+            buf.emit_u32_le(a64_fcmp(false, sa, sb))
+        }
+        let cc = if op == OP_F32_EQ || op == OP_F64_EQ { COND_EQ }
+            else if op == OP_F32_NE || op == OP_F64_NE { COND_NE }
+            else if op == OP_F32_LT || op == OP_F64_LT { COND_MI }
+            else if op == OP_F32_LE || op == OP_F64_LE { COND_LS }
+            else if op == OP_F32_GT || op == OP_F64_GT { COND_GT }
+            else { COND_GE }
+        buf.emit_u32_le(a64_cset(false, dst, cc))
+        push_gpr_dst(buf, st.vstack, dst, false, 1i64, false, plan)
+        return Ok(1)
+    }
+    if op == OP_F32_ABS || op == OP_F32_NEG || op == OP_F32_CEIL || op == OP_F32_FLOOR || op == OP_F32_TRUNC || op == OP_F32_NEAREST || op == OP_F32_SQRT ||
+       op == OP_F64_ABS || op == OP_F64_NEG || op == OP_F64_CEIL || op == OP_F64_FLOOR || op == OP_F64_TRUNC || op == OP_F64_NEAREST || op == OP_F64_SQRT {
+        let is_f64 = op >= OP_F64_ABS
+        let uopc = if op == OP_F32_ABS || op == OP_F64_ABS { 1 }
+            else if op == OP_F32_NEG || op == OP_F64_NEG { 2 }
+            else if op == OP_F32_SQRT || op == OP_F64_SQRT { 3 }
+            else if op == OP_F32_NEAREST || op == OP_F64_NEAREST { 8 }
+            else if op == OP_F32_CEIL || op == OP_F64_CEIL { 9 }
+            else if op == OP_F32_FLOOR || op == OP_F64_FLOOR { 10 }
+            else { 11 }
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        if is_f64 {
+            let da = read_f64_reg(buf, a_s, 6, plan)
+            buf.emit_u32_le(a64_funary(true, uopc, dst, da))
+            push_f64_dst(buf, st.vstack, dst, plan)
+        } else {
+            let sa = read_f32_reg(buf, a_s, 6, plan)
+            buf.emit_u32_le(a64_funary(false, uopc, dst, sa))
+            push_f32_dst(buf, st.vstack, dst, plan)
+        }
+        return Ok(1)
+    }
+    if op == OP_F32_ADD || op == OP_F32_SUB || op == OP_F32_MUL || op == OP_F32_DIV {
+        let b_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let op2 = if op == OP_F32_MUL { 0 } else if op == OP_F32_DIV { 1 } else if op == OP_F32_ADD { 2 } else { 3 }
+        let sa = read_f32_reg(buf, a_s, 6, plan)
+        let sb = read_f32_reg(buf, b_s, 7, plan)
+        if pc + 1 < n && (code[pc + 1].op == OP_LOCAL_SET || code[pc + 1].op == OP_LOCAL_TEE) {
+            let tl = code[pc + 1].imm_a as Int
+            if tl >= 0 && tl < plan.hw_reg.len() && plan.hw_reg[tl] >= 0 && plan.val_class[tl] == 3 {
+                let lr = plan.hw_reg[tl] & 31
+                if !fp_reg_is_live_on_vstack(st.vstack, lr, plan) {
+                    buf.emit_u32_le(a64_fbinop(false, op2, lr, sa, sb))
+                    if code[pc + 1].op == OP_LOCAL_TEE {
+                        st.vstack.push(VSlot { kind = VK_F32_LOCAL, reg = tl, const_val = 0u64, is64 = false, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+                    }
+                    return Ok(2)
+                }
+            }
+        }
+        let dst = alloc_fp_dst(st.vstack.len())
+        buf.emit_u32_le(a64_fbinop(false, op2, dst, sa, sb))
+        push_f32_dst(buf, st.vstack, dst, plan)
+        return Ok(1)
+    }
+    if op == OP_F32_MIN || op == OP_F32_MAX || op == OP_F64_MIN || op == OP_F64_MAX {
+        st.clear_fwd()
+        let is_f64 = op == OP_F64_MIN || op == OP_F64_MAX
+        let kind = if op == OP_F32_MIN { 0 } else if op == OP_F32_MAX { 1 } else if op == OP_F64_MIN { 2 } else { 3 }
+        let b_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        spill_live_vstack_for_call(buf, st.vstack, st.vstack.len(), plan)
+        if is_f64 {
+            let da = read_f64_reg(buf, a_s, 6, plan)
+            let db = read_f64_reg(buf, b_s, 7, plan)
+            buf.emit_u32_le(a64_fmov_x_d(1, da))
+            buf.emit_u32_le(a64_fmov_x_d(2, db))
+        } else {
+            let sa = read_f32_reg(buf, a_s, 6, plan)
+            let sb = read_f32_reg(buf, b_s, 7, plan)
+            buf.emit_u32_le(a64_fmov_w_s(1, sa))
+            buf.emit_u32_le(a64_fmov_w_s(2, sb))
+        }
+        emit_mov_u32(buf, 0, kind as UInt32)
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 16, 21, 27)) // ctx->fminmax_fn ([x21, #216])
+        buf.emit_u32_le(a64_blr(16))
+        let dst = alloc_fp_dst(st.vstack.len())
+        if is_f64 {
+            buf.emit_u32_le(a64_fmov_d_x(dst, 0))
+            push_f64_dst(buf, st.vstack, dst, plan)
+        } else {
+            buf.emit_u32_le(a64_fmov_s_w(dst, 0))
+            push_f32_dst(buf, st.vstack, dst, plan)
+        }
+        return Ok(1)
+    }
+    if op == OP_F32_COPYSIGN || op == OP_F64_COPYSIGN {
+        let is_f64 = op == OP_F64_COPYSIGN
+        let b_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        if is_f64 {
+            let da = read_f64_reg(buf, a_s, 6, plan)
+            let db = read_f64_reg(buf, b_s, 7, plan)
+            buf.emit_u32_le(a64_fmov_x_d(13, da))
+            buf.emit_u32_le(a64_fmov_x_d(14, db))
+            emit_mov_u64(buf, 15, 0x7FFFFFFFFFFFFFFFu64)
+            buf.emit_u32_le(a64_and_reg(true, 13, 13, 15))
+            emit_mov_u64(buf, 15, 0x8000000000000000u64)
+            buf.emit_u32_le(a64_and_reg(true, 14, 14, 15))
+            buf.emit_u32_le(a64_orr_reg(true, 13, 13, 14))
+            buf.emit_u32_le(a64_fmov_d_x(dst, 13))
+            push_f64_dst(buf, st.vstack, dst, plan)
+        } else {
+            let sa = read_f32_reg(buf, a_s, 6, plan)
+            let sb = read_f32_reg(buf, b_s, 7, plan)
+            buf.emit_u32_le(a64_fmov_w_s(13, sa))
+            buf.emit_u32_le(a64_fmov_w_s(14, sb))
+            buf.emit_u32_le(a64_and_imm32_mask(13, 13, 30)) // & 0x7FFFFFFF in 1 cycle!
+            emit_mov_u32(buf, 15, 0x80000000u32)
+            buf.emit_u32_le(a64_and_reg(false, 14, 14, 15))
+            buf.emit_u32_le(a64_orr_reg(false, 13, 13, 14))
+            buf.emit_u32_le(a64_fmov_s_w(dst, 13))
+            push_f32_dst(buf, st.vstack, dst, plan)
+        }
+        return Ok(1)
+    }
+    if op == OP_F32_DEMOTE_F64 {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        let da = read_f64_reg(buf, a_s, 6, plan)
+        buf.emit_u32_le(a64_funary(true, 4, dst, da)) // FCVT Sd, Dn
+        push_f32_dst(buf, st.vstack, dst, plan)
+        return Ok(1)
+    }
+    if op == OP_F64_PROMOTE_F32 {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        let sa = read_f32_reg(buf, a_s, 6, plan)
+        buf.emit_u32_le(a64_funary(false, 5, dst, sa)) // FCVT Dd, Sn
+        push_f64_dst(buf, st.vstack, dst, plan)
+        return Ok(1)
+    }
+    if op == OP_F32_CONVERT_I32_S || op == OP_F32_CONVERT_I32_U || op == OP_F32_CONVERT_I64_S || op == OP_F32_CONVERT_I64_U ||
+       op == OP_F64_CONVERT_I64_S || op == OP_F64_CONVERT_I64_U {
+        let is_f64 = op >= OP_F64_CONVERT_I32_S
+        let is64_i = op == OP_F32_CONVERT_I64_S || op == OP_F32_CONVERT_I64_U || op == OP_F64_CONVERT_I64_S || op == OP_F64_CONVERT_I64_U
+        let is_u = op == OP_F32_CONVERT_I32_U || op == OP_F32_CONVERT_I64_U || op == OP_F64_CONVERT_I64_U
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        let ra = read_slot_reg(buf, a_s, 13, plan)
+        buf.emit_u32_le(a64_int2fp(is64_i, is_f64, is_u, dst, ra))
+        if is_f64 { push_f64_dst(buf, st.vstack, dst, plan) } else { push_f32_dst(buf, st.vstack, dst, plan) }
+        return Ok(1)
+    }
+    if op == OP_I32_REINTERPRET_F32 {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let sa = read_f32_reg(buf, a_s, 6, plan)
+        buf.emit_u32_le(a64_fmov_w_s(dst, sa))
+        push_gpr_dst(buf, st.vstack, dst, false, -1i64, false, plan)
+        return Ok(1)
+    }
+    if op == OP_I64_REINTERPRET_F64 {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let da = read_f64_reg(buf, a_s, 6, plan)
+        buf.emit_u32_le(a64_fmov_x_d(dst, da))
+        push_gpr_dst(buf, st.vstack, dst, true, -1i64, false, plan)
+        return Ok(1)
+    }
+    if op == OP_F32_REINTERPRET_I32 {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        let ra = read_slot_reg(buf, a_s, 13, plan)
+        buf.emit_u32_le(a64_fmov_s_w(dst, ra))
+        push_f32_dst(buf, st.vstack, dst, plan)
+        return Ok(1)
+    }
+    if op == OP_F64_REINTERPRET_I64 {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        let ra = read_slot_reg(buf, a_s, 13, plan)
+        buf.emit_u32_le(a64_fmov_d_x(dst, ra))
+        push_f64_dst(buf, st.vstack, dst, plan)
+        return Ok(1)
+    }
+    // 1-instruction hardware exact WebAssembly `trunc_sat` (all 8 variants!)
+    if op >= OP_I32_TRUNC_SAT_F32_S && op <= OP_I64_TRUNC_SAT_F64_U {
+        let is64_i = op >= OP_I64_TRUNC_SAT_F32_S
+        let is_f64 = op == OP_I32_TRUNC_SAT_F64_S || op == OP_I32_TRUNC_SAT_F64_U || op == OP_I64_TRUNC_SAT_F64_S || op == OP_I64_TRUNC_SAT_F64_U
+        let is_u = op == OP_I32_TRUNC_SAT_F32_U || op == OP_I32_TRUNC_SAT_F64_U || op == OP_I64_TRUNC_SAT_F32_U || op == OP_I64_TRUNC_SAT_F64_U
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let fp_r = if is_f64 { read_f64_reg(buf, a_s, 6, plan) } else { read_f32_reg(buf, a_s, 6, plan) }
+        buf.emit_u32_le(a64_fp2int(is64_i, is_f64, is_u, dst, fp_r))
+        push_gpr_dst(buf, st.vstack, dst, is64_i, -1i64, false, plan)
+        return Ok(1)
+    }
+    // Exact trapping 32-bit float->int truncation inline (6 hardware insns, 0 C calls, stays leaf!)
+    if op == OP_I32_TRUNC_F32_S || op == OP_I32_TRUNC_F32_U || op == OP_I32_TRUNC_F64_S || op == OP_I32_TRUNC_F64_U {
+        let is_f64 = op == OP_I32_TRUNC_F64_S || op == OP_I32_TRUNC_F64_U
+        let is_u = op == OP_I32_TRUNC_F32_U || op == OP_I32_TRUNC_F64_U
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        var dn = 6
+        if is_f64 {
+            dn = read_f64_reg(buf, a_s, 6, plan)
+        } else {
+            let sa = read_f32_reg(buf, a_s, 6, plan)
+            buf.emit_u32_le(a64_funary(false, 5, 6, sa)) // exact FCVT d6, sa
+        }
+        buf.emit_u32_le(a64_fp2int(false, true, is_u, dst, dn & 31))
+        buf.emit_u32_le(a64_funary(true, 11, 7, dn & 31)) // FRINTZ d7, dn
+        buf.emit_u32_le(a64_int2fp(false, true, is_u, 6, dst)) // SCVTF/UCVTF d6, w_dst
+        buf.emit_u32_le(a64_fcmp(true, 7, 6))
+        emit_bcond_trap(buf, COND_VS, TrapCode.InvalidConversionToInteger, st.cold_traps)
+        emit_bcond_trap(buf, COND_NE, TrapCode.IntegerOverflow, st.cold_traps)
+        push_gpr_dst(buf, st.vstack, dst, false, -1i64, false, plan)
+        return Ok(1)
+    }
+    // Exact trapping 64-bit float->int truncation via `ctx->trunc_sat_fn`
+    if op == OP_I64_TRUNC_F32_S || op == OP_I64_TRUNC_F32_U || op == OP_I64_TRUNC_F64_S || op == OP_I64_TRUNC_F64_U {
+        st.clear_fwd()
+        let is_f64 = op == OP_I64_TRUNC_F64_S || op == OP_I64_TRUNC_F64_U
+        let kind = if op == OP_I64_TRUNC_F32_S { 12 } else if op == OP_I64_TRUNC_F32_U { 13 } else if op == OP_I64_TRUNC_F64_S { 14 } else { 15 }
+        let a_s = pop_vslot(st.vstack)
+        spill_live_vstack_for_call(buf, st.vstack, st.vstack.len(), plan)
+        if is_f64 {
+            let da = read_f64_reg(buf, a_s, 6, plan)
+            buf.emit_u32_le(a64_fmov_x_d(2, da))
+        } else {
+            let sa = read_f32_reg(buf, a_s, 6, plan)
+            buf.emit_u32_le(a64_fmov_w_s(2, sa))
+        }
+        buf.emit_u32_le(a64_mov_reg(true, 0, 21))
+        emit_mov_u32(buf, 1, kind as UInt32)
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 16, 21, 26)) // ctx->trunc_sat_fn ([x21, #208])
+        buf.emit_u32_le(a64_blr(16))
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 15, 21, 10)) // ctx->trap_code
+        discard emit_check_ctx_trap(buf, fiber_traps, st.trap_patches)?
+        push_gpr_dst(buf, st.vstack, 0, true, -1i64, false, plan)
+        return Ok(1)
+    }
+    Ok(JIT_OP_UNHANDLED)
+}
+
+// Check `x15 == ctx->trap_code`; if non-zero, either call `ctx->trap_yield_fn(ctx, x15)` (fiber mode) or jump to epilogue!
+pure fn emit_check_ctx_trap(inout buf WritableCodeBuf, fiber_traps Bool, inout trap_patches List[Int]) Result[Int, WasmError] {
+    let ok_off = buf.len()
+    buf.emit_u32_le(a64_cbz(true, false, 15, 0))
+    if fiber_traps {
+        buf.emit_u32_le(a64_mov_reg(true, 0, 21))
+        buf.emit_u32_le(a64_mov_reg(true, 1, 15))
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 16, 21, 24)) // ctx->trap_yield_fn ([x21, #192])
+        buf.emit_u32_le(a64_blr(16))
+    } else {
+        buf.emit_u32_le(a64_movz(true, 0, 0, 0))
+        trap_patches.push(buf.len())
+        buf.emit_u32_le(a64_b(false, 0))
+    }
+    discard patch_cbz(buf, ok_off, buf.len(), true, false, 15)?
+    Ok(0)
+}
+
+// --- Unified Arbitrary-Arity Call, Indirect Call, Tail Call & Host Import Thunks ---
+
+// Lazily spill any caller-saved live register items in `vstack[0..keep_n-1]` into frame-local `vspill` slots!
+// `VK_LOCAL` (callee-saved or stack in non-leaf funcs), `VK_CONST*`, and `VK_*_SPILL` incur ZERO spills!
+pure fn spill_live_vstack_for_call(inout buf WritableCodeBuf, inout vstack List[VSlot], keep_n Int, plan LocalPlan) {
+    var k = 0
+    while k < keep_n && k < vstack.len() {
+        let s = vstack[k]
+        if s.kind == VK_REG || s.kind == VK_SHIFTED || s.kind == VK_ARR_IDX {
+            let rk = read_slot_reg(buf, s, 14, plan)
+            emit_sp_store64(buf, rk, vspill_offset(plan, k))
+            vstack[k] = mk_spill_slot(k, s.is64, s.ubound, s.nonnull)
+        } else if s.kind == VK_F32_REG {
+            emit_sp_store_fp(buf, 2, false, s.reg & 31, vspill_offset(plan, k))
+            vstack[k] = VSlot { kind = VK_F32_SPILL, reg = k, const_val = 0u64, is64 = false, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false }
+        } else if s.kind == VK_F64_REG {
+            emit_sp_store_fp(buf, 3, false, s.reg & 31, vspill_offset(plan, k))
+            vstack[k] = VSlot { kind = VK_F64_SPILL, reg = k, const_val = 0u64, is64 = true, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false }
+        } else if s.kind == VK_V128_REG {
+            emit_sp_store_fp(buf, 0, true, s.reg & 31, vspill_offset(plan, k))
+            vstack[k] = VSlot { kind = VK_V128_SPILL, reg = k, const_val = 0u64, is64 = true, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false }
+        }
+        k += 1
+    }
+}
+
+// Materialize raw 64-bit bits of ANY VSlot (`i32`/`i64`/`f32`/`f64`/`ref`) into GPR `dst` (for uniform call ABI!).
+pure fn materialize_call_arg_gpr(inout buf WritableCodeBuf, slot VSlot, dst Reg, plan LocalPlan) {
+    if is_f32_slot(slot) {
+        let sr = read_f32_reg(buf, slot, 6, plan)
+        buf.emit_u32_le(a64_fmov_w_s(dst, sr))
+        return
+    }
+    if is_f64_slot(slot) {
+        let dr = read_f64_reg(buf, slot, 6, plan)
+        buf.emit_u32_le(a64_fmov_x_d(dst, dr))
+        return
+    }
+    materialize_to(buf, slot, dst, plan)
+}
+
+// Load `cp` call arguments (in `args_ord[0..cp-1]`) into `x0..x(min(cp,8)-1)` + `ctx->scratch_buf[0..cp-9]`.
+// Preserves `x16` (indirect target function pointer!) and resolves all register conflicts safely via frame-local `vspill`!
+pure fn emit_load_call_args(
+    inout buf WritableCodeBuf,
+    inout args_ord List[VSlot],
+    keep_n Int,
+    plan LocalPlan,
+) {
+    let cp = args_ord.len()
+    if cp <= 0 { return }
+
+    // 1. Write args `8..cp-1` into `ctx->scratch_buf[0..cp-9]` FIRST (uses x17 as base, never clobbers x0..x7 or x16!)
+    if cp > 8 {
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 17, 21, 14)) // x17 = ctx->scratch_buf ([x21, #112])
+        var ai = 8
+        while ai < cp {
+            materialize_call_arg_gpr(buf, args_ord[ai], 14, plan)
+            let sidx = ai - 8
+            if sidx < 4096 {
+                buf.emit_u32_le(a64_ldst_uimm(3, 0, 14, 17, sidx))
+            }
+            ai += 1
+        }
+    }
+
+    // 2. Spill any `args_ord[j]` (`0 <= j < reg_n`) whose GPR collides with a lower destination `x0..x(j-1)`!
+    let reg_n = if cp < 8 { cp } else { 8 }
+    var j = 1
+    while j < reg_n {
+        let s = args_ord[j]
+        if (s.kind == VK_REG || s.kind == VK_SHIFTED) && s.reg < j {
+            let rk = read_slot_reg(buf, s, 14, plan)
+            let slot_idx = keep_n + j
+            emit_sp_store64(buf, rk, vspill_offset(plan, slot_idx))
+            args_ord[j] = mk_spill_slot(slot_idx, s.is64, s.ubound, s.nonnull)
+        }
+        j += 1
+    }
+
+    // 3. Also check if `args_ord[i]` writes `x_i` while a LATER `args_ord[j]` (`j > i`) reads `x_i` (`reg == i`) — already spilled above!
+    // Wait: what if `args_ord[0]` is in `x2` (`reg > 0`), we move `x2 -> x0`, then `args_ord[2]` needs `x2` (untouched!).
+    // What if `args_ord[1]` is in `x0` (`reg < 1`)? Spilled in Step 2!
+    // Therefore iterating `i = 0..reg_n-1` is 100% conflict-free!
+    var i = 0
+    while i < reg_n {
+        materialize_call_arg_gpr(buf, args_ord[i], i & 31, plan)
+        i += 1
+    }
+}
+
+// Restore callee-saved registers and pop current frame (preserves `x0..x7` and `x16` for tail calls & epilogue!).
+pure fn emit_restore_frame_regs_and_sp(inout buf WritableCodeBuf, plan LocalPlan) {
+    if plan.frame_bytes <= 0 { return }
+    var off_w = 0
+    if plan.save_fp_lr {
+        buf.emit_u32_le(a64_ldp_stp64(2, true, 29, 30, 31, 0))
+        off_w = 2
+    }
+    var ci = 0
+    let ncs = plan.used_cs_regs.len()
+    while ci < ncs {
+        let r1 = plan.used_cs_regs[ci] & 31
+        let r2 = if ci + 1 < ncs { plan.used_cs_regs[ci + 1] & 31 } else { 31 }
+        if ci + 1 < ncs {
+            buf.emit_u32_le(a64_ldp_stp64(2, true, r1, r2, 31, off_w & 63))
+        } else {
+            buf.emit_u32_le(a64_ldst_uimm(3, 1, r1, 31, off_w & 4095))
+        }
+        off_w += 2
+        ci += 2
+    }
+    emit_sp_add_sub(buf, false, plan.frame_bytes)
+}
+
+// Push unified call result from `x0` onto `vstack` in its exact Wasm value class!
+pure fn push_call_result_x0(inout buf WritableCodeBuf, inout vstack List[VSlot], res_kind ValKind, plan LocalPlan) {
+    let rk = res_kind as Int
+    if rk == (ValKind.F32 as Int) {
+        let dst = alloc_fp_dst(vstack.len())
+        buf.emit_u32_le(a64_fmov_s_w(dst, 0))
+        push_f32_dst(buf, vstack, dst, plan)
+    } else if rk == (ValKind.F64 as Int) {
+        let dst = alloc_fp_dst(vstack.len())
+        buf.emit_u32_le(a64_fmov_d_x(dst, 0))
+        push_f64_dst(buf, vstack, dst, plan)
+    } else {
+        let is64 = rk != (ValKind.I32 as Int)
+        push_gpr_dst(buf, vstack, 0, is64, -1i64, false, plan)
+    }
+}
+
+pure fn emit_jit_call_op(
+    inout buf WritableCodeBuf,
+    vm ValidatedModule,
+    ins Instr,
+    code List[Instr],
+    pc Int,
+    n Int,
+    wasi_mode Bool,
+    canon_ids List[Int],
+    plan LocalPlan,
+    inout st JitEmitState,
+    inout call_patches List[CallPatch],
+) Result[Int, WasmError] {
+    let op = ins.op
+    if op == OP_CALL || op == OP_RETURN_CALL {
+        let is_tail = op == OP_RETURN_CALL
+        let fidx = ins.imm_a as Int
+        let c_local = fidx - vm.raw.num_imported_funcs
+        if !wasi_mode && (c_local < 0 || c_local >= vm.funcs.len()) { return Ok(JIT_OP_UNSUPPORTED) }
+        if fidx < 0 || fidx >= vm.raw.num_imported_funcs + vm.funcs.len() { return Ok(JIT_OP_UNSUPPORTED) }
+        let cft = vm.raw.types[vm.func_type_index(fidx)].func_ty
+        let cp = cft.params.len()
+        let cr = cft.results.len()
+        if cp > 264 || cr > 1 { return Ok(JIT_OP_UNSUPPORTED) }
+        // Reject v128 params/results across calls
+        var k = 0
+        while k < cp { if (cft.params[k].kind as Int) == (ValKind.V128 as Int) { return Ok(JIT_OP_UNSUPPORTED) }; k += 1 }
+        if cr == 1 && (cft.results[0].kind as Int) == (ValKind.V128 as Int) { return Ok(JIT_OP_UNSUPPORTED) }
+
+        // Inline small pure / guarded-load leaf helpers directly into the caller!
+        if !is_tail && c_local >= 0 && is_inlinable_leaf(vm, c_local, plan.mem0_guarded) {
+            var arg_slots List[VSlot] = []
+            var ak = 0
+            while ak < cp { arg_slots.push(pop_vslot(st.vstack)); ak += 1 }
+            var params_ord List[VSlot] = []
+            var r = cp - 1
+            while r >= 0 { params_ord.push(arg_slots[r]); r -= 1 }
+            var direct_tl = -1
+            var direct_is_tee = false
+            if pc + 1 < n && (code[pc + 1].op == OP_LOCAL_SET || code[pc + 1].op == OP_LOCAL_TEE) {
+                let tl = code[pc + 1].imm_a as Int
+                if tl >= 0 && tl < plan.hw_reg.len() && plan.hw_reg[tl] >= 0 && plan.val_class[tl] == 0 {
+                    let lr = plan.hw_reg[tl] & 31
+                    if !reg_is_live_on_vstack(st.vstack, lr, plan) {
+                        direct_tl = tl
+                        direct_is_tee = code[pc + 1].op == OP_LOCAL_TEE
+                    }
+                }
+            }
+            if direct_tl >= 0 {
+                let lr = plan.hw_reg[direct_tl] & 31
+                emit_inlined_leaf(buf, vm.funcs[c_local], params_ord, st.vstack, plan, lr, st.cold_traps)
+                st.local_ubound[direct_tl] = -1i64
+                st.invalidate_local(direct_tl)
+                if direct_is_tee {
+                    st.vstack.push(VSlot { kind = VK_LOCAL, reg = direct_tl, const_val = 0u64, is64 = false, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+                }
+                return Ok(2)
+            }
+            emit_inlined_leaf(buf, vm.funcs[c_local], params_ord, st.vstack, plan, -1, st.cold_traps)
+            return Ok(1)
+        }
+
+        st.clear_fwd()
+        var args_rev List[VSlot] = []
+        var ak = 0
+        while ak < cp { args_rev.push(pop_vslot(st.vstack)); ak += 1 }
+        var args_ord List[VSlot] = []
+        var ar = cp - 1
+        while ar >= 0 { args_ord.push(args_rev[ar]); ar -= 1 }
+        let keep_n = st.vstack.len()
+        if !is_tail {
+            spill_live_vstack_for_call(buf, st.vstack, keep_n, plan)
+        }
+        emit_load_call_args(buf, args_ord, keep_n, plan)
+        if is_tail {
+            emit_restore_frame_regs_and_sp(buf, plan)
+            call_patches.push(CallPatch { patch_byte = buf.len(), callee_fidx = fidx, is_tail = true })
+            buf.emit_u32_le(a64_b(false, 0)) // B callee (zero stack growth!)
+            st.unreachable = true
+            return Ok(1)
+        }
+        call_patches.push(CallPatch { patch_byte = buf.len(), callee_fidx = fidx, is_tail = false })
+        buf.emit_u32_le(a64_b(true, 0)) // BL callee
+        if cr == 1 {
+            push_call_result_x0(buf, st.vstack, cft.results[0].kind, plan)
+        }
+        return Ok(1)
+    }
+    if op == OP_CALL_INDIRECT || op == OP_RETURN_CALL_INDIRECT {
+        if !wasi_mode { return Ok(JIT_OP_UNSUPPORTED) }
+        let is_tail = op == OP_RETURN_CALL_INDIRECT
+        let type_idx = ins.imm_a as Int
+        let table_idx = ins.imm_b as Int
+        if table_idx != 0 || type_idx < 0 || type_idx >= canon_ids.len() { return Ok(JIT_OP_UNSUPPORTED) }
+        let cft = vm.raw.types[type_idx].func_ty
+        let cp = cft.params.len()
+        let cr = cft.results.len()
+        if cp > 264 || cr > 1 { return Ok(JIT_OP_UNSUPPORTED) }
+        var k = 0
+        while k < cp { if (cft.params[k].kind as Int) == (ValKind.V128 as Int) { return Ok(JIT_OP_UNSUPPORTED) }; k += 1 }
+        if cr == 1 && (cft.results[0].kind as Int) == (ValKind.V128 as Int) { return Ok(JIT_OP_UNSUPPORTED) }
+
+        st.clear_fwd()
+        let idx_s = pop_vslot(st.vstack)
+        var args_rev List[VSlot] = []
+        var ak = 0
+        while ak < cp { args_rev.push(pop_vslot(st.vstack)); ak += 1 }
+        var args_ord List[VSlot] = []
+        var ar = cp - 1
+        while ar >= 0 { args_ord.push(args_rev[ar]); ar -= 1 }
+        let keep_n = st.vstack.len()
+
+        // Bounds, null, and canonical type checks using ONLY x13, x14, x15, x16 (leaves x0..x12 untouched!)
+        let r_idx = read_slot_reg(buf, idx_s, 13, plan)
+        buf.emit_u32_le(a64_mov_reg(false, 13, r_idx)) // zero-extend w -> x13
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 14, 21, 22)) // x14 = ctx->table0_len ([x21, #176])
+        buf.emit_u32_le(a64_cmp_reg(true, 13, 14))
+        emit_bcond_trap(buf, COND_HS, TrapCode.UndefinedElement, st.cold_traps)
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 15, 21, 20)) // x15 = ctx->table0_ptrs ([x21, #160])
+        buf.emit_u32_le(a64_ldst_reg_scaled(3, 1, 16, 15, 13, false)) // x16 = ptrs[x13]
+        emit_cbz_trap(buf, true, 16, TrapCode.UndefinedElement, st.cold_traps)
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 15, 21, 21)) // x15 = ctx->table0_types ([x21, #168])
+        buf.emit_u32_le(a64_ldst_reg_scaled(2, 1, 14, 15, 13, false)) // w14 = types[x13]
+        let exp_canon = canon_ids[type_idx]
+        if exp_canon >= 0 && exp_canon <= 4095 {
+            buf.emit_u32_le(a64_cmp_imm(false, 14, exp_canon))
+        } else {
+            emit_mov_u32(buf, 15, exp_canon as UInt32)
+            buf.emit_u32_le(a64_cmp_reg(false, 14, 15))
+        }
+        emit_bcond_trap(buf, COND_NE, TrapCode.IndirectCallTypeMismatch, st.cold_traps)
+
+        // Note: `x16` now holds the verified target function pointer! `spill_live_vstack_for_call` & `emit_load_call_args` NEVER touch x16!
+        if !is_tail {
+            spill_live_vstack_for_call(buf, st.vstack, keep_n, plan)
+        }
+        emit_load_call_args(buf, args_ord, keep_n, plan)
+        if is_tail {
+            emit_restore_frame_regs_and_sp(buf, plan)
+            buf.emit_u32_le(a64_br(16)) // BR x16 (zero stack growth indirect tail call!)
+            st.unreachable = true
+            return Ok(1)
+        }
+        buf.emit_u32_le(a64_blr(16)) // BLR x16
+        if cr == 1 {
+            push_call_result_x0(buf, st.vstack, cft.results[0].kind, plan)
+        }
+        return Ok(1)
+    }
+    Ok(JIT_OP_UNHANDLED)
+}
+
+// Emit a WASI host-import yield thunk using the unified register ABI (`x0..x7` + `ctx->scratch_buf[0..]` -> `x0`)!
+pure fn emit_wasi_import_thunk(inout buf WritableCodeBuf, imp_i Int, np Int, nr Int) {
+    buf.emit_u32_le(a64_ldp_stp64(3, false, 29, 30, 31, -2)) // STP x29, x30, [sp, #-16]!
+    buf.emit_u32_le(a64_ldst_uimm(3, 1, 9, 21, 19))          // x9 = ctx->vstack_base ([x21, #152])
+    let reg_n = if np < 8 { np } else { 8 }
+    var k = 0
+    while k < reg_n {
+        buf.emit_u32_le(a64_ldst_uimm(3, 0, k & 31, 9, k & 4095))
+        k += 1
+    }
+    if np > 8 {
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 10, 21, 14))     // x10 = ctx->scratch_buf ([x21, #112])
+        k = 8
+        while k < np {
+            let si = k - 8
+            if si >= 0 && si < 4096 && k >= 0 && k < 4096 {
+                buf.emit_u32_le(a64_ldst_uimm(3, 1, 11, 10, si))
+                buf.emit_u32_le(a64_ldst_uimm(3, 0, 11, 9, k))
+            }
+            k += 1
+        }
+    }
+    let bytes = np * 8
+    if bytes <= 0 {
+        buf.emit_u32_le(a64_mov_reg(true, 4, 9))             // x4 = vsp = vstack_base
+    } else if bytes <= 4095 {
+        buf.emit_u32_le(a64_add_imm(true, false, 4, 9, bytes, false))
+    } else {
+        emit_mov_u32(buf, 11, bytes as UInt32)
+        buf.emit_u32_le(a64_add_reg(true, false, 4, 9, 11))
+    }
+    buf.emit_u32_le(a64_mov_reg(true, 0, 21))                // x0 = ctx
+    emit_mov_u32(buf, 1, imp_i as UInt32)                    // x1 = imp_idx
+    emit_mov_u32(buf, 2, np as UInt32)                       // x2 = nargs
+    emit_mov_u32(buf, 3, nr as UInt32)                       // x3 = nrets
+    buf.emit_u32_le(a64_ldst_uimm(3, 1, 16, 21, 23))         // x16 = ctx->host_yield_fn ([x21, #184])
+    buf.emit_u32_le(a64_blr(16))                             // returns updated vsp in x0!
+    if nr == 1 {
+        buf.emit_u32_le(a64_ldst_ur(3, 1, 0, 0, -8))         // x0 = *(new_vsp - 1) == host_ret_val!
+    }
+    buf.emit_u32_le(a64_ldst_uimm(3, 1, 19, 21, 0))          // reload x19 = ctx->mem0_base
+    buf.emit_u32_le(a64_ldp_stp64(1, true, 29, 30, 31, 2))   // LDP x29, x30, [sp], #16
+    buf.emit_u32_le(a64_ret())
+}

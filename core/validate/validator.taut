@@ -48,6 +48,8 @@ record ControlFrame {
     opcode UInt16
     start_pc Int
     else_pc Int
+    param_tag Int   // -1 = empty, 0..4 = single scalar, -2 = general `params` list
+    result_tag Int  // -1 = empty, 0..4 = single scalar, -2 = general `results` list
     params List[ValType]
     results List[ValType]
     height Int
@@ -630,55 +632,162 @@ pure fn resolve_block_sig(bt Int64, ctx ValCtx, body FuncBody) Result[(List[ValT
     Ok((ft.params, ft.results))
 }
 
-pure fn pop_val(inout vals List[ValType], ctrl ControlFrame, off Int) Result[ValType, WasmError] {
-    if vals.len() == ctrl.height {
-        if ctrl.unreachable {
-            return Ok(ValType.unknown())
-        }
+// Flat scalar tag encoding for zero-allocation validation stack (`0=I32, 1=I64, 2=F32, 3=F64, 4=V128, 6=Unknown, >=100 = RefType in vrefs`)
+pure fn encode_val_tag(vt ValType, inout vrefs List[RefType]) Int {
+    let k = vt.kind as Int
+    if k == (ValKind.Ref as Int) {
+        let id = vrefs.len()
+        vrefs.push(vt.ref_ty)
+        return 100 + id
+    }
+    k
+}
+
+pure fn push_ref_tag(inout vtags List[Int], inout vrefs List[RefType], rt RefType) {
+    let id = vrefs.len()
+    vrefs.push(rt)
+    vtags.push(100 + id)
+}
+
+pure fn decode_val_tag(tag Int, vrefs List[RefType]) ValType {
+    if tag == 0 { return ValType.i32() }
+    if tag == 1 { return ValType.i64() }
+    if tag == 2 { return ValType.f32() }
+    if tag == 3 { return ValType.f64() }
+    if tag == 4 { return ValType.v128() }
+    if tag >= 100 {
+        let ridx = tag - 100
+        if ridx < vrefs.len() { return ValType.ref_of(vrefs[ridx]) }
+    }
+    ValType.unknown()
+}
+
+pure fn pop_tag(inout vtags List[Int], cur_h Int, cur_unreach Bool, off Int) Result[Int, WasmError] {
+    if vtags.len() == cur_h {
+        if cur_unreach { return Ok(6) }
         return Err(WasmError.validate(off, "type mismatch: stack underflow"))
     }
-    match vals.pop() {
-        Some(v) => Ok(v)
+    match vtags.pop() {
+        Some(t) => Ok(t)
         None => Err(WasmError.validate(off, "type mismatch: stack underflow"))
     }
 }
 
-pure fn pop_expect(inout vals List[ValType], ctrl ControlFrame, expect ValType, ctx ValCtx, off Int) Result[ValType, WasmError] {
-    let actual = pop_val(vals, ctrl, off)?
-    if !val_is_subtype(actual, expect, ctx.raw.types, ctx.canon_ids) {
+pure fn pop_expect_tag(inout vtags List[Int], cur_h Int, cur_unreach Bool, expect_tag Int, off Int) Result[Int, WasmError] {
+    let actual = pop_tag(vtags, cur_h, cur_unreach, off)?
+    if actual != expect_tag && actual != 6 {
         return Err(WasmError.validate(off, "type mismatch"))
     }
     Ok(actual)
 }
 
-pure fn pop_types(inout vals List[ValType], ctrl ControlFrame, expected List[ValType], ctx ValCtx, off Int) Result[Int, WasmError] {
+pure fn pop_expect_val(inout vtags List[Int], vrefs List[RefType], cur_h Int, cur_unreach Bool, expect ValType, ctx ValCtx, off Int) Result[Int, WasmError] {
+    let ek = expect.kind as Int
+    if ek <= 4 {
+        return pop_expect_tag(vtags, cur_h, cur_unreach, ek, off)
+    }
+    let actual_t = pop_tag(vtags, cur_h, cur_unreach, off)?
+    if actual_t == 6 { return Ok(6) }
+    if !val_is_subtype(decode_val_tag(actual_t, vrefs), expect, ctx.raw.types, ctx.canon_ids) {
+        return Err(WasmError.validate(off, "type mismatch"))
+    }
+    Ok(actual_t)
+}
+
+pure fn pop_types_tags(inout vtags List[Int], vrefs List[RefType], cur_h Int, cur_unreach Bool, expected List[ValType], ctx ValCtx, off Int) Result[Int, WasmError] {
     var i = expected.len() - 1
     while i >= 0 {
-        discard pop_expect(vals, ctrl, expected[i], ctx, off)?
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, expected[i], ctx, off)?
         i -= 1
     }
     Ok(0)
 }
 
-pure fn push_types(inout vals List[ValType], ts List[ValType]) {
+pure fn push_types_tags(inout vtags List[Int], inout vrefs List[RefType], ts List[ValType]) {
     var i = 0
     while i < ts.len() {
-        vals.push(ts[i])
+        vtags.push(encode_val_tag(ts[i], vrefs))
         i += 1
     }
 }
 
-pure fn label_types_of(cf ControlFrame) List[ValType] {
-    if cf.opcode == OP_LOOP { cf.params } else { cf.results }
+pure fn frame_label_arity(cf ControlFrame) Int {
+    if cf.opcode == OP_LOOP {
+        if cf.param_tag == -1 { 0 } else if cf.param_tag >= 0 { 1 } else { cf.params.len() }
+    } else {
+        if cf.result_tag == -1 { 0 } else if cf.result_tag >= 0 { 1 } else { cf.results.len() }
+    }
 }
 
-pure fn mark_unreachable(inout vals List[ValType], inout ctrls List[ControlFrame]) {
-    let top_idx = ctrls.len() - 1
-    let h = ctrls[top_idx].height
-    while vals.len() > h {
-        discard vals.pop()
+pure fn frame_label_types(cf ControlFrame) List[ValType] {
+    if cf.opcode == OP_LOOP {
+        if cf.param_tag == -1 { return [] }
+        if cf.param_tag >= 0 {
+            let empty_r List[RefType] = []
+            return [decode_val_tag(cf.param_tag, empty_r)]
+        }
+        return cf.params
     }
-    ctrls[top_idx] = ControlFrame { ..ctrls[top_idx], unreachable = true }
+    if cf.result_tag == -1 { return [] }
+    if cf.result_tag >= 0 {
+        let empty_r List[RefType] = []
+        return [decode_val_tag(cf.result_tag, empty_r)]
+    }
+    cf.results
+}
+
+pure fn pop_frame_results(inout vtags List[Int], vrefs List[RefType], cur_h Int, cur_unreach Bool, cf ControlFrame, ctx ValCtx, off Int) Result[Int, WasmError] {
+    if cf.result_tag == -1 { return Ok(0) }
+    if cf.result_tag >= 0 && cf.result_tag <= 4 {
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, cf.result_tag, off)?
+        return Ok(0)
+    }
+    pop_types_tags(vtags, vrefs, cur_h, cur_unreach, cf.results, ctx, off)
+}
+
+pure fn push_frame_results(inout vtags List[Int], inout vrefs List[RefType], cf ControlFrame) {
+    if cf.result_tag == -1 { return }
+    if cf.result_tag >= 0 && cf.result_tag <= 4 {
+        vtags.push(cf.result_tag)
+        return
+    }
+    push_types_tags(vtags, vrefs, cf.results)
+}
+
+pure fn pop_frame_label(inout vtags List[Int], vrefs List[RefType], cur_h Int, cur_unreach Bool, cf ControlFrame, ctx ValCtx, off Int) Result[Int, WasmError] {
+    if cf.opcode == OP_LOOP {
+        if cf.param_tag == -1 { return Ok(0) }
+        if cf.param_tag >= 0 && cf.param_tag <= 4 {
+            discard pop_expect_tag(vtags, cur_h, cur_unreach, cf.param_tag, off)?
+            return Ok(0)
+        }
+        return pop_types_tags(vtags, vrefs, cur_h, cur_unreach, cf.params, ctx, off)
+    }
+    pop_frame_results(vtags, vrefs, cur_h, cur_unreach, cf, ctx, off)
+}
+
+pure fn push_frame_label(inout vtags List[Int], inout vrefs List[RefType], cf ControlFrame) {
+    if cf.opcode == OP_LOOP {
+        if cf.param_tag == -1 { return }
+        if cf.param_tag >= 0 && cf.param_tag <= 4 {
+            vtags.push(cf.param_tag)
+            return
+        }
+        push_types_tags(vtags, vrefs, cf.params)
+        return
+    }
+    push_frame_results(vtags, vrefs, cf)
+}
+
+pure fn mark_unreachable_tags(inout vtags List[Int], inout ctrls List[ControlFrame], cur_h Int, inout cur_unreach Bool) {
+    let top_idx = ctrls.len() - 1
+    while vtags.len() > cur_h {
+        discard vtags.pop()
+    }
+    if !cur_unreach {
+        ctrls[top_idx] = ControlFrame { ..ctrls[top_idx], unreachable = true }
+        cur_unreach = true
+    }
 }
 
 pure fn mem_access_width(op UInt16) Int {
@@ -695,25 +804,26 @@ pure fn mem_access_width(op UInt16) Int {
 
 pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, WasmError] {
     let ft = ctx.raw.types[body.type_idx].func_ty
+    var vrefs List[RefType] = []
     var locals List[ValType] = []
-    var pi = 0
-    while pi < ft.params.len() {
-        locals.push(ft.params[pi])
-        pi += 1
-    }
+    var local_tags List[Int] = []
     var local_inits List[Bool] = []
     var init_undo List[Int] = []
     var has_nondefault_local = false
-    var pi2 = 0
-    while pi2 < ft.params.len() {
+    var pi = 0
+    while pi < ft.params.len() {
+        let pvt = ft.params[pi]
+        locals.push(pvt)
+        local_tags.push(encode_val_tag(pvt, vrefs))
         local_inits.push(true)
-        pi2 += 1
+        pi += 1
     }
     var li = 0
     while li < body.local_types.len() {
-        discard check_valtype_bounds(body.local_types[li], ctx.raw.types.len())?
         let lvt = body.local_types[li]
+        discard check_valtype_bounds(lvt, ctx.raw.types.len())?
         locals.push(lvt)
+        local_tags.push(encode_val_tag(lvt, vrefs))
         let is_def = !((lvt.kind as Int) == (ValKind.Ref as Int) && !lvt.ref_ty.nullable)
         if !is_def { has_nondefault_local = true }
         local_inits.push(is_def)
@@ -721,33 +831,34 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
     }
 
     let n = body.code.len()
-    var branch_target_pc List[Int32] = []
-    var branch_arity List[Int32] = []
-    var branch_keep_height List[Int32] = []
-    var init_i = 0
-    while init_i < n {
-        branch_target_pc.push(-1i32)
-        branch_arity.push(0i32)
-        branch_keep_height.push(0i32)
-        init_i += 1
-    }
+    var branch_target_pc = List.filled(n, -1i32)
+    var branch_arity = List.filled(n, 0i32)
+    var branch_keep_height = List.filled(n, 0i32)
 
-    var vals List[ValType] = []
+    var vtags List[Int] = []
+    let empty_vts List[ValType] = []
+    let root_rtag = if ft.results.len() == 0 { -1 }
+        else if ft.results.len() == 1 && (ft.results[0].kind as Int) <= 4 { ft.results[0].kind as Int }
+        else { -2 }
     var ctrls List[ControlFrame] = [
         ControlFrame {
             opcode = OP_BLOCK,
             start_pc = -1,
             else_pc = -1,
-            params = [],
+            param_tag = -1,
+            result_tag = root_rtag,
+            params = empty_vts,
             results = ft.results,
             height = 0,
             unreachable = false,
             init_undo_len = 0,
         }
     ]
+    var cur_h = 0
+    var cur_unreach = false
     var max_stack = 0
 
-    // Track pending forward branches to patch when target block's `end` is reached
+    // Track ONLY currently-open unresolved forward branches (compacted via O(1) swap-remove on OP_END!)
     var pending_br_pc List[Int] = []
     var pending_br_ctrl_depth List[Int] = []
 
@@ -756,16 +867,86 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
         let ins = body.code[pc]
         let op = ins.op
         let off = ins.offset as Int
-        let top_idx = ctrls.len() - 1
-        let cur = ctrls[top_idx]
 
-        if op == OP_UNREACHABLE {
-            mark_unreachable(vals, ctrls)
+        if op == OP_LOCAL_GET {
+            let lidx = ins.imm_a as Int
+            if lidx < 0 || lidx >= local_tags.len() {
+                return Err(WasmError.validate(off, "unknown local"))
+            }
+            if has_nondefault_local && !local_inits[lidx] {
+                return Err(WasmError.validate(off, "uninitialized local"))
+            }
+            vtags.push(local_tags[lidx])
+        } else if op == OP_I32_CONST {
+            vtags.push(0)
+        } else if op == OP_LOCAL_SET || op == OP_LOCAL_TEE {
+            let lidx = ins.imm_a as Int
+            if lidx < 0 || lidx >= local_tags.len() {
+                return Err(WasmError.validate(off, "unknown local"))
+            }
+            let lt = local_tags[lidx]
+            if lt <= 4 {
+                discard pop_expect_tag(vtags, cur_h, cur_unreach, lt, off)?
+            } else {
+                discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, locals[lidx], ctx, off)?
+            }
+            if has_nondefault_local && !local_inits[lidx] {
+                local_inits[lidx] = true
+                init_undo.push(lidx)
+            }
+            if op == OP_LOCAL_TEE {
+                vtags.push(lt)
+            }
+        } else if op >= OP_I32_EQZ && op <= OP_I64_EXTEND32_S {
+            validate_scalar_numeric(op, vtags, cur_h, cur_unreach, off)?
+        } else if op >= OP_I32_LOAD && op <= OP_I64_STORE32 {
+            let mem_idx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64) as Int
+            let align = (ins.imm_b & 0xFFi64) as Int
+            if mem_idx < 0 || mem_idx >= ctx.mem_is64.len() {
+                return Err(WasmError.validate(off, "unknown memory"))
+            }
+            let width = mem_access_width(op)
+            if align > 4 || (1 << align) > width {
+                return Err(WasmError.validate(off, "alignment must not be larger than natural"))
+            }
+            if !ctx.mem_is64[mem_idx] && (ins.imm_a as UInt64) > 0xFFFFFFFFu64 {
+                return Err(WasmError.validate(off, "offset out of range"))
+            }
+            let addr_tag = if ctx.mem_is64[mem_idx] { 1 } else { 0 }
+            if op <= OP_I64_LOAD32_U {
+                discard pop_expect_tag(vtags, cur_h, cur_unreach, addr_tag, off)?
+                if op == OP_I32_LOAD || (op >= OP_I32_LOAD8_S && op <= OP_I32_LOAD16_U) {
+                    vtags.push(0)
+                } else if op == OP_I64_LOAD || (op >= OP_I64_LOAD8_S && op <= OP_I64_LOAD32_U) {
+                    vtags.push(1)
+                } else if op == OP_F32_LOAD {
+                    vtags.push(2)
+                } else {
+                    vtags.push(3)
+                }
+            } else {
+                let val_tag = if op == OP_I32_STORE || op == OP_I32_STORE8 || op == OP_I32_STORE16 { 0 }
+                    else if op == OP_I64_STORE || op == OP_I64_STORE8 || op == OP_I64_STORE16 || op == OP_I64_STORE32 { 1 }
+                    else if op == OP_F32_STORE { 2 }
+                    else { 3 }
+                discard pop_expect_tag(vtags, cur_h, cur_unreach, val_tag, off)?
+                discard pop_expect_tag(vtags, cur_h, cur_unreach, addr_tag, off)?
+            }
+        } else if op == OP_I64_CONST {
+            vtags.push(1)
+        } else if op == OP_F32_CONST {
+            vtags.push(2)
+        } else if op == OP_F64_CONST {
+            vtags.push(3)
+        } else if op == OP_DROP {
+            discard pop_tag(vtags, cur_h, cur_unreach, off)?
         } else if op == OP_NOP {
             // no-op
+        } else if op == OP_UNREACHABLE {
+            mark_unreachable_tags(vtags, ctrls, cur_h, cur_unreach)
         } else if op == OP_BLOCK || op == OP_LOOP || op == OP_IF || op == OP_TRY_TABLE {
             if op == OP_IF {
-                discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
+                discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
             }
             if op == OP_TRY_TABLE {
                 let packed_c = ins.imm_b as UInt64
@@ -782,7 +963,7 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
                         return Err(WasmError.validate(off, "unknown label in try_table catch"))
                     }
                     let tframe = ctrls[ctrls.len() - 1 - lbl]
-                    let expected_ts = if tframe.opcode == OP_LOOP { tframe.params } else { tframe.results }
+                    let expected_ts = frame_label_types(tframe)
                     var catch_ts List[ValType] = []
                     let ck = cc.kind as Int
                     if ck == 0 || ck == 1 {
@@ -813,29 +994,59 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
                     ci += 1
                 }
             }
-            let (bparams, bresults) = resolve_block_sig(ins.imm_a, ctx, body)?
-            discard pop_types(vals, cur, bparams, ctx, off)?
-            let h = vals.len()
-            let b_arity = if op == OP_LOOP { bparams.len() } else { bresults.len() }
-            branch_arity[pc] = b_arity as Int32
-            branch_keep_height[pc] = h as Int32
-            push_types(vals, bparams)
-            ctrls.push(ControlFrame {
-                opcode = op,
-                start_pc = pc,
-                else_pc = -1,
-                params = bparams,
-                results = bresults,
-                height = h,
-                unreachable = false,
-                init_undo_len = init_undo.len(),
-            })
+            let bt = ins.imm_a
+            if bt == -1i64 {
+                let h = vtags.len()
+                branch_arity[pc] = 0i32
+                branch_keep_height[pc] = h as Int32
+                ctrls.push(ControlFrame {
+                    opcode = op, start_pc = pc, else_pc = -1,
+                    param_tag = -1, result_tag = -1,
+                    params = empty_vts, results = empty_vts,
+                    height = h, unreachable = false, init_undo_len = init_undo.len(),
+                })
+                cur_h = h
+                cur_unreach = false
+            } else if bt >= -6i64 && bt <= -2i64 {
+                let rtag = ((-bt) - 2i64) as Int
+                let h = vtags.len()
+                let b_arity = if op == OP_LOOP { 0 } else { 1 }
+                branch_arity[pc] = b_arity as Int32
+                branch_keep_height[pc] = h as Int32
+                ctrls.push(ControlFrame {
+                    opcode = op, start_pc = pc, else_pc = -1,
+                    param_tag = -1, result_tag = rtag,
+                    params = empty_vts, results = empty_vts,
+                    height = h, unreachable = false, init_undo_len = init_undo.len(),
+                })
+                cur_h = h
+                cur_unreach = false
+            } else {
+                let (bparams, bresults) = resolve_block_sig(bt, ctx, body)?
+                discard pop_types_tags(vtags, vrefs, cur_h, cur_unreach, bparams, ctx, off)?
+                let h = vtags.len()
+                let b_arity = if op == OP_LOOP { bparams.len() } else { bresults.len() }
+                branch_arity[pc] = b_arity as Int32
+                branch_keep_height[pc] = h as Int32
+                push_types_tags(vtags, vrefs, bparams)
+                ctrls.push(ControlFrame {
+                    opcode = op, start_pc = pc, else_pc = -1,
+                    param_tag = if bparams.len() == 0 { -1 } else { -2 },
+                    result_tag = if bresults.len() == 0 { -1 } else { -2 },
+                    params = bparams, results = bresults,
+                    height = h, unreachable = false, init_undo_len = init_undo.len(),
+                })
+                cur_h = h
+                cur_unreach = false
+            }
         } else if op == OP_ELSE {
+            let top_idx = ctrls.len() - 1
+            let cur = ctrls[top_idx]
             if cur.opcode != OP_IF {
                 return Err(WasmError.validate(off, "else without matching if"))
             }
-            discard pop_types(vals, cur, cur.results, ctx, off)?
-            if vals.len() != cur.height {
+            discard pop_frame_results(vtags, vrefs, cur_h, cur_unreach, cur, ctx, off)?
+            if vtags.len() != cur_h {
                 return Err(WasmError.validate(off, "type mismatch at else"))
             }
             if has_nondefault_local {
@@ -845,17 +1056,25 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
                     }
                 }
             }
-            // Record else_pc on the matching `if`
             branch_target_pc[cur.start_pc] = (pc + 1) as Int32
             ctrls[top_idx] = ControlFrame { ..cur, opcode = OP_ELSE, else_pc = pc, unreachable = false }
-            push_types(vals, cur.params)
+            cur_unreach = false
+            if cur.param_tag == -2 {
+                push_types_tags(vtags, vrefs, cur.params)
+            }
         } else if op == OP_END {
-            discard pop_types(vals, cur, cur.results, ctx, off)?
-            if vals.len() != cur.height {
+            let top_idx = ctrls.len() - 1
+            let cur = ctrls[top_idx]
+            discard pop_frame_results(vtags, vrefs, cur_h, cur_unreach, cur, ctx, off)?
+            if vtags.len() != cur_h {
                 return Err(WasmError.validate(off, "type mismatch at block end"))
             }
-            if cur.opcode == OP_IF && cur.params.len() != cur.results.len() {
-                return Err(WasmError.validate(off, "if without else must have matching param/result types"))
+            if cur.opcode == OP_IF {
+                let p_len = if cur.param_tag == -1 { 0 } else if cur.param_tag >= 0 { 1 } else { cur.params.len() }
+                let r_len = if cur.result_tag == -1 { 0 } else if cur.result_tag >= 0 { 1 } else { cur.results.len() }
+                if p_len != r_len {
+                    return Err(WasmError.validate(off, "if without else must have matching param/result types"))
+                }
             }
             if has_nondefault_local {
                 while init_undo.len() > cur.init_undo_len {
@@ -867,28 +1086,36 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
             if cur.start_pc >= 0 {
                 if cur.opcode == OP_ELSE {
                     branch_target_pc[cur.else_pc] = (pc + 1) as Int32
-                } else if cur.opcode == OP_IF {
-                    branch_target_pc[cur.start_pc] = (pc + 1) as Int32
                 } else {
                     branch_target_pc[cur.start_pc] = (pc + 1) as Int32
                 }
             }
-            // Patch forward branches targeting this control depth
+            // O(1)-amortized swap-remove patching of pending forward branches for this block!
             let closing_depth = top_idx
             var pk = 0
             while pk < pending_br_pc.len() {
                 if pending_br_ctrl_depth[pk] == closing_depth {
                     let bpc = pending_br_pc[pk]
                     branch_target_pc[bpc] = (pc + 1) as Int32
-                    pending_br_ctrl_depth[pk] = -1
+                    let last_p = pending_br_pc.len() - 1
+                    if pk < last_p {
+                        pending_br_pc[pk] = pending_br_pc[last_p]
+                        pending_br_ctrl_depth[pk] = pending_br_ctrl_depth[last_p]
+                    }
+                    discard pending_br_pc.pop()
+                    discard pending_br_ctrl_depth.pop()
+                } else {
+                    pk += 1
                 }
-                pk += 1
             }
             discard ctrls.pop()
-            push_types(vals, cur.results)
+            push_frame_results(vtags, vrefs, cur)
             if ctrls.len() == 0 {
                 break
             }
+            let parent = ctrls[ctrls.len() - 1]
+            cur_h = parent.height
+            cur_unreach = parent.unreachable
         } else if op == OP_BR || op == OP_BR_IF || op == OP_BR_ON_NULL || op == OP_BR_ON_NON_NULL {
             let depth = ins.imm_a as Int
             if depth < 0 || depth >= ctrls.len() {
@@ -896,53 +1123,51 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
             }
             let target_idx = ctrls.len() - 1 - depth
             let target_cf = ctrls[target_idx]
-            let lts = label_types_of(target_cf)
-            var saved_rv = ValType.unknown()
+            let l_arity = frame_label_arity(target_cf)
             if op == OP_BR_IF {
-                discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-                discard pop_types(vals, cur, lts, ctx, off)?
-                push_types(vals, lts)
+                discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+                discard pop_frame_label(vtags, vrefs, cur_h, cur_unreach, target_cf, ctx, off)?
+                push_frame_label(vtags, vrefs, target_cf)
             } else if op == OP_BR_ON_NULL {
-                let rv = pop_val(vals, cur, off)?
-                if !rv.is_ref() && (rv.kind as Int) != (ValKind.Unknown as Int) {
+                let rv_t = pop_tag(vtags, cur_h, cur_unreach, off)?
+                if rv_t < 100 && rv_t != 6 {
                     return Err(WasmError.validate(off, "br_on_null expects ref"))
                 }
-                saved_rv = rv
-                discard pop_types(vals, cur, lts, ctx, off)?
-                push_types(vals, lts)
-                if rv.is_ref() {
-                    vals.push(ValType.ref_of(RefType { nullable = false, exact = rv.ref_ty.exact, heap = rv.ref_ty.heap }))
+                discard pop_frame_label(vtags, vrefs, cur_h, cur_unreach, target_cf, ctx, off)?
+                push_frame_label(vtags, vrefs, target_cf)
+                if rv_t >= 100 {
+                    let rt = vrefs[rv_t - 100]
+                    push_ref_tag(vtags, vrefs, RefType { nullable = false, exact = rt.exact, heap = rt.heap })
                 } else {
-                    vals.push(rv)
+                    vtags.push(rv_t)
                 }
             } else if op == OP_BR_ON_NON_NULL {
+                let lts = frame_label_types(target_cf)
                 if lts.len() == 0 {
                     return Err(WasmError.validate(off, "br_on_non_null target label must expect at least one ref"))
                 }
-                let rv = pop_val(vals, cur, off)?
-                if !rv.is_ref() && (rv.kind as Int) != (ValKind.Unknown as Int) {
+                let rv_t = pop_tag(vtags, cur_h, cur_unreach, off)?
+                if rv_t < 100 && rv_t != 6 {
                     return Err(WasmError.validate(off, "br_on_non_null expects ref"))
                 }
-                let non_null_rv = if rv.is_ref() {
-                    ValType.ref_of(RefType { nullable = false, exact = rv.ref_ty.exact, heap = rv.ref_ty.heap })
+                if rv_t >= 100 {
+                    let rt = vrefs[rv_t - 100]
+                    push_ref_tag(vtags, vrefs, RefType { nullable = false, exact = rt.exact, heap = rt.heap })
                 } else {
-                    rv
+                    vtags.push(rv_t)
                 }
-                vals.push(non_null_rv)
-                discard pop_types(vals, cur, lts, ctx, off)?
-                // Fallthrough receives all label types EXCEPT the trailing ref (which was null and consumed)
+                discard pop_types_tags(vtags, vrefs, cur_h, cur_unreach, lts, ctx, off)?
                 var fi_b = 0
                 while fi_b + 1 < lts.len() {
-                    vals.push(lts[fi_b])
+                    vtags.push(encode_val_tag(lts[fi_b], vrefs))
                     fi_b += 1
                 }
             } else {
                 // OP_BR
-                discard pop_types(vals, cur, lts, ctx, off)?
-                mark_unreachable(vals, ctrls)
+                discard pop_frame_label(vtags, vrefs, cur_h, cur_unreach, target_cf, ctx, off)?
+                mark_unreachable_tags(vtags, ctrls, cur_h, cur_unreach)
             }
-            discard saved_rv
-            branch_arity[pc] = lts.len() as Int32
+            branch_arity[pc] = l_arity as Int32
             branch_keep_height[pc] = target_cf.height as Int32
             if target_cf.opcode == OP_LOOP {
                 branch_target_pc[pc] = (target_cf.start_pc + 1) as Int32
@@ -951,7 +1176,7 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
                 pending_br_ctrl_depth.push(target_idx)
             }
         } else if op == OP_BR_TABLE {
-            discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
+            discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
             let pstart = ins.imm_a as Int
             let cnt = ins.imm_b as Int
             let def_lbl = body.br_table_pool[pstart + cnt] as Int
@@ -959,37 +1184,35 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
                 return Err(WasmError.validate(off, "unknown default label in br_table"))
             }
             let def_cf = ctrls[ctrls.len() - 1 - def_lbl]
-            let def_lts = label_types_of(def_cf)
+            let def_arity = frame_label_arity(def_cf)
             var ti_br = 0
             while ti_br < cnt {
                 let lbl = body.br_table_pool[pstart + ti_br] as Int
                 if lbl < 0 || lbl >= ctrls.len() {
                     return Err(WasmError.validate(off, "unknown label in br_table"))
                 }
-                let lcf = ctrls[ctrls.len() - 1 - lbl]
-                if label_types_of(lcf).len() != def_lts.len() {
+                if frame_label_arity(ctrls[ctrls.len() - 1 - lbl]) != def_arity {
                     return Err(WasmError.validate(off, "br_table arity mismatch"))
                 }
                 ti_br += 1
             }
-            discard pop_types(vals, cur, def_lts, ctx, off)?
-            mark_unreachable(vals, ctrls)
+            discard pop_frame_label(vtags, vrefs, cur_h, cur_unreach, def_cf, ctx, off)?
+            mark_unreachable_tags(vtags, ctrls, cur_h, cur_unreach)
         } else if op == OP_RETURN {
-            let fn_cf = ctrls[0]
-            discard pop_types(vals, cur, fn_cf.results, ctx, off)?
-            mark_unreachable(vals, ctrls)
+            discard pop_frame_results(vtags, vrefs, cur_h, cur_unreach, ctrls[0], ctx, off)?
+            mark_unreachable_tags(vtags, ctrls, cur_h, cur_unreach)
         } else if op == OP_CALL || op == OP_RETURN_CALL {
             let fidx = ins.imm_a as Int
             if fidx < 0 || fidx >= ctx.func_types.len() {
                 return Err(WasmError.validate(off, "unknown function index"))
             }
             let callee = ctx.raw.types[ctx.func_types[fidx]].func_ty
-            discard pop_types(vals, cur, callee.params, ctx, off)?
+            discard pop_types_tags(vtags, vrefs, cur_h, cur_unreach, callee.params, ctx, off)?
             if op == OP_RETURN_CALL {
                 discard check_return_results_match(callee.results, ctrls[0].results, ctx, off)?
-                mark_unreachable(vals, ctrls)
+                mark_unreachable_tags(vtags, ctrls, cur_h, cur_unreach)
             } else {
-                push_types(vals, callee.results)
+                push_types_tags(vtags, vrefs, callee.results)
             }
         } else if op == OP_CALL_INDIRECT || op == OP_RETURN_CALL_INDIRECT {
             let tidx = ins.imm_a as Int
@@ -1003,15 +1226,15 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
             if !ref_is_subtype(ctx.table_types[tbl_idx], RefType.funcref(), ctx.raw.types, ctx.canon_ids) {
                 return Err(WasmError.validate(off, "call_indirect table must have funcref subtype"))
             }
-            let idx_ty = if ctx.table_is64[tbl_idx] { ValType.i64() } else { ValType.i32() }
-            discard pop_expect(vals, cur, idx_ty, ctx, off)?
+            let idx_tag = if ctx.table_is64[tbl_idx] { 1 } else { 0 }
+            discard pop_expect_tag(vtags, cur_h, cur_unreach, idx_tag, off)?
             let callee = ctx.raw.types[tidx].func_ty
-            discard pop_types(vals, cur, callee.params, ctx, off)?
+            discard pop_types_tags(vtags, vrefs, cur_h, cur_unreach, callee.params, ctx, off)?
             if op == OP_RETURN_CALL_INDIRECT {
                 discard check_return_results_match(callee.results, ctrls[0].results, ctx, off)?
-                mark_unreachable(vals, ctrls)
+                mark_unreachable_tags(vtags, ctrls, cur_h, cur_unreach)
             } else {
-                push_types(vals, callee.results)
+                push_types_tags(vtags, vrefs, callee.results)
             }
         } else if op == OP_CALL_REF || op == OP_RETURN_CALL_REF {
             let tidx = ins.imm_a as Int
@@ -1019,30 +1242,28 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
                 return Err(WasmError.validate(off, "unknown type in call_ref"))
             }
             let ref_expect = ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(tidx) })
-            discard pop_expect(vals, cur, ref_expect, ctx, off)?
+            discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ref_expect, ctx, off)?
             let callee = ctx.raw.types[tidx].func_ty
-            discard pop_types(vals, cur, callee.params, ctx, off)?
+            discard pop_types_tags(vtags, vrefs, cur_h, cur_unreach, callee.params, ctx, off)?
             if op == OP_RETURN_CALL_REF {
                 discard check_return_results_match(callee.results, ctrls[0].results, ctx, off)?
-                mark_unreachable(vals, ctrls)
+                mark_unreachable_tags(vtags, ctrls, cur_h, cur_unreach)
             } else {
-                push_types(vals, callee.results)
+                push_types_tags(vtags, vrefs, callee.results)
             }
-        } else if op == OP_DROP {
-            discard pop_val(vals, cur, off)?
         } else if op == OP_SELECT {
-            discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-            let t2 = pop_val(vals, cur, off)?
-            let t1 = pop_val(vals, cur, off)?
-            if (t1.kind as Int) != (ValKind.Unknown as Int) && (t2.kind as Int) != (ValKind.Unknown as Int) {
-                if !t1.is_num() && (t1.kind as Int) != (ValKind.V128 as Int) {
+            discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+            let t2 = pop_tag(vtags, cur_h, cur_unreach, off)?
+            let t1 = pop_tag(vtags, cur_h, cur_unreach, off)?
+            if t1 != 6 && t2 != 6 {
+                if t1 >= 100 || t2 >= 100 {
                     return Err(WasmError.validate(off, "untyped select only supports num/vec types"))
                 }
-                if !t1.eq(t2) {
+                if t1 != t2 {
                     return Err(WasmError.validate(off, "type mismatch in select"))
                 }
             }
-            vals.push(if (t1.kind as Int) == (ValKind.Unknown as Int) { t2 } else { t1 })
+            vtags.push(if t1 == 6 { t2 } else { t1 })
         } else if op == OP_SELECT_T {
             let start = ins.imm_a as Int
             let cnt = ins.imm_b as Int
@@ -1051,46 +1272,16 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
             }
             let t = body.select_types[start]
             discard check_valtype_bounds(t, ctx.raw.types.len())?
-            discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-            discard pop_expect(vals, cur, t, ctx, off)?
-            discard pop_expect(vals, cur, t, ctx, off)?
-            vals.push(t)
-        } else if op == OP_LOCAL_GET {
-            let lidx = ins.imm_a as Int
-            if lidx < 0 || lidx >= locals.len() {
-                return Err(WasmError.validate(off, "unknown local"))
-            }
-            if has_nondefault_local && !local_inits[lidx] {
-                return Err(WasmError.validate(off, "uninitialized local"))
-            }
-            vals.push(locals[lidx])
-        } else if op == OP_LOCAL_SET {
-            let lidx = ins.imm_a as Int
-            if lidx < 0 || lidx >= locals.len() {
-                return Err(WasmError.validate(off, "unknown local"))
-            }
-            discard pop_expect(vals, cur, locals[lidx], ctx, off)?
-            if has_nondefault_local && !local_inits[lidx] {
-                local_inits[lidx] = true
-                init_undo.push(lidx)
-            }
-        } else if op == OP_LOCAL_TEE {
-            let lidx = ins.imm_a as Int
-            if lidx < 0 || lidx >= locals.len() {
-                return Err(WasmError.validate(off, "unknown local"))
-            }
-            discard pop_expect(vals, cur, locals[lidx], ctx, off)?
-            if has_nondefault_local && !local_inits[lidx] {
-                local_inits[lidx] = true
-                init_undo.push(lidx)
-            }
-            vals.push(locals[lidx])
+            discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+            discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, t, ctx, off)?
+            discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, t, ctx, off)?
+            vtags.push(encode_val_tag(t, vrefs))
         } else if op == OP_GLOBAL_GET {
             let gidx = ins.imm_a as Int
             if gidx < 0 || gidx >= ctx.global_types.len() {
                 return Err(WasmError.validate(off, "unknown global"))
             }
-            vals.push(ctx.global_types[gidx])
+            vtags.push(encode_val_tag(ctx.global_types[gidx], vrefs))
         } else if op == OP_GLOBAL_SET {
             let gidx = ins.imm_a as Int
             if gidx < 0 || gidx >= ctx.global_types.len() {
@@ -1099,86 +1290,38 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
             if !ctx.global_mut[gidx] {
                 return Err(WasmError.validate(off, "global is immutable"))
             }
-            discard pop_expect(vals, cur, ctx.global_types[gidx], ctx, off)?
+            discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ctx.global_types[gidx], ctx, off)?
         } else if op == OP_TABLE_GET {
             let tidx = ins.imm_a as Int
             if tidx < 0 || tidx >= ctx.table_types.len() { return Err(WasmError.validate(off, "unknown table")) }
-            let idx_ty = if ctx.table_is64[tidx] { ValType.i64() } else { ValType.i32() }
-            discard pop_expect(vals, cur, idx_ty, ctx, off)?
-            vals.push(ValType.ref_of(ctx.table_types[tidx]))
+            let idx_tag = if ctx.table_is64[tidx] { 1 } else { 0 }
+            discard pop_expect_tag(vtags, cur_h, cur_unreach, idx_tag, off)?
+            push_ref_tag(vtags, vrefs, ctx.table_types[tidx])
         } else if op == OP_TABLE_SET {
             let tidx = ins.imm_a as Int
             if tidx < 0 || tidx >= ctx.table_types.len() { return Err(WasmError.validate(off, "unknown table")) }
-            discard pop_expect(vals, cur, ValType.ref_of(ctx.table_types[tidx]), ctx, off)?
-            let idx_ty = if ctx.table_is64[tidx] { ValType.i64() } else { ValType.i32() }
-            discard pop_expect(vals, cur, idx_ty, ctx, off)?
-        } else if op >= OP_I32_LOAD && op <= OP_I64_STORE32 {
-            let mem_idx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64) as Int
-            let align = (ins.imm_b & 0xFFi64) as Int
-            if mem_idx < 0 || mem_idx >= ctx.mem_is64.len() {
-                return Err(WasmError.validate(off, "unknown memory"))
-            }
-            let width = mem_access_width(op)
-            if align > 4 || (1 << align) > width {
-                return Err(WasmError.validate(off, "alignment must not be larger than natural"))
-            }
-            if !ctx.mem_is64[mem_idx] && (ins.imm_a as UInt64) > 0xFFFFFFFFu64 {
-                return Err(WasmError.validate(off, "offset out of range"))
-            }
-            let addr_ty = if ctx.mem_is64[mem_idx] { ValType.i64() } else { ValType.i32() }
-            if op <= OP_I64_LOAD32_U {
-                discard pop_expect(vals, cur, addr_ty, ctx, off)?
-                if op == OP_I32_LOAD || (op >= OP_I32_LOAD8_S && op <= OP_I32_LOAD16_U) {
-                    vals.push(ValType.i32())
-                } else if op == OP_I64_LOAD || (op >= OP_I64_LOAD8_S && op <= OP_I64_LOAD32_U) {
-                    vals.push(ValType.i64())
-                } else if op == OP_F32_LOAD {
-                    vals.push(ValType.f32())
-                } else {
-                    vals.push(ValType.f64())
-                }
-            } else {
-                let val_ty = if op == OP_I32_STORE || op == OP_I32_STORE8 || op == OP_I32_STORE16 {
-                    ValType.i32()
-                } else if op == OP_I64_STORE || op == OP_I64_STORE8 || op == OP_I64_STORE16 || op == OP_I64_STORE32 {
-                    ValType.i64()
-                } else if op == OP_F32_STORE {
-                    ValType.f32()
-                } else {
-                    ValType.f64()
-                }
-                discard pop_expect(vals, cur, val_ty, ctx, off)?
-                discard pop_expect(vals, cur, addr_ty, ctx, off)?
-            }
+            discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.ref_of(ctx.table_types[tidx]), ctx, off)?
+            let idx_tag = if ctx.table_is64[tidx] { 1 } else { 0 }
+            discard pop_expect_tag(vtags, cur_h, cur_unreach, idx_tag, off)?
         } else if op == OP_MEMORY_SIZE || op == OP_MEMORY_GROW {
             let mem_idx = ins.imm_a as Int
             if mem_idx < 0 || mem_idx >= ctx.mem_is64.len() {
                 return Err(WasmError.validate(off, "unknown memory"))
             }
-            let sz_ty = if ctx.mem_is64[mem_idx] { ValType.i64() } else { ValType.i32() }
+            let sz_tag = if ctx.mem_is64[mem_idx] { 1 } else { 0 }
             if op == OP_MEMORY_GROW {
-                discard pop_expect(vals, cur, sz_ty, ctx, off)?
+                discard pop_expect_tag(vtags, cur_h, cur_unreach, sz_tag, off)?
             }
-            vals.push(sz_ty)
-        } else if op == OP_I32_CONST {
-            vals.push(ValType.i32())
-        } else if op == OP_I64_CONST {
-            vals.push(ValType.i64())
-        } else if op == OP_F32_CONST {
-            vals.push(ValType.f32())
-        } else if op == OP_F64_CONST {
-            vals.push(ValType.f64())
-        } else if op >= OP_I32_EQZ && op <= OP_I64_EXTEND32_S {
-            validate_scalar_numeric(op, vals, cur, ctx, off)?
+            vtags.push(sz_tag)
         } else if op == OP_REF_NULL {
             let ridx = ins.imm_a as Int
-            vals.push(ValType.ref_of(body.ref_types[ridx]))
+            push_ref_tag(vtags, vrefs, body.ref_types[ridx])
         } else if op == OP_REF_IS_NULL {
-            let rv = pop_val(vals, cur, off)?
-            if !rv.is_ref() && (rv.kind as Int) != (ValKind.Unknown as Int) {
+            let rv_t = pop_tag(vtags, cur_h, cur_unreach, off)?
+            if rv_t < 100 && rv_t != 6 {
                 return Err(WasmError.validate(off, "ref.is_null expects ref"))
             }
-            vals.push(ValType.i32())
+            vtags.push(0)
         } else if op == OP_REF_FUNC {
             let fidx = ins.imm_a as Int
             if fidx < 0 || fidx >= ctx.func_types.len() {
@@ -1188,39 +1331,39 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
                 return Err(WasmError.validate(off, "undeclared function reference"))
             }
             let fti = ctx.func_types[fidx]
-            vals.push(ValType.ref_of(RefType { nullable = false, exact = false, heap = HeapType.concrete(fti) }))
+            push_ref_tag(vtags, vrefs, RefType { nullable = false, exact = false, heap = HeapType.concrete(fti) })
         } else if op == OP_REF_EQ {
             let eq_ty = ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.abstract(HeapKind.Eq) })
-            discard pop_expect(vals, cur, eq_ty, ctx, off)?
-            discard pop_expect(vals, cur, eq_ty, ctx, off)?
-            vals.push(ValType.i32())
+            discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, eq_ty, ctx, off)?
+            discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, eq_ty, ctx, off)?
+            vtags.push(0)
         } else if op == OP_REF_AS_NON_NULL {
-            let rv = pop_val(vals, cur, off)?
-            if !rv.is_ref() && (rv.kind as Int) != (ValKind.Unknown as Int) {
+            let rv_t = pop_tag(vtags, cur_h, cur_unreach, off)?
+            if rv_t < 100 && rv_t != 6 {
                 return Err(WasmError.validate(off, "ref.as_non_null expects ref"))
             }
-            if rv.is_ref() {
-                vals.push(ValType.ref_of(RefType { ..rv.ref_ty, nullable = false }))
+            if rv_t >= 100 {
+                let rt = vrefs[rv_t - 100]
+                push_ref_tag(vtags, vrefs, RefType { ..rt, nullable = false })
             } else {
-                vals.push(rv)
+                vtags.push(rv_t)
             }
         } else if op == OP_THROW {
             let tidx = ins.imm_a as Int
             if tidx < 0 || tidx >= ctx.tag_types.len() { return Err(WasmError.validate(off, "unknown tag")) }
             let tft = ctx.raw.types[ctx.tag_types[tidx]].func_ty
-            discard pop_types(vals, cur, tft.params, ctx, off)?
-            mark_unreachable(vals, ctrls)
+            discard pop_types_tags(vtags, vrefs, cur_h, cur_unreach, tft.params, ctx, off)?
+            mark_unreachable_tags(vtags, ctrls, cur_h, cur_unreach)
         } else if op == OP_THROW_REF {
-            discard pop_expect(vals, cur, ValType.ref_of(RefType.exnref()), ctx, off)?
-            mark_unreachable(vals, ctrls)
+            discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.ref_of(RefType.exnref()), ctx, off)?
+            mark_unreachable_tags(vtags, ctrls, cur_h, cur_unreach)
         } else if op >= OP_I32_TRUNC_SAT_F32_S && op <= OP_I64_MUL_WIDE_U {
-            validate_fc_op(ins, vals, cur, ctx, off)?
+            validate_fc_op(ins, vtags, vrefs, cur_h, cur_unreach, ctx, off)?
         } else if (op as Int) >= (OP_BASE_FD as Int) && (op as Int) < (OP_BASE_FE as Int) {
-            validate_simd_op(ins, body, vals, cur, ctx, off)?
+            validate_simd_op(ins, body, vtags, cur_h, cur_unreach, ctx, off)?
         } else if (op as Int) >= (OP_BASE_FE as Int) && (op as Int) < (OP_BASE_FB as Int) {
-            validate_atomic_op(ins, vals, cur, ctx, off)?
+            validate_atomic_op(ins, vtags, cur_h, cur_unreach, ctx, off)?
         } else if (op as Int) == (OP_BASE_FB as Int) + 0x18 || (op as Int) == (OP_BASE_FB as Int) + 0x19 {
-            // br_on_cast / br_on_cast_fail: flags lbl rt1 rt2
             let is_fail = (op as Int) == (OP_BASE_FB as Int) + 0x19
             let depth = ins.imm_a as Int
             let ridx = ins.imm_b as Int
@@ -1232,20 +1375,20 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
             }
             let target_idx = ctrls.len() - 1 - depth
             let target_cf = ctrls[target_idx]
-            let lts = label_types_of(target_cf)
+            let lts = frame_label_types(target_cf)
             if lts.len() == 0 { return Err(WasmError.validate(off, "br_on_cast label must expect ref")) }
-            discard pop_expect(vals, cur, ValType.ref_of(rt1), ctx, off)?
+            discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.ref_of(rt1), ctx, off)?
             let rt_diff = RefType { nullable = rt1.nullable && !rt2.nullable, exact = rt1.exact, heap = rt1.heap }
-            let br_ty = if is_fail { ValType.ref_of(rt_diff) } else { ValType.ref_of(rt2) }
-            let fall_ty = if is_fail { ValType.ref_of(rt2) } else { ValType.ref_of(rt_diff) }
-            vals.push(br_ty)
-            discard pop_types(vals, cur, lts, ctx, off)?
+            let br_rt = if is_fail { rt_diff } else { rt2 }
+            let fall_rt = if is_fail { rt2 } else { rt_diff }
+            push_ref_tag(vtags, vrefs, br_rt)
+            discard pop_types_tags(vtags, vrefs, cur_h, cur_unreach, lts, ctx, off)?
             var fi_c = 0
             while fi_c + 1 < lts.len() {
-                vals.push(lts[fi_c])
+                vtags.push(encode_val_tag(lts[fi_c], vrefs))
                 fi_c += 1
             }
-            vals.push(fall_ty)
+            push_ref_tag(vtags, vrefs, fall_rt)
             branch_arity[pc] = lts.len() as Int32
             branch_keep_height[pc] = target_cf.height as Int32
             if target_cf.opcode == OP_LOOP {
@@ -1255,11 +1398,11 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
                 pending_br_ctrl_depth.push(target_idx)
             }
         } else if (op as Int) >= (OP_BASE_FB as Int) {
-            validate_gc_op(ins, body, vals, cur, ctx, off)?
+            validate_gc_op(ins, body, vtags, vrefs, cur_h, cur_unreach, ctx, off)?
         }
 
-        if vals.len() > max_stack {
-            max_stack = vals.len()
+        if vtags.len() > max_stack {
+            max_stack = vtags.len()
         }
         pc += 1
     }
@@ -1273,78 +1416,78 @@ pure fn validate_func_body(ctx ValCtx, body FuncBody) Result[ValidatedFunc, Wasm
     })
 }
 
-pure fn validate_scalar_numeric(op UInt16, inout vals List[ValType], cur ControlFrame, ctx ValCtx, off Int) Result[Int, WasmError] {
+pure fn validate_scalar_numeric(op UInt16, inout vtags List[Int], cur_h Int, cur_unreach Bool, off Int) Result[Int, WasmError] {
     if op == OP_I32_EQZ {
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?; vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?; vtags.push(0)
     } else if op > OP_I32_EQZ && op <= OP_I32_GE_U {
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?; discard pop_expect(vals, cur, ValType.i32(), ctx, off)?; vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?; discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?; vtags.push(0)
     } else if op == OP_I64_EQZ {
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?; vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?; vtags.push(0)
     } else if op > OP_I64_EQZ && op <= OP_I64_GE_U {
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?; discard pop_expect(vals, cur, ValType.i64(), ctx, off)?; vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?; discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?; vtags.push(0)
     } else if op >= OP_F32_EQ && op <= OP_F32_GE {
-        discard pop_expect(vals, cur, ValType.f32(), ctx, off)?; discard pop_expect(vals, cur, ValType.f32(), ctx, off)?; vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 2, off)?; discard pop_expect_tag(vtags, cur_h, cur_unreach, 2, off)?; vtags.push(0)
     } else if op >= OP_F64_EQ && op <= OP_F64_GE {
-        discard pop_expect(vals, cur, ValType.f64(), ctx, off)?; discard pop_expect(vals, cur, ValType.f64(), ctx, off)?; vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 3, off)?; discard pop_expect_tag(vtags, cur_h, cur_unreach, 3, off)?; vtags.push(0)
     } else if op >= OP_I32_CLZ && op <= OP_I32_POPCNT {
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?; vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?; vtags.push(0)
     } else if op >= OP_I32_ADD && op <= OP_I32_ROTR {
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?; discard pop_expect(vals, cur, ValType.i32(), ctx, off)?; vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?; discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?; vtags.push(0)
     } else if op >= OP_I64_CLZ && op <= OP_I64_POPCNT {
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?; vals.push(ValType.i64())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?; vtags.push(1)
     } else if op >= OP_I64_ADD && op <= OP_I64_ROTR {
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?; discard pop_expect(vals, cur, ValType.i64(), ctx, off)?; vals.push(ValType.i64())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?; discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?; vtags.push(1)
     } else if op >= OP_F32_ABS && op <= OP_F32_SQRT {
-        discard pop_expect(vals, cur, ValType.f32(), ctx, off)?; vals.push(ValType.f32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 2, off)?; vtags.push(2)
     } else if op >= OP_F32_ADD && op <= OP_F32_COPYSIGN {
-        discard pop_expect(vals, cur, ValType.f32(), ctx, off)?; discard pop_expect(vals, cur, ValType.f32(), ctx, off)?; vals.push(ValType.f32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 2, off)?; discard pop_expect_tag(vtags, cur_h, cur_unreach, 2, off)?; vtags.push(2)
     } else if op >= OP_F64_ABS && op <= OP_F64_SQRT {
-        discard pop_expect(vals, cur, ValType.f64(), ctx, off)?; vals.push(ValType.f64())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 3, off)?; vtags.push(3)
     } else if op >= OP_F64_ADD && op <= OP_F64_COPYSIGN {
-        discard pop_expect(vals, cur, ValType.f64(), ctx, off)?; discard pop_expect(vals, cur, ValType.f64(), ctx, off)?; vals.push(ValType.f64())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 3, off)?; discard pop_expect_tag(vtags, cur_h, cur_unreach, 3, off)?; vtags.push(3)
     } else if op == OP_I32_WRAP_I64 {
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?; vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?; vtags.push(0)
     } else if op == OP_I32_TRUNC_F32_S || op == OP_I32_TRUNC_F32_U || op == OP_I32_REINTERPRET_F32 {
-        discard pop_expect(vals, cur, ValType.f32(), ctx, off)?; vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 2, off)?; vtags.push(0)
     } else if op == OP_I32_TRUNC_F64_S || op == OP_I32_TRUNC_F64_U {
-        discard pop_expect(vals, cur, ValType.f64(), ctx, off)?; vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 3, off)?; vtags.push(0)
     } else if op == OP_I64_EXTEND_I32_S || op == OP_I64_EXTEND_I32_U {
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?; vals.push(ValType.i64())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?; vtags.push(1)
     } else if op == OP_I64_TRUNC_F32_S || op == OP_I64_TRUNC_F32_U {
-        discard pop_expect(vals, cur, ValType.f32(), ctx, off)?; vals.push(ValType.i64())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 2, off)?; vtags.push(1)
     } else if op == OP_I64_TRUNC_F64_S || op == OP_I64_TRUNC_F64_U || op == OP_I64_REINTERPRET_F64 {
-        discard pop_expect(vals, cur, ValType.f64(), ctx, off)?; vals.push(ValType.i64())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 3, off)?; vtags.push(1)
     } else if op == OP_F32_CONVERT_I32_S || op == OP_F32_CONVERT_I32_U || op == OP_F32_REINTERPRET_I32 {
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?; vals.push(ValType.f32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?; vtags.push(2)
     } else if op == OP_F32_CONVERT_I64_S || op == OP_F32_CONVERT_I64_U {
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?; vals.push(ValType.f32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?; vtags.push(2)
     } else if op == OP_F32_DEMOTE_F64 {
-        discard pop_expect(vals, cur, ValType.f64(), ctx, off)?; vals.push(ValType.f32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 3, off)?; vtags.push(2)
     } else if op == OP_F64_CONVERT_I32_S || op == OP_F64_CONVERT_I32_U {
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?; vals.push(ValType.f64())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?; vtags.push(3)
     } else if op == OP_F64_CONVERT_I64_S || op == OP_F64_CONVERT_I64_U || op == OP_F64_REINTERPRET_I64 {
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?; vals.push(ValType.f64())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?; vtags.push(3)
     } else if op == OP_F64_PROMOTE_F32 {
-        discard pop_expect(vals, cur, ValType.f32(), ctx, off)?; vals.push(ValType.f64())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 2, off)?; vtags.push(3)
     } else if op == OP_I32_EXTEND8_S || op == OP_I32_EXTEND16_S {
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?; vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?; vtags.push(0)
     } else if op >= OP_I64_EXTEND8_S && op <= OP_I64_EXTEND32_S {
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?; vals.push(ValType.i64())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?; vtags.push(1)
     }
     Ok(0)
 }
 
-pure fn validate_fc_op(ins Instr, inout vals List[ValType], cur ControlFrame, ctx ValCtx, off Int) Result[Int, WasmError] {
+pure fn validate_fc_op(ins Instr, inout vtags List[Int], vrefs List[RefType], cur_h Int, cur_unreach Bool, ctx ValCtx, off Int) Result[Int, WasmError] {
     let op = ins.op
     let sub = (op as Int) - 0x0100
     if sub <= 1 {
-        discard pop_expect(vals, cur, ValType.f32(), ctx, off)?; vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 2, off)?; vtags.push(0)
     } else if sub <= 3 {
-        discard pop_expect(vals, cur, ValType.f64(), ctx, off)?; vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 3, off)?; vtags.push(0)
     } else if sub <= 5 {
-        discard pop_expect(vals, cur, ValType.f32(), ctx, off)?; vals.push(ValType.i64())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 2, off)?; vtags.push(1)
     } else if sub <= 7 {
-        discard pop_expect(vals, cur, ValType.f64(), ctx, off)?; vals.push(ValType.i64())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 3, off)?; vtags.push(1)
     } else if sub == 8 { // memory.init
         if !ctx.raw.has_data_count { return Err(WasmError.validate(off, "data count section required")) }
         let didx = ins.imm_a as Int
@@ -1352,10 +1495,10 @@ pure fn validate_fc_op(ins Instr, inout vals List[ValType], cur ControlFrame, ct
         if didx < 0 || didx >= ctx.raw.data_count || midx < 0 || midx >= ctx.mem_is64.len() {
             return Err(WasmError.validate(off, "unknown data/memory in memory.init"))
         }
-        let aty = if ctx.mem_is64[midx] { ValType.i64() } else { ValType.i32() }
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, aty, ctx, off)?
+        let at = if ctx.mem_is64[midx] { 1 } else { 0 }
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
     } else if sub == 9 { // data.drop
         if !ctx.raw.has_data_count { return Err(WasmError.validate(off, "data count section required")) }
         if (ins.imm_a as Int) < 0 || (ins.imm_a as Int) >= ctx.raw.data_count { return Err(WasmError.validate(off, "unknown data")) }
@@ -1363,19 +1506,19 @@ pure fn validate_fc_op(ins Instr, inout vals List[ValType], cur ControlFrame, ct
         let dm = ins.imm_a as Int
         let sm = ins.imm_b as Int
         if dm < 0 || dm >= ctx.mem_is64.len() || sm < 0 || sm >= ctx.mem_is64.len() { return Err(WasmError.validate(off, "unknown memory")) }
-        let dty = if ctx.mem_is64[dm] { ValType.i64() } else { ValType.i32() }
-        let sty = if ctx.mem_is64[sm] { ValType.i64() } else { ValType.i32() }
-        let nty = if ctx.mem_is64[dm] && ctx.mem_is64[sm] { ValType.i64() } else { ValType.i32() }
-        discard pop_expect(vals, cur, nty, ctx, off)?
-        discard pop_expect(vals, cur, sty, ctx, off)?
-        discard pop_expect(vals, cur, dty, ctx, off)?
+        let dt = if ctx.mem_is64[dm] { 1 } else { 0 }
+        let st = if ctx.mem_is64[sm] { 1 } else { 0 }
+        let nt = if ctx.mem_is64[dm] && ctx.mem_is64[sm] { 1 } else { 0 }
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, nt, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, st, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, dt, off)?
     } else if sub == 11 { // memory.fill
         let midx = ins.imm_a as Int
         if midx < 0 || midx >= ctx.mem_is64.len() { return Err(WasmError.validate(off, "unknown memory")) }
-        let aty = if ctx.mem_is64[midx] { ValType.i64() } else { ValType.i32() }
-        discard pop_expect(vals, cur, aty, ctx, off)?
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, aty, ctx, off)?
+        let at = if ctx.mem_is64[midx] { 1 } else { 0 }
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
     } else if sub == 12 { // table.init
         let eidx = ins.imm_a as Int
         let tidx = ins.imm_b as Int
@@ -1383,10 +1526,10 @@ pure fn validate_fc_op(ins Instr, inout vals List[ValType], cur ControlFrame, ct
         if !ref_is_subtype(ctx.raw.elems[eidx].elem_type, ctx.table_types[tidx], ctx.raw.types, ctx.canon_ids) {
             return Err(WasmError.validate(off, "type mismatch in table.init"))
         }
-        let aty = if ctx.table_is64[tidx] { ValType.i64() } else { ValType.i32() }
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, aty, ctx, off)?
+        let at = if ctx.table_is64[tidx] { 1 } else { 0 }
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
     } else if sub == 13 { // elem.drop
         if (ins.imm_a as Int) < 0 || (ins.imm_a as Int) >= ctx.raw.elems.len() { return Err(WasmError.validate(off, "unknown elem")) }
     } else if sub == 14 { // table.copy
@@ -1396,47 +1539,47 @@ pure fn validate_fc_op(ins Instr, inout vals List[ValType], cur ControlFrame, ct
         if !ref_is_subtype(ctx.table_types[st], ctx.table_types[dt], ctx.raw.types, ctx.canon_ids) {
             return Err(WasmError.validate(off, "type mismatch in table.copy"))
         }
-        let dty = if ctx.table_is64[dt] { ValType.i64() } else { ValType.i32() }
-        let sty = if ctx.table_is64[st] { ValType.i64() } else { ValType.i32() }
-        let nty = if ctx.table_is64[dt] && ctx.table_is64[st] { ValType.i64() } else { ValType.i32() }
-        discard pop_expect(vals, cur, nty, ctx, off)?
-        discard pop_expect(vals, cur, sty, ctx, off)?
-        discard pop_expect(vals, cur, dty, ctx, off)?
+        let dty = if ctx.table_is64[dt] { 1 } else { 0 }
+        let sty = if ctx.table_is64[st] { 1 } else { 0 }
+        let nty = if ctx.table_is64[dt] && ctx.table_is64[st] { 1 } else { 0 }
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, nty, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, sty, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, dty, off)?
     } else if sub == 15 { // table.grow
         let tidx = ins.imm_a as Int
         if tidx < 0 || tidx >= ctx.table_types.len() { return Err(WasmError.validate(off, "unknown table")) }
-        let aty = if ctx.table_is64[tidx] { ValType.i64() } else { ValType.i32() }
-        discard pop_expect(vals, cur, aty, ctx, off)?
-        discard pop_expect(vals, cur, ValType.ref_of(ctx.table_types[tidx]), ctx, off)?
-        vals.push(aty)
+        let at = if ctx.table_is64[tidx] { 1 } else { 0 }
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.ref_of(ctx.table_types[tidx]), ctx, off)?
+        vtags.push(at)
     } else if sub == 16 { // table.size
         let tidx = ins.imm_a as Int
         if tidx < 0 || tidx >= ctx.table_types.len() { return Err(WasmError.validate(off, "unknown table")) }
-        vals.push(if ctx.table_is64[tidx] { ValType.i64() } else { ValType.i32() })
+        vtags.push(if ctx.table_is64[tidx] { 1 } else { 0 })
     } else if sub == 17 { // table.fill
         let tidx = ins.imm_a as Int
         if tidx < 0 || tidx >= ctx.table_types.len() { return Err(WasmError.validate(off, "unknown table")) }
-        let aty = if ctx.table_is64[tidx] { ValType.i64() } else { ValType.i32() }
-        discard pop_expect(vals, cur, aty, ctx, off)?
-        discard pop_expect(vals, cur, ValType.ref_of(ctx.table_types[tidx]), ctx, off)?
-        discard pop_expect(vals, cur, aty, ctx, off)?
+        let at = if ctx.table_is64[tidx] { 1 } else { 0 }
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.ref_of(ctx.table_types[tidx]), ctx, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
     } else if sub == 19 || sub == 20 { // i64.add128 / i64.sub128
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?
-        vals.push(ValType.i64())
-        vals.push(ValType.i64())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?
+        vtags.push(1)
+        vtags.push(1)
     } else if sub == 21 || sub == 22 { // i64.mul_wide_s / i64.mul_wide_u
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?
-        vals.push(ValType.i64())
-        vals.push(ValType.i64())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?
+        vtags.push(1)
+        vtags.push(1)
     }
     Ok(0)
 }
 
-pure fn validate_simd_op(ins Instr, body FuncBody, inout vals List[ValType], cur ControlFrame, ctx ValCtx, off Int) Result[Int, WasmError] {
+pure fn validate_simd_op(ins Instr, body FuncBody, inout vtags List[Int], cur_h Int, cur_unreach Bool, ctx ValCtx, off Int) Result[Int, WasmError] {
     let sub = (ins.op as Int) - (OP_BASE_FD as Int)
     if sub <= 10 || sub == 92 || sub == 93 {
         let midx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64) as Int
@@ -1444,17 +1587,17 @@ pure fn validate_simd_op(ins Instr, body FuncBody, inout vals List[ValType], cur
         let align_log2 = (ins.imm_b & 0xFFi64) as Int
         let max_al = if sub == 0 { 4 } else if sub == 7 { 0 } else if sub == 8 { 1 } else if sub == 9 || sub == 92 { 2 } else { 3 }
         if align_log2 > max_al { return Err(WasmError.validate(off, "alignment must not be larger than natural")) }
-        let aty = if ctx.mem_is64[midx] { ValType.i64() } else { ValType.i32() }
-        discard pop_expect(vals, cur, aty, ctx, off)?
-        vals.push(ValType.v128())
+        let at = if ctx.mem_is64[midx] { 1 } else { 0 }
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
+        vtags.push(4)
     } else if sub == 11 { // v128.store
         let midx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64) as Int
         if midx < 0 || midx >= ctx.mem_is64.len() { return Err(WasmError.validate(off, "unknown memory")) }
         let align_log2 = (ins.imm_b & 0xFFi64) as Int
         if align_log2 > 4 { return Err(WasmError.validate(off, "alignment must not be larger than natural")) }
-        let aty = if ctx.mem_is64[midx] { ValType.i64() } else { ValType.i32() }
-        discard pop_expect(vals, cur, ValType.v128(), ctx, off)?
-        discard pop_expect(vals, cur, aty, ctx, off)?
+        let at = if ctx.mem_is64[midx] { 1 } else { 0 }
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 4, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
     } else if sub >= 84 && sub <= 87 { // v128.load{8,16,32,64}_lane
         let midx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64) as Int
         if midx < 0 || midx >= ctx.mem_is64.len() { return Err(WasmError.validate(off, "unknown memory")) }
@@ -1462,10 +1605,10 @@ pure fn validate_simd_op(ins Instr, body FuncBody, inout vals List[ValType], cur
         if align_log2 > (sub - 84) { return Err(WasmError.validate(off, "alignment must not be larger than natural")) }
         let max_l = if sub == 84 { 16 } else if sub == 85 { 8 } else if sub == 86 { 4 } else { 2 }
         if (ins.aux as Int) >= max_l { return Err(WasmError.validate(off, "invalid lane index")) }
-        let aty = if ctx.mem_is64[midx] { ValType.i64() } else { ValType.i32() }
-        discard pop_expect(vals, cur, ValType.v128(), ctx, off)?
-        discard pop_expect(vals, cur, aty, ctx, off)?
-        vals.push(ValType.v128())
+        let at = if ctx.mem_is64[midx] { 1 } else { 0 }
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 4, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
+        vtags.push(4)
     } else if sub >= 88 && sub <= 91 { // v128.store{8,16,32,64}_lane
         let midx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64) as Int
         if midx < 0 || midx >= ctx.mem_is64.len() { return Err(WasmError.validate(off, "unknown memory")) }
@@ -1473,11 +1616,11 @@ pure fn validate_simd_op(ins Instr, body FuncBody, inout vals List[ValType], cur
         if align_log2 > (sub - 88) { return Err(WasmError.validate(off, "alignment must not be larger than natural")) }
         let max_l = if sub == 88 { 16 } else if sub == 89 { 8 } else if sub == 90 { 4 } else { 2 }
         if (ins.aux as Int) >= max_l { return Err(WasmError.validate(off, "invalid lane index")) }
-        let aty = if ctx.mem_is64[midx] { ValType.i64() } else { ValType.i32() }
-        discard pop_expect(vals, cur, ValType.v128(), ctx, off)?
-        discard pop_expect(vals, cur, aty, ctx, off)?
+        let at = if ctx.mem_is64[midx] { 1 } else { 0 }
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 4, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
     } else if sub == 12 { // v128.const
-        vals.push(ValType.v128())
+        vtags.push(4)
     } else if sub == 13 || sub == 14 { // shuffle / swizzle
         if sub == 13 {
             let vidx = ins.imm_a as Int
@@ -1490,52 +1633,47 @@ pure fn validate_simd_op(ins Instr, body FuncBody, inout vals List[ValType], cur
                 li += 1
             }
         }
-        discard pop_expect(vals, cur, ValType.v128(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.v128(), ctx, off)?
-        vals.push(ValType.v128())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 4, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 4, off)?
+        vtags.push(4)
     } else if sub >= 15 && sub <= 20 { // splat
-        let st = if sub <= 17 { ValType.i32() } else if sub == 18 { ValType.i64() } else if sub == 19 { ValType.f32() } else { ValType.f64() }
-        discard pop_expect(vals, cur, st, ctx, off)?
-        vals.push(ValType.v128())
+        let st = if sub <= 17 { 0 } else if sub == 18 { 1 } else if sub == 19 { 2 } else { 3 }
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, st, off)?
+        vtags.push(4)
     } else if sub >= 21 && sub <= 34 { // extract_lane / replace_lane
         let is_extract = sub == 21 || sub == 22 || sub == 24 || sub == 25 || sub == 27 || sub == 29 || sub == 31 || sub == 33
         let max_l = if sub <= 23 { 16 } else if sub <= 26 { 8 } else if sub <= 28 { 4 } else if sub <= 30 { 2 } else if sub <= 32 { 4 } else { 2 }
         if (ins.imm_a as Int) < 0 || (ins.imm_a as Int) >= max_l {
             return Err(WasmError.validate(off, "invalid lane index"))
         }
-        let ltype = if sub <= 28 { ValType.i32() } else if sub <= 30 { ValType.i64() } else if sub <= 32 { ValType.f32() } else { ValType.f64() }
+        let ltag = if sub <= 28 { 0 } else if sub <= 30 { 1 } else if sub <= 32 { 2 } else { 3 }
         if is_extract {
-            discard pop_expect(vals, cur, ValType.v128(), ctx, off)?
-            vals.push(ltype)
+            discard pop_expect_tag(vtags, cur_h, cur_unreach, 4, off)?
+            vtags.push(ltag)
         } else {
-            discard pop_expect(vals, cur, ltype, ctx, off)?
-            discard pop_expect(vals, cur, ValType.v128(), ctx, off)?
-            vals.push(ValType.v128())
+            discard pop_expect_tag(vtags, cur_h, cur_unreach, ltag, off)?
+            discard pop_expect_tag(vtags, cur_h, cur_unreach, 4, off)?
+            vtags.push(4)
         }
     } else if sub == 82 || (sub >= 0x105 && sub <= 0x10C) || sub == 0x113 {
-        // Ternary v128 ops: v128.bitselect, relaxed_madd/nmadd, relaxed_laneselect, relaxed_dot_i8x16_i7x16_add_s
-        discard pop_expect(vals, cur, ValType.v128(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.v128(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.v128(), ctx, off)?
-        vals.push(ValType.v128())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 4, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 4, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 4, off)?
+        vtags.push(4)
     } else if sub == 83 || sub == 99 || sub == 100 || sub == 131 || sub == 132 || sub == 163 || sub == 164 || sub == 195 || sub == 196 {
-        // v128 -> i32 (any_true, all_true, bitmask)
-        discard pop_expect(vals, cur, ValType.v128(), ctx, off)?
-        vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 4, off)?
+        vtags.push(0)
     } else if sub == 107 || sub == 108 || sub == 109 || sub == 139 || sub == 140 || sub == 141 || sub == 171 || sub == 172 || sub == 173 || sub == 203 || sub == 204 || sub == 205 {
-        // Vector shifts: (v128, i32) -> v128
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.v128(), ctx, off)?
-        vals.push(ValType.v128())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 4, off)?
+        vtags.push(4)
     } else if sub == 77 || sub == 94 || sub == 95 || sub == 96 || sub == 97 || sub == 98 || (sub >= 103 && sub <= 106) || sub == 116 || sub == 117 || sub == 122 || (sub >= 124 && sub <= 129) || (sub >= 135 && sub <= 138) || sub == 148 || sub == 160 || sub == 161 || (sub >= 167 && sub <= 170) || sub == 192 || sub == 193 || (sub >= 199 && sub <= 202) || sub == 224 || sub == 225 || sub == 227 || sub == 236 || sub == 237 || sub == 239 || (sub >= 248 && sub <= 255) || (sub >= 0x101 && sub <= 0x104) {
-        // Unary v128 -> v128 (exact Core 2.0 + Relaxed SIMD set!)
-        discard pop_expect(vals, cur, ValType.v128(), ctx, off)?
-        vals.push(ValType.v128())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 4, off)?
+        vtags.push(4)
     } else {
-        // Binary (v128, v128) -> v128
-        discard pop_expect(vals, cur, ValType.v128(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.v128(), ctx, off)?
-        vals.push(ValType.v128())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 4, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 4, off)?
+        vtags.push(4)
     }
     Ok(0)
 }
@@ -1550,7 +1688,7 @@ pure fn atomic_natural_align_log2(sub Int) Int {
     1
 }
 
-pure fn validate_atomic_op(ins Instr, inout vals List[ValType], cur ControlFrame, ctx ValCtx, off Int) Result[Int, WasmError] {
+pure fn validate_atomic_op(ins Instr, inout vtags List[Int], cur_h Int, cur_unreach Bool, ctx ValCtx, off Int) Result[Int, WasmError] {
     let sub = (ins.op as Int) - (OP_BASE_FE as Int)
     if sub == 0x03 { return Ok(0) } // atomic.fence
     let midx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64) as Int
@@ -1559,47 +1697,47 @@ pure fn validate_atomic_op(ins Instr, inout vals List[ValType], cur ControlFrame
     if align_log2 != atomic_natural_align_log2(sub) {
         return Err(WasmError.validate(off, "atomic alignment must be natural"))
     }
-    let aty = if ctx.mem_is64[midx] { ValType.i64() } else { ValType.i32() }
+    let at = if ctx.mem_is64[midx] { 1 } else { 0 }
     if sub == 0x00 { // notify
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, aty, ctx, off)?
-        vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
+        vtags.push(0)
     } else if sub == 0x01 { // wait32
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, aty, ctx, off)?
-        vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
+        vtags.push(0)
     } else if sub == 0x02 { // wait64
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.i64(), ctx, off)?
-        discard pop_expect(vals, cur, aty, ctx, off)?
-        vals.push(ValType.i32())
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 1, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
+        vtags.push(0)
     } else if sub >= 0x10 && sub <= 0x16 { // atomic.load
-        discard pop_expect(vals, cur, aty, ctx, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
         let is64 = sub == 0x11 || sub >= 0x14
-        vals.push(if is64 { ValType.i64() } else { ValType.i32() })
+        vtags.push(if is64 { 1 } else { 0 })
     } else if sub >= 0x17 && sub <= 0x1D { // atomic.store
         let is64 = sub == 0x18 || sub >= 0x1B
-        discard pop_expect(vals, cur, if is64 { ValType.i64() } else { ValType.i32() }, ctx, off)?
-        discard pop_expect(vals, cur, aty, ctx, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, if is64 { 1 } else { 0 }, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
     } else if sub >= 0x1E && sub <= 0x47 { // atomic.rmw.*
         let is64 = ((sub - 0x1E) % 7 == 1) || ((sub - 0x1E) % 7 >= 4)
-        let vty = if is64 { ValType.i64() } else { ValType.i32() }
-        discard pop_expect(vals, cur, vty, ctx, off)?
-        discard pop_expect(vals, cur, aty, ctx, off)?
-        vals.push(vty)
+        let vt = if is64 { 1 } else { 0 }
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, vt, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
+        vtags.push(vt)
     } else { // cmpxchg (0x48..0x4E)
         let is64 = sub == 0x49 || sub >= 0x4C
-        let vty = if is64 { ValType.i64() } else { ValType.i32() }
-        discard pop_expect(vals, cur, vty, ctx, off)?
-        discard pop_expect(vals, cur, vty, ctx, off)?
-        discard pop_expect(vals, cur, aty, ctx, off)?
-        vals.push(vty)
+        let vt = if is64 { 1 } else { 0 }
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, vt, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, vt, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, at, off)?
+        vtags.push(vt)
     }
     Ok(0)
 }
 
-pure fn validate_gc_op(ins Instr, body FuncBody, inout vals List[ValType], cur ControlFrame, ctx ValCtx, off Int) Result[Int, WasmError] {
+pure fn validate_gc_op(ins Instr, body FuncBody, inout vtags List[Int], inout vrefs List[RefType], cur_h Int, cur_unreach Bool, ctx ValCtx, off Int) Result[Int, WasmError] {
     let sub = (ins.op as Int) - (OP_BASE_FB as Int)
     if sub == 0x00 || sub == 0x01 { // struct.new / struct.new_default
         let tidx = ins.imm_a as Int
@@ -1611,11 +1749,11 @@ pure fn validate_gc_op(ins Instr, body FuncBody, inout vals List[ValType], cur C
             var fi = fields.len() - 1
             while fi >= 0 {
                 let fvt = if (fields[fi].storage as Int) == (StorageKind.Val as Int) { fields[fi].val_ty } else { ValType.i32() }
-                discard pop_expect(vals, cur, fvt, ctx, off)?
+                discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, fvt, ctx, off)?
                 fi -= 1
             }
         }
-        vals.push(ValType.ref_of(RefType { nullable = false, exact = false, heap = HeapType.concrete(tidx) }))
+        push_ref_tag(vtags, vrefs, RefType { nullable = false, exact = false, heap = HeapType.concrete(tidx) })
     } else if sub >= 0x02 && sub <= 0x04 { // struct.get / get_s / get_u
         let tidx = ins.imm_a as Int
         let fidx = ins.imm_b as Int
@@ -1624,9 +1762,13 @@ pure fn validate_gc_op(ins Instr, body FuncBody, inout vals List[ValType], cur C
         }
         let fields = ctx.raw.types[tidx].fields
         if fidx < 0 || fidx >= fields.len() { return Err(WasmError.validate(off, "unknown struct field")) }
-        discard pop_expect(vals, cur, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(tidx) }), ctx, off)?
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(tidx) }), ctx, off)?
         let ft = fields[fidx]
-        vals.push(if (ft.storage as Int) == (StorageKind.Val as Int) { ft.val_ty } else { ValType.i32() })
+        if (ft.storage as Int) == (StorageKind.Val as Int) {
+            vtags.push(encode_val_tag(ft.val_ty, vrefs))
+        } else {
+            vtags.push(0)
+        }
     } else if sub == 0x05 { // struct.set
         let tidx = ins.imm_a as Int
         let fidx = ins.imm_b as Int
@@ -1639,8 +1781,8 @@ pure fn validate_gc_op(ins Instr, body FuncBody, inout vals List[ValType], cur C
         }
         let ft = fields[fidx]
         let vty = if (ft.storage as Int) == (StorageKind.Val as Int) { ft.val_ty } else { ValType.i32() }
-        discard pop_expect(vals, cur, vty, ctx, off)?
-        discard pop_expect(vals, cur, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(tidx) }), ctx, off)?
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, vty, ctx, off)?
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(tidx) }), ctx, off)?
     } else if sub == 0x06 || sub == 0x07 || sub == 0x08 { // array.new / new_default / new_fixed
         let tidx = ins.imm_a as Int
         if tidx < 0 || tidx >= ctx.raw.types.len() || (ctx.raw.types[tidx].comp_kind as Int) != (CompKind.Array as Int) {
@@ -1649,19 +1791,19 @@ pure fn validate_gc_op(ins Instr, body FuncBody, inout vals List[ValType], cur C
         let ef = ctx.raw.types[tidx].elem_field
         let evty = if (ef.storage as Int) == (StorageKind.Val as Int) { ef.val_ty } else { ValType.i32() }
         if sub == 0x06 {
-            discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-            discard pop_expect(vals, cur, evty, ctx, off)?
+            discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+            discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, evty, ctx, off)?
         } else if sub == 0x07 {
-            discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
+            discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
         } else {
             let n = ins.imm_b as Int
             var k = 0
             while k < n {
-                discard pop_expect(vals, cur, evty, ctx, off)?
+                discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, evty, ctx, off)?
                 k += 1
             }
         }
-        vals.push(ValType.ref_of(RefType { nullable = false, exact = false, heap = HeapType.concrete(tidx) }))
+        push_ref_tag(vtags, vrefs, RefType { nullable = false, exact = false, heap = HeapType.concrete(tidx) })
     } else if sub >= 0x0B && sub <= 0x0D { // array.get / get_s / get_u
         let tidx = ins.imm_a as Int
         if tidx < 0 || tidx >= ctx.raw.types.len() || (ctx.raw.types[tidx].comp_kind as Int) != (CompKind.Array as Int) {
@@ -1671,9 +1813,9 @@ pure fn validate_gc_op(ins Instr, body FuncBody, inout vals List[ValType], cur C
         let is_packed = (ef.storage as Int) != (StorageKind.Val as Int)
         if sub == 0x0B && is_packed { return Err(WasmError.validate(off, "array.get requires unpacked field")) }
         if (sub == 0x0C || sub == 0x0D) && !is_packed { return Err(WasmError.validate(off, "array.get_s/u requires packed field")) }
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(tidx) }), ctx, off)?
-        vals.push(if is_packed { ValType.i32() } else { ef.val_ty })
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(tidx) }), ctx, off)?
+        if is_packed { vtags.push(0) } else { vtags.push(encode_val_tag(ef.val_ty, vrefs)) }
     } else if sub == 0x0E { // array.set
         let tidx = ins.imm_a as Int
         if tidx < 0 || tidx >= ctx.raw.types.len() || (ctx.raw.types[tidx].comp_kind as Int) != (CompKind.Array as Int) {
@@ -1682,35 +1824,35 @@ pure fn validate_gc_op(ins Instr, body FuncBody, inout vals List[ValType], cur C
         let ef = ctx.raw.types[tidx].elem_field
         if !ef.mutable { return Err(WasmError.validate(off, "array is immutable")) }
         let evty = if (ef.storage as Int) == (StorageKind.Val as Int) { ef.val_ty } else { ValType.i32() }
-        discard pop_expect(vals, cur, evty, ctx, off)?
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(tidx) }), ctx, off)?
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, evty, ctx, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(tidx) }), ctx, off)?
     } else if sub == 0x0F { // array.len
-        discard pop_expect(vals, cur, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.abstract(HeapKind.Array) }), ctx, off)?
-        vals.push(ValType.i32())
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.abstract(HeapKind.Array) }), ctx, off)?
+        vtags.push(0)
     } else if sub == 0x1C { // ref.i31
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        vals.push(ValType.ref_of(RefType { nullable = false, exact = false, heap = HeapType.abstract(HeapKind.I31) }))
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        push_ref_tag(vtags, vrefs, RefType { nullable = false, exact = false, heap = HeapType.abstract(HeapKind.I31) })
     } else if sub == 0x1D || sub == 0x1E { // i31.get_s / i31.get_u
-        discard pop_expect(vals, cur, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.abstract(HeapKind.I31) }), ctx, off)?
-        vals.push(ValType.i32())
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.abstract(HeapKind.I31) }), ctx, off)?
+        vtags.push(0)
     } else if sub == 0x1A { // any.convert_extern
-        discard pop_expect(vals, cur, ValType.externref(), ctx, off)?
-        vals.push(ValType.ref_of(RefType.anyref()))
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.externref(), ctx, off)?
+        push_ref_tag(vtags, vrefs, RefType.anyref())
     } else if sub == 0x1B { // extern.convert_any
-        discard pop_expect(vals, cur, ValType.ref_of(RefType.anyref()), ctx, off)?
-        vals.push(ValType.externref())
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.ref_of(RefType.anyref()), ctx, off)?
+        push_ref_tag(vtags, vrefs, RefType.externref())
     } else if sub == 0x14 || sub == 0x15 { // ref.test / ref.test null
-        discard pop_val(vals, cur, off)?
-        vals.push(ValType.i32())
+        discard pop_tag(vtags, cur_h, cur_unreach, off)?
+        vtags.push(0)
     } else if sub == 0x16 || sub == 0x17 { // ref.cast / ref.cast null
-        discard pop_val(vals, cur, off)?
+        discard pop_tag(vtags, cur_h, cur_unreach, off)?
         let ridx = ins.imm_a as Int
-        vals.push(ValType.ref_of(body.ref_types[ridx]))
+        push_ref_tag(vtags, vrefs, body.ref_types[ridx])
     } else if sub == 0x18 || sub == 0x19 { // br_on_cast / br_on_cast_fail
         let ridx = ins.imm_b as Int
-        discard pop_val(vals, cur, off)?
-        vals.push(ValType.ref_of(body.ref_types[ridx]))
+        discard pop_tag(vtags, cur_h, cur_unreach, off)?
+        push_ref_tag(vtags, vrefs, body.ref_types[ridx])
     } else if sub == 0x10 { // array.fill
         let tidx = ins.imm_a as Int
         if tidx < 0 || tidx >= ctx.raw.types.len() || (ctx.raw.types[tidx].comp_kind as Int) != (CompKind.Array as Int) {
@@ -1719,10 +1861,10 @@ pure fn validate_gc_op(ins Instr, body FuncBody, inout vals List[ValType], cur C
         let ef = ctx.raw.types[tidx].elem_field
         if !ef.mutable { return Err(WasmError.validate(off, "array.fill requires mutable array")) }
         let evty = if (ef.storage as Int) == (StorageKind.Val as Int) { ef.val_ty } else { ValType.i32() }
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, evty, ctx, off)?
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(tidx) }), ctx, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, evty, ctx, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(tidx) }), ctx, off)?
     } else if sub == 0x11 { // array.copy dst_t src_t
         let dt = ins.imm_a as Int
         let st = ins.imm_b as Int
@@ -1741,11 +1883,11 @@ pure fn validate_gc_op(ins Instr, body FuncBody, inout vals List[ValType], cur C
         if (def_f.storage as Int) == (StorageKind.Val as Int) && !val_is_subtype(sef_f.val_ty, def_f.val_ty, ctx.raw.types, ctx.canon_ids) {
             return Err(WasmError.validate(off, "array.copy element type mismatch"))
         }
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(st) }), ctx, off)?
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(dt) }), ctx, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(st) }), ctx, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(dt) }), ctx, off)?
     } else if sub == 0x09 || sub == 0x0A { // array.new_data / array.new_elem
         let tidx = ins.imm_a as Int
         let sidx = ins.imm_b as Int
@@ -1767,9 +1909,9 @@ pure fn validate_gc_op(ins Instr, body FuncBody, inout vals List[ValType], cur C
                 return Err(WasmError.validate(off, "array.new_elem segment type mismatch"))
             }
         }
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        vals.push(ValType.ref_of(RefType { nullable = false, exact = false, heap = HeapType.concrete(tidx) }))
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        push_ref_tag(vtags, vrefs, RefType { nullable = false, exact = false, heap = HeapType.concrete(tidx) })
     } else if sub == 0x12 || sub == 0x13 { // array.init_data / array.init_elem
         let tidx = ins.imm_a as Int
         let sidx = ins.imm_b as Int
@@ -1792,10 +1934,10 @@ pure fn validate_gc_op(ins Instr, body FuncBody, inout vals List[ValType], cur C
                 return Err(WasmError.validate(off, "array.init_elem segment type mismatch"))
             }
         }
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.i32(), ctx, off)?
-        discard pop_expect(vals, cur, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(tidx) }), ctx, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_tag(vtags, cur_h, cur_unreach, 0, off)?
+        discard pop_expect_val(vtags, vrefs, cur_h, cur_unreach, ValType.ref_of(RefType { nullable = true, exact = false, heap = HeapType.concrete(tidx) }), ctx, off)?
     }
     Ok(0)
 }
