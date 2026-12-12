@@ -17,6 +17,10 @@
 #include <setjmp.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#include <stdio.h>
+#endif
 
 #if defined(__APPLE__)
 #include <pthread.h>
@@ -407,14 +411,64 @@ static uint64_t taut_a64_wasi_call_sync(
     void *mem0_base, taut_wasm_jit_ctx_t *ctx, int64_t fn_addr
 ) {
     __asm__ volatile(
-        "stp x29, x30, [sp, #-32]!\n"
+        "stp x29, x30, [sp, #-48]!\n"
         "stp x19, x21, [sp, #16]\n"
+        "stp x27, x28, [sp, #32]\n"
         "mov x19, x4\n"
         "mov x21, x5\n"
+        "mov x27, x4\n"
+        "mov x28, x5\n"
         "blr x6\n"
+        "ldp x27, x28, [sp, #32]\n"
         "ldp x19, x21, [sp, #16]\n"
+        "ldp x29, x30, [sp], #48\n"
+        "ret\n"
+    );
+}
+
+__attribute__((naked))
+static uint64_t taut_a64_call2_pinned(
+    uint64_t a0, uint64_t a1, void *mem0_base, taut_wasm_jit_ctx_t *ctx, int64_t fn_addr
+) {
+    __asm__ volatile(
+        "stp x29, x30, [sp, #-32]!\n"
+        "stp x27, x28, [sp, #16]\n"
+        "mov x27, x2\n"
+        "mov x28, x3\n"
+        "blr x4\n"
+        "ldp x27, x28, [sp, #16]\n"
         "ldp x29, x30, [sp], #32\n"
         "ret\n"
+    );
+}
+#elif defined(__x86_64__)
+static uint64_t *taut_wasm_fiber_yield_host(taut_wasm_jit_ctx_t *ctx, uint64_t imp_idx, uint64_t nargs, uint64_t nrets, uint64_t *vsp) {
+    (void)ctx; (void)imp_idx; (void)nargs; (void)nrets; return vsp;
+}
+static void taut_wasm_fiber_yield_trap(taut_wasm_jit_ctx_t *ctx, uint64_t trap_code) {
+    if (ctx) {
+        ctx->trap_code = trap_code;
+        if (ctx->in_nested_call) {
+            _longjmp(g_wasm_trap_env, 1);
+        }
+    }
+}
+__attribute__((naked))
+static uint64_t taut_x64_call2_pinned(
+    uint64_t a0, uint64_t a1, void *mem0_base, taut_wasm_jit_ctx_t *ctx, int64_t fn_addr
+) {
+    __asm__ volatile(
+        "push %%r14\n"
+        "push %%r15\n"
+        "sub $8, %%rsp\n"
+        "mov %%rdx, %%r14\n"
+        "mov %%rcx, %%r15\n"
+        "call *%%r8\n"
+        "add $8, %%rsp\n"
+        "pop %%r15\n"
+        "pop %%r14\n"
+        "ret\n"
+        ::: "memory"
     );
 }
 #else
@@ -422,7 +476,12 @@ static uint64_t *taut_wasm_fiber_yield_host(taut_wasm_jit_ctx_t *ctx, uint64_t i
     (void)ctx; (void)imp_idx; (void)nargs; (void)nrets; return vsp;
 }
 static void taut_wasm_fiber_yield_trap(taut_wasm_jit_ctx_t *ctx, uint64_t trap_code) {
-    if (ctx) ctx->trap_code = trap_code;
+    if (ctx) {
+        ctx->trap_code = trap_code;
+        if (ctx->in_nested_call) {
+            _longjmp(g_wasm_trap_env, 1);
+        }
+    }
 }
 #endif
 
@@ -528,6 +587,33 @@ uint64_t taut_wasm_jit_call2(int64_t fn_addr, uint64_t a0, uint64_t a1, int64_t 
     }
     g_wasm_trap_ctx = prev;
     return 0;
+}
+
+// Kova Tier-2 JIT entry trampoline: binds pinned context registers (`x28=ctx, x27=mem0_base` on ARM64;
+// `r15=ctx, r14=mem0_base` on x86_64) and arms trap-unwind longjmp for both guard-page and explicit traps!
+uint64_t taut_wasm_jit_call2_pinned(int64_t fn_addr, uint64_t a0, uint64_t a1, int64_t ctx_addr) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    if (!ctx || fn_addr == 0) return 0;
+#if defined(__aarch64__) || defined(__x86_64__)
+    taut_wasm_jit_ctx_t *prev = g_wasm_trap_ctx;
+    uint64_t prev_nested = ctx->in_nested_call;
+    g_wasm_trap_ctx = ctx;
+    ctx->in_nested_call = 1;
+    uint64_t r = 0;
+    if (_setjmp(g_wasm_trap_env) == 0) {
+#if defined(__aarch64__)
+        r = taut_a64_call2_pinned(a0, a1, ctx->mem0_base, ctx, fn_addr);
+#else
+        r = taut_x64_call2_pinned(a0, a1, ctx->mem0_base, ctx, fn_addr);
+#endif
+    }
+    ctx->in_nested_call = prev_nested;
+    g_wasm_trap_ctx = prev;
+    return r;
+#else
+    (void)a0; (void)a1;
+    return 0;
+#endif
 }
 
 int64_t taut_wasm_ctx_new_ex(int64_t mem_bytes, int64_t mem_max_bytes, int64_t page_bytes, int64_t num_globals, int64_t need_gc) {
@@ -658,6 +744,8 @@ int64_t taut_wasm_wasi_start_args(int64_t ctx_addr, int64_t entry_fn_addr, uint6
     ctx->jit_regs[3] = (uint64_t)(uintptr_t)ctx->vstack_base;           // x22 (entry args ptr)
     ctx->jit_regs[4] = (uint64_t)(uintptr_t)entry_fn_addr;              // x23 (entry)
     ctx->jit_regs[5] = (uint64_t)(uintptr_t)&taut_wasm_fiber_done;      // x24 (done fn)
+    ctx->jit_regs[8] = (uint64_t)(uintptr_t)ctx->mem0_base;             // x27 (Kova pinned slot 1 = mem0_base)
+    ctx->jit_regs[9] = (uint64_t)(uintptr_t)ctx;                        // x28 (Kova pinned slot 0 = vmctx)
     ctx->jit_regs[11] = (uint64_t)(uintptr_t)&taut_a64_fiber_trampoline; // x30 (lr)
     ctx->jit_regs[12] = (uint64_t)(uintptr_t)(ctx->jit_stack + TAUT_WASM_JIT_STACK_BYTES - 16); // sp
     ctx->trap_code = 0;
@@ -1039,5 +1127,121 @@ void taut_wasm_host_argv_copy(int64_t idx, uint8_t *dst, int64_t cap) {
     memcpy(dst, s, n);
 #else
     (void)idx; (void)dst; (void)cap;
+#endif
+}
+
+// =========================================================================
+// Dynamic `libkova` Tier-2 Optimizing JIT Bridge (`dlopen` — ZERO link-time dependency!).
+// Gracefully falls back to Tier-1 if `libkova.{dylib,so}` (ABI >= 700) is not present.
+// =========================================================================
+#if !defined(_WIN32)
+typedef int64_t (*kova_abi_version_fn)(void);
+typedef int64_t (*kova_jit_compile_kbc_buf_fn)(
+    const uint8_t *kbc_ptr,
+    int64_t kbc_len,
+    int64_t target_id,
+    int64_t opt_level,
+    uint8_t *out_code_buf,
+    int64_t out_code_cap,
+    uint8_t *out_meta_buf,
+    int64_t out_meta_cap
+);
+
+static pthread_once_t g_kova_once = PTHREAD_ONCE_INIT;
+static kova_jit_compile_kbc_buf_fn g_kova_jit_compile = NULL;
+static int64_t g_kova_abi_ver = 0;
+
+static int taut_wasm_try_load_kova_path(const char *path) {
+    if (!path || !path[0]) return 0;
+    void *h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return 0;
+    kova_abi_version_fn abi_fn = (kova_abi_version_fn)dlsym(h, "kova_abi_version");
+    kova_jit_compile_kbc_buf_fn jit_fn = (kova_jit_compile_kbc_buf_fn)dlsym(h, "kova_jit_compile_kbc_buf");
+    if (!abi_fn || !jit_fn) {
+        dlclose(h);
+        return 0;
+    }
+    int64_t ver = abi_fn();
+    if (ver < 700) {
+        dlclose(h);
+        return 0;
+    }
+    g_kova_abi_ver = ver;
+    g_kova_jit_compile = jit_fn;
+    return 1;
+}
+
+static void taut_wasm_kova_init_once(void) {
+    const char *env_dis = getenv("TAUT_WASMVM_NO_TIER2");
+    if (env_dis && (env_dis[0] == '1' || env_dis[0] == 't' || env_dis[0] == 'T')) {
+        return;
+    }
+    const char *env_path = getenv("TAUT_WASMVM_LIBKOVA");
+    if (env_path && env_path[0]) {
+        if (taut_wasm_try_load_kova_path(env_path)) return;
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        char buf[1024];
+#if defined(__APPLE__)
+        snprintf(buf, sizeof(buf), "%s/.local/lib/libkova.dylib", home);
+#else
+        snprintf(buf, sizeof(buf), "%s/.local/lib/libkova.so", home);
+#endif
+        if (taut_wasm_try_load_kova_path(buf)) return;
+    }
+#if defined(__APPLE__)
+    if (taut_wasm_try_load_kova_path("libkova.dylib")) return;
+    (void)taut_wasm_try_load_kova_path("/usr/local/lib/libkova.dylib");
+#else
+    if (taut_wasm_try_load_kova_path("libkova.so")) return;
+    (void)taut_wasm_try_load_kova_path("/usr/local/lib/libkova.so");
+#endif
+}
+#endif
+
+int64_t taut_wasm_kova_jit_available(void) {
+#if !defined(_WIN32)
+    pthread_once(&g_kova_once, taut_wasm_kova_init_once);
+    return g_kova_jit_compile != NULL ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
+int64_t taut_wasm_kova_host_target_id(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return 1;
+#elif defined(__linux__) && defined(__aarch64__)
+    return 7;
+#elif defined(__APPLE__) && defined(__x86_64__)
+    return 11;
+#elif defined(__linux__) && defined(__x86_64__)
+    return 5;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    return 9;
+#else
+    return 0;
+#endif
+}
+
+int64_t taut_wasm_kova_jit_compile(
+    const uint8_t *kbc_ptr,
+    int64_t kbc_len,
+    int64_t target_id,
+    int64_t opt_level,
+    uint8_t *out_code_buf,
+    int64_t out_code_cap,
+    uint8_t *out_meta_buf,
+    int64_t out_meta_cap
+) {
+#if !defined(_WIN32)
+    pthread_once(&g_kova_once, taut_wasm_kova_init_once);
+    if (!g_kova_jit_compile) return -99;
+    return g_kova_jit_compile(kbc_ptr, kbc_len, target_id, opt_level, out_code_buf, out_code_cap, out_meta_buf, out_meta_cap);
+#else
+    (void)kbc_ptr; (void)kbc_len; (void)target_id; (void)opt_level;
+    (void)out_code_buf; (void)out_code_cap; (void)out_meta_buf; (void)out_meta_cap;
+    return -99;
 #endif
 }

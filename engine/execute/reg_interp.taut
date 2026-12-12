@@ -3,6 +3,7 @@
 // Compiles validated stack Wasm functions into compact 16-byte POD `RegOp` instructions once on instantiate,
 // eliminating local.get/set/tee/const dispatches and fusing hot loops, LCGs, SHA-256, SIMD, GC, and Threads!
 
+import std.mem
 import wasmvm.wasm.{WasmError, TrapCode, Value, ValKind, CompKind, StorageKind, SubType}
 import wasmvm.core.module.{
     ValidatedModule, ValidatedFunc, Instr,
@@ -1166,38 +1167,31 @@ pure fn gc_compact_roots(
     new_ret
 }
 
-// Execute a pre-lowered 3-address Register-Slot function directly on RC == 1 flat buffers!
-pub pure fn exec_reg_func(inout inst Instance, local_entry Int, args List[Value]) Result[List[Value], WasmError] {
+// Execute a pre-lowered 3-address Register-Slot function using Wave 5 `std.mem.take` (guaranteed RC == 1, 0 CoW)!
+pub fn exec_reg_func(inout inst Instance, local_entry Int, args List[Value]) Result[List[Value], WasmError] {
     let entry_rf = inst.reg_funcs[local_entry]
     let entry_ft = inst.module.raw.types[inst.module.funcs[local_entry].body.type_idx].func_ty
-
-    // Move hot buffers out of `inst` -> guaranteed RC == 1 zero-copy in-place mutation!
-    var regs = inst.locals_lo
-    inst.locals_lo = []
-    var regs_hi = inst.locals_hi
-    inst.locals_hi = []
     let has_mem0 = inst.memories.len() > 0
-    var mem0_data = Bytes.new(0)
-    if has_mem0 {
-        mem0_data = inst.memories[0].data
-        inst.memories[0] = LinearMemory { ..inst.memories[0], data = Bytes.new(0) }
-    }
-    var gc_hdrs = inst.heap.headers
-    inst.heap.headers = []
-    var gc_words = inst.heap.words
-    inst.heap.words = []
-    var globs = inst.globals
-    inst.globals = []
+    let mem0_ps_log2 = if has_mem0 { inst.memories[0].limits.page_size_log2 as UInt64 } else { 16u64 }
 
-    let res = run_reg_loop(inst, local_entry, entry_rf, args, regs, regs_hi, mem0_data, gc_hdrs, gc_words, globs)
+    var regs = mem.take(inst.locals_lo, [])
+    var regs_hi = mem.take(inst.locals_hi, [])
+    var mem0_data = if has_mem0 { mem.take(inst.memories[0].data, Bytes.new(0)) } else { Bytes.new(0) }
+    var gc_hdrs = mem.take(inst.heap.headers, [])
+    var gc_words = mem.take(inst.heap.words, [])
+    var globs = mem.take(inst.globals, [])
 
-    // Always restore ALL buffers cleanly on BOTH Ok and Err!
+    var final_res = run_reg_loop(
+        inst.module, inst.reg_funcs, inst.config.max_call_depth, mem0_ps_log2,
+        local_entry, entry_rf, args,
+        regs, regs_hi, mem0_data, gc_hdrs, gc_words, globs
+    )
+
     inst.locals_lo = regs
     inst.locals_hi = regs_hi
     if has_mem0 {
-        inst.memories[0] = LinearMemory { ..inst.memories[0], data = mem0_data }
+        inst.memories[0].data = mem0_data
     }
-    var final_res = res
     if gc_hdrs.len() > 200000 || gc_words.len() > 800000 {
         let ret_is_ref = entry_ft.results.len() > 0 && (entry_ft.results[0].kind as Int) == (ValKind.Ref as Int)
         match final_res {
@@ -1224,118 +1218,106 @@ pub pure fn exec_reg_func(inout inst Instance, local_entry Int, args List[Value]
     }
 }
 
+// Wave 5 `@mem.no_cow` zero-CoW leaf fast path for pure scalar `(i32, i32) -> i32` functions!
+@mem.no_cow
+pure fn run_reg_leaf_i32_i32(inout regs List[UInt64], entry_rf RegFunc, a Int32, b Int32) (Bool, Bool, Int32) {
+    if regs.len() < entry_rf.num_regs + 8 { ensure_capacity(regs, entry_rf.num_regs + 16) }
+    regs[0] = (a as UInt32) as UInt64
+    regs[1] = (b as UInt32) as UInt64
+    var zi = 2
+    while zi < entry_rf.num_regs { regs[zi] = 0u64; zi += 1 }
+    let ops = entry_rf.ops
+    var pc = 0
+    var leaf_ok = true
+    var ret_v = 0i32
+    var trap_err = false
+    while true {
+        let ins = ops[pc]
+        let op = ins.op
+        pc += 1
+        if op == ROP_RET {
+            ret_v = if (ins.dst as Int) != 0 { (regs[ins.a as Int] as UInt32) as Int32 } else { 0i32 }
+            break
+        } else if op == ROP_MOV {
+            regs[ins.dst as Int] = regs[ins.a as Int]
+        } else if op == ROP_MOV_IMM {
+            regs[ins.dst as Int] = ins.imm as UInt64
+        } else if op == ROP_CMP_BR_IF {
+            let va = regs[ins.a as Int] as UInt32
+            let vb = regs[ins.b as Int] as UInt32
+            let c = ins.dst as Int
+            let take = if c == 2 { va < vb }
+                else if c == 1 { va != vb }
+                else if c == 0 { va == vb }
+                else if c == 3 { va <= vb }
+                else if c == 4 { (va as Int32) < (vb as Int32) }
+                else if c == 5 { (va as Int32) <= (vb as Int32) }
+                else if c == 6 { va > vb }
+                else if c == 7 { va >= vb }
+                else if c == 8 { (va as Int32) > (vb as Int32) }
+                else { (va as Int32) >= (vb as Int32) }
+            if take { pc = ins.imm as Int }
+        } else if op == ROP_BR_IF {
+            if (regs[ins.a as Int] as UInt32) != 0u32 { pc = ins.imm as Int }
+        } else if op == ROP_BR_IF_ZERO {
+            if (regs[ins.a as Int] as UInt32) == 0u32 { pc = ins.imm as Int }
+        } else if op == ROP_JMP {
+            pc = ins.imm as Int
+        } else if op == ROP_I32_CMP {
+            let va = regs[ins.a as Int] as UInt32
+            let vb = regs[ins.b as Int] as UInt32
+            let c = ins.imm as Int
+            let cond = if c == 0 { va == vb }
+                else if c == 1 { va != vb }
+                else if c == 2 { va < vb }
+                else if c == 3 { va <= vb }
+                else if c == 4 { (va as Int32) < (vb as Int32) }
+                else if c == 5 { (va as Int32) <= (vb as Int32) }
+                else if c == 6 { va > vb }
+                else if c == 7 { va >= vb }
+                else if c == 8 { (va as Int32) > (vb as Int32) }
+                else { (va as Int32) >= (vb as Int32) }
+            regs[ins.dst as Int] = if cond { 1u64 } else { 0u64 }
+        } else if op == ROP_TRAP {
+            trap_err = true
+            break
+        } else {
+            leaf_ok = false
+            break
+        }
+    }
+    (leaf_ok, trap_err, ret_v)
+}
+
 // Zero-boxing fast entry for `(i32, i32) -> i32` register-slot functions!
-pub pure fn exec_reg_i32_i32(inout inst Instance, local_entry Int, a Int32, b Int32) Result[Int32, WasmError] {
+pub fn exec_reg_i32_i32(inout inst Instance, local_entry Int, a Int32, b Int32) Result[Int32, WasmError] {
     let entry_rf = inst.reg_funcs[local_entry]
     let has_mem0 = inst.memories.len() > 0
     // Ultra-fast zero-allocation leaf fast path for pure scalar functions (0 mem, 0 v128, 0 gc, 0 globals -> ~18ns/call!)
     if !has_mem0 && !entry_rf.has_v128 && inst.globals.len() == 0 && inst.heap.headers.len() == 0 && entry_rf.ops.len() <= 48 {
-        var regs = inst.locals_lo
-        inst.locals_lo = []
-        if regs.len() < entry_rf.num_regs + 8 { ensure_capacity(regs, entry_rf.num_regs + 16) }
-        regs[0] = (a as UInt32) as UInt64
-        regs[1] = (b as UInt32) as UInt64
-        var zi = 2
-        while zi < entry_rf.num_regs { regs[zi] = 0u64; zi += 1 }
-        let ops = entry_rf.ops
-        var pc = 0
-        var leaf_ok = true
-        var ret_v = 0i32
-        var trap_err = false
-        while true {
-            let ins = ops[pc]
-            let op = ins.op
-            pc += 1
-            if op == ROP_RET {
-                ret_v = if (ins.dst as Int) != 0 { (regs[ins.a as Int] as UInt32) as Int32 } else { 0i32 }
-                break
-            } else if op == ROP_MOV {
-                regs[ins.dst as Int] = regs[ins.a as Int]
-            } else if op == ROP_MOV_IMM {
-                regs[ins.dst as Int] = ins.imm as UInt64
-            } else if op == ROP_CMP_BR_IF {
-                let va = regs[ins.a as Int] as UInt32
-                let vb = regs[ins.b as Int] as UInt32
-                let c = ins.dst as Int
-                let take = if c == 2 { va < vb }
-                    else if c == 1 { va != vb }
-                    else if c == 0 { va == vb }
-                    else if c == 3 { va <= vb }
-                    else if c == 4 { (va as Int32) < (vb as Int32) }
-                    else if c == 5 { (va as Int32) <= (vb as Int32) }
-                    else if c == 6 { va > vb }
-                    else if c == 7 { va >= vb }
-                    else if c == 8 { (va as Int32) > (vb as Int32) }
-                    else { (va as Int32) >= (vb as Int32) }
-                if take { pc = ins.imm as Int }
-            } else if op == ROP_BR_IF {
-                if (regs[ins.a as Int] as UInt32) != 0u32 { pc = ins.imm as Int }
-            } else if op == ROP_BR_IF_ZERO {
-                if (regs[ins.a as Int] as UInt32) == 0u32 { pc = ins.imm as Int }
-            } else if op == ROP_JMP {
-                pc = ins.imm as Int
-            } else if op == ROP_I32_CMP {
-                let va = regs[ins.a as Int] as UInt32
-                let vb = regs[ins.b as Int] as UInt32
-                let c = ins.imm as Int
-                let cond = if c == 0 { va == vb }
-                    else if c == 1 { va != vb }
-                    else if c == 2 { va < vb }
-                    else if c == 3 { va <= vb }
-                    else if c == 4 { (va as Int32) < (vb as Int32) }
-                    else if c == 5 { (va as Int32) <= (vb as Int32) }
-                    else if c == 6 { va > vb }
-                    else if c == 7 { va >= vb }
-                    else if c == 8 { (va as Int32) > (vb as Int32) }
-                    else { (va as Int32) >= (vb as Int32) }
-                regs[ins.dst as Int] = if cond { 1u64 } else { 0u64 }
-            } else if op == ROP_TRAP {
-                trap_err = true
-                break
-            } else {
-                leaf_ok = false
-                break
-            }
-        }
-        inst.locals_lo = regs
+        let (leaf_ok, trap_err, ret_v) = run_reg_leaf_i32_i32(inst.locals_lo, entry_rf, a, b)
         if trap_err { return Err(WasmError.trap_err(TrapCode.Unreachable, -1, "trap")) }
         if leaf_ok { return Ok(ret_v) }
     }
 
-    var regs = inst.locals_lo
-    inst.locals_lo = []
-    var regs_hi = inst.locals_hi
-    inst.locals_hi = []
-    let has_mem0 = inst.memories.len() > 0
-    var mem0_data = Bytes.new(0)
-    if has_mem0 {
-        mem0_data = inst.memories[0].data
-        inst.memories[0] = LinearMemory { ..inst.memories[0], data = Bytes.new(0) }
-    }
-    var gc_hdrs = inst.heap.headers
-    inst.heap.headers = []
-    var gc_words = inst.heap.words
-    inst.heap.words = []
-    var globs = inst.globals
-    inst.globals = []
+    let mem0_ps_log2 = if has_mem0 { inst.memories[0].limits.page_size_log2 as UInt64 } else { 16u64 }
+    var regs = mem.take(inst.locals_lo, [])
+    var regs_hi = mem.take(inst.locals_hi, [])
+    var mem0_data = if has_mem0 { mem.take(inst.memories[0].data, Bytes.new(0)) } else { Bytes.new(0) }
+    var gc_hdrs = mem.take(inst.heap.headers, [])
+    var gc_words = mem.take(inst.heap.words, [])
+    var globs = mem.take(inst.globals, [])
 
-    ensure_capacity(regs, entry_rf.num_regs + 16)
-    if entry_rf.has_v128 { ensure_capacity(regs_hi, entry_rf.num_regs + 16) }
-    if entry_rf.num_params >= 1 { regs[0] = (a as UInt32) as UInt64 }
-    if entry_rf.num_params >= 2 { regs[1] = (b as UInt32) as UInt64 }
-    var zi = entry_rf.num_params
-    while zi < entry_rf.num_regs {
-        regs[zi] = 0u64
-        if entry_rf.has_v128 { regs_hi[zi] = 0u64 }
-        zi += 1
-    }
-
-    let res = run_reg_loop_preloaded(inst, local_entry, entry_rf, regs, regs_hi, mem0_data, gc_hdrs, gc_words, globs)
+    let res = run_reg_loop_i32_i32(
+        inst.module, inst.reg_funcs, inst.config.max_call_depth, mem0_ps_log2,
+        local_entry, entry_rf, a, b,
+        regs, regs_hi, mem0_data, gc_hdrs, gc_words, globs
+    )
 
     inst.locals_lo = regs
     inst.locals_hi = regs_hi
     if has_mem0 {
-        inst.memories[0] = LinearMemory { ..inst.memories[0], data = mem0_data }
+        inst.memories[0].data = mem0_data
     }
     if gc_hdrs.len() > 200000 || gc_words.len() > 800000 {
         discard gc_compact_roots(inst.module.raw.types, gc_hdrs, gc_words, globs, inst.tables, 0u64, false)
@@ -1351,8 +1333,40 @@ pub pure fn exec_reg_i32_i32(inout inst Instance, local_entry Int, a Int32, b In
     }
 }
 
+pure fn run_reg_loop_i32_i32(
+    vm ValidatedModule,
+    reg_funcs List[RegFunc],
+    max_call_depth Int,
+    mem0_ps_log2 UInt64,
+    local_entry Int,
+    entry_rf RegFunc,
+    a Int32,
+    b Int32,
+    inout regs List[UInt64],
+    inout regs_hi List[UInt64],
+    inout mem0_data Bytes,
+    inout gc_hdrs List[GcHeader],
+    inout gc_words List[UInt64],
+    inout globs List[GlobalInst],
+) Result[(Bool, UInt64, UInt64), WasmError] {
+    ensure_capacity(regs, entry_rf.num_regs + 16)
+    if entry_rf.has_v128 { ensure_capacity(regs_hi, entry_rf.num_regs + 16) }
+    if entry_rf.num_params >= 1 { regs[0] = (a as UInt32) as UInt64 }
+    if entry_rf.num_params >= 2 { regs[1] = (b as UInt32) as UInt64 }
+    var zi = entry_rf.num_params
+    while zi < entry_rf.num_regs {
+        regs[zi] = 0u64
+        if entry_rf.has_v128 { regs_hi[zi] = 0u64 }
+        zi += 1
+    }
+    run_reg_loop_preloaded(vm, reg_funcs, max_call_depth, mem0_ps_log2, local_entry, entry_rf, regs, regs_hi, mem0_data, gc_hdrs, gc_words, globs)
+}
+
 pure fn run_reg_loop(
-    inst Instance,
+    vm ValidatedModule,
+    reg_funcs List[RegFunc],
+    max_call_depth Int,
+    mem0_ps_log2 UInt64,
     local_entry Int,
     entry_rf RegFunc,
     args List[Value],
@@ -1377,11 +1391,14 @@ pure fn run_reg_loop(
         if entry_rf.has_v128 { regs_hi[zi] = 0u64 }
         zi += 1
     }
-    run_reg_loop_preloaded(inst, local_entry, entry_rf, regs, regs_hi, mem0_data, gc_hdrs, gc_words, globs)
+    run_reg_loop_preloaded(vm, reg_funcs, max_call_depth, mem0_ps_log2, local_entry, entry_rf, regs, regs_hi, mem0_data, gc_hdrs, gc_words, globs)
 }
 
 pure fn run_reg_loop_preloaded(
-    inst Instance,
+    vm ValidatedModule,
+    reg_funcs List[RegFunc],
+    max_call_depth Int,
+    mem0_ps_log2 UInt64,
     local_entry Int,
     entry_rf RegFunc,
     inout regs List[UInt64],
@@ -1395,8 +1412,8 @@ pure fn run_reg_loop_preloaded(
     var frames List[RegFrame] = []
     var cur_fn = local_entry
     var ops = entry_rf.ops
-    var vf_v128_lo = inst.module.funcs[cur_fn].body.v128_lo
-    var vf_v128_hi = inst.module.funcs[cur_fn].body.v128_hi
+    var vf_v128_lo = vm.funcs[cur_fn].body.v128_lo
+    var vf_v128_hi = vm.funcs[cur_fn].body.v128_hi
     var pc = 0
     var rb = 0
     var rtop = entry_rf.num_regs
@@ -1571,8 +1588,7 @@ pure fn run_reg_loop_preloaded(
                 while k < ni { mem0_data[di + k] = v; k += 1 }
             }
             ROP_MEM_SIZE => {
-                let ps_log2 = if inst.memories.len() > 0 { inst.memories[0].limits.page_size_log2 as UInt64 } else { 16u64 }
-                regs[rb + (ins.dst as Int)] = mem0_len >> ps_log2
+                regs[rb + (ins.dst as Int)] = mem0_len >> mem0_ps_log2
             }
             ROP_F64_ADD => { regs[rb + (ins.dst as Int)] = f64_to_u64(f64_from_u64(regs[rb + (ins.a as Int)]) + f64_from_u64(regs[rb + (ins.b as Int)])) }
             ROP_F64_SUB => { regs[rb + (ins.dst as Int)] = f64_to_u64(f64_from_u64(regs[rb + (ins.a as Int)]) - f64_from_u64(regs[rb + (ins.b as Int)])) }
@@ -1799,9 +1815,9 @@ pure fn run_reg_loop_preloaded(
             }
             ROP_CALL => {
                 let c_local = ins.imm as Int
-                let crf = inst.reg_funcs[c_local]
+                let crf = reg_funcs[c_local]
                 if !crf.supported { return Err(WasmError.trap_err(TrapCode.Unreachable, -1, "callee unsupported")) }
-                if frames.len() >= inst.config.max_call_depth {
+                if frames.len() >= max_call_depth {
                     return Err(WasmError.trap_err(TrapCode.CallStackExhausted, -1, "call stack exhausted"))
                 }
                 let next_rb = rtop
@@ -1824,8 +1840,8 @@ pure fn run_reg_loop_preloaded(
                 frames.push(RegFrame { func_idx = cur_fn as Int32, pc = pc as Int32, rbase = rb as Int32, ret_dst = (ins.dst as Int32) })
                 cur_fn = c_local
                 ops = crf.ops
-                vf_v128_lo = inst.module.funcs[cur_fn].body.v128_lo
-                vf_v128_hi = inst.module.funcs[cur_fn].body.v128_hi
+                vf_v128_lo = vm.funcs[cur_fn].body.v128_lo
+                vf_v128_hi = vm.funcs[cur_fn].body.v128_hi
                 rb = next_rb
                 rtop = next_rtop
                 pc = 0
@@ -1842,9 +1858,9 @@ pure fn run_reg_loop_preloaded(
                     cur_fn = caller.func_idx as Int
                     pc = caller.pc as Int
                     rb = caller.rbase as Int
-                    ops = inst.reg_funcs[cur_fn].ops
-                    vf_v128_lo = inst.module.funcs[cur_fn].body.v128_lo
-                    vf_v128_hi = inst.module.funcs[cur_fn].body.v128_hi
+                    ops = reg_funcs[cur_fn].ops
+                    vf_v128_lo = vm.funcs[cur_fn].body.v128_lo
+                    vf_v128_hi = vm.funcs[cur_fn].body.v128_hi
                     if has_r { regs[rb + (caller.ret_dst as Int)] = rlo }
                 }
             }
