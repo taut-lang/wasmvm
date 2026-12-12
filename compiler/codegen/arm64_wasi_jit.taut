@@ -12,7 +12,7 @@ import wasmvm.wasm.{WasmError, TrapCode, ValKind, CompKind}
 import wasmvm.core.module.{
     ValidatedModule, ValidatedFunc, Instr,
     OP_UNREACHABLE, OP_NOP, OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE, OP_END,
-    OP_BR, OP_BR_IF, OP_BR_TABLE, OP_RETURN, OP_CALL, OP_CALL_INDIRECT, OP_DROP, OP_SELECT, OP_SELECT_T,
+    OP_BR, OP_BR_IF, OP_BR_TABLE, OP_RETURN, OP_CALL, OP_CALL_INDIRECT, OP_RETURN_CALL, OP_RETURN_CALL_INDIRECT, OP_DROP, OP_SELECT, OP_SELECT_T,
     OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE, OP_GLOBAL_GET, OP_GLOBAL_SET,
     OP_I32_LOAD, OP_I64_LOAD, OP_F32_LOAD, OP_F64_LOAD,
     OP_I32_LOAD8_S, OP_I32_LOAD8_U, OP_I32_LOAD16_S, OP_I32_LOAD16_U,
@@ -67,6 +67,7 @@ record WasiBlock {
 record WasiCallPatch {
     patch_byte Int
     callee_fidx Int
+    is_tail Bool = false
 }
 
 // Compute canonical structural type IDs so structurally identical func signatures share the same ID (`call_indirect`!).
@@ -110,6 +111,40 @@ pub pure fn compute_canon_type_ids(vm ValidatedModule) List[Int] {
         i += 1
     }
     ids
+}
+
+// Shift `cp` tail-call arguments from `[x20 - cp*8 .. x20]` down to `[x22 .. x22 + cp*8]`, set `x20 = x22 + cp*8`.
+// Preserves `x16` (used for indirect target address in `return_call_indirect`).
+pure fn wj_emit_tail_shift_args(inout buf WritableCodeBuf, cp Int) {
+    if cp <= 0 {
+        buf.emit_u32_le(a64_mov_reg(true, 20, 22))
+        return
+    }
+    let bytes = cp * 8
+    if bytes >= 0 && bytes <= 4095 {
+        buf.emit_u32_le(a64_sub_imm(true, false, 14, 20, bytes, false))
+    } else {
+        emit_mov_u32(buf, 14, bytes as UInt32)
+        buf.emit_u32_le(a64_sub_reg(true, false, 14, 20, 14))
+    }
+    var k = 0
+    while k < cp {
+        if k < 4096 {
+            buf.emit_u32_le(a64_ldst_uimm(3, 1, 15, 14, k))
+            buf.emit_u32_le(a64_ldst_uimm(3, 0, 15, 22, k))
+        } else {
+            emit_mov_u32(buf, 13, (k * 8) as UInt32)
+            buf.emit_u32_le(a64_ldst_reg(3, 1, 15, 14, 13, false))
+            buf.emit_u32_le(a64_ldst_reg(3, 0, 15, 22, 13, false))
+        }
+        k += 1
+    }
+    if bytes >= 0 && bytes <= 4095 {
+        buf.emit_u32_le(a64_add_imm(true, false, 20, 22, bytes, false))
+    } else {
+        emit_mov_u32(buf, 14, bytes as UInt32)
+        buf.emit_u32_le(a64_add_reg(true, false, 20, 22, 14))
+    }
 }
 
 // Push `x_reg` onto Wasm value stack (`STR x_reg, [x20], #8`)
@@ -309,7 +344,7 @@ pub fn compile_module_arm64_wasi(vm ValidatedModule) Result[(CompiledWasiModule,
             buf.discard_buf()
             return Err(WasmError.native_unavailable("WASI JIT direct call offset out of 128MB range"))
         }
-        buf.patch_u32_le(cp.patch_byte, a64_b(true, rel))
+        buf.patch_u32_le(cp.patch_byte, a64_b(!cp.is_tail, rel))
         cpi += 1
     }
 
@@ -562,16 +597,27 @@ pure fn compile_wasi_func(
             ret_patches.push(buf.len())
             buf.emit_u32_le(a64_b(false, 0))
             unreachable = true
-        } else if op == OP_CALL {
+        } else if op == OP_CALL || op == OP_RETURN_CALL {
+            let is_tail = op == OP_RETURN_CALL
             let fidx = ins.imm_a as Int
             let cft = vm.raw.types[vm.func_type_index(fidx)].func_ty
             let cp = cft.params.len()
             let cr = cft.results.len()
             if cr > 1 { return Ok(false) }
-            call_patches.push(WasiCallPatch { patch_byte = buf.len(), callee_fidx = fidx })
-            buf.emit_u32_le(a64_b(true, 0)) // BL target (args already on [x20], result pushed onto [x20]!)
-            vdepth = vdepth - cp + cr
-        } else if op == OP_CALL_INDIRECT {
+            if is_tail {
+                wj_emit_tail_shift_args(buf, cp)
+                buf.emit_u32_le(a64_ldp_stp64(2, true, 22, 23, 31, 2))
+                buf.emit_u32_le(a64_ldp_stp64(1, true, 29, 30, 31, 4))
+                call_patches.push(WasiCallPatch { patch_byte = buf.len(), callee_fidx = fidx, is_tail = true })
+                buf.emit_u32_le(a64_b(false, 0)) // B target (zero-stack-growth tail call!)
+                unreachable = true
+            } else {
+                call_patches.push(WasiCallPatch { patch_byte = buf.len(), callee_fidx = fidx, is_tail = false })
+                buf.emit_u32_le(a64_b(true, 0)) // BL target (args already on [x20], result pushed onto [x20]!)
+                vdepth = vdepth - cp + cr
+            }
+        } else if op == OP_CALL_INDIRECT || op == OP_RETURN_CALL_INDIRECT {
+            let is_tail = op == OP_RETURN_CALL_INDIRECT
             let type_idx = ins.imm_a as Int
             let table_idx = ins.imm_b as Int
             if table_idx != 0 || type_idx < 0 || type_idx >= canon_ids.len() { return Ok(false) }
@@ -606,9 +652,17 @@ pure fn compile_wasi_func(
             buf.emit_u32_le(a64_b_cond(COND_EQ, 0))
             wj_emit_trap(buf, TrapCode.IndirectCallTypeMismatch)
             discard patch_b_cond(buf, ok_ty, buf.len(), COND_EQ)?
-            // Direct indirect call!
-            buf.emit_u32_le(a64_blr(16))
-            vdepth = vdepth - cp + cr
+            if is_tail {
+                wj_emit_tail_shift_args(buf, cp)
+                buf.emit_u32_le(a64_ldp_stp64(2, true, 22, 23, 31, 2))
+                buf.emit_u32_le(a64_ldp_stp64(1, true, 29, 30, 31, 4))
+                buf.emit_u32_le(a64_br(16))
+                unreachable = true
+            } else {
+                // Direct indirect call!
+                buf.emit_u32_le(a64_blr(16))
+                vdepth = vdepth - cp + cr
+            }
         } else {
             done = false
         }

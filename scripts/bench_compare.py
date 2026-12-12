@@ -1,19 +1,29 @@
 #!/usr/bin/env python3
 """
-Live head-to-head benchmark suite comparing:
-  - taut-wasmvm (Taut 0.5.0, Verified ARM64 JIT + 3-Address Register-Slot Interpreter)
+Cached 4-way 22-workload WebAssembly benchmark comparison:
+  - taut-wasmvm (Kova -O3 & LLVM -O3, Verified ARM64 JIT + 3-Address Register-Slot Interpreter)
   - cpunion/wasmvm compiled with Go (Native + Interpreter)
   - cpunion/wasmvm compiled with LLGo -O3 (Native + Interpreter)
-All run on the exact same machine, exact same .wasm binaries, exact same seed & iteration counts,
-verifying 100% identical u32 checksums across all runtimes!
+
+Content-addressed cache (`.bench-cache/micro22_cache.json`):
+  Reuses previous results automatically whenever runtime binary SHA-256 and workload
+  `.wasm` SHA-256 + parameters have not changed. Use `--refresh taut-llvm,taut-kova` or `--force`.
 """
+import argparse
+import hashlib
 import json
 import os
 import statistics
 import subprocess
 import sys
+import time
 
-TAUT_BIN = "/Users/lijie/source/taut-lang/wasmvm/bin/wasmvm"
+SCHEMA_VERSION = 1
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_CACHE = os.path.join(REPO_ROOT, ".bench-cache", "micro22_cache.json")
+
+TAUT_LLVM_BIN = os.path.join(REPO_ROOT, "bin/wasmvm")
+TAUT_KOVA_BIN = os.path.join(REPO_ROOT, "bin/wasmvm-kova")
 GO_BIN = "/tmp/bench_all_go"
 LLGO_BIN = "/tmp/bench_all_llgo"
 R = "/Users/lijie/source/goplus/wasmvm/benchmarks"
@@ -43,78 +53,119 @@ WORKLOADS = [
     ("apps/sha256-rust",          f"{R}/applications/fixtures/sha256-rust.wasm",       17, 8192,    False, 1),
 ]
 
-def run_taut(backend, path, seed, iters, threads, calls):
-    cmd = [TAUT_BIN, "bench", "--backend", backend, "--export", "run",
-           "--warmup", "5", "--samples", "9", "--calls", str(calls)]
-    if threads:
-        cmd.append("--threads")
-    cmd += [path, str(seed), str(iters)]
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if p.returncode != 0:
-        raise RuntimeError(f"taut {backend} {path}: {p.stdout} {p.stderr}")
-    d = json.loads(p.stdout.strip())
-    return d["ns_per_iter"], d["result_u32"], d.get("compile_ns", 0)
 
-def run_go_or_llgo(bin_path, backend, path, seed, iters, calls):
-    cmd = [bin_path, "--wasm", path, "--backend", backend,
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def load_cache(path):
+    if os.path.exists(path):
+        try:
+            return json.load(open(path))
+        except Exception:
+            pass
+    return {"schema_version": SCHEMA_VERSION, "entries": {}}
+
+
+def save_cache(path, cache):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(cache, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def run_one(rid, binp, tier, path, seed, iters, threads, calls):
+    if rid.startswith("taut-"):
+        cmd = [binp, "bench", "--backend", tier, "--export", "run",
+               "--warmup", "5", "--samples", "9", "--calls", str(calls)]
+        if threads:
+            cmd.append("--threads")
+        cmd += [path, str(seed), str(iters)]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if p.returncode != 0:
+            raise RuntimeError(f"{rid} {tier} {path}: {p.stdout} {p.stderr}")
+        d = json.loads(p.stdout.strip())
+        return float(d["ns_per_iter"]), int(d["result_u32"]), int(d.get("compile_ns", 0))
+    cmd = [binp, "--wasm", path, "--backend", tier,
            "--seed", str(seed), "--iterations", str(iters),
            "--calls", str(calls), "--warmups", "5", "--samples", "9"]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if p.returncode != 0:
-        raise RuntimeError(f"{bin_path} {backend} {path}: {p.stdout} {p.stderr}")
-    lines = [l for l in p.stdout.strip().splitlines() if l.strip()]
-    d = json.loads(lines[-1])
-    warm = d["warmCallNs"]
-    med = statistics.median(warm)
-    ns_per_iter = med / (iters * calls)
-    comp_ns = d.get("compileNs", 0)
-    return ns_per_iter, d["result"], comp_ns
+        raise RuntimeError(f"{rid} {tier} {path}: {p.stdout} {p.stderr}")
+    d = json.loads([l for l in p.stdout.strip().splitlines() if l.strip()][-1])
+    med = statistics.median(d["warmCallNs"])
+    return float(med / (iters * calls)), int(d["result"]), int(d.get("compileNs", 0))
 
-def bench_tier(backend):
-    print(f"\n==================== {backend.upper()} EXECUTION (ns / iteration; lower is better) ====================")
-    print(f"{'Workload':26s} | {'Taut':>9s} | {'Go wasmvm':>10s} | {'LLGo -O3':>10s} | {'vs Go':>7s} | {'vs LLGo':>8s} | Parity")
-    print("-" * 90)
-    ratios_go = []
-    ratios_llgo = []
-    wins_go = wins_llgo = 0
-    rows = []
-    for name, path, seed, base_iters, threads, calls in WORKLOADS:
-        # Scale down interpreter iterations so all 22 run in ~15s while staying >2ms per sample
-        if backend == "interpreter" and base_iters > 50000:
-            iters = 100000
-        elif backend == "interpreter" and base_iters == 8192:
-            iters = 2048
-        else:
-            iters = base_iters
-        t_calls = calls if (backend == "native" or calls == 1) else 500
-        t_ns, t_res, t_comp = run_taut(backend, path, seed, iters, threads, t_calls)
-        g_ns, g_res, g_comp = run_go_or_llgo(GO_BIN, backend, path, seed, iters, t_calls)
-        l_ns, l_res, l_comp = run_go_or_llgo(LLGO_BIN, backend, path, seed, iters, t_calls)
-        ok = (t_res == g_res == l_res)
-        sp_go = g_ns / t_ns
-        sp_llgo = l_ns / t_ns
-        ratios_go.append(sp_go)
-        ratios_llgo.append(sp_llgo)
-        if t_ns < g_ns: wins_go += 1
-        if t_ns < l_ns: wins_llgo += 1
-        print(f"{name:26s} | {t_ns:9.3f} | {g_ns:10.3f} | {l_ns:10.3f} | {sp_go:6.2f}x | {sp_llgo:7.2f}x | {'EXACT' if ok else 'DIFF'}")
-        rows.append({
-            "workload": name, "iters": iters, "checksum_u32": t_res,
-            "taut_ns": round(t_ns, 4), "go_ns": round(g_ns, 4), "llgo_ns": round(l_ns, 4),
-            "taut_compile_ns": t_comp, "go_compile_ns": g_comp, "llgo_compile_ns": l_comp,
-            "speedup_vs_go": round(sp_go, 3), "speedup_vs_llgo": round(sp_llgo, 3),
-        })
-    gm_go = statistics.geometric_mean(ratios_go)
-    gm_llgo = statistics.geometric_mean(ratios_llgo)
-    print("-" * 90)
-    print(f"SUMMARY ({backend}): Beats Go on {wins_go}/{len(WORKLOADS)} (geomean {gm_go:.2f}x) | Beats LLGo -O3 on {wins_llgo}/{len(WORKLOADS)} (geomean {gm_llgo:.2f}x)")
-    return rows, gm_go, gm_llgo, wins_go, wins_llgo
+
+def main():
+    ap = argparse.ArgumentParser(description="Cached 4-way 22-workload Wasm benchmark runner")
+    ap.add_argument("--cache", default=DEFAULT_CACHE)
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--refresh", default="", help="Comma-separated runtimes to refresh (taut-kova,taut-llvm,go,llgo)")
+    ap.add_argument("--tier", choices=["native", "interpreter", "all"], default="all")
+    ap.add_argument("--only", default="", help="Comma-separated workload names")
+    args = ap.parse_args()
+    refresh = set(x.strip() for x in args.refresh.split(",") if x.strip())
+    only = set(x.strip() for x in args.only.split(",") if x.strip())
+
+    bins = {}
+    for rid, p in [("taut-kova", TAUT_KOVA_BIN), ("taut-llvm", TAUT_LLVM_BIN), ("go", GO_BIN), ("llgo", LLGO_BIN)]:
+        if os.path.exists(p):
+            bins[rid] = (p, sha256_file(p))
+    if not bins:
+        sys.exit("No benchmark binaries found.")
+
+    cache = load_cache(args.cache)
+    tiers = ["native", "interpreter"] if args.tier == "all" else [args.tier]
+    rids = list(bins.keys())
+
+    for tier in tiers:
+        print(f"\n==================== {tier.upper()} (ns / iter; lower is better) ====================")
+        hdr = f"{'Workload':26s} | " + " | ".join(f"{r:>10s}" for r in rids) + " | Parity"
+        print(hdr)
+        print("-" * len(hdr))
+        per_rt = {r: [] for r in rids}
+        for name, path, seed, base_iters, threads, calls in WORKLOADS:
+            if only and name not in only:
+                continue
+            iters = 100000 if (tier == "interpreter" and base_iters > 50000) else (2048 if (tier == "interpreter" and base_iters == 8192) else base_iters)
+            t_calls = calls if (tier == "native" or calls == 1) else 500
+            wsha = sha256_file(path)
+            vals = {}
+            chks = set()
+            for rid in rids:
+                binp, bsha = bins[rid]
+                ck = hashlib.sha256(f"v{SCHEMA_VERSION}|{rid}|{bsha}|{tier}|{name}|{wsha}|{seed}|{iters}|{t_calls}".encode()).hexdigest()[:24]
+                ent = cache["entries"].get(ck)
+                if ent and not args.force and rid not in refresh:
+                    ns, chk = ent["ns_per_iter"], ent["checksum_u32"]
+                else:
+                    ns, chk, cns = run_one(rid, binp, tier, path, seed, iters, threads, t_calls)
+                    ent = {"ns_per_iter": round(ns, 4), "checksum_u32": chk, "compile_ns": cns, "ts": time.strftime("%Y-%m-%dT%H:%M:%S")}
+                    cache["entries"][ck] = ent
+                    save_cache(args.cache, cache)
+                vals[rid] = ns
+                per_rt[rid].append(ns)
+                chks.add(chk)
+            parity = "EXACT" if len(chks) == 1 else "DIFF!"
+            print(f"{name:26s} | " + " | ".join(f"{vals[r]:10.3f}" for r in rids) + f" | {parity}")
+        print("-" * len(hdr))
+        if "go" in per_rt and "llgo" in per_rt:
+            for rid in [r for r in ("taut-kova", "taut-llvm") if r in per_rt]:
+                wg = sum(1 for a, b in zip(per_rt[rid], per_rt["go"]) if a < b)
+                wl = sum(1 for a, b in zip(per_rt[rid], per_rt["llgo"]) if a < b)
+                gmg = statistics.geometric_mean([b / a for a, b in zip(per_rt[rid], per_rt["go"])])
+                gml = statistics.geometric_mean([b / a for a, b in zip(per_rt[rid], per_rt["llgo"])])
+                print(f"  {rid:10s}: {wg}/{len(per_rt[rid])} vs Go ({gmg:.2f}x) | {wl}/{len(per_rt[rid])} vs LLGo ({gml:.2f}x)")
+
 
 if __name__ == "__main__":
-    out = {}
-    for b in ["native", "interpreter"]:
-        rows, gm_go, gm_llgo, wg, wl = bench_tier(b)
-        out[b] = {"rows": rows, "geomean_vs_go": round(gm_go, 3), "geomean_vs_llgo": round(gm_llgo, 3), "wins_vs_go": wg, "wins_vs_llgo": wl}
-    with open("/tmp/taut_wasmvm_live_bench.json", "w") as f:
-        json.dump(out, f, indent=2)
-    print("\nSaved full JSON results to /tmp/taut_wasmvm_live_bench.json")
+    main()
