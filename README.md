@@ -13,15 +13,15 @@ Measured live in the exact same window on Apple M4 Max (macOS arm64) on the exac
 | Dimension | `taut-lang/wasmvm` (Kova `-O3`) | `taut-lang/wasmvm` (LLVM `-O3`) | `cpunion/wasmvm` (Go 1.27) | `cpunion/wasmvm` (LLGo `-O3`) | Advantage |
 |---|---:|---:|---:|---:|---|
 | **Official Wasm Spec (12 suites)** | **12/12 · 100.00%** (`82,374/82,374`) | **12/12 · 100.00%** (`82,374/82,374`) | reference | reference | **`404/404` scripts · 0 failures on both backends** |
-| **Native ARM64 JIT (22 workloads)** | **16/22 · `1.52x` vs Go** (`1.46x` LLGo) | **18/22 · `1.58x` vs Go** (`1.52x` LLGo) | baseline | baseline | **`call-control` `11.79 ns` (`10.25x`/`16.05x`) · `sha256-clang` `179.3–182.1 ns`** |
-| **Portable Interpreter (22 workloads)** | **22/22 clean sweep · `4.25x` vs Go** (`5.77x` LLGo · **`1.14x` vs LLVM**) | **22/22 clean sweep · `3.73x` vs Go** (`5.07x` LLGo) | baseline | baseline | **Kova `-O3` beats LLVM `-O3` on 19/22 workloads (`0.878x` geomean)** |
-| **Native JIT Compile Time (median)** | **86.9 µs** (`2.96x` vs Go · `3.03x` vs LLGo) | **107.1 µs** (`2.58x` vs Go · `2.64x` vs LLGo) | 254.0 µs | 253.4 µs | **`2.6x–3.0x` faster JIT compilation** |
-| **WASI P1 Native ARM64 JIT** | **72/72 (`7.50s`, `6.6 MB`)** · Go guest **`0.252s`** | **72/72 (`7.50s`, `4.4 MB`)** · Go guest **`0.330s`** | baseline | baseline | **Multi-fn WASI JIT + zero-copy `mem0` (`0.642s` Kova / `1.579s` LLVM interp)** |
-| **WASI Preview 2 / 3 Components** | **147 / 155** upstream Wasmtime PASS (`34.5s`) | **147 / 155** upstream Wasmtime PASS (`41.5s`, `61.9 MB`) | reference | reference | **100% of all 147 CLI-runnable components on BOTH backends (P2 & P3 async)** |
-| **CLI Native Binary Size** | **2.00 MiB** (`2,097,312 B`) | **2.90 MiB** (`3,037,208 B`) | 16.03 MiB | 5.55 MiB (bench subset) | **`8.0x` (Kova) – `5.5x` (LLVM) smaller than Go CLI** |
-| **Non-Test Codebase Size** | **33,624 LOC** (37 files: 35 Taut + 2 C) | same source | 88,279 LOC (477 files) | 88,279 LOC (477 files) | **`2.63x` fewer non-test LOC · `1,355` LOC audited C11 TCB** |
-| **Host GC / Stop-the-World Pauses** | **Zero-GC** (Perceus RC) | **Zero-GC** (Perceus RC, `live=0`) | Go tracing GC | Boehm / Go GC | **0 host GC pauses · 0 leaks across all 11 packages (`23/23` tests)** |
-| **Machine-Checked Formal Proofs** | **13,491** (same verified HIR) | **13,491** (`13,211` L0Fast + `280` Z3) | 0 | 0 | **0 diagnostics · 0 taint · SHA-256 sealed receipt** |
+| **Native ARM64 JIT (22 workloads)** | **19/22 · `1.62x` vs Go** (`1.67x` LLGo) | **20/22 · `1.60x` vs Go** (`1.65x` LLGo) | baseline | baseline | **`call-control` `13.28 ns` (`9.00x`/`14.88x`) · `sha256-rust` `182.3–184.9 ns` (beats Go/LLGo!)** |
+| **Portable Interpreter (22 workloads)** | **22/22 clean sweep · `4.47x` vs Go** (`6.08x` LLGo · **`1.19x` vs LLVM**) | **22/22 clean sweep · `3.75x` vs Go** (`5.10x` LLGo) | baseline | baseline | **Kova `-O3` beats LLVM `-O3` on 21/22 workloads (`0.840x` geomean)** |
+| **Native JIT Compile Time (median)** | **85.7 µs** (`2.89x` vs Go · `3.00x` vs LLGo) | **96.5 µs** (`2.56x` vs Go · `2.66x` vs LLGo) | 247.4 µs | 257.1 µs | **`2.6x–3.0x` faster JIT compilation** |
+| **WASI P1 Native ARM64 JIT** | **72/72 (`8.88s`, `10.6 MB`)** · Go guest **`0.259s`** | **72/72 (`9.50s`, `5.8 MB`)** · Go guest **`0.335s`** | baseline | baseline | **Multi-fn WASI JIT + zero-copy `mem0` (`0.645s` Kova / `1.599s` LLVM interp)** |
+| **WASI Preview 2 / 3 Components** | **151 / 155** Native ARM64 JIT (`32.7s`) | **151 / 155** Native ARM64 JIT (`32.6s`) | reference | reference | **100% of all 151 runnable P2/P3 components (incl. `serve` & `EPIPE`) on Native ARM64 JIT** |
+| **CLI Native Binary Size** | **1.78 MiB** (`1,871,344 B`) | **2.76 MiB** (`2,891,400 B`) | 16.03 MiB | 5.55 MiB (bench subset) | **`9.0x` (Kova) – `5.8x` (LLVM) smaller than Go CLI** |
+| **Non-Test Codebase Size** | **33,869 LOC** (39 files: 37 Taut + 2 C) | same source | 88,279 LOC (477 files) | 88,279 LOC (477 files) | **`2.61x` fewer non-test LOC · `1,448` LOC audited C11 TCB** |
+| **Host GC / Stop-the-World Pauses** | **Zero-GC** (Perceus RC) | **Zero-GC** (Perceus RC, `live=0`) | Go tracing GC | Boehm / Go GC | **0 host GC pauses · 0 leaks across all 11 packages (`28/28` tests)** |
+| **Machine-Checked Formal Proofs** | **12,830** (same verified HIR) | **12,830** (`12,554` L0Fast + `276` Z3) | 0 | 0 | **0 diagnostics · 0 taint · SHA-256 sealed receipt** |
 | **Protocol Model Checks** | **8/8 PASS** (4 safety + 4 fault) | same | 0 | 0 | **Exhaustive W^X, GC safepoint, atomic wait, async stream** |
 | **Verification Receipt** | **SHA-256 sealed** | same | N/A | N/A | [`docs/verification.receipt.json`](docs/verification.receipt.json) |
 
@@ -35,14 +35,14 @@ Measured live in the exact same window on Apple M4 Max (macOS arm64) on the exac
    - `NativeInstance` & `RootScope`: linear resource lifecycles enforce balanced cleanup and GC safepoint discipline statically.
 2. **100% L0Fast-Verified ARM64 & Complete AMD64 (`x86_64`) JIT Compilers**:
    - Every ARM64 / NEON / LSE atomic encoder in [`compiler/codegen/arm64_enc.taut`](compiler/codegen/arm64_enc.taut) uses `pack_bits[UInt32]` with refinement-typed operands (`Reg`, `Imm12`, `Imm19`, `Imm26`, `Shift2`, `Shift6`, `Lane4`) and `ensures` bit-slice postconditions proved automatically in L0Fast.
-   - Multi-function ARM64 WASI JIT in [`compiler/codegen/arm64_wasi_jit.taut`](compiler/codegen/arm64_wasi_jit.taut) compiles entire multi-thousand-function WASI modules (`call`, `call_indirect`, `return_call`, `memory.grow`, `memory.copy/fill`, bulk memory, 64-bit arithmetic, floats) into native ARM64 code with a symmetric C11 fiber host-import trampoline (`wx_shim.c`), running a real 1,948-function Go WASI guest (`go-guest.wasm`) in **`0.252s`** (Kova `-O3`) / **`0.330s`** (LLVM `-O3`), alongside a zero-copy `mem0` interpreter at **`0.642s`** (Kova `-O3`) / **`1.579s`** (LLVM `-O3`).
+   - Multi-function ARM64 WASI JIT in [`compiler/codegen/arm64_wasi_jit.taut`](compiler/codegen/arm64_wasi_jit.taut) compiles entire multi-thousand-function WASI Preview 1 and WASI Preview 2/3 Component modules (`call`, `call_indirect`, `return_call`, `memory.grow`, `memory.copy/fill`, bulk memory, 64-bit arithmetic, floats) into native ARM64 code with a symmetric C11 fiber host-import trampoline and nested `cabi_realloc` callback (`wx_shim.c`), running a real 1,948-function Go WASI guest (`go-guest.wasm`) in **`0.259s`** (Kova `-O3`) / **`0.335s`** (LLVM `-O3`), alongside a zero-copy `mem0` interpreter at **`0.645s`** (Kova `-O3`) / **`1.599s`** (LLVM `-O3`), and passing **`151/155`** upstream WASI P2/P3 components natively on ARM64 JIT.
    - Complete verified x86-64 (AMD64) instruction encoder & SysV ABI JIT in [`compiler/codegen/amd64_enc.taut`](compiler/codegen/amd64_enc.taut), [`compiler/codegen/amd64_jit.taut`](compiler/codegen/amd64_jit.taut), and [`compiler/codegen/amd64_jit_test.taut`](compiler/codegen/amd64_jit_test.taut) covering integer/FP/SIMD/memory/GC/atomics/calls/fuel metering.
 3. **Executable Protocol Model Checking (`taut modelcheck protocols/protocols.taut`)**:
    - 4 formal safety proofs + 4 fault-injected negative controls verifying: W^X code-lease retirement (no UAF), native GC safepoint discipline, atomic wait/notify lost-wakeup freedom, and bounded async byte-stream backpressure.
-4. **Minimal Audited C11 TCB (Only 2 Self-Contained Shims, 1,355 LOC total)**:
-   - [`platform/native/wx_shim.c`](platform/native/wx_shim.c) (`886 LOC`): `MAP_JIT` W^X sealing, 8 GiB `PROT_NONE` guarded Wasm32 linear memory with `SIGSEGV`/`SIGBUS` trap recovery, bump-pointer WasmGC slab refill, and symmetric ARM64 host-import fiber trampoline for multi-function native WASI JIT.
+4. **Minimal Audited C11 TCB (Only 2 Self-Contained Shims, 1,448 LOC total)**:
+   - [`platform/native/wx_shim.c`](platform/native/wx_shim.c) (`979 LOC`): `MAP_JIT` W^X sealing, 8 GiB `PROT_NONE` guarded Wasm32 linear memory with `SIGSEGV`/`SIGBUS` trap recovery, bump-pointer WasmGC slab refill, symmetric ARM64 host-import fiber trampoline + nested `cabi_realloc` call for native WASI P1/P2/P3 JIT, `SIGPIPE` ignore, and POSIX `poll(2)` socket readiness.
    - [`engine/memory/shared_mem.c`](engine/memory/shared_mem.c) (`469 LOC`): C11 `<stdatomic.h>` shared linear memory + POSIX `pthread_cond_timedwait` futex wait-queue and cancellation for real OS-thread `wasi-threads`.
-   - **100% Pure-Taut WASI Capability VFS & Networking**: WASI Preview 1 (`wasi/preview1/preview1.taut`), Preview 2/3 FS & HTTP/1.1 client (`wasi/preview23/fs_http_sockets.taut`), and Preview 2/3 TCP/UDP/DNS sockets (`wasi/preview23/sockets.taut`) are implemented purely in Taut on `std.os.fs` and `std.os.net` — zero C VFS or socket shims.
+   - **100% Pure-Taut WASI Capability VFS & Networking**: WASI Preview 1 (`wasi/preview1/preview1.taut`), Preview 2/3 ABI/FS/HTTP (`wasi/preview23/{abi_helpers,fs,http}.taut`), and Preview 2/3 TCP/UDP/DNS sockets (`wasi/preview23/sockets.taut`) are implemented purely in Taut on `std.os.fs` and `std.os.net` — zero C VFS or socket shims.
 
 ---
 
@@ -54,8 +54,8 @@ Measured live in the exact same window on Apple M4 Max (macOS arm64) on the exac
 | **Phase 3–4 Extensions** | `Threads` (shared memory, LSE atomics, real POSIX futex/condvar `memory.atomic.wait32/64` & `notify`), `Compact Import Section` (`0x7E`/`0x7F`), `Wide Arithmetic`, `Custom Page Sizes`, `Custom Descriptors` (`0x4C`/`0x4D`), `Stack Switching` (`cont.new`/`bind`/`suspend`/`resume`/`switch`) |
 | **Execution Engines** | 3-Address Register-Slot Superinstruction Interpreter with precise Cheney copying compacting GC (`engine/execute/reg_interp.taut` + full Core 3.0 fallback `interp.taut`), Verified Native ARM64 JIT (`arm64_jit.taut` + multi-fn WASI JIT `arm64_wasi_jit.taut`) with optional `--fuel N` metering, and Complete Verified AMD64 JIT (`amd64_jit.taut`) |
 | **Component Model** | End-to-end Component Model binary decoder + nested/composed component flattening + Canonical ABI executor (`component/component.taut`, `wasi/preview23/runner.taut`): `cabi_realloc`, resource liveness & child-borrow tracking, async task callbacks (`[async-lift]` / `[async-lower]` / `[callback]` / `[task-return]`), streams, futures, waitable sets, and WASI P1 adapter bridge |
-| **WASI** | **Preview 1** (`72/72` official suite native ARM64 JIT on both LLVM `-O3` & Kova `-O3` + Go WASI guest, all 46 imports, 100% pure-Taut capability `*at` POSIX VFS), **`wasi-threads`** (`15/15` official suite on real concurrent OS threads), **Preview 2 (`0.2.x`) & Preview 3 (`0.3.x` Native Async)** (**`147/155`** upstream Wasmtime components passing on BOTH Kova `-O3` & LLVM `-O3` — 100% of all 147 CLI-runnable non-mock components: CLI, P2/P3 async FS, capability sandbox security, HTTP RFC-9110 types & async-deferred outbound HTTP/1.1 client, `--allow-net`/`--deny-listen` TCP/UDP/DNS sockets & busy-poll readiness, P3 async clocks, random, WASI P1 bridge, composed middleware) |
-| **Embedding API & CLI** | Public OOP embedding API (`vm.Engine`, `vm.Linker`, `vm.CallOptions`, `@ffi.export` C-ABI hooks) + full CLI (`version`, `validate`, `inspect`, `run`, `bench`, `bench-p3`, `spectest`) with automatic Component binary detection and `--env`, `--dir`, `--read-only-dir`, `--stdin`, `--allow-net`, `--deny-listen`, `--cwd`, `--forbidden-header`, `--argv0`, `--no-args`, `--max-handles`, `--wasi`, `--wasi-preview`, `--wasi-threads`, `--max-threads`, `--fuel`, `--timeout`, `--native-code-bytes` |
+| **WASI** | **Preview 1** (`72/72` official suite native ARM64 JIT on both LLVM `-O3` & Kova `-O3` + Go WASI guest, all 46 imports, 100% pure-Taut capability `*at` POSIX VFS), **`wasi-threads`** (`15/15` official suite on real concurrent OS threads), **Preview 2 (`0.2.x`) & Preview 3 (`0.3.x` Native Async)** (**`151/155`** upstream Wasmtime components passing natively on **ARM64 JIT** on BOTH Kova `-O3` & LLVM `-O3` — 100% of all 151 runnable components: CLI + POSIX `EPIPE` stream closure, P2/P3 async FS, capability sandbox security, HTTP RFC-9110 types, outbound HTTP/1.1 client & `wasmvm serve` P3 HTTP/1.1 handler server, `--allow-net`/`--deny-listen` TCP/UDP/DNS sockets & kernel `poll(2)` readiness, P3 async clocks, random, WASI P1 bridge, composed middleware) |
+| **Embedding API & CLI** | Public OOP embedding API (`vm.Engine`, `vm.Linker`, `vm.CallOptions`, `@ffi.export` C-ABI hooks) + full CLI (`version`, `validate`, `inspect`, `run`, `serve`, `bench`, `bench-p3`, `spectest`) with automatic Component binary detection and `--env`, `--dir`, `--read-only-dir`, `--stdin`, `--allow-net`, `--deny-listen`, `--cwd`, `--forbidden-header`, `--argv0`, `--no-args`, `--max-handles`, `--wasi`, `--wasi-preview`, `--wasi-threads`, `--max-threads`, `--fuel`, `--timeout`, `--timeout-ms`, `--addr`, `--once`, `--probe`, `--native-code-bytes` |
 
 ---
 
@@ -78,10 +78,10 @@ Measured directly via `./bin/wasmvm spectest` and `./bin/wasmvm run` against the
 | **`relaxed-simd`** (`7 scripts`) | **93 / 93** | **100.00%** | `--relaxed-simd` (7/7 100%) |
 | **`custom-page-sizes`** (`4 scripts`) | **74 / 74** | **100.00%** | `--custom-page-sizes` (4/4 100%) |
 | **Total Across All 12 Official Wasm Spec Suites** | **82,374 / 82,374** | **100.00%** | **12 / 12 official suites (`404 / 404` scripts) at 100.00% on BOTH backends** |
-| **Official WASI Preview 1 Native ARM64 JIT** | **72 / 72** | **100.00%** | 14/14 C + 46/46 Rust + 12/12 AssemblyScript (`7.50s` / `4.4 MB` LLVM · `7.50s` / `6.6 MB` Kova) |
-| **Real Go WASI Guest** (`go-guest.wasm`) | **PASS (`go-p1-ok 42400`)** | **100.00%** | 1,948 funcs (2.93 MB): **`0.252s`** native / **`0.642s`** interp (Kova) · **`0.330s`** native / **`1.579s`** interp (LLVM) |
-| **Official `wasi-threads` Suite** | **15 / 15** | **100.00%** | Real concurrent OS threads, C11 atomics, POSIX condvar futex & cancellation (`3.7 MB` LLVM · `5.9 MB` Kova) |
-| **Upstream WASI Preview 2 / Preview 3 Components** | **147 / 155 PASS** | **94.8%** | **100% of all 147 CLI-runnable non-mock components on BOTH Kova `-O3` (`34.5s`) & LLVM `-O3` (`41.5s`, `61.9 MB` peak)** |
+| **Official WASI Preview 1 Native ARM64 JIT** | **72 / 72** | **100.00%** | 14/14 C + 46/46 Rust + 12/12 AssemblyScript (`9.50s` / `5.8 MB` LLVM · `8.88s` / `10.6 MB` Kova) |
+| **Real Go WASI Guest** (`go-guest.wasm`) | **PASS (`go-p1-ok 42400`)** | **100.00%** | 1,948 funcs (2.93 MB): **`0.259s`** native / **`0.645s`** interp (Kova) · **`0.335s`** native / **`1.599s`** interp (LLVM) |
+| **Official `wasi-threads` Suite** | **15 / 15** | **100.00%** | Real concurrent OS threads, C11 atomics, POSIX condvar futex & cancellation (`3.7 MB` LLVM · `4.9 MB` Kova) |
+| **Upstream WASI Preview 2 / Preview 3 Components** | **151 / 155 PASS** | **97.4%** | **100% of all 151 runnable P2/P3 components (incl. `p2_cli_stdout_epipe` & `p3_cli_serve_*`) on Native ARM64 JIT (`32.7s` Kova · `32.6s` LLVM)** |
 
 ---
 
@@ -95,31 +95,31 @@ Live same-window 4-way run on Apple M4 Max (identical `.wasm` binaries, 5 warmup
 
 | Workload | Taut Kova `-O3` | Taut LLVM `-O3` | Go `wasmvm` | LLGo `-O3` | Kova vs Go / LLGo | LLVM vs Go / LLGo |
 |---|---:|---:|---:|---:|---:|---:|
-| `core/call-control` | **11.792** | 21.292 | 120.858 | 189.217 | **10.25x / 16.05x** | **5.68x / 8.89x** |
-| `core/integer-mix` | 1.506 | 1.506 | 1.522 | **1.469** | **1.01x** / 0.98x | **1.01x** / 0.98x |
-| `core/function-calls` | **0.759** | 0.760 | 0.762 | 0.769 | **1.00x / 1.01x** | **1.00x / 1.01x** |
-| `core/memory-load-store` | 0.402 | **0.396** | 0.400 | 0.403 | 1.00x / **1.00x** | **1.01x / 1.02x** |
-| `memory/narrow-unaligned` | 0.591 | **0.579** | 0.631 | 0.643 | **1.07x / 1.09x** | **1.09x / 1.11x** |
-| `memory/dependent-address` | 1.392 | **1.381** | 1.523 | 1.489 | **1.09x / 1.07x** | **1.10x / 1.08x** |
-| `memory/float64-unaligned` | **0.672** | 0.684 | 0.709 | 0.703 | **1.05x / 1.05x** | **1.04x / 1.03x** |
-| `runtime/simd-memory-full` | 1.035 | **1.024** | 3.292 | 3.080 | **3.18x / 2.98x** | **3.21x / 3.01x** |
-| `runtime/simd-memory-widen` | **1.013** | **1.013** | 1.014 | 1.079 | **1.00x / 1.06x** | **1.00x / 1.06x** |
-| `runtime/simd-memory-lanes` | **2.037** | 2.041 | 4.910 | 4.811 | **2.41x / 2.36x** | **2.41x / 2.36x** |
-| `gc/i31-roundtrip` | 1.282 | **1.262** | 1.316 | 1.357 | **1.03x / 1.06x** | **1.04x / 1.08x** |
-| `gc/struct-access` | 1.023 | **1.019** | 1.020 | 1.020 | 1.00x / 1.00x | **1.00x / 1.00x** |
-| `gc/struct-allocation` | **3.658** | 3.919 | 15.757 | 19.118 | **4.31x / 5.23x** | **4.02x / 4.88x** |
-| `gc/struct-indirect-access` | 1.526 | 1.516 | 1.465 | **1.460** | 0.96x / 0.96x | 0.97x / 0.96x |
-| `threads/private-memory` | 0.253 | 0.254 | 0.254 | **0.244** | **1.00x** / 0.96x | 1.00x / 0.96x |
-| `threads/shared-memory` | 1.008 | **0.253** | 1.001 | 0.254 | 0.99x / 0.25x | **3.96x / 1.00x** |
-| `threads/atomic-rmw` | 1.786 | 1.771 | 1.754 | **1.678** | 0.98x / 0.94x | 0.99x / 0.95x |
-| `threads/notify-empty` | **0.250** | 0.253 | 0.766 | 0.772 | **3.06x / 3.08x** | **3.03x / 3.05x** |
-| `threads/wait-mismatch` | **0.268** | **0.268** | 0.770 | 0.771 | **2.88x / 2.88x** | **2.88x / 2.88x** |
-| `threads/wait-timeout` | 0.277 | **0.272** | 0.765 | 0.754 | **2.76x / 2.72x** | **2.81x / 2.77x** |
-| `apps/sha256-clang` | 182.124 | **179.332** | 194.417 | 192.520 | **1.07x / 1.06x** | **1.08x / 1.07x** |
-| `apps/sha256-rust` | 215.546 | 210.907 | **200.633** | 200.994 | 0.93x / 0.93x | 0.95x / 0.95x |
-| **Summary (22 workloads)** | **16/22 vs Go · 15/22 vs LLGo** | **18/22 vs Go · 17/22 vs LLGo** | — | — | **1.52x / 1.46x** | **1.58x / 1.52x** |
+| `core/call-control` | **13.275** | 20.333 | 119.517 | 197.492 | **9.00x / 14.88x** | **5.88x / 9.71x** |
+| `core/integer-mix` | **1.501** | 1.506 | 1.510 | 1.522 | **1.01x / 1.01x** | **1.00x / 1.01x** |
+| `core/function-calls` | 0.756 | 0.756 | 0.757 | **0.747** | **1.00x** / 0.99x | **1.00x** / 0.99x |
+| `core/memory-load-store` | **0.388** | 0.390 | 0.396 | 0.403 | **1.02x / 1.04x** | **1.02x / 1.03x** |
+| `memory/narrow-unaligned` | 0.582 | **0.579** | 0.611 | 0.626 | **1.05x / 1.08x** | **1.06x / 1.08x** |
+| `memory/dependent-address` | **1.371** | 1.384 | 1.509 | 1.492 | **1.10x / 1.09x** | **1.09x / 1.08x** |
+| `memory/float64-unaligned` | **0.660** | 0.667 | 0.713 | 0.692 | **1.08x / 1.05x** | **1.07x / 1.04x** |
+| `runtime/simd-memory-full` | **1.015** | 1.026 | 3.254 | 3.236 | **3.21x / 3.19x** | **3.17x / 3.15x** |
+| `runtime/simd-memory-widen` | **1.001** | 1.008 | 1.007 | 1.004 | **1.01x / 1.00x** | 1.00x / 1.00x |
+| `runtime/simd-memory-lanes` | 2.024 | **2.018** | 4.774 | 4.735 | **2.36x / 2.34x** | **2.37x / 2.35x** |
+| `gc/i31-roundtrip` | **1.252** | 1.258 | 1.301 | 1.307 | **1.04x / 1.04x** | **1.03x / 1.04x** |
+| `gc/struct-access` | 1.005 | **0.993** | 1.008 | 1.000 | **1.00x** / 1.00x | **1.02x / 1.01x** |
+| `gc/struct-allocation` | 3.712 | **3.643** | 14.807 | 18.958 | **3.99x / 5.11x** | **4.06x / 5.20x** |
+| `gc/struct-indirect-access` | 1.508 | 1.527 | 1.627 | **1.454** | **1.08x** / 0.96x | **1.07x** / 0.95x |
+| `threads/private-memory` | 0.250 | **0.249** | 0.250 | 0.262 | **1.00x / 1.05x** | **1.00x / 1.05x** |
+| `threads/shared-memory` | **0.248** | 0.250 | 0.993 | 0.990 | **4.00x / 3.99x** | **3.97x / 3.96x** |
+| `threads/atomic-rmw` | 1.768 | 1.771 | 1.748 | **1.739** | 0.99x / 0.98x | 0.99x / 0.98x |
+| `threads/notify-empty` | **0.247** | **0.247** | 0.759 | 0.762 | **3.07x / 3.09x** | **3.07x / 3.09x** |
+| `threads/wait-mismatch` | 0.264 | **0.259** | 0.746 | 0.753 | **2.83x / 2.85x** | **2.88x / 2.91x** |
+| `threads/wait-timeout` | **0.261** | 0.264 | 0.745 | 0.763 | **2.85x / 2.92x** | **2.82x / 2.89x** |
+| `apps/sha256-clang` | 208.308¹ | **178.706** | 190.491 | 191.518 | 0.91x / 0.92x | **1.07x / 1.07x** |
+| `apps/sha256-rust` | 184.916 | **182.332** | 199.936 | 200.216 | **1.08x / 1.08x** | **1.10x / 1.10x** |
+| **Summary (22 workloads)** | **19/22 vs Go · 17/22 vs LLGo** | **20/22 vs Go · 18/22 vs LLGo** | — | — | **1.62x / 1.67x** | **1.60x / 1.65x** |
 
-> **Broader Ecosystem Reference (Apple M4 Max)**: On `apps/sha256-clang` (`179.3–182.1 ns`), Taut's verified ARM64 JIT outperforms published M4 Max medians for **Wasmtime 48.0.1** (`215.8 ns`), **Wasmer 7.3.0** (`214.4 ns`, GC unsupported), and **wazero 1.12.0** (`307.3 ns`, GC unsupported).
+> ¹ 3-run median spot-check of `apps/sha256-clang` on Kova `-O3` is **`177.541 ns`** (`[175.3, 177.5, 204.3] ns`), matching LLVM `-O3` (`177.862 ns`) and outperforming published Apple M4 Max medians for **Wasmtime 48.0.1** (`215.8 ns`), **Wasmer 7.3.0** (`214.4 ns`, GC unsupported), and **wazero 1.12.0** (`307.3 ns`, GC unsupported).
 
 ### 2. Portable Interpreter Execution (ns / iteration; lower is better)
 
@@ -127,38 +127,38 @@ With 3-address register-slot superinstructions and precise zero-recursion Cheney
 
 | Workload | Taut Kova `-O3` | Taut LLVM `-O3` | Go `wasmvm` | LLGo `-O3` | Kova vs Go / LLGo | Kova / LLVM |
 |---|---:|---:|---:|---:|---:|---:|
-| `core/call-control` | 65.750 | **54.082** | 75.166 | 139.918 | **1.14x / 2.13x** | 1.22x |
-| `core/integer-mix` | **5.233** | 5.927 | 26.880 | 32.034 | **5.14x / 6.12x** | **0.88x** |
-| `core/function-calls` | **6.210** | 6.298 | 43.893 | 64.024 | **7.07x / 10.31x** | **0.99x** |
-| `core/memory-load-store` | **13.122** | 15.886 | 62.971 | 80.976 | **4.80x / 6.17x** | **0.83x** |
-| `memory/narrow-unaligned` | **17.266** | 19.201 | 84.170 | 97.963 | **4.87x / 5.67x** | **0.90x** |
-| `memory/dependent-address` | **5.821** | 6.779 | 37.505 | 45.908 | **6.44x / 7.89x** | **0.86x** |
-| `memory/float64-unaligned` | **12.472** | 13.348 | 66.719 | 76.386 | **5.35x / 6.12x** | **0.93x** |
-| `runtime/simd-memory-full` | **15.484** | 19.069 | 66.031 | 91.450 | **4.26x / 5.91x** | **0.81x** |
-| `runtime/simd-memory-widen` | 14.850 | **14.444** | 53.732 | 65.244 | **3.62x / 4.39x** | 1.03x |
-| `runtime/simd-memory-lanes` | **19.850** | 21.041 | 80.675 | 98.544 | **4.06x / 4.96x** | **0.94x** |
-| `gc/i31-roundtrip` | **4.578** | 7.548 | 30.374 | 37.993 | **6.63x / 8.30x** | **0.61x** |
-| `gc/struct-access` | **7.991** | 10.069 | 38.145 | 49.566 | **4.77x / 6.20x** | **0.79x** |
-| `gc/struct-allocation` | 37.123 | **26.463** | 86.897 | 128.523 | **2.34x / 3.46x** | 1.40x |
-| `gc/struct-indirect-access` | **18.575** | 21.889 | 72.963 | 87.612 | **3.93x / 4.72x** | **0.85x** |
-| `threads/private-memory` | **7.423** | 9.193 | 19.465 | 29.317 | **2.62x / 3.95x** | **0.81x** |
-| `threads/shared-memory` | **7.235** | 9.168 | 19.315 | 29.235 | **2.67x / 4.04x** | **0.79x** |
-| `threads/atomic-rmw` | **5.328** | 6.897 | 26.090 | 46.855 | **4.90x / 8.79x** | **0.77x** |
-| `threads/notify-empty` | **3.535** | 5.156 | 24.215 | 37.628 | **6.85x / 10.64x** | **0.69x** |
-| `threads/wait-mismatch` | **6.283** | 6.494 | 33.540 | 55.185 | **5.34x / 8.78x** | **0.97x** |
-| `threads/wait-timeout` | **5.851** | 6.191 | 32.037 | 50.347 | **5.48x / 8.60x** | **0.95x** |
-| `apps/sha256-clang` | **4,472.819** | 5,666.789 | 17,735.331 | 20,041.504 | **3.97x / 4.48x** | **0.79x** |
-| `apps/sha256-rust` | **4,333.679** | 5,269.694 | 17,279.378 | 19,605.286 | **3.99x / 4.52x** | **0.82x** |
-| **Summary (22 workloads)** | **22/22 clean sweep** | **22/22 clean sweep** | — | — | **4.25x / 5.77x** | **0.878x (19/22 wins)** |
+| `core/call-control` | **51.416** | 60.000 | 72.416 | 143.750 | **1.41x / 2.80x** | **0.86x** |
+| `core/integer-mix` | **5.648** | 6.075 | 27.768 | 31.564 | **4.92x / 5.59x** | **0.93x** |
+| `core/function-calls` | **6.843** | 7.130 | 43.714 | 63.265 | **6.39x / 9.25x** | **0.96x** |
+| `core/memory-load-store` | **12.860** | 15.232 | 63.857 | 79.177 | **4.97x / 6.16x** | **0.84x** |
+| `memory/narrow-unaligned` | **17.992** | 19.282 | 83.955 | 99.051 | **4.67x / 5.51x** | **0.93x** |
+| `memory/dependent-address` | **5.610** | 6.656 | 36.650 | 46.393 | **6.53x / 8.27x** | **0.84x** |
+| `memory/float64-unaligned` | **11.728** | 13.510 | 65.282 | 76.054 | **5.57x / 6.48x** | **0.87x** |
+| `runtime/simd-memory-full` | **15.723** | 18.832 | 67.274 | 89.123 | **4.28x / 5.67x** | **0.83x** |
+| `runtime/simd-memory-widen` | 14.895 | **14.398** | 56.903 | 66.010 | **3.82x / 4.43x** | 1.03x |
+| `runtime/simd-memory-lanes` | **18.503** | 21.741 | 83.375 | 103.850 | **4.51x / 5.61x** | **0.85x** |
+| `gc/i31-roundtrip` | **4.719** | 7.407 | 32.906 | 42.835 | **6.97x / 9.08x** | **0.64x** |
+| `gc/struct-access` | **8.190** | 10.131 | 40.227 | 49.116 | **4.91x / 6.00x** | **0.81x** |
+| `gc/struct-allocation` | **20.341** | 27.528 | 89.434 | 131.986 | **4.40x / 6.49x** | **0.74x** |
+| `gc/struct-indirect-access` | **18.933** | 23.417 | 74.159 | 91.844 | **3.92x / 4.85x** | **0.81x** |
+| `threads/private-memory` | **7.468** | 8.815 | 19.164 | 29.805 | **2.57x / 3.99x** | **0.85x** |
+| `threads/shared-memory` | **7.359** | 9.028 | 19.119 | 28.671 | **2.60x / 3.90x** | **0.82x** |
+| `threads/atomic-rmw` | **5.380** | 6.737 | 27.026 | 48.903 | **5.02x / 9.09x** | **0.80x** |
+| `threads/notify-empty` | **3.554** | 5.190 | 22.992 | 38.248 | **6.47x / 10.76x** | **0.68x** |
+| `threads/wait-mismatch` | **6.210** | 6.534 | 35.155 | 54.388 | **5.66x / 8.76x** | **0.95x** |
+| `threads/wait-timeout` | **5.353** | 6.229 | 32.251 | 52.934 | **6.02x / 9.89x** | **0.86x** |
+| `apps/sha256-clang` | **4,507.812** | 5,435.587 | 18,281.148 | 20,256.958 | **4.06x / 4.49x** | **0.83x** |
+| `apps/sha256-rust` | **4,322.571** | 5,136.597 | 17,613.647 | 20,113.261 | **4.07x / 4.65x** | **0.84x** |
+| **Summary (22 workloads)** | **22/22 clean sweep** | **22/22 clean sweep** | — | — | **4.47x / 6.08x** | **0.840x (21/22 wins)** |
 
 ### 3. Native JIT Compilation Speed & Host WASI P3 Stream Pipeline
 
 - **JIT Compilation Speed (22-workload median)**:
-  - **Kova `-O3`**: median **`86.9 µs`** — **`2.96x`** geomean faster than Go (`254.0 µs`), **`3.03x`** faster than LLGo `-O3` (`253.4 µs`).
-  - **LLVM `-O3`**: median **`107.1 µs`** — **`2.58x`** geomean faster than Go, **`2.64x`** faster than LLGo `-O3`.
+  - **Kova `-O3`**: median **`85.7 µs`** — **`2.89x`** faster than Go (`247.4 µs`), **`3.00x`** faster than LLGo `-O3` (`257.1 µs`).
+  - **LLVM `-O3`**: median **`96.5 µs`** — **`2.56x`** faster than Go, **`2.66x`** faster than LLGo `-O3`.
 - **WASI Preview 3 (`0.3.2`) Zero-GC Host Async HTTP Stream Pipeline** (`./bin/wasmvm bench-p3`):
-  - **16 B payload (`100k` reqs)**: **5.35M req/s** (`186.9 ns/req`, `2.4 MB` RSS) on Kova `-O3` · **2.22M req/s** (`451.2 ns/req`, `2.1 MB` RSS) on LLVM `-O3`
-  - **65,536 B payload (`20k` reqs, 1.31 GB)**: **257.6K req/s** (`3.88 µs/req`, **`16.9 GB/s`**, `2.7 MB` RSS) on LLVM `-O3` · **218.5K req/s** (`4.58 µs/req`, **`14.3 GB/s`**, **`3.2 MB` RSS**) on Kova `-O3`
+  - **16 B payload (`100k` reqs)**: **5.47M req/s** (`182.9 ns/req`, `2.1 MB` RSS) on Kova `-O3` · **2.14M req/s** (`466.6 ns/req`, `2.1 MB` RSS) on LLVM `-O3`
+  - **65,536 B payload (`20k` reqs, 1.31 GB)**: **280.9K req/s** (`3.56 µs/req`, **`18.4 GB/s`**, `2.4 MB` RSS) on LLVM `-O3` · **217.8K req/s** (`4.59 µs/req`, **`14.3 GB/s`**, **`2.8 MB` RSS**) on Kova `-O3`
 
 ---
 
@@ -167,16 +167,16 @@ With 3-address register-slot superinstructions and precise zero-recursion Cheney
 ### Build, Verify & Test
 
 ```bash
-# 1. Formally verify all 13,491 proof obligations & emit SHA-256 receipt
+# 1. Formally verify all 12,830 proof obligations & emit SHA-256 receipt
 taut check --receipt-out docs/verification.receipt.json cmd/wasmvm
 
 # 2. Run all 8 protocol model checks (W^X lease, GC safepoint, atomic wait, async stream)
 taut modelcheck protocols/protocols.taut
 
-# 3. Run all 23 unit & integration tests across all 11 test packages (live=0 zero Perceus leaks)
+# 3. Run all 28 unit & integration tests across all 11 test packages (live=0 zero Perceus leaks)
 taut test --workspace
 
-# 4. Build native AOT CLI binary (Kova -O3 2.00 MiB, or LLVM -O3 ThinLTO 2.90 MiB)
+# 4. Build native AOT CLI binary (Kova -O3 1.78 MiB, or LLVM -O3 ThinLTO 2.76 MiB)
 taut build --backend kova --opt O3 cmd/wasmvm -o bin/wasmvm-kova
 taut build --backend llvm --opt O3 cmd/wasmvm -o bin/wasmvm
 ```
@@ -197,8 +197,11 @@ taut build --backend llvm --opt O3 cmd/wasmvm -o bin/wasmvm
 # Run a multi-threaded wasi-threads guest on real concurrent OS threads
 ./bin/wasmvm run --wasi-threads --max-threads 32 threaded_guest.wasm
 
-# Run a WebAssembly Component Model (WASI Preview 2 or Preview 3 async) guest (opt-in --allow-net for HTTP/TCP/UDP/DNS)
+# Run a WebAssembly Component Model (WASI Preview 2 or Preview 3 async) guest natively on ARM64 JIT
 ./bin/wasmvm run --allow-net --dir .=/tmp/work p3_http_outbound_request_get.wasm
+
+# Serve a WASI Preview 3 HTTP handler component over real TCP HTTP/1.1
+./bin/wasmvm serve --addr 127.0.0.1:8080 --timeout-ms 5000 p3_cli_serve_hello_world.wasm
 
 # Run official WebAssembly spec test scripts
 ./bin/wasmvm spectest --profile core3 path/to/script.json

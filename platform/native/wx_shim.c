@@ -8,6 +8,7 @@
 #include <string.h>
 #include <math.h>
 #include <signal.h>
+#include <poll.h>
 #include <setjmp.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -117,6 +118,7 @@ typedef struct taut_wasm_jit_ctx {
     uint8_t *jit_stack;
     uint64_t host_regs[22];
     uint64_t jit_regs[22];
+    uint64_t in_nested_call;
 } taut_wasm_jit_ctx_t;
 
 // Hardware guard-page SIGSEGV/SIGBUS trap recovery (installed once via pthread_once).
@@ -356,6 +358,10 @@ static void taut_a64_fiber_trampoline(void) {
 }
 
 static uint64_t *taut_wasm_fiber_yield_host(taut_wasm_jit_ctx_t *ctx, uint64_t imp_idx, uint64_t nargs, uint64_t nrets, uint64_t *vsp) {
+    if (ctx && ctx->in_nested_call) {
+        ctx->trap_code = 1;
+        _longjmp(g_wasm_trap_env, 1);
+    }
     ctx->pending_imp_idx = imp_idx;
     ctx->pending_nargs = nargs;
     ctx->pending_nrets = nrets;
@@ -375,9 +381,34 @@ static uint64_t *taut_wasm_fiber_yield_host(taut_wasm_jit_ctx_t *ctx, uint64_t i
 static void taut_wasm_fiber_yield_trap(taut_wasm_jit_ctx_t *ctx, uint64_t trap_code) {
     if (ctx) {
         ctx->trap_code = trap_code;
+        if (ctx->in_nested_call) {
+            _longjmp(g_wasm_trap_env, 1);
+        }
         ctx->fiber_status = 2;
         taut_a64_fiber_swap(ctx->jit_regs, ctx->host_regs);
     }
+}
+
+__attribute__((naked))
+static uint64_t taut_a64_wasi_call_sync(
+    void *mem0_base, uint64_t *vsp_after_args, taut_wasm_jit_ctx_t *ctx,
+    uint64_t *fp_at_args, int64_t fn_addr
+) {
+    __asm__ volatile(
+        "stp x29, x30, [sp, #-48]!\n"
+        "stp x19, x20, [sp, #16]\n"
+        "stp x21, x22, [sp, #32]\n"
+        "mov x19, x0\n"
+        "mov x20, x1\n"
+        "mov x21, x2\n"
+        "mov x22, x3\n"
+        "blr x4\n"
+        "ldr x0, [x22]\n"
+        "ldp x21, x22, [sp, #32]\n"
+        "ldp x19, x20, [sp, #16]\n"
+        "ldp x29, x30, [sp], #48\n"
+        "ret\n"
+    );
 }
 #else
 static uint64_t *taut_wasm_fiber_yield_host(taut_wasm_jit_ctx_t *ctx, uint64_t imp_idx, uint64_t nargs, uint64_t nrets, uint64_t *vsp) {
@@ -597,10 +628,10 @@ void taut_wasm_ctx_table0_set(int64_t ctx_addr, int64_t idx, int64_t fn_addr, in
     ctx->table0_types[idx] = (uint32_t)type_id;
 }
 
-int64_t taut_wasm_wasi_start(int64_t ctx_addr, int64_t entry_fn_addr) {
+int64_t taut_wasm_wasi_start_args(int64_t ctx_addr, int64_t entry_fn_addr, uint64_t a0, uint64_t a1, uint64_t a2, int64_t nargs) {
 #if defined(__aarch64__)
     taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
-    if (!ctx || entry_fn_addr == 0) return 2;
+    if (!ctx || entry_fn_addr == 0 || nargs < 0 || nargs > 3) return 2;
     if (!ctx->vstack_base) {
         ctx->vstack_base = (uint64_t *)calloc(TAUT_WASM_VSTACK_SLOTS, sizeof(uint64_t));
         if (!ctx->vstack_base) return 2;
@@ -610,17 +641,21 @@ int64_t taut_wasm_wasi_start(int64_t ctx_addr, int64_t entry_fn_addr) {
         if (stk == MAP_FAILED) return 2;
         ctx->jit_stack = (uint8_t *)stk;
     }
+    if (nargs >= 1) ctx->vstack_base[0] = a0;
+    if (nargs >= 2) ctx->vstack_base[1] = a1;
+    if (nargs >= 3) ctx->vstack_base[2] = a2;
     memset(ctx->jit_regs, 0, sizeof(ctx->jit_regs));
-    ctx->jit_regs[0] = (uint64_t)(uintptr_t)ctx->mem0_base;  // x19
-    ctx->jit_regs[1] = (uint64_t)(uintptr_t)ctx->vstack_base; // x20 (vsp)
-    ctx->jit_regs[2] = (uint64_t)(uintptr_t)ctx;              // x21 (ctx)
-    ctx->jit_regs[3] = (uint64_t)(uintptr_t)ctx->vstack_base; // x22 (fp)
-    ctx->jit_regs[4] = (uint64_t)(uintptr_t)entry_fn_addr;    // x23 (entry)
-    ctx->jit_regs[5] = (uint64_t)(uintptr_t)&taut_wasm_fiber_done; // x24 (done fn)
+    ctx->jit_regs[0] = (uint64_t)(uintptr_t)ctx->mem0_base;             // x19
+    ctx->jit_regs[1] = (uint64_t)(uintptr_t)(ctx->vstack_base + nargs); // x20 (vsp)
+    ctx->jit_regs[2] = (uint64_t)(uintptr_t)ctx;                        // x21 (ctx)
+    ctx->jit_regs[3] = (uint64_t)(uintptr_t)ctx->vstack_base;           // x22 (fp)
+    ctx->jit_regs[4] = (uint64_t)(uintptr_t)entry_fn_addr;              // x23 (entry)
+    ctx->jit_regs[5] = (uint64_t)(uintptr_t)&taut_wasm_fiber_done;      // x24 (done fn)
     ctx->jit_regs[11] = (uint64_t)(uintptr_t)&taut_a64_fiber_trampoline; // x30 (lr)
     ctx->jit_regs[12] = (uint64_t)(uintptr_t)(ctx->jit_stack + TAUT_WASM_JIT_STACK_BYTES - 16); // sp
     ctx->trap_code = 0;
     ctx->fiber_status = 0;
+    ctx->in_nested_call = 0;
 
     taut_wasm_jit_ctx_t *prev = g_wasm_trap_ctx;
     g_wasm_trap_ctx = ctx;
@@ -633,8 +668,50 @@ int64_t taut_wasm_wasi_start(int64_t ctx_addr, int64_t entry_fn_addr) {
     ctx->fiber_status = 2;
     return 2;
 #else
-    (void)ctx_addr; (void)entry_fn_addr;
+    (void)ctx_addr; (void)entry_fn_addr; (void)a0; (void)a1; (void)a2; (void)nargs;
     return 2;
+#endif
+}
+
+int64_t taut_wasm_wasi_start(int64_t ctx_addr, int64_t entry_fn_addr) {
+    return taut_wasm_wasi_start_args(ctx_addr, entry_fn_addr, 0, 0, 0, 0);
+}
+
+uint64_t taut_wasm_wasi_result(int64_t ctx_addr) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    return (ctx && ctx->vstack_base) ? ctx->vstack_base[0] : 0;
+}
+
+uint64_t taut_wasm_wasi_call_nested4(int64_t ctx_addr, int64_t fn_addr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+#if defined(__aarch64__)
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    if (!ctx || fn_addr == 0) return 0;
+    if (!ctx->vstack_base) {
+        ctx->vstack_base = (uint64_t *)calloc(TAUT_WASM_VSTACK_SLOTS, sizeof(uint64_t));
+        if (!ctx->vstack_base) return 0;
+    }
+    uint64_t *nest = ctx->vstack_base + 16;
+    if (ctx->pending_vsp && ctx->pending_vsp >= ctx->vstack_base &&
+        ctx->pending_vsp + 1024 < ctx->vstack_base + TAUT_WASM_VSTACK_SLOTS) {
+        nest = ctx->pending_vsp + 16;
+    }
+    nest[0] = a0;
+    nest[1] = a1;
+    nest[2] = a2;
+    nest[3] = a3;
+    ctx->in_nested_call = 1;
+    taut_wasm_jit_ctx_t *prev = g_wasm_trap_ctx;
+    g_wasm_trap_ctx = ctx;
+    uint64_t out = 0;
+    if (_setjmp(g_wasm_trap_env) == 0) {
+        out = taut_a64_wasi_call_sync(ctx->mem0_base, nest + 4, ctx, nest, fn_addr);
+    }
+    g_wasm_trap_ctx = prev;
+    ctx->in_nested_call = 0;
+    return out;
+#else
+    (void)ctx_addr; (void)fn_addr; (void)a0; (void)a1; (void)a2; (void)a3;
+    return 0;
 #endif
 }
 
@@ -828,7 +905,23 @@ void taut_wasm_ctx_gc_reset_if_single_slab(int64_t ctx_addr) {
     }
 }
 
-// Host architecture & CLI argv probes.
+// Host architecture, POSIX poll & CLI argv probes.
+void taut_wasm_ignore_sigpipe(void) {
+#if defined(SIGPIPE)
+    signal(SIGPIPE, SIG_IGN);
+#endif
+}
+
+int64_t taut_wasm_poll_fd_readable(int64_t fd, int64_t timeout_ms) {
+    if (fd < 0) return 1;
+    struct pollfd pfd;
+    pfd.fd = (int)fd;
+    pfd.events = POLLIN | POLLHUP | POLLERR;
+    pfd.revents = 0;
+    int r = poll(&pfd, 1, (int)timeout_ms);
+    return r > 0 ? 1 : 0;
+}
+
 int64_t taut_wasm_host_arch(void) {
 #if defined(__aarch64__) || defined(_M_ARM64)
     return 1;
