@@ -989,16 +989,23 @@ pure fn emit_div_rem_checked(
     fb.blk_param_vids[merge_bb][0]
 }
 
-pure fn emit_mem0_addr(inout fb KbcFuncBuilder, addr_vid Int, moff UInt64) Int {
+pure fn emit_mem0_addr(inout fb KbcFuncBuilder, addr_vid Int, moff UInt64, nbytes Int) Int {
     let m0 = fb.pinned_get(1)
     let off64 = fb.emit_raw(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, addr_vid, 0, MK_A0_VID)
-    let eff = if moff == 0u64 {
-        off64
-    } else {
-        let cm = fb.const_int(K_TY_I64, moff)
-        fb.emit_raw(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, off64, cm, MK_A0_A1_VID)
+    if moff == 0u64 {
+        // Direct `[m0, w_addr, UXTW]` fusion in Kova AArch64 backend!
+        return fb.emit_raw(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, m0, off64, MK_A0_A1_VID)
     }
-    fb.emit_raw(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, m0, eff, MK_A0_A1_VID)
+    let nb = if nbytes > 0 { nbytes as UInt64 } else { 1u64 }
+    let fits_disp = moff <= 255u64 || (moff <= 255u64 * nb && (moff % nb) == 0u64)
+    if fits_disp {
+        // Struct-field pattern: GVN merges `m0 + zext(addr)` across sibling fields, each load/store fuses `[base, #moff]`!
+        let base_p = fb.emit_raw(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, m0, off64, MK_A0_A1_VID)
+        return fb.ptr_add_const(base_p, moff)
+    }
+    // Large static-array offset: LICM hoists `m0 + moff` out of loops, inner access fuses `[base_m, w_addr, UXTW]`!
+    let base_m = fb.ptr_add_const(m0, moff)
+    fb.emit_raw(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, base_m, off64, MK_A0_A1_VID)
 }
 
 pure fn emit_check_ctx_trap(inout fb KbcFuncBuilder) {
@@ -1572,7 +1579,11 @@ pure fn lower_wasm_func_to_kbc(
             let midx = ((imm_b >> 8) & 0xFFFFFFFFi64) as Int
             if midx != 0 { return Err(WasmError.native_unavailable("multi-memory")) }
             let a = pop_k2(stk)
-            let ptr = emit_mem0_addr(fb, a.vid, imm_a as UInt64)
+            let load_nb = if op == OP_I64_LOAD || op == OP_F64_LOAD { 8 }
+                else if op == OP_I32_LOAD || op == OP_F32_LOAD || op == OP_I64_LOAD32_S || op == OP_I64_LOAD32_U { 4 }
+                else if op == OP_I32_LOAD16_S || op == OP_I32_LOAD16_U || op == OP_I64_LOAD16_S || op == OP_I64_LOAD16_U { 2 }
+                else { 1 }
+            let ptr = emit_mem0_addr(fb, a.vid, imm_a as UInt64, load_nb)
             if op == OP_I32_LOAD {
                 stk.push(K2Val { vid = fb.emit_raw(K_OP_LOAD, K_FLAG_NONE, K_TY_I32, 1, ptr, 0, MK_A0_VID), ty = K_TY_I32 })
             } else if op == OP_I64_LOAD {
@@ -1601,7 +1612,11 @@ pure fn lower_wasm_func_to_kbc(
             if midx != 0 { return Err(WasmError.native_unavailable("multi-memory")) }
             let val = pop_k2(stk)
             let a = pop_k2(stk)
-            let ptr = emit_mem0_addr(fb, a.vid, imm_a as UInt64)
+            let store_nb = if op == OP_I64_STORE || op == OP_F64_STORE { 8 }
+                else if op == OP_I32_STORE || op == OP_F32_STORE || op == OP_I64_STORE32 { 4 }
+                else if op == OP_I32_STORE16 || op == OP_I64_STORE16 { 2 }
+                else { 1 }
+            let ptr = emit_mem0_addr(fb, a.vid, imm_a as UInt64, store_nb)
             let sv = if op == OP_I32_STORE8 || op == OP_I64_STORE8 {
                 fb.emit_raw(K_OP_TRUNC, K_FLAG_NONE, K_TY_I8, 0, val.vid, 0, MK_A0_VID)
             } else if op == OP_I32_STORE16 || op == OP_I64_STORE16 {
@@ -2015,12 +2030,12 @@ pub pure fn should_auto_tier2(vm ValidatedModule, arch Int) Bool {
     true
 }
 
-// Downgrade `-O3` (4) to fast Tier-2 `-O2` (5) if any single function exceeds 4,000 Wasm ops (avoids O(N^2) RA stalls).
+// Downgrade `-O3` (4) to fast Tier-2 `-O2` (5) only on extreme single functions (>32,000 Wasm ops).
 pure fn effective_tier2_opt_level(vm ValidatedModule, opt_level Int) Int {
     if opt_level != 4 { return opt_level }
     var i = 0
     while i < vm.funcs.len() {
-        if vm.funcs[i].body.code.len() > 4000 { return 5 }
+        if vm.funcs[i].body.code.len() > 32000 { return 5 }
         i += 1
     }
     4
