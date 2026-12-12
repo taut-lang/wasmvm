@@ -4,7 +4,7 @@
 //   - Complete scalar `f32`/`f64` codegen (all ops, comparisons, conversions, 1-insn `trunc_sat`, inline 6-insn `i32.trunc_*`)
 //   - Unified arbitrary-arity `call`, `call_indirect`, `return_call`, `return_call_indirect`, and WASI host-import yield thunks!
 
-import wasmvm.wasm.{WasmError, TrapCode, ValKind, CompKind}
+import wasmvm.wasm.{WasmError, TrapCode, ValKind, ValType, CompKind}
 import wasmvm.core.module.{
     ValidatedModule, ValidatedFunc, Instr,
     OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE, OP_END,
@@ -545,13 +545,18 @@ pure fn emit_jit_br_table(
     }
 
     let r_idx = read_slot_reg(buf, idx_s, 13, plan)
-    if r_idx != 13 { buf.emit_u32_le(a64_mov_reg(false, 13, r_idx)) }
 
     if can_jtbl {
-        // Clamp w13 = min_u(w13, count_t)
-        emit_mov_u32(buf, 14, count_t as UInt32)
-        buf.emit_u32_le(a64_cmp_reg(false, 13, 14))
-        buf.emit_u32_le(a64_csel(false, 13, 13, 14, COND_LO))
+        // Clamp w13 = min_u(r_idx, count_t) without extra MOV when count_t <= 4095!
+        if count_t <= 4095 {
+            buf.emit_u32_le(a64_cmp_imm(false, r_idx, count_t))
+            buf.emit_u32_le(a64_movz(false, 14, count_t, 0))
+            buf.emit_u32_le(a64_csel(false, 13, r_idx, 14, COND_LO))
+        } else {
+            emit_mov_u32(buf, 14, count_t as UInt32)
+            buf.emit_u32_le(a64_cmp_reg(false, r_idx, 14))
+            buf.emit_u32_le(a64_csel(false, 13, r_idx, 14, COND_LO))
+        }
         // Dispatch via 32-bit signed PC-relative offset table right after `BR x14` (+16 bytes from ADR)!
         buf.emit_u32_le(a64_adr(14, 16))
         buf.emit_u32_le(a64_ldst_reg_scaled(2, 2, 15, 14, 13, true)) // LDRSW x15, [x14, w13, UXTW #2]
@@ -581,6 +586,7 @@ pure fn emit_jit_br_table(
     }
 
     // Small table (< 4 cases) or value-carrying branch targets: compact compare-and-branch cascade
+    if r_idx != 13 { buf.emit_u32_le(a64_mov_reg(false, 13, r_idx)) }
     tk = 0
     while tk < count_t {
         let d = vf.body.br_table_pool[start_t + tk] as Int
@@ -895,7 +901,7 @@ pure fn emit_check_ctx_trap(inout buf WritableCodeBuf, fiber_traps Bool, inout t
 // --- Unified Arbitrary-Arity Call, Indirect Call, Tail Call & Host Import Thunks ---
 
 // Lazily spill any caller-saved live register items in `vstack[0..keep_n-1]` into frame-local `vspill` slots!
-// `VK_LOCAL` (callee-saved or stack in non-leaf funcs), `VK_CONST*`, and `VK_*_SPILL` incur ZERO spills!
+// Callee-saved `VK_LOCAL`, `VK_CONST*`, and `VK_*_SPILL` incur ZERO spills; caller-saved `VK_LOCAL` (`x8..x12`) MUST spill!
 pure fn spill_live_vstack_for_call(inout buf WritableCodeBuf, inout vstack List[VSlot], keep_n Int, plan LocalPlan) {
     var k = 0
     while k < keep_n && k < vstack.len() {
@@ -904,6 +910,12 @@ pure fn spill_live_vstack_for_call(inout buf WritableCodeBuf, inout vstack List[
             let rk = read_slot_reg(buf, s, 14, plan)
             emit_sp_store64(buf, rk, vspill_offset(plan, k))
             vstack[k] = mk_spill_slot(k, s.is64, s.ubound, s.nonnull)
+        } else if s.kind == VK_LOCAL && s.reg >= 0 && s.reg < plan.hw_reg.len() {
+            let hr = plan.hw_reg[s.reg]
+            if hr >= 0 && hr < 19 {
+                emit_sp_store64(buf, hr & 31, vspill_offset(plan, k))
+                vstack[k] = mk_spill_slot(k, s.is64, s.ubound, s.nonnull)
+            }
         } else if s.kind == VK_F32_REG {
             emit_sp_store_fp(buf, 2, false, s.reg & 31, vspill_offset(plan, k))
             vstack[k] = VSlot { kind = VK_F32_SPILL, reg = k, const_val = 0u64, is64 = false, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false }
@@ -1007,20 +1019,64 @@ pure fn emit_restore_frame_regs_and_sp(inout buf WritableCodeBuf, plan LocalPlan
     emit_sp_add_sub(buf, false, plan.frame_bytes)
 }
 
-// Push unified call result from `x0` onto `vstack` in its exact Wasm value class!
-pure fn push_call_result_x0(inout buf WritableCodeBuf, inout vstack List[VSlot], res_kind ValKind, plan LocalPlan) {
+// Materialize 0..257 return values: result 0 -> x0, results 1..nresults-1 -> ctx->scratch_buf[0..nresults-2]!
+pure fn emit_return_values(inout buf WritableCodeBuf, inout vstack List[VSlot], nresults Int, plan LocalPlan) {
+    if nresults <= 0 || vstack.len() < nresults {
+        buf.emit_u32_le(a64_movz(true, 0, 0, 0))
+        return
+    }
+    if nresults == 1 {
+        let rv = pop_vslot(vstack)
+        materialize_call_arg_gpr(buf, rv, 0, plan)
+        return
+    }
+    let base = vstack.len() - nresults
+    buf.emit_u32_le(a64_ldst_uimm(3, 1, 17, 21, 14)) // x17 = ctx->scratch_buf ([x21, #112])
+    var ri = 1
+    while ri < nresults {
+        let sidx = ri - 1
+        if sidx < 256 {
+            materialize_call_arg_gpr(buf, vstack[base + ri], 14, plan)
+            buf.emit_u32_le(a64_ldst_uimm(3, 0, 14, 17, sidx))
+        }
+        ri += 1
+    }
+    materialize_call_arg_gpr(buf, vstack[base], 0, plan)
+    while vstack.len() > base { discard vstack.pop() }
+}
+
+// Push unified call result from GPR `src_r` onto `vstack` in its exact Wasm value class!
+pure fn push_call_result_gpr(inout buf WritableCodeBuf, inout vstack List[VSlot], src_r Reg, res_kind ValKind, plan LocalPlan) {
     let rk = res_kind as Int
     if rk == (ValKind.F32 as Int) {
         let dst = alloc_fp_dst(vstack.len())
-        buf.emit_u32_le(a64_fmov_s_w(dst, 0))
+        buf.emit_u32_le(a64_fmov_s_w(dst, src_r))
         push_f32_dst(buf, vstack, dst, plan)
     } else if rk == (ValKind.F64 as Int) {
         let dst = alloc_fp_dst(vstack.len())
-        buf.emit_u32_le(a64_fmov_d_x(dst, 0))
+        buf.emit_u32_le(a64_fmov_d_x(dst, src_r))
         push_f64_dst(buf, vstack, dst, plan)
     } else {
         let is64 = rk != (ValKind.I32 as Int)
-        push_gpr_dst(buf, vstack, 0, is64, -1i64, false, plan)
+        push_gpr_dst(buf, vstack, src_r, is64, -1i64, false, plan)
+    }
+}
+
+pure fn push_call_results(inout buf WritableCodeBuf, inout vstack List[VSlot], results List[ValType], plan LocalPlan) {
+    let cr = results.len()
+    if cr <= 0 { return }
+    push_call_result_gpr(buf, vstack, 0, results[0].kind, plan)
+    if cr >= 2 {
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 17, 21, 14)) // x17 = ctx->scratch_buf ([x21, #112])
+        var ri = 1
+        while ri < cr {
+            let sidx = ri - 1
+            if sidx < 256 {
+                buf.emit_u32_le(a64_ldst_uimm(3, 1, 14, 17, sidx))
+                push_call_result_gpr(buf, vstack, 14, results[ri].kind, plan)
+            }
+            ri += 1
+        }
     }
 }
 
@@ -1047,11 +1103,12 @@ pure fn emit_jit_call_op(
         let cft = vm.raw.types[vm.func_type_index(fidx)].func_ty
         let cp = cft.params.len()
         let cr = cft.results.len()
-        if cp > 264 || cr > 1 { return Ok(JIT_OP_UNSUPPORTED) }
+        if cp > 264 || cr > 257 { return Ok(JIT_OP_UNSUPPORTED) }
         // Reject v128 params/results across calls
         var k = 0
         while k < cp { if (cft.params[k].kind as Int) == (ValKind.V128 as Int) { return Ok(JIT_OP_UNSUPPORTED) }; k += 1 }
-        if cr == 1 && (cft.results[0].kind as Int) == (ValKind.V128 as Int) { return Ok(JIT_OP_UNSUPPORTED) }
+        k = 0
+        while k < cr { if (cft.results[k].kind as Int) == (ValKind.V128 as Int) { return Ok(JIT_OP_UNSUPPORTED) }; k += 1 }
 
         // Inline small pure / guarded-load leaf helpers directly into the caller!
         if !is_tail && c_local >= 0 && is_inlinable_leaf(vm, c_local, plan.mem0_guarded) {
@@ -1108,9 +1165,7 @@ pure fn emit_jit_call_op(
         }
         call_patches.push(CallPatch { patch_byte = buf.len(), callee_fidx = fidx, is_tail = false })
         buf.emit_u32_le(a64_b(true, 0)) // BL callee
-        if cr == 1 {
-            push_call_result_x0(buf, st.vstack, cft.results[0].kind, plan)
-        }
+        push_call_results(buf, st.vstack, cft.results, plan)
         return Ok(1)
     }
     if op == OP_CALL_INDIRECT || op == OP_RETURN_CALL_INDIRECT {
@@ -1122,10 +1177,11 @@ pure fn emit_jit_call_op(
         let cft = vm.raw.types[type_idx].func_ty
         let cp = cft.params.len()
         let cr = cft.results.len()
-        if cp > 264 || cr > 1 { return Ok(JIT_OP_UNSUPPORTED) }
+        if cp > 264 || cr > 257 { return Ok(JIT_OP_UNSUPPORTED) }
         var k = 0
         while k < cp { if (cft.params[k].kind as Int) == (ValKind.V128 as Int) { return Ok(JIT_OP_UNSUPPORTED) }; k += 1 }
-        if cr == 1 && (cft.results[0].kind as Int) == (ValKind.V128 as Int) { return Ok(JIT_OP_UNSUPPORTED) }
+        k = 0
+        while k < cr { if (cft.results[k].kind as Int) == (ValKind.V128 as Int) { return Ok(JIT_OP_UNSUPPORTED) }; k += 1 }
 
         st.clear_fwd()
         let idx_s = pop_vslot(st.vstack)
@@ -1169,9 +1225,7 @@ pure fn emit_jit_call_op(
             return Ok(1)
         }
         buf.emit_u32_le(a64_blr(16)) // BLR x16
-        if cr == 1 {
-            push_call_result_x0(buf, st.vstack, cft.results[0].kind, plan)
-        }
+        push_call_results(buf, st.vstack, cft.results, plan)
         return Ok(1)
     }
     Ok(JIT_OP_UNHANDLED)
@@ -1216,6 +1270,25 @@ pure fn emit_wasi_import_thunk(inout buf WritableCodeBuf, imp_i Int, np Int, nr 
     buf.emit_u32_le(a64_blr(16))                             // returns updated vsp in x0!
     if nr == 1 {
         buf.emit_u32_le(a64_ldst_ur(3, 1, 0, 0, -8))         // x0 = *(new_vsp - 1) == host_ret_val!
+    } else if nr >= 2 {
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 10, 21, 14))     // x10 = ctx->scratch_buf
+        let sub_b = nr * 8
+        if sub_b <= 4095 {
+            buf.emit_u32_le(a64_sub_imm(true, false, 9, 0, sub_b, false)) // x9 = new_vsp - nr*8
+        } else {
+            emit_mov_u32(buf, 11, sub_b as UInt32)
+            buf.emit_u32_le(a64_sub_reg(true, false, 9, 0, 11))
+        }
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 0, 9, 0))        // x0 = result[0]
+        var ri = 1
+        while ri < nr {
+            let si = ri - 1
+            if si >= 0 && si < 256 && ri >= 0 && ri < 4096 {
+                buf.emit_u32_le(a64_ldst_uimm(3, 1, 11, 9, ri))
+                buf.emit_u32_le(a64_ldst_uimm(3, 0, 11, 10, si))
+            }
+            ri += 1
+        }
     }
     buf.emit_u32_le(a64_ldst_uimm(3, 1, 19, 21, 0))          // reload x19 = ctx->mem0_base
     buf.emit_u32_le(a64_ldp_stp64(1, true, 29, 30, 31, 2))   // LDP x29, x30, [sp], #16

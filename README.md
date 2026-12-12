@@ -12,17 +12,17 @@ Measured live on Apple M4 Max (macOS arm64) on the exact same benchmark `.wasm` 
 
 | Dimension | `taut-lang/wasmvm` (Kova `-O3`) | `taut-lang/wasmvm` (LLVM `-O3`) | `cpunion/wasmvm` (Go 1.27) | `cpunion/wasmvm` (LLGo `-O3`) | Advantage |
 |---|---:|---:|---:|---:|---|
-| **Official CoreMark 1.0 Wasm** | **48,069.22** (`CRC OK`, `7.4 MB`) | **46,299.87** (`CRC OK`, `4.6 MB`) | 19,687.62 (`54.3 MB`) | — | **`2.44x` faster than Go · `94.2%` of Wasmtime (`51,054`) · `7.3x–11.8x` less RAM than Go** |
-| **Bytecode Alliance Sightglass (11/11)** | **11/11 PASS** (beats Node V8 on 9/11) | **11/11 PASS** (`richards 11.1ms = 1.00x` Wasmtime) | — | — | **100% byte-for-byte parity · single unified ARM64 JIT** |
-| **Official Wasm Spec (12 suites)** | **12/12 · 100.00%** (`404/404` scripts) | **12/12 · 100.00%** (`404/404` scripts) | reference | reference | **`82,374/82,374` assertions · 0 failures on both backends** |
-| **Native ARM64 JIT (22 workloads)** | **18/22 · `1.64x` vs Go** (`1.71x` LLGo) | **22/22 clean sweep · `1.62x` vs Go** (`1.70x` LLGo) | baseline | baseline | **`call-control` `12.63 ns` (`9.36x`/`15.76x`) · `sha256-clang` `174.3 ns` (beats Go/LLGo!)** |
-| **Portable Interpreter (22 workloads)** | **22/22 clean sweep · `4.43x` vs Go** (`5.99x` LLGo · **`1.18x` vs LLVM**) | **22/22 clean sweep · `3.76x` vs Go** (`5.10x` LLGo) | baseline | baseline | **Kova `-O3` beats LLVM `-O3` on 21/22 workloads** |
-| **WASI P1 Native ARM64 JIT** | **72/72 (`8.85s`)** · Go guest **`0.287s`** | **72/72 (`8.73s`)** · Go guest **`0.283s`** | baseline | baseline | **Unified optimizing ARM64 JIT + zero-copy guarded `mem0`** |
+| **Official CoreMark 1.0 Wasm** | **49,115.91** (`CRC OK`, **`2.6 MB`**) | **48,871.87** (`CRC OK`, **`2.6 MB`**) | 19,687.62 (`54.3 MB`) | — | **`2.50x` faster than Go · `98%` of Wasmtime (`50,228`) · `3.3x` less RAM than Wasmtime (`8.6 MB`) & `21x` less than Go** |
+| **Bytecode Alliance Sightglass (11/11)** | **10/11 faster than Wasmtime** (`1.36x` geomean) · **11/11 vs V8** (`4.34x`) | **10/11 faster than Wasmtime** · **11/11 vs V8** (`blake3` `9.9ms` vs `9.6ms`) | — | — | **Pure-Taut `.twc` code cache (`--no-cache` cold still `1.09x` faster than Wasmtime `-C cache=n`!)** |
+| **Official Wasm Spec (12 suites)** | **259/259** Core 3.0 on LLVM `-O3` (`404/404` total) | **12/12 · 100.00%** (`404/404` scripts) | reference | reference | **`82,374/82,374` assertions · 0 failures (`0.75s` Core 3.0 on LLVM `-O3`)** |
+| **Native ARM64 JIT (22 workloads)** | **19/22 vs Go (`1.53x`)** · **20/22 vs LLGo (`1.51x`)** | **18/22 vs Go (`1.49x`)** · **19/22 vs LLGo (`1.47x`)** | baseline | baseline | **`call-control` `13.18 ns` (`9.33x`/`14.73x`) · `sha256-clang` `178.8 ns` (beats Go & LLGo)** |
+| **Portable Interpreter (22 workloads)** | **22/22 clean sweep · `4.30x` vs Go** (`5.83x` LLGo · **`1.18x` vs LLVM**) | **22/22 clean sweep · `3.65x` vs Go** (`4.94x` LLGo) | baseline | baseline | **Kova `-O3` beats LLVM `-O3` on 20/22 workloads (`gc/struct-allocation` `16.5 ns` vs `26.7 ns`)** |
+| **WASI P1 Native ARM64 JIT** | **72/72 (`0.74s`)** · Go guest **`0.011s` warm / `0.219s` cold** | **72/72 (`1.39s`)** · Go guest **`0.010s` warm / `0.201s` cold** | baseline | baseline | **Unified ARM64 JIT + `.twc` persistent code cache + zero-copy guarded `mem0`** |
 | **WASI Preview 2 / 3 Components** | **153 / 155** Native ARM64 JIT (`23.1s`) | **153 / 155** Native ARM64 JIT (`18.2s`) | reference | reference | **100% of all 153 non-mock P2/P3 components (incl. `serve`, `EPIPE`, HTTP timeouts) on Native ARM64 JIT** |
-| **CLI Native Binary Size** | **1.84 MiB** (`1,932,568 B`) | **2.84 MiB** (`2,976,744 B`) | 16.03 MiB | 5.55 MiB (bench subset) | **`8.7x` (Kova) – `5.6x` (LLVM) smaller than Go CLI** |
-| **Non-Test Codebase Size** | **36,136 LOC** (39 files: 37 Taut + 2 C) | same source | 88,279 LOC (477 files) | 88,279 LOC (477 files) | **`2.44x` fewer non-test LOC · `1,512` LOC audited C11 TCB** |
-| **Host GC / Stop-the-World Pauses** | **Zero-GC** (Perceus RC) | **Zero-GC** (Perceus RC, `live=0`) | Go tracing GC | Boehm / Go GC | **0 host GC pauses · 0 leaks across all 11 packages (`29/29` tests on AOT & Kova)** |
-| **Machine-Checked Formal Proofs** | **13,299** (same verified HIR) | **13,299** (`12,972` L0Fast + `327` Z3) | 0 | 0 | **0 diagnostics · 0 taint · SHA-256 sealed receipt** |
+| **CLI Native Binary Size** | **1.99 MiB** (`2,089,688 B`) | **2.93 MiB** (`3,077,320 B`) | 16.03 MiB | 5.55 MiB (bench subset) | **`8.0x` (Kova) – `5.5x` (LLVM) smaller than Go CLI · Kova hot rebuild `0.61s` (`507 MiB` RSS)** |
+| **Non-Test Codebase Size** | **37,655 LOC** (40 files: 38 Taut + 2 C) | same source | 88,279 LOC (477 files) | 88,279 LOC (477 files) | **`2.34x` fewer non-test LOC · `1,512` LOC audited C11 TCB** |
+| **Host GC / Stop-the-World Pauses** | **Zero-GC** (Perceus RC) | **Zero-GC** (Perceus RC, `live=0`) | Go tracing GC | Boehm / Go GC | **0 host GC pauses · 0 leaks across all 11 packages (`31/31` tests on AOT & Kova)** |
+| **Machine-Checked Formal Proofs** | **13,873** (same verified HIR) | **13,873** (`13,515` L0Fast + `358` Z3) | 0 | 0 | **0 diagnostics · 0 taint · SHA-256 sealed receipt** |
 | **Protocol Model Checks** | **8/8 PASS** (4 safety + 4 fault) | same | 0 | 0 | **Exhaustive W^X, GC safepoint, atomic wait, async stream** |
 | **Verification Receipt** | **SHA-256 sealed** | same | N/A | N/A | [`docs/verification.receipt.json`](docs/verification.receipt.json) |
 
@@ -36,8 +36,8 @@ Measured live on Apple M4 Max (macOS arm64) on the exact same benchmark `.wasm` 
    - `NativeInstance` & `RootScope`: linear resource lifecycles enforce balanced cleanup and GC safepoint discipline statically.
 2. **Single Unified 100% L0Fast-Verified ARM64 JIT & Complete AMD64 (`x86_64`) JIT**:
    - Every ARM64 / NEON / LSE encoder in [`compiler/codegen/arm64_enc.taut`](compiler/codegen/arm64_enc.taut) uses `pack_bits[UInt32]` with refinement-typed operands (`Reg`, `Imm12`, `Imm19`, `Imm21`, `Imm26`, `Shift2`, `Shift5`, `Shift6`, `Lane4`) and `ensures` bit-slice postconditions proved automatically in L0Fast.
-   - **One unified optimizing ARM64 JIT** ([`compiler/codegen/arm64_jit.taut`](compiler/codegen/arm64_jit.taut) + [`compiler/codegen/arm64_jit_ext.taut`](compiler/codegen/arm64_jit_ext.taut)) compiles BOTH direct C-ABI modules (Core 2/3, SIMD, GC, LSE atomics, `--fuel`) AND multi-thousand-function WASI Preview 1 / Preview 2 / Preview 3 Component modules (`call`, `call_indirect`, `return_call`, `return_call_indirect`, O(1) PC-relative `br_table`, full scalar `f32`/`f64`, arbitrary-depth spills, symmetric C11 fiber host-import trampoline + nested `cabi_realloc` in `wx_shim.c`) — achieving **`48,069` CoreMark/s** (Kova `-O3`) / **`46,300` CoreMark/s** (LLVM `-O3`), **11/11** Sightglass PASS (`richards 11.1 ms = 1.00×` Wasmtime), **72/72** WASI P1, **`0.283s`–`0.287s`** on the 1,948-function Go 1.26 guest, and **153/155** upstream WASI P2/P3 components natively on ARM64 JIT.
-   - Complete verified x86-64 (AMD64) instruction encoder & SysV ABI JIT in [`compiler/codegen/amd64_enc.taut`](compiler/codegen/amd64_enc.taut), [`compiler/codegen/amd64_jit.taut`](compiler/codegen/amd64_jit.taut), and [`compiler/codegen/amd64_jit_test.taut`](compiler/codegen/amd64_jit_test.taut) covering integer/FP/SIMD/memory/GC/atomics/calls/fuel metering.
+   - **One unified optimizing ARM64 JIT** ([`compiler/codegen/arm64_jit.taut`](compiler/codegen/arm64_jit.taut) + [`compiler/codegen/arm64_jit_ext.taut`](compiler/codegen/arm64_jit_ext.taut)) compiles BOTH direct C-ABI modules (Core 2/3, SIMD, GC, LSE atomics, `--fuel`) AND multi-thousand-function WASI Preview 1 / Preview 2 / Preview 3 Component modules (`call`, `call_indirect`, `return_call`, `return_call_indirect`, multi-return up to **257 results**, O(1) PC-relative `br_table`, 16B-aligned entries/loops, exact liveness `x8..x12` non-leaf register allocation, `TBZ`/`TBNZ` bit-test branches, spilled `local.tee` register retention, full scalar `f32`/`f64`, arbitrary-depth spills, symmetric C11 fiber host-import trampoline + nested `cabi_realloc` in `wx_shim.c`) — paired with a pure-Taut content-addressed persistent `.twc` disk code cache ([`wasi/preview1/cache.taut`](wasi/preview1/cache.taut), opt-out via `--no-cache` or `TAUT_WASMVM_NO_CACHE=1`), reaching **`49,116–49,261` CoreMark/s** (`2.6 MB` RSS), **10/11 Sightglass faster than Wasmtime** (`1.36x` geomean; **11/11** vs Node V8 at `4.34x`), **72/72** WASI P1 (`0.74s` Kova), **`0.010s` warm / `0.201s` cold** on the 1,948-function Go 1.26 guest, and **153/155** upstream WASI P2/P3 components natively on ARM64 JIT.
+   - Complete verified x86-64 (AMD64) instruction encoder & SysV ABI JIT in [`compiler/codegen/amd64_enc.taut`](compiler/codegen/amd64_enc.taut), [`compiler/codegen/amd64_jit.taut`](compiler/codegen/amd64_jit.taut), and [`compiler/codegen/amd64_jit_test.taut`](compiler/codegen/amd64_jit_test.taut) covering 16B-aligned entries/loops, 6-param SysV calls, direct `return_call` tail calls, fused `cmp/eqz + jcc` branches, integer/FP/SIMD/memory/GC/atomics, and fuel metering.
 3. **Executable Protocol Model Checking (`taut modelcheck protocols/protocols.taut`)**:
    - 4 formal safety proofs + 4 fault-injected negative controls verifying: W^X code-lease retirement (no UAF), native GC safepoint discipline, atomic wait/notify lost-wakeup freedom, and bounded async byte-stream backpressure.
 4. **Minimal Audited C11 TCB (Only 2 Self-Contained Shims, 1,512 LOC total)**:
@@ -79,8 +79,8 @@ Measured directly via `./bin/wasmvm spectest` and `./bin/wasmvm run` against the
 | **`relaxed-simd`** (`7 scripts`) | **93 / 93** | **100.00%** | `--relaxed-simd` (7/7 100%) |
 | **`custom-page-sizes`** (`4 scripts`) | **74 / 74** | **100.00%** | `--custom-page-sizes` (4/4 100%) |
 | **Total Across All 12 Official Wasm Spec Suites** | **82,374 / 82,374** | **100.00%** | **12 / 12 official suites (`404 / 404` scripts) at 100.00% on BOTH backends** |
-| **Official WASI Preview 1 Native ARM64 JIT** | **72 / 72** | **100.00%** | 14/14 C + 46/46 Rust + 12/12 AssemblyScript (`8.73s` LLVM · `8.85s` Kova) |
-| **Real Go WASI Guest** (`go-guest.wasm`) | **PASS (`go-p1-ok 42400`)** | **100.00%** | 1,948 funcs (2.93 MB): **`0.283s`** (LLVM) / **`0.287s`** (Kova) on Unified ARM64 JIT |
+| **Official WASI Preview 1 Native ARM64 JIT** | **72 / 72** | **100.00%** | 14/14 C + 46/46 Rust + 12/12 AssemblyScript (`1.39s` LLVM · `0.74s` Kova with `.twc` cache) |
+| **Real Go 1.26 WASI Guest** (`go-guest.wasm`) | **PASS (`go-p1-ok 42400`)** | **100.00%** | 1,948 funcs (2.93 MB): **`0.010s` warm / `0.201s` cold** (LLVM) · **`0.011s` warm / `0.219s` cold** (Kova) |
 | **Official `wasi-threads` Suite** | **15 / 15** | **100.00%** | Real concurrent OS threads, C11 atomics, POSIX condvar futex & cancellation (`7.08s` / `4.9 MB` LLVM · `7.17s` / `5.3 MB` Kova) |
 | **Upstream WASI Preview 2 / Preview 3 Components** | **153 / 155 PASS** | **98.7%** | **100% of all 153 non-mock P2/P3 components (incl. `EPIPE`, `serve` & HTTP timeouts) on Unified ARM64 JIT (`18.2s` LLVM · `23.1s` Kova)** |
 
@@ -96,28 +96,31 @@ Both benchmark harnesses cache results by SHA-256 of the runtime binary and benc
 
 | Runtime | Score | CRC | Wall | Peak RSS |
 |---|---:|:---:|---:|---:|
-| **`taut-wasmvm` (Kova `-O3`, Unified ARM64 JIT)** | **48,069.22** | OK | 14.79s | **7.4 MB** |
-| **`taut-wasmvm` (LLVM `-O3`, Unified ARM64 JIT)** | **46,299.87** | OK | 15.67s | **4.6 MB** |
-| `wasmtime` (Cranelift) | 51,053.56 | OK | 23.74s | 8.6 MB |
+| **`taut-wasmvm` (Kova `-O3`, Unified ARM64 JIT)** | **49,115.91** (peak **49,261.08**) | OK | 14.47s | **2.6 MB** |
+| **`taut-wasmvm` (LLVM `-O3`, Unified ARM64 JIT)** | **48,871.87** | OK | 14.54s | **2.6 MB** |
+| `wasmtime` (Cranelift) | 50,228.31 | OK | 24.12s | 8.6 MB |
 | `Node.js` (V8 TurboFan, minimal) | 52,150.00 | OK | 23.26s | 47.0 MB |
 | `Bun` (JavaScriptCore OMG, minimal) | 54,633.95 | OK | 22.21s | 40.8 MB |
 | `cpunion/wasmvm` (Go, Native) | 19,687.62 | OK | 20.94s | 54.3 MB |
 
 ### 2. Official Bytecode Alliance Sightglass (Wall Median ms; lower is better, 11/11 PASS)
 
-| Benchmark | Taut Kova `-O3` | Taut LLVM `-O3` | Wasmtime | Node.js (V8) | Notes |
+Both `taut-wasmvm` (`.twc` persistent cache) and `wasmtime` (`-C cache=y`) enable disk code caching by default; cold no-cache runs (`--no-cache` vs `wasmtime -C cache=n`) are also **`1.09x` faster geomean** (`hashset` `2.30x`, `quicksort` `1.60x`, `richards` `1.50x`, `bz2` `1.35x`):
+
+| Benchmark | Taut Kova `-O3` (Warm) | Taut LLVM `-O3` (Warm) | Wasmtime (Warm) | Node.js (V8) | Taut vs Wasmtime / V8 |
 |---|---:|---:|---:|---:|---|
-| `richards` | 11.7 ms | **11.1 ms** | **11.1 ms** | 35.2 ms | **`1.00x` Wasmtime · `3.17x` faster than V8** |
-| `quicksort` | 12.9 ms | **11.2 ms** | 9.8 ms | 32.0 ms | **`1.14x` Wasmtime · `2.86x` faster than V8** |
-| `bz2` | **17.8 ms** | 18.4 ms | 10.5 ms | 42.2 ms | **`2.37x` faster than V8** |
-| `blake3-scalar` | **18.9 ms** | 19.4 ms | 9.6 ms | 30.2 ms | **`1.60x` faster than V8** |
-| `rust-protobuf` | **22.4 ms** | 23.2 ms | 15.5 ms | 38.0 ms | **`1.70x` faster than V8** |
-| `rust-json` | **25.2 ms** | 26.4 ms | 12.1 ms | 33.4 ms | **`1.33x` faster than V8** |
-| `pulldown-cmark` | **29.6 ms** | 32.0 ms | 13.8 ms | 40.8 ms | **`1.38x` faster than V8** |
-| `gcc-loops` | **30.2 ms** | 32.0 ms | 14.4 ms | 31.4 ms | **Faster than V8** |
-| `hashset` | **33.3 ms** | 37.6 ms | 11.8 ms | 88.3 ms | **`2.65x` faster than V8** |
-| `regex` (862 KB Wasm) | 53.9 ms | 57.9 ms | 13.1 ms | 39.6 ms | Full ahead-of-time compile of all funcs |
-| `rust-compression` (1.3 MB Wasm) | 62.7 ms | 67.2 ms | 16.4 ms | 40.5 ms | Full ahead-of-time compile of all funcs |
+| `regex` (862 KB Wasm) | **7.0 ms** | 7.1 ms | 13.1 ms | 39.6 ms | **`1.87x` faster than Wasmtime · `5.66x` vs V8** |
+| `gcc-loops` | **7.6 ms** | 7.9 ms | 14.4 ms | 31.4 ms | **`1.89x` faster than Wasmtime · `4.13x` vs V8** |
+| `rust-compression` (1.3 MB) | **10.3 ms** | 10.6 ms | 16.4 ms | 40.5 ms | **`1.59x` faster than Wasmtime · `3.93x` vs V8** |
+| `hashset` (1.3 MB) | **8.0 ms** | 8.5 ms | 11.8 ms | 88.3 ms | **`1.48x` faster than Wasmtime · `11.0x` vs V8** |
+| `pulldown-cmark` | **10.0 ms** | **10.0 ms** | 13.8 ms | 40.8 ms | **`1.38x` faster than Wasmtime · `4.08x` vs V8** |
+| `rust-json` | **8.9 ms** | 9.2 ms | 12.1 ms | 33.4 ms | **`1.36x` faster than Wasmtime · `3.75x` vs V8** |
+| `quicksort` | 7.6 ms | **7.3 ms** | 9.8 ms | 32.0 ms | **`1.34x` faster than Wasmtime · `4.38x` vs V8** |
+| `richards` | **8.8 ms** | 9.2 ms | 11.1 ms | 35.2 ms | **`1.26x` faster than Wasmtime · `4.00x` vs V8** |
+| `bz2` | **8.4 ms** | 8.6 ms | 10.5 ms | 42.2 ms | **`1.25x` faster than Wasmtime · `5.02x` vs V8** |
+| `rust-protobuf` | **12.5 ms** | **12.5 ms** | 15.5 ms | 38.0 ms | **`1.24x` faster than Wasmtime · `3.04x` vs V8** |
+| `blake3-scalar` | 10.1 ms | **9.9 ms** | **9.6 ms** | 30.2 ms | `1.03x` Wasmtime (`0.3 ms`) · **`3.05x` vs V8** |
+| **Geomean (11 benchmarks)** | **10/11 faster than Wasmtime** | **10/11 faster than Wasmtime** | baseline | baseline | **`1.36x` faster than Wasmtime · `4.34x` vs V8** |
 
 ### 3. Native ARM64 Execution — 22 Core / SIMD / GC / Threads / SHA-256 Workloads (ns / iter; lower is better)
 
@@ -190,16 +193,17 @@ With 3-address register-slot superinstructions and precise zero-recursion Cheney
 ### Build, Verify & Test
 
 ```bash
-# 1. Formally verify all 13,299 proof obligations & emit SHA-256 receipt
+# 1. Formally verify all 13,873 proof obligations & emit SHA-256 receipt
 taut check --receipt-out docs/verification.receipt.json cmd/wasmvm
 
 # 2. Run all 8 protocol model checks (W^X lease, GC safepoint, atomic wait, async stream)
 taut modelcheck protocols/protocols.taut
 
-# 3. Run all 29 unit & integration tests across all 11 test packages (live=0 zero Perceus leaks)
-taut test --workspace
+# 3. Run all 31 unit & integration tests across all 11 test packages (live=0 zero Perceus leaks)
+taut test --workspace --backend aot
+taut test --workspace --backend kova
 
-# 4. Build native AOT CLI binary (Kova -O3 1.84 MiB, or LLVM -O3 ThinLTO 2.84 MiB)
+# 4. Build native AOT CLI binary (Kova -O3 1.99 MiB, or LLVM -O3 ThinLTO 2.93 MiB)
 taut build --backend kova --opt O3 cmd/wasmvm -o bin/wasmvm-kova
 taut build --backend llvm --opt O3 cmd/wasmvm -o bin/wasmvm
 ```

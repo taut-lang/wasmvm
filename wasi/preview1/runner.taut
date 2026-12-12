@@ -11,7 +11,7 @@ import wasmvm.core.module.{
 import wasmvm.core.decode.{decode_module, DecodeLimits}
 import wasmvm.core.validate.{validate_module}
 import wasmvm.platform.native.{NativeCtx, PublishedCode, host_arch}
-import wasmvm.compiler.codegen.{CompiledWasiModule, compile_module_arm64_wasi}
+import wasmvm.compiler.codegen.{CompiledWasiModule, compile_module_arm64_wasi, compile_module_arm64_wasi_with_bytes}
 import wasmvm.engine.memory.{
     LinearMemory, shm_create, shm_free, shm_try_spawn, shm_thread_done,
     shm_request_exit, shm_is_cancelled, shm_exit_code, shm_wait_cancel, shm_wait_all_workers,
@@ -323,6 +323,16 @@ fn run_wasi_native_fiber_call(
 
 // Execute a complete multi-function WASI Preview 1 module natively on ARM64 JIT with symmetric fiber host trampoline!
 pub fn run_wasi_native_arm64(vm ValidatedModule, inout proc WasiP1Process) Result[Int, WasmError] {
+    run_wasi_native_arm64_ex(vm, Bytes.new(0), 0, false, proc)
+}
+
+pub fn run_wasi_native_arm64_ex(
+    vm ValidatedModule,
+    wasm_bytes Bytes,
+    features_bits Int,
+    save_cache Bool,
+    inout proc WasiP1Process,
+) Result[Int, WasmError] {
     if host_arch() != 1 {
         return Err(WasmError.native_unavailable("ARM64 WASI JIT requires ARM64 host"))
     }
@@ -347,7 +357,7 @@ pub fn run_wasi_native_arm64(vm ValidatedModule, inout proc WasiP1Process) Resul
         return Err(WasmError.native_unavailable("WASI native JIT requires only function imports"))
     }
 
-    let (meta, pub_code) = compile_module_arm64_wasi(vm)?
+    let (meta, pub_code, code_raw) = compile_module_arm64_wasi_with_bytes(vm)?
     var pcode = pub_code
     let mem_lim = vm.raw.memories[0].limits
     let mem_bytes = mem_lim.min * 65536
@@ -376,14 +386,19 @@ pub fn run_wasi_native_arm64(vm ValidatedModule, inout proc WasiP1Process) Resul
     }
 
     // Initialize defined globals
+    var global_inits List[UInt64] = []
     var gi = 0
     while gi < vm.raw.globals.len() {
         let gv = eval_wasi_const_u64(vm.raw.globals[gi].init_expr, ctx)
         ctx.set_global(gi, gv, 0u64)
+        global_inits.push(gv)
         gi += 1
     }
 
     // Initialize active data segments into 8 GiB guarded memory 0
+    var data_mem_offs List[Int] = []
+    var data_file_offs List[Int] = []
+    var data_lens List[Int] = []
     var di = 0
     while di < vm.raw.datas.len() {
         let seg = vm.raw.datas[di]
@@ -395,13 +410,23 @@ pub fn run_wasi_native_arm64(vm ValidatedModule, inout proc WasiP1Process) Resul
                 return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "data segment out of bounds"))
             }
             ctx.write_mem(off, seg.bytes)
+            if save_cache {
+                data_mem_offs.push(off)
+                data_file_offs.push(seg.file_off)
+                data_lens.push(len(seg.bytes))
+            }
         }
         di += 1
     }
 
     // Initialize table 0 for fast `call_indirect`
+    var table0_len = 0
+    var tab_slots List[Int] = []
+    var tab_code_offs List[Int] = []
+    var tab_cids List[Int] = []
     if vm.raw.tables.len() > 0 {
         let tlen = vm.raw.tables[0].ty.limits.min
+        table0_len = tlen
         if tlen > 0 {
             ctx.table0_init(tlen)
         }
@@ -418,7 +443,13 @@ pub fn run_wasi_native_arm64(vm ValidatedModule, inout proc WasiP1Process) Resul
                         if toff + k >= 0 && toff + k < tlen && fidx >= 0 && fidx < meta.func_code_offs.len() {
                             let tidx = vm.func_type_index(fidx)
                             let cid = if tidx >= 0 && tidx < meta.canon_type_ids.len() { meta.canon_type_ids[tidx] } else { 0 }
-                            ctx.table0_set(toff + k, base_addr + meta.func_code_offs[fidx], cid)
+                            let coff = meta.func_code_offs[fidx]
+                            ctx.table0_set(toff + k, base_addr + coff, cid)
+                            if save_cache {
+                                tab_slots.push(toff + k)
+                                tab_code_offs.push(coff)
+                                tab_cids.push(cid)
+                            }
                         }
                         k += 1
                     }
@@ -429,7 +460,13 @@ pub fn run_wasi_native_arm64(vm ValidatedModule, inout proc WasiP1Process) Resul
                         if toff + k >= 0 && toff + k < tlen && fidx >= 0 && fidx < meta.func_code_offs.len() {
                             let tidx = vm.func_type_index(fidx)
                             let cid = if tidx >= 0 && tidx < meta.canon_type_ids.len() { meta.canon_type_ids[tidx] } else { 0 }
-                            ctx.table0_set(toff + k, base_addr + meta.func_code_offs[fidx], cid)
+                            let coff = meta.func_code_offs[fidx]
+                            ctx.table0_set(toff + k, base_addr + coff, cid)
+                            if save_cache {
+                                tab_slots.push(toff + k)
+                                tab_code_offs.push(coff)
+                                tab_cids.push(cid)
+                            }
                         }
                         k += 1
                     }
@@ -439,12 +476,39 @@ pub fn run_wasi_native_arm64(vm ValidatedModule, inout proc WasiP1Process) Resul
         }
     }
 
+    // Persist validated position-independent ARM64 artifact to disk cache before execution!
+    let has_valid_start = vm.raw.has_start && vm.raw.start_func >= 0 && vm.raw.start_func < meta.func_code_offs.len()
+    let start_coff = if has_valid_start { meta.func_code_offs[vm.raw.start_func] } else { 0 }
+    if save_cache && len(wasm_bytes) > 0 && entry_idx < meta.func_code_offs.len() {
+        let art = CachedWasiArtifact {
+            entry_code_off = meta.func_code_offs[entry_idx],
+            has_start = has_valid_start,
+            start_code_off = start_coff,
+            mem_min = mem_lim.min,
+            mem_max = mem_lim.max,
+            mem_has_max = mem_lim.has_max,
+            num_globals = num_globals,
+            table0_len = table0_len,
+            imp_mods = imp_mods,
+            imp_names = imp_names,
+            global_inits = global_inits,
+            data_mem_offs = data_mem_offs,
+            data_file_offs = data_file_offs,
+            data_lens = data_lens,
+            tab_slots = tab_slots,
+            tab_code_offs = tab_code_offs,
+            tab_cids = tab_cids,
+            code_bytes = code_raw,
+        }
+        save_wasi_cache(wasm_bytes, features_bits, art)
+    }
+
     var nmem = LinearMemory.from_native_ctx(ctx.raw_addr(), mem_lim, 4294967296)
     let code_base = pcode.base_addr()
 
     // Execute optional module `start` function first
-    if vm.raw.has_start && vm.raw.start_func >= 0 && vm.raw.start_func < meta.func_code_offs.len() {
-        let st_addr = code_base + meta.func_code_offs[vm.raw.start_func]
+    if has_valid_start {
+        let st_addr = code_base + start_coff
         match run_wasi_native_fiber_call(ctx, st_addr, imp_mods, imp_names, proc, nmem) {
             Ok((exited_now, ec)) => {
                 if exited_now {
