@@ -12,17 +12,17 @@ Measured live on Apple M4 Max (macOS arm64) on the exact same benchmark `.wasm` 
 
 | Dimension | `taut-lang/wasmvm` (Kova `-O3`) | `taut-lang/wasmvm` (LLVM `-O3`) | `cpunion/wasmvm` (Go 1.27) | `cpunion/wasmvm` (LLGo `-O3`) | Advantage |
 |---|---:|---:|---:|---:|---|
-| **Official CoreMark 1.0 Wasm** | **50,315.62** (`CRC OK`, **`2.6 MB`**) | **51,131.87** (`CRC OK`, **`5.0 MB`**) | 19,687.62 (`54.3 MB`) | — | **BOTH backends beat Wasmtime (`50,228`) · `2.56x–2.60x` Go · `3.3x` less RAM than Wasmtime (`8.6 MB`) & `21x` less than Go** |
-| **Bytecode Alliance Sightglass (11/11)** | **11/11 `<=` Wasmtime** (10 wins + `blake3` `9.6ms` tie; `8.63ms` calm) · **11/11 vs V8** | **11/11 clean sweep vs Wasmtime** (`blake3` **`9.3ms`** vs `9.6ms`) · **11/11 vs V8** | — | — | **20-GPR loop-aware leaf allocator + `.twc` v6 cache (`--tier=2` Kova PR #7 also **11/11 PASS**, `richards` `4.38–4.86 ms`!)** |
+| **Official CoreMark 1.0 Wasm** | **`52,503.46`** (`--tier=2`, **`2.7 MiB`**) · `50,100–50,316` (T1, `2.6 MB`) | **`51,131.87`** (T1, `5.0 MB`) | 19,687.62 (`54.3 MB`) | — | **Kova Tier-2 beats BOTH Wasmtime (`50,228`) AND Node.js V8 TurboFan (`52,150`) at `1/17` the RAM (`2.67 MiB`) · `2.67x` Go** |
+| **Bytecode Alliance Sightglass (11/11)** | **11/11 PASS** on T1 & **`--tier=2`** (`richards` **`4.25ms`**, `bz2` **`7.21ms`**, `rust-json` **`7.73ms`**, `rust-compression` **`8.78ms`**) | **11/11 clean sweep vs Wasmtime** (`blake3` **`9.3–9.5ms`** vs `9.6ms`) · **11/11 vs V8** | — | — | **Kova Tier-2 beats Wasmtime on `10/11` & outperforms handcrafted ARM64 T1 on `5/11` real-world Wasm apps** |
 | **Official Wasm Spec (12 suites)** | **259/259** Core 3.0 (`1.63s`, `404/404` total) | **12/12 · 100.00%** (`259/259` Core 3.0 in `0.82s`) | reference | reference | **`82,374/82,374` assertions · 0 failures on BOTH backends** |
 | **Native ARM64 JIT (22 workloads)** | **22/22 clean sweep vs Go (`1.61x`)** · **21/22 vs LLGo (`1.59x`)** | **21/22 vs Go (`1.60x`)** · **21/22 vs LLGo (`1.58x`)** | baseline | baseline | **Every workload beats Go (`sha256-clang` `178.3 ns`, `sha256-rust` `195.0 ns`, `call-control` `20.2 ns`)** |
 | **Portable Interpreter (22 workloads)** | **22/22 clean sweep · `4.33x` vs Go** (`5.87x` LLGo · **`1.24x` vs LLVM**) | **22/22 clean sweep · `3.49x` vs Go** (`4.73x` LLGo) | baseline | baseline | **Wave 5 `@mem.no_cow` + Kova PR #7 `UXTW` (`gc/struct-allocation` `15.79 ns` vs `29.94 ns` LLVM / `85.3 ns` Go)** |
 | **WASI P1 Native ARM64 JIT** | **72/72 (`0.80s`)** · Go guest **`12.0ms` warm / `148.1 MiB` cold** (`-25%` RSS) | **72/72 (`0.75s`)** · Go guest **`10.4ms` warm / `77.0 MiB` cold** | baseline | baseline | **Unified ARM64 JIT + `.twc` v6 code cache + dynamic `dlopen` Kova Tier-2 (`--tier=auto|1|2`)** |
 | **WASI Preview 2 / 3 Components** | **153 / 155** Native ARM64 JIT (`23.1s`) | **153 / 155** Native ARM64 JIT (`18.2s`) | reference | reference | **100% of all 153 non-mock P2/P3 components (incl. `serve`, `EPIPE`, HTTP timeouts) on Native ARM64 JIT** |
-| **CLI Native Binary Size & Build** | **2.53 MiB** (**`6.05s` cold / `4.78s` warm**, **`638–697 MiB`** RSS) | **3.14 MiB** (`11.47s`, `794 MiB` RSS) | 16.03 MiB | 5.55 MiB (bench subset) | **`6.3x` (Kova) – `5.1x` (LLVM) smaller than Go CLI · Kova PR #7 builds `1.90x–2.02x` faster & `~100–143 MiB` leaner than LLVM** |
+| **CLI Native Binary Size & Build** | **2.53 MiB** (`7.09s` cold / **`0.23s` warm**, `228 MiB` warm RSS) | **3.14 MiB** (`11.59s` cold / **`0.27s` warm**, `251 MiB` warm RSS) | 16.03 MiB | 5.55 MiB (bench subset) | **`6.3x` (Kova) – `5.1x` (LLVM) smaller than Go CLI · `0.23s` incremental rebuilds · `33/33` in-proc `libkova.a` tests** |
 | **Non-Test Codebase Size** | **40,267 LOC** (41 files: 39 Taut + 2 C) | same source | 88,279 LOC (477 files) | 88,279 LOC (477 files) | **`2.19x` fewer non-test LOC · `1,716` LOC audited C11 TCB** |
 | **Host GC / Stop-the-World Pauses** | **Zero-GC** (Perceus RC) | **Zero-GC** (Perceus RC, `live=0`) | Go tracing GC | Boehm / Go GC | **0 host GC pauses · 0 leaks across all 11 packages (`33/33` tests on AOT & Kova)** |
-| **Machine-Checked Formal Proofs** | **14,494** (same verified HIR) | **14,494** (`14,096` L0Fast + `398` Z3) | 0 | 0 | **0 diagnostics · 0 taint · SHA-256 sealed receipt** |
+| **Machine-Checked Formal Proofs** | **14,510** (same verified HIR) | **14,510** (`14,112` L0Fast + `398` Z3) | 0 | 0 | **0 diagnostics · 0 taint · SHA-256 sealed receipt** |
 | **Protocol Model Checks** | **8/8 PASS** (4 safety + 4 fault) | same | 0 | 0 | **Exhaustive W^X, GC safepoint, atomic wait, async stream** |
 | **Verification Receipt** | **SHA-256 sealed** | same | N/A | N/A | [`docs/verification.receipt.json`](docs/verification.receipt.json) |
 
@@ -98,9 +98,9 @@ Both benchmark harnesses cache results by SHA-256 of the runtime binary and benc
 
 | Runtime | Score | CRC | Wall | Peak RSS |
 |---|---:|:---:|---:|---:|
+| **`taut-wasmvm` (`--tier=2`, Kova Optimizing JIT)** | **52,503.46** (warm **52,263.98**) | OK | 23.22s | **2.67 MiB** |
 | **`taut-wasmvm` (LLVM `-O3`, Unified ARM64 JIT)** | **51,131.87** | OK | 23.68s | **5.0 MB** |
 | **`taut-wasmvm` (Kova `-O3`, Unified ARM64 JIT)** | **50,315.62** | OK | 24.06s | **2.6 MB** |
-| **`taut-wasmvm` (`--tier=2`, Kova PR #7 Optimizing JIT)** | **42,562.25** | OK | 16.76s | **2.9 MB** |
 | `wasmtime` (Cranelift) | 50,228.31 | OK | 24.12s | 8.6 MB |
 | `Node.js` (V8 TurboFan, minimal) | 52,150.00 | OK | 23.26s | 47.0 MB |
 | `Bun` (JavaScriptCore OMG, minimal) | 54,633.95 | OK | 22.21s | 40.8 MB |
@@ -197,7 +197,7 @@ With 3-address register-slot superinstructions and precise zero-recursion Cheney
 ### Build, Verify & Test
 
 ```bash
-# 1. Formally verify all 14,186 proof obligations & emit SHA-256 receipt
+# 1. Formally verify all 14,510 proof obligations & emit SHA-256 receipt
 taut check --receipt-out docs/verification.receipt.json cmd/wasmvm
 
 # 2. Run all 8 protocol model checks (W^X lease, GC safepoint, atomic wait, async stream)
