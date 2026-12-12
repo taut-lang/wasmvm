@@ -9,6 +9,11 @@
 #include <math.h>
 #include <signal.h>
 #include <poll.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <setjmp.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -920,6 +925,76 @@ int64_t taut_wasm_poll_fd_readable(int64_t fd, int64_t timeout_ms) {
     pfd.revents = 0;
     int r = poll(&pfd, 1, (int)timeout_ms);
     return r > 0 ? 1 : 0;
+}
+
+// Non-blocking TCP connect with millisecond timeout.
+// Returns >= 0 (connected blocking fd), -2 on timeout, -1 on other error.
+int64_t taut_wasm_tcp_connect_timeout(const uint8_t *ip_ptr, int64_t ip_len, int64_t port, int64_t timeout_ms) {
+    if (!ip_ptr || ip_len <= 0 || ip_len >= 63 || port <= 0 || port > 65535) return -1;
+    char ip[64];
+    memcpy(ip, ip_ptr, (size_t)ip_len);
+    ip[ip_len] = '\0';
+
+    struct sockaddr_storage ss;
+    socklen_t slen = 0;
+    int af = AF_INET;
+    memset(&ss, 0, sizeof(ss));
+    struct sockaddr_in *sa4 = (struct sockaddr_in *)&ss;
+    if (inet_pton(AF_INET, ip, &sa4->sin_addr) == 1) {
+        sa4->sin_family = AF_INET;
+        sa4->sin_port = htons((uint16_t)port);
+        slen = sizeof(struct sockaddr_in);
+        af = AF_INET;
+    } else {
+        struct sockaddr_in6 *sa6 = (struct sockaddr_in6 *)&ss;
+        if (inet_pton(AF_INET6, ip, &sa6->sin6_addr) != 1) return -1;
+        sa6->sin6_family = AF_INET6;
+        sa6->sin6_port = htons((uint16_t)port);
+        slen = sizeof(struct sockaddr_in6);
+        af = AF_INET6;
+    }
+
+    int fd = socket(af, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0 && timeout_ms >= 0) {
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+    int r = connect(fd, (struct sockaddr *)&ss, slen);
+    if (r == 0) {
+        if (flags >= 0 && timeout_ms >= 0) fcntl(fd, F_SETFL, flags);
+        return (int64_t)fd;
+    }
+    if (errno == EINPROGRESS && timeout_ms >= 0) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, (int)timeout_ms);
+        if (pr == 0) {
+            close(fd);
+            return -2;
+        }
+        if (pr < 0) {
+            close(fd);
+            return -1;
+        }
+        int so_err = 0;
+        socklen_t elen = sizeof(so_err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &elen) < 0) {
+            close(fd);
+            return -1;
+        }
+        if (so_err != 0) {
+            close(fd);
+            return so_err == ETIMEDOUT ? -2 : -1;
+        }
+        if (flags >= 0) fcntl(fd, F_SETFL, flags);
+        return (int64_t)fd;
+    }
+    int saved = errno;
+    close(fd);
+    return saved == ETIMEDOUT ? -2 : -1;
 }
 
 int64_t taut_wasm_host_arch(void) {

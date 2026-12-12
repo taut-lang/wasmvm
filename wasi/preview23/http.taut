@@ -4,12 +4,19 @@
 import std.collections
 import std.os.net
 import wasmvm.wasm.{WasmError, Value}
+import wasmvm.platform.native.{poll_fd_readable, tcp_connect_timeout}
 import wasmvm.engine.state.{Instance}
 
 record CmHttpFields {
     names List[Text]
     vals List[Bytes]
     immutable Bool
+}
+
+record CmHttpReqOpts {
+    connect_timeout_ms Int
+    first_byte_timeout_ms Int
+    between_bytes_timeout_ms Int
 }
 
 record CmHttpReq {
@@ -25,6 +32,9 @@ record CmHttpReq {
     body_h Int
     p3_body_stream_h Int
     p3_trailers_fut_h Int
+    connect_timeout_ms Int = -1
+    first_byte_timeout_ms Int = -1
+    between_bytes_timeout_ms Int = -1
 }
 
 record CmHttpResp {
@@ -240,7 +250,13 @@ fn cm_bind_p3_http_cl_stream(inout rt ComponentRuntime, fh Int, body_sh Int, ino
     Ok(f_rh)
 }
 
-fn cm_http_resolve_host_port(authority Text, scheme Text) Result[Text, UInt8] {
+pure fn cm_http_ns_to_ms(ns UInt64) Int {
+    if ns == 0u64 { return 0 }
+    if ns >= 60000000000u64 { return 60000 }
+    ((ns + 999999u64) / 1000000u64) as Int
+}
+
+fn cm_http_resolve_ip_port(authority Text, scheme Text) Result[(Text, Int), UInt8] {
     var host_part = authority
     var port_part = if scheme == "https" { "443" } else { "80" }
     if len(host_part) > 0 && host_part.byte_at(0) == 91 {
@@ -259,6 +275,8 @@ fn cm_http_resolve_host_port(authority Text, scheme Text) Result[Text, UInt8] {
         port_part = host_part[pos + 1..]
         host_part = host_part[..pos]
     }
+    let port_num = cm_parse_port_dec(port_part) as Int
+    if port_num <= 0 { return Err(19u8) }
     var connect_ip = host_part
     match cm_parse_ip(host_part) {
         Some(ip) => { connect_ip = if ip.is_v6 { "127.0.0.1" } else { cm_ip_to_text(ip) } }
@@ -278,17 +296,27 @@ fn cm_http_resolve_host_port(authority Text, scheme Text) Result[Text, UInt8] {
             }
         }
     }
-    Ok(connect_ip ++ ":" ++ port_part)
+    Ok((connect_ip, port_num))
 }
 
-// Execute a real HTTP/1.1 outbound request via `std.os.net` when `rt.config.allow_net == true`.
+// Execute a real HTTP/1.1 outbound request via `std.os.net` + timed connect/read when `rt.config.allow_net == true`.
 fn cm_http_execute_request(inout rt ComponentRuntime, ridx Int) Result[Int, UInt8] {
     let req = rt.http_reqs[ridx]
     if req.has_scheme && req.scheme != "http" && req.scheme != "https" { return Err(35u8) }
     if !req.has_authority || len(req.authority) == 0 || !req.has_path || len(req.path_query) == 0 { return Err(19u8) }
     if !rt.config.allow_net { return Err(1u8) }
 
-    let host_port = cm_http_resolve_host_port(req.authority, req.scheme)?
+    var dial_authority = req.authority
+    var rmi = 0
+    while rmi < rt.config.http_remaps.len() {
+        let (from_a, to_a) = rt.config.http_remaps[rmi]
+        if from_a == req.authority {
+            dial_authority = to_a
+            break
+        }
+        rmi += 1
+    }
+    let (connect_ip, connect_port) = cm_http_resolve_ip_port(dial_authority, req.scheme)?
 
     var req_body = Bytes.new(0)
     if req.body_h > 0 && req.body_h < rt.h_kind.len() && rt.h_kind[req.body_h] == HK_HTTP_BODY {
@@ -308,7 +336,12 @@ fn cm_http_execute_request(inout rt ComponentRuntime, ridx Int) Result[Int, UInt
     }
     if has_cl_hdr && (len(req_body) as Int64) != cl_hdr_val { return Err(17u8) }
 
-    let fd = net.raw_tcp_connect(host_port)
+    let fd = if req.connect_timeout_ms >= 0 {
+        tcp_connect_timeout(connect_ip, connect_port, req.connect_timeout_ms)
+    } else {
+        net.raw_tcp_connect(f"{connect_ip}:{connect_port}")
+    }
+    if fd == -2 { return Err(8u8) }
     if fd < 0 { return Err(6u8) }
 
     var wire = Bytes.from_text(f"{req.method} {req.path_query} HTTP/1.1\r\nHost: {req.authority}\r\nConnection: close\r\n")
@@ -338,9 +371,16 @@ fn cm_http_execute_request(inout rt ComponentRuntime, ridx Int) Result[Int, UInt
     }
 
     var raw_resp = Bytes.new(0)
+    var got_first = false
     while true {
+        let rto = if !got_first { req.first_byte_timeout_ms } else { req.between_bytes_timeout_ms }
+        if rto >= 0 && !poll_fd_readable(fd, rto) {
+            net.raw_close(fd)
+            return Err(9u8)
+        }
         let chunk = net.raw_read(fd, 65536)
         if len(chunk) == 0 { break }
+        got_first = true
         raw_resp.append(chunk)
         if len(raw_resp) > 33554432 { break }
     }
@@ -691,13 +731,30 @@ fn dispatch_http_req_resp(
         let fh = (args[0].lo as UInt32) as Int
         let body_sh = if (args[1].lo as UInt32) != 0u32 { (args[2].lo as UInt32) as Int } else { -1 }
         let trailers_fh = (args[3].lo as UInt32) as Int
+        var ct_ms = -1
+        var fbt_ms = -1
+        var bbt_ms = -1
+        if args.len() >= 6 && (args[4].lo as UInt32) != 0u32 {
+            let oh = (args[5].lo as UInt32) as Int
+            if oh > 0 && oh < rt.h_kind.len() && rt.h_kind[oh] == HK_HTTP_REQ_OPTS {
+                let o = rt.http_req_opts[rt.h_idx[oh]]
+                ct_ms = o.connect_timeout_ms
+                fbt_ms = o.first_byte_timeout_ms
+                bbt_ms = o.between_bytes_timeout_ms
+            }
+        }
         let retptr = args[6].lo as UInt32
         if fh > 0 && fh < rt.h_kind.len() && rt.h_kind[fh] == HK_HTTP_FIELDS {
             let fidx = rt.h_idx[fh]
             rt.http_fields[fidx] = CmHttpFields { ..rt.http_fields[fidx], immutable = true }
         }
         let idx = rt.http_reqs.len()
-        rt.http_reqs.push(CmHttpReq { fields_h = fh, method = "GET", has_scheme = false, scheme = "", has_authority = false, authority = "", has_path = false, path_query = "", body_taken = false, body_h = 0, p3_body_stream_h = body_sh, p3_trailers_fut_h = trailers_fh })
+        rt.http_reqs.push(CmHttpReq {
+            fields_h = fh, method = "GET", has_scheme = false, scheme = "",
+            has_authority = false, authority = "", has_path = false, path_query = "",
+            body_taken = false, body_h = 0, p3_body_stream_h = body_sh, p3_trailers_fut_h = trailers_fh,
+            connect_timeout_ms = ct_ms, first_byte_timeout_ms = fbt_ms, between_bytes_timeout_ms = bbt_ms,
+        })
         let rh = rt.alloc_handle(HK_HTTP_REQ, idx)?
         let f_rh = cm_bind_p3_http_cl_stream(rt, fh, body_sh, inst)?
         discard inst.memories[0].store_u32(retptr as UInt64, 0u64, rh as UInt32, -1)?
@@ -939,10 +996,25 @@ fn dispatch_http_req_resp(
         return Ok(Some([]))
     }
     if fn_name == "[constructor]request-options" {
-        let h = rt.alloc_handle(HK_NET, 0)?
+        let oidx = rt.http_req_opts.len()
+        rt.http_req_opts.push(CmHttpReqOpts { connect_timeout_ms = -1, first_byte_timeout_ms = -1, between_bytes_timeout_ms = -1 })
+        let h = rt.alloc_handle(HK_HTTP_REQ_OPTS, oidx)?
         return Ok(Some([Value.i32(h as Int32)]))
     }
     if fn_name == "[method]request-options.set-connect-timeout" || fn_name == "[method]request-options.set-first-byte-timeout" || fn_name == "[method]request-options.set-between-bytes-timeout" {
+        let oh = (args[0].lo as UInt32) as Int
+        let ms = if args.len() >= 3 && (args[1].lo as UInt32) != 0u32 { cm_http_ns_to_ms(args[2].lo) } else { -1 }
+        if oh > 0 && oh < rt.h_kind.len() && rt.h_kind[oh] == HK_HTTP_REQ_OPTS {
+            let oidx = rt.h_idx[oh]
+            let o = rt.http_req_opts[oidx]
+            if fn_name == "[method]request-options.set-connect-timeout" {
+                rt.http_req_opts[oidx] = CmHttpReqOpts { ..o, connect_timeout_ms = ms }
+            } else if fn_name == "[method]request-options.set-first-byte-timeout" {
+                rt.http_req_opts[oidx] = CmHttpReqOpts { ..o, first_byte_timeout_ms = ms }
+            } else {
+                rt.http_req_opts[oidx] = CmHttpReqOpts { ..o, between_bytes_timeout_ms = ms }
+            }
+        }
         if is_p3 && args.len() >= 4 {
             discard inst.memories[0].fill((args[3].lo as UInt32) as UInt64, 0u8, 16u64, -1)?
             return Ok(Some([]))
@@ -1034,6 +1106,18 @@ fn dispatch_wasi_http(
         var req_idx = -1
         if rh > 0 && rh < rt.h_kind.len() && rt.h_kind[rh] == HK_HTTP_REQ {
             req_idx = rt.h_idx[rh]
+            if (args[1].lo as UInt32) != 0u32 {
+                let oh = (args[2].lo as UInt32) as Int
+                if oh > 0 && oh < rt.h_kind.len() && rt.h_kind[oh] == HK_HTTP_REQ_OPTS {
+                    let o = rt.http_req_opts[rt.h_idx[oh]]
+                    rt.http_reqs[req_idx] = CmHttpReq {
+                        ..rt.http_reqs[req_idx],
+                        connect_timeout_ms = o.connect_timeout_ms,
+                        first_byte_timeout_ms = o.first_byte_timeout_ms,
+                        between_bytes_timeout_ms = o.between_bytes_timeout_ms,
+                    }
+                }
+            }
             let req = rt.http_reqs[req_idx]
             if req.has_scheme && req.scheme != "http" && req.scheme != "https" { err_tag = 35u8; immediate_err = true }
             else if !req.has_authority || len(req.authority) == 0 || !req.has_path || len(req.path_query) == 0 { err_tag = 19u8; immediate_err = true }

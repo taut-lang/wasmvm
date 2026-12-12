@@ -2,7 +2,7 @@
 
 ## 1. Layered Package Graph
 
-Every layer has strictly acyclic dependencies and zero host garbage collection (Perceus deterministic reference counting verified at `live=0` across all `11/11` test packages, `28/28` tests):
+Every layer has strictly acyclic dependencies and zero host garbage collection (Perceus deterministic reference counting verified at `live=0` across all `11/11` test packages, `29/29` tests on both AOT and Kova):
 
 ```text
 wasm/              Core types, FeatureSet closure, Limits invariants, TrapCode, WasmError
@@ -18,7 +18,7 @@ wasm/              Core types, FeatureSet closure, Limits invariants, TrapCode, 
                     │     ├── state/     Store, Instance, linear memories, tables, globals, LinkImports
                     │     ├── execute/   3-address Register-Slot superinstruction VM + Cheney compacting GC (`reg_interp.taut`) + full Core 3.0 interpreter (`interp.taut`)
                     │     └── nativeexec/ Native ARM64 execution driver, trap recovery, WasmGC slab runtime
-                    ├── platform/native/ Linear W^X `WritableCodeBuf -> PublishedCode` + 979 LOC C11 `wx_shim.c` (incl. symmetric WASI fiber trampoline & POSIX `poll(2)`)
+                    ├── platform/native/ Linear W^X `WritableCodeBuf -> PublishedCode` + 1,054 LOC C11 `wx_shim.c` (incl. symmetric WASI fiber trampoline, POSIX `poll(2)` & timed connect)
                     ├── compiler/codegen/ 100% L0Fast-proved ARM64 (`arm64_enc`/`arm64_jit`/`arm64_wasi_jit`) + complete AMD64 (`amd64_enc`/`amd64_jit`) JITs
                     ├── component/       Component Model binary decoder, nested/composed flattening, Canonical ABI, resource tables, `AsyncByteStream`
                     ├── wasi/
@@ -50,15 +50,15 @@ Taut's linear type system (`E0821`) enforces four runtime security invariants at
 ## 3. Formal Verification & Minimal TCB
 
 - **Static Proof Surface (`docs/verification.receipt.json`)**:
-  - **12,830 machine-checked proofs** (`12,554 L0Fast` + `276 L1-Z3`, `0` diagnostics, `0` taint) across `cmd/wasmvm` and all transitive packages.
+  - **12,908 machine-checked proofs** (`12,614 L0Fast` + `294 L1-Z3`, `0` diagnostics, `0` taint) across `cmd/wasmvm` and all transitive packages.
   - **100% of ARM64 / NEON / LSE encoders** in `compiler/codegen/arm64_enc.taut` are `pure fn` using `pack_bits[UInt32]` with L0Fast-proved bit-layout `ensures` contracts; verified AMD64 encoders in `compiler/codegen/amd64_enc.taut`.
 - **Executable Protocol Model Checking (`protocols/protocols.taut`)**:
   - `CodeLeaseProtocol`: proves W^X code pages are never unmapped while an active execution lease exists; fault-injected negative control catches UAF in 12 states.
   - `GcSafepointProtocol`: proves GC sweeps never run while a native frame is outside a safepoint; negative control catches unsafe sweep in 12 states.
   - `AtomicWaitProtocol`: proves `memory.atomic.wait` + `notify` cannot drop wakeups under atomic check-and-park ordering; negative control catches lost wakeup in 4 states.
   - `AsyncStreamProtocol`: proves WASI P3 `AsyncByteStream` respects bounded capacity under backpressure; negative control catches buffer overflow in 9 states.
-- **Minimal C11 TCB (`1,448 LOC` total across 2 shims)**:
-  - `platform/native/wx_shim.c` (`979 LOC`): isolated behind `@ffi.c_src` in `platform/native`. Provides `mmap(MAP_JIT)` W^X publishing, 8 GiB guarded memory allocation with `sigsetjmp`/`SIGSEGV`/`SIGBUS` trap conversion, `BL` dispatch trampoline, bump-pointer WasmGC slab allocation, symmetric ARM64 host-import fiber switching + nested `cabi_realloc` callback (`taut_wasm_wasi_*`) for native WASI P1/P2/P3 JIT hostcalls, `SIGPIPE` ignore, and POSIX `poll(2)` readability checks.
+- **Minimal C11 TCB (`1,523 LOC` total across 2 shims)**:
+  - `platform/native/wx_shim.c` (`1,054 LOC`): isolated behind `@ffi.c_src` in `platform/native`. Provides `mmap(MAP_JIT)` W^X publishing, 8 GiB guarded memory allocation with `sigsetjmp`/`SIGSEGV`/`SIGBUS` trap conversion, `BL` dispatch trampoline, bump-pointer WasmGC slab allocation, symmetric ARM64 host-import fiber switching + nested `cabi_realloc` callback (`taut_wasm_wasi_*`) for native WASI P1/P2/P3 JIT hostcalls, `SIGPIPE` ignore, POSIX `poll(2)` readability checks, and non-blocking timed TCP connect.
   - `engine/memory/shared_mem.c` (`469 LOC`): C11 `<stdatomic.h>` shared linear memory + POSIX `pthread_cond_timedwait` futex wait-queue and cancellation for real OS-thread `wasi-threads`.
   - All WASI capability VFS operations (`openat`, `fstatat`, `symlinkat`, `readlinkat`, `linkat`, `unlinkat`, `mkdirat`, `renameat`, `utimensat`, `ftruncate`, `readdir_fd`) and WASI P2/P3 TCP/UDP/DNS/HTTP/1.1 networking are implemented 100% in pure Taut via `std.os.fs` and `std.os.net` (zero C VFS or socket shims).
 
@@ -76,7 +76,7 @@ Taut's linear type system (`E0821`) enforces four runtime security invariants at
 
 ### Multi-Function ARM64 WASI JIT & Symmetric Fiber Trampoline (`compiler/codegen/arm64_wasi_jit.taut`)
 - Compiles multi-thousand-function WASI Preview 1 and WASI Preview 2/3 Component core modules into a single contiguous W^X code buffer with direct `BL` intra-module calls, tail-calls (`B`), indirect table dispatch (`call_indirect` with canonical type-id validation), bulk memory (`memory.copy` / `memory.fill`), and live linear-memory growth (`memory.grow`).
-- Host WASI imports yield cleanly to the Taut `WasiP1Process` or `ComponentRuntime` via a symmetric ARM64 callee-saved fiber switch (`wx_shim.c`), with synchronous nested `cabi_realloc` support on the paused fiber stack, executing all 46 WASI P1 syscalls and WASI P2/P3 Component Model hostcalls on live guarded memory without copying — achieving **72/72** official WASI P1 tests (`5.8 MB` LLVM / `10.6 MB` Kova RSS), **`0.259s`–`0.335s`** on a real 1,948-function Go guest (`go-guest.wasm`), and **`151/155`** upstream WASI P2/P3 components natively on ARM64 JIT (`4.49x` faster than interpreter on `p2_tcp_busy_poll`).
+- Host WASI imports yield cleanly to the Taut `WasiP1Process` or `ComponentRuntime` via a symmetric ARM64 callee-saved fiber switch (`wx_shim.c`), with synchronous nested `cabi_realloc` support on the paused fiber stack, executing all 46 WASI P1 syscalls and WASI P2/P3 Component Model hostcalls on live guarded memory without copying — achieving **72/72** official WASI P1 tests (`4.5 MB` LLVM / `6.2 MB` Kova RSS), **`0.262s`–`0.276s`** on a real 1,948-function Go guest (`go-guest.wasm`), **`153/155`** upstream WASI P2/P3 components natively on ARM64 JIT (`17.1s`), and **`737–755 req/s`** (`1.32–1.36 ms/req`) on compile-once reusable `wasmvm serve`.
 
 ### Complete Verified AMD64 (`x86_64`) JIT (`compiler/codegen/amd64_enc.taut`, `amd64_jit.taut`)
 - Full SysV x86-64 code generator with REX/VEX/SSE/SIMD encoders, 8 GiB guarded linear memory, register-cached locals, WasmGC structs/arrays/`i31`, atomic RMW (`LOCK XADD`/`CMPXCHG`), `call`/`call_indirect`, and `--fuel` metering, validated by `amd64_jit_test.taut`.
