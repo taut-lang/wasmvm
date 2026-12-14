@@ -8,7 +8,7 @@ import std.os.io
 import std.os.net
 import std.sync
 import std.time
-import wasmvm.wasm.{WasmError, ErrorKind, TrapCode, FeatureSet, Value, ValKind}
+import wasmvm.wasm.{WasmError, ErrorKind, TrapCode, FeatureSet, Value, ValKind, FuncIdx, GlobalIdx, MemAddr, CodePtr, CtxAddr, HostFd, NO_FUNC, NULL_CODE, NULL_CTX, INVALID_FD}
 import wasmvm.core.module.{
     ValidatedModule, ExternalKind, SegmentMode, Instr,
     OP_END, OP_I32_CONST, OP_I64_CONST, OP_F32_CONST, OP_F64_CONST, OP_GLOBAL_GET, OP_REF_FUNC,
@@ -36,7 +36,6 @@ const CM_EVENT_STREAM_WRITE UInt32 = 3u32
 const CM_EVENT_FUTURE_READ UInt32 = 4u32
 const CM_EVENT_FUTURE_WRITE UInt32 = 5u32
 const HK_SUBTASK Int = 29
-
 
 pub record ComponentRunConfig {
     args List[Text]
@@ -130,7 +129,7 @@ record CmWaitSet {
 
 pub record ComponentRuntime {
     config ComponentRunConfig
-    realloc_idx Int
+    realloc_idx FuncIdx
     rng_state UInt64
     insecure_seed_a UInt64
     insecure_seed_b UInt64
@@ -147,8 +146,8 @@ pub record ComponentRuntime {
     http_task_returned Bool = false
     http_resp_is_err Bool = false
     http_resp_handle Int = -1
-    native_ctx_addr Int = 0
-    native_realloc_addr Int = 0
+    native_ctx_addr CtxAddr = NULL_CTX
+    native_realloc_addr CodePtr = NULL_CODE
     // Handle table: index 0 unused; handles 1..
     // kind: 1=stream_r, 2=stream_w, 3=future_r, 4=future_w, 5=pollable, 6=p2_stdin, 7=p2_stdout, 8=p2_stderr, 9..28=fs/http/sockets
     h_kind List[Int]
@@ -193,7 +192,7 @@ pure fn str_contains(s Text, sub Text) Bool {
 }
 
 impl ComponentRuntime {
-    pub pure fn new(config ComponentRunConfig, realloc_idx Int) ComponentRuntime {
+    pub pure fn new(config ComponentRunConfig, realloc_idx FuncIdx) ComponentRuntime {
         let seed = if config.deterministic_seed != 0u64 { config.deterministic_seed } else { 0x9E3779B97F4A7C15u64 }
         // Pre-populate handle 0 (unused), 1 (p2_stdin), 2 (p2_stdout), 3 (p2_stderr)
         ComponentRuntime {
@@ -215,8 +214,8 @@ impl ComponentRuntime {
             http_task_returned = false,
             http_resp_is_err = false,
             http_resp_handle = -1,
-            native_ctx_addr = 0,
-            native_realloc_addr = 0,
+            native_ctx_addr = NULL_CTX,
+            native_realloc_addr = NULL_CODE,
             h_kind = [0, 6, 7, 8],
             h_idx = [0, 0, 0, 0],
             h_alive = [false, true, true, true],
@@ -248,9 +247,9 @@ impl ComponentRuntime {
     fn close_all_host_fds(inout self) {
         var i = 0
         while i < self.fs_descs.len() {
-            if self.fs_descs[i].open && self.fs_descs[i].host_fd >= 0 {
-                discard fs.close_fd(self.fs_descs[i].host_fd)
-                self.fs_descs[i] = CmFsDesc { ..self.fs_descs[i], open = false, host_fd = -1 }
+            if self.fs_descs[i].open && self.fs_descs[i].host_fd.is_valid() {
+                discard fs.close_fd(self.fs_descs[i].host_fd.raw())
+                self.fs_descs[i] = CmFsDesc { ..self.fs_descs[i], open = false, host_fd = INVALID_FD }
             }
             i += 1
         }
@@ -341,7 +340,12 @@ impl ComponentRuntime {
                         let ch = self.alloc_handle(HK_TCP_SOCK, cidx)?
                         discard inst.memories[0].store_u32(st.pending_read_ptr as UInt64, 0u64, ch as UInt32, -1)?
                         self.streams[i] = CmStream { ..st, has_pending_read = false }
-                        self.push_event(st.read_ws, CM_EVENT_STREAM_READ, st.read_handle, (1u32 << 4) | CM_STATUS_COMPLETED)
+                        self.push_event(
+                            st.read_ws,
+                            CM_EVENT_STREAM_READ,
+                            st.read_handle,
+                            (1u32 << 4) | CM_STATUS_COMPLETED
+                        )
                         woke = true
                     }
                 }
@@ -349,7 +353,9 @@ impl ComponentRuntime {
                 let ts = self.sockets_tcp[st.tcp_sock_idx]
                 if ts.fd < 0 {
                     self.streams[i] = CmStream { ..st, has_pending_read = false }
-                    if st.linked_future_idx >= 0 { discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)? }
+                    if st.linked_future_idx >= 0 {
+                        discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)?
+                    }
                     self.push_event(st.read_ws, CM_EVENT_STREAM_READ, st.read_handle, CM_STATUS_DROPPED)
                     woke = true
                 } else if st.pending_read_cap == 0 {
@@ -360,15 +366,29 @@ impl ComponentRuntime {
                     let chunk = net.raw_read(ts.fd, st.pending_read_cap)
                     if len(chunk) > 0 {
                         self.sockets_tcp[st.tcp_sock_idx] = CmTcpSocket { ..ts, bytes_recvd = ts.bytes_recvd + (len(chunk) as Int64) }
-                        discard inst.memories[0].write_bytes_at(st.pending_read_ptr as UInt64, chunk, 0, len(chunk), -1)?
+                        discard inst.memories[0].write_bytes_at(
+                            st.pending_read_ptr as UInt64,
+                            chunk,
+                            0,
+                            len(chunk),
+                            -1
+                        )?
                         self.streams[i] = CmStream { ..st, has_pending_read = false }
-                        self.push_event(st.read_ws, CM_EVENT_STREAM_READ, st.read_handle, ((len(chunk) as UInt32) << 4) | CM_STATUS_COMPLETED)
+                        self.push_event(
+                            st.read_ws,
+                            CM_EVENT_STREAM_READ,
+                            st.read_handle,
+                            ((len(chunk) as UInt32) << 4) | CM_STATUS_COMPLETED
+                        )
                         woke = true
                     } else {
-                        let peer_pending = ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len() && ts.bytes_recvd < self.sockets_tcp[ts.peer_idx].bytes_sent
+                        let peer_pending = ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len()
+                            && ts.bytes_recvd < self.sockets_tcp[ts.peer_idx].bytes_sent
                         if (ts.rx_shutdown && !peer_pending) || !net.last_would_block() {
                             self.streams[i] = CmStream { ..st, has_pending_read = false }
-                            if st.linked_future_idx >= 0 { discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)? }
+                            if st.linked_future_idx >= 0 {
+                                discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)?
+                            }
                             self.push_event(st.read_ws, CM_EVENT_STREAM_READ, st.read_handle, CM_STATUS_DROPPED)
                             woke = true
                         }
@@ -376,11 +396,16 @@ impl ComponentRuntime {
                 }
             } else if st.has_pending_write && st.sink == 6 && st.tcp_sock_idx >= 0 {
                 let ts = self.sockets_tcp[st.tcp_sock_idx]
-                let peer_dead = ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len() && self.sockets_tcp[ts.peer_idx].fd < 0
+                let peer_dead = ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len()
+                    && self.sockets_tcp[ts.peer_idx].fd < 0
                 if ts.fd < 0 || ts.tx_shutdown || peer_dead {
                     self.streams[i] = CmStream { ..st, has_pending_write = false }
                     if st.linked_future_idx >= 0 {
-                        discard self.resolve_future_bytes(st.linked_future_idx, cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET), inst)?
+                        discard self.resolve_future_bytes(
+                            st.linked_future_idx,
+                            cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET),
+                            inst
+                        )?
                     }
                     self.push_event(st.write_ws, CM_EVENT_STREAM_WRITE, st.write_handle, CM_STATUS_DROPPED)
                     woke = true
@@ -391,12 +416,21 @@ impl ComponentRuntime {
                     if wn > 0 {
                         self.sockets_tcp[st.tcp_sock_idx] = CmTcpSocket { ..ts, bytes_sent = ts.bytes_sent + (wn as Int64) }
                         self.streams[i] = CmStream { ..st, has_pending_write = false }
-                        self.push_event(st.write_ws, CM_EVENT_STREAM_WRITE, st.write_handle, ((wn as UInt32) << 4) | CM_STATUS_COMPLETED)
+                        self.push_event(
+                            st.write_ws,
+                            CM_EVENT_STREAM_WRITE,
+                            st.write_handle,
+                            ((wn as UInt32) << 4) | CM_STATUS_COMPLETED
+                        )
                         woke = true
                     } else if wn < 0 && !net.last_would_block() {
                         self.streams[i] = CmStream { ..st, has_pending_write = false }
                         if st.linked_future_idx >= 0 {
-                            discard self.resolve_future_bytes(st.linked_future_idx, cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET), inst)?
+                            discard self.resolve_future_bytes(
+                                st.linked_future_idx,
+                                cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET),
+                                inst
+                            )?
                         }
                         self.push_event(st.write_ws, CM_EVENT_STREAM_WRITE, st.write_handle, CM_STATUS_DROPPED)
                         woke = true
@@ -437,7 +471,10 @@ impl ComponentRuntime {
             let part = if off == 0 { data } else { cm_bytes_slice(data, off, len(data)) }
             match fs.write_fd(1, part) {
                 Ok(wn) => {
-                    if wn <= 0 { self.stdout_closed = true; return false }
+                    if wn <= 0 {
+                        self.stdout_closed = true
+                        return false
+                    }
                     off += wn
                 }
                 Err(_) => {
@@ -461,7 +498,10 @@ impl ComponentRuntime {
             let part = if off == 0 { data } else { cm_bytes_slice(data, off, len(data)) }
             match fs.write_fd(2, part) {
                 Ok(wn) => {
-                    if wn <= 0 { self.stderr_closed = true; return false }
+                    if wn <= 0 {
+                        self.stderr_closed = true
+                        return false
+                    }
                     off += wn
                 }
                 Err(_) => {
@@ -483,11 +523,18 @@ impl ComponentRuntime {
 
     fn cabi_alloc(inout self, inout inst Instance, align Int, size Int) Result[UInt32, WasmError] {
         if size == 0 { return Ok(0u32) }
-        if self.native_ctx_addr != 0 && self.native_realloc_addr != 0 {
-            let ptr = native_wasi_call_nested4(self.native_ctx_addr, self.native_realloc_addr, 0u64, 0u64, align as UInt64, size as UInt64)
+        if !self.native_ctx_addr.is_null() && !self.native_realloc_addr.is_null() {
+            let ptr = native_wasi_call_nested4(
+                self.native_ctx_addr,
+                self.native_realloc_addr,
+                0u64,
+                0u64,
+                align as UInt64,
+                size as UInt64
+            )
             return Ok(ptr as UInt32)
         }
-        if self.realloc_idx < 0 {
+        if !self.realloc_idx.is_valid() {
             return Err(WasmError.link("component missing cabi_realloc export"))
         }
         // Isolate suspended caller's operand stack & locals while keeping linear memory/globals mutations!
@@ -500,10 +547,10 @@ impl ComponentRuntime {
         inst.locals_lo = []
         inst.locals_hi = []
         let res_r = call_func(inst, self.realloc_idx, [
-            Value.i32(0i32),
-            Value.i32(0i32),
-            Value.i32(align as Int32),
-            Value.i32(size as Int32),
+                Value.i32(0i32),
+                Value.i32(0i32),
+                Value.i32(align as Int32),
+                Value.i32(size as Int32),
         ])
         inst.stack_lo = saved_slo
         inst.stack_hi = saved_shi
@@ -521,26 +568,26 @@ impl ComponentRuntime {
         let rh = self.alloc_handle(1, sidx)?
         let wh = self.alloc_handle(2, sidx)?
         self.streams.push(CmStream {
-            read_handle = rh,
-            write_handle = wh,
-            read_open = true,
-            write_open = true,
-            sink = 0,
-            buf = Bytes.new(0),
-            linked_future_idx = -1,
-            fs_desc_idx = -1,
-            fs_offset = 0,
-            fs_append = false,
-            dir_stream_idx = -1,
-            tcp_sock_idx = -1,
-            read_ws = 0,
-            write_ws = 0,
-            has_pending_read = false,
-            pending_read_ptr = 0u32,
-            pending_read_cap = 0,
-            has_pending_write = false,
-            pending_write_ptr = 0u32,
-            pending_write_len = 0,
+                read_handle = rh,
+                write_handle = wh,
+                read_open = true,
+                write_open = true,
+                sink = 0,
+                buf = Bytes.new(0),
+                linked_future_idx = -1,
+                fs_desc_idx = -1,
+                fs_offset = 0,
+                fs_append = false,
+                dir_stream_idx = -1,
+                tcp_sock_idx = -1,
+                read_ws = 0,
+                write_ws = 0,
+                has_pending_read = false,
+                pending_read_ptr = 0u32,
+                pending_read_cap = 0,
+                has_pending_write = false,
+                pending_write_ptr = 0u32,
+                pending_write_len = 0,
         })
         Ok((((wh as UInt64) & 0xFFFFFFFFu64) << 32) | ((rh as UInt64) & 0xFFFFFFFFu64))
     }
@@ -550,17 +597,17 @@ impl ComponentRuntime {
         let rh = self.alloc_handle(3, fidx)?
         let wh = self.alloc_handle(4, fidx)?
         self.futures.push(CmFuture {
-            read_handle = rh,
-            write_handle = wh,
-            read_open = true,
-            write_open = true,
-            ready = false,
-            val_byte = 0u8,
-            val_bytes = Bytes.new(0),
-            read_ws = 0,
-            write_ws = 0,
-            has_pending_read = false,
-            pending_read_ptr = 0u32,
+                read_handle = rh,
+                write_handle = wh,
+                read_open = true,
+                write_open = true,
+                ready = false,
+                val_byte = 0u8,
+                val_bytes = Bytes.new(0),
+                read_ws = 0,
+                write_ws = 0,
+                has_pending_read = false,
+                pending_read_ptr = 0u32,
         })
         Ok((((wh as UInt64) & 0xFFFFFFFFu64) << 32) | ((rh as UInt64) & 0xFFFFFFFFu64))
     }
@@ -594,7 +641,12 @@ impl ComponentRuntime {
         self.resolve_future_bytes(fidx, b, inst)
     }
 
-    fn dispatch_wasi_io_output(inout self, fn_name Text, args List[Value], inout inst Instance) Result[Option[List[Value]], WasmError] {
+    fn dispatch_wasi_io_output(
+        inout self,
+        fn_name Text,
+        args List[Value],
+        inout inst Instance
+    ) Result[Option[List[Value]], WasmError] {
         if fn_name == "[method]output-stream.check-write" {
             let h = (args[0].lo as UInt32) as Int
             let retptr = args[1].lo as UInt32
@@ -628,7 +680,7 @@ impl ComponentRuntime {
                     discard cm_write_stream_op_failed(inst, retptr, eh)?
                     return Ok(Some([]))
                 }
-                let hfd = fdesc.host_fd
+                let hfd = fdesc.host_fd.raw()
                 var wr_err = -1
                 if len(chunk) > 0 {
                     if fst.append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) }
@@ -659,7 +711,10 @@ impl ComponentRuntime {
                         let part = if off_w == 0 { chunk } else { cm_bytes_slice(chunk, off_w, len(chunk)) }
                         let wn = net.raw_write(ts.fd, part)
                         if wn > 0 { off_w += wn }
-                        else if wn < 0 && net.last_would_block() { sync.sleep_ms(1); w_tries += 1 }
+                        else if wn < 0 && net.last_would_block() {
+                            sync.sleep_ms(1)
+                            w_tries += 1
+                        }
                         else {
                             let eh = self.alloc_handle(HK_IO_ERR, FS_ERR_IO as Int)?
                             discard cm_write_stream_op_failed(inst, retptr, eh)?
@@ -700,7 +755,8 @@ impl ComponentRuntime {
             discard inst.memories[0].store_u8(retptr as UInt64, 0u64, 0u8, -1)?
             return Ok(Some([]))
         }
-        if fn_name == "[method]output-stream.write-zeroes" || fn_name == "[method]output-stream.blocking-write-zeroes-and-flush" {
+        if fn_name == "[method]output-stream.write-zeroes"
+            || fn_name == "[method]output-stream.blocking-write-zeroes-and-flush" {
             let h = (args[0].lo as UInt32) as Int
             var rem = args[1].lo as Int
             let retptr = args[2].lo as UInt32
@@ -711,17 +767,28 @@ impl ComponentRuntime {
                 let zb = Bytes.zeroed(n)
                 if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_TCP_OUT_STREAM {
                     let ts = self.sockets_tcp[self.h_idx[h]]
-                    if ts.fd < 0 || ts.tx_shutdown || net.raw_write(ts.fd, zb) < 0 { closed = true; break }
+                    if ts.fd < 0 || ts.tx_shutdown || net.raw_write(ts.fd, zb) < 0 {
+                        closed = true
+                        break
+                    }
                 } else if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_FS_OUT_STREAM {
                     let fsi = self.h_idx[h]
                     let fst = self.file_streams[fsi]
-                    let hfd = self.fs_descs[fst.desc_idx].host_fd
+                    let hfd = self.fs_descs[fst.desc_idx].host_fd.raw()
                     if fst.append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) } else { discard fs.lseek_fd(hfd, fst.offset, fs.SEEK_START) }
-                    if let Ok(wn) = fs.write_fd(hfd, zb) { self.file_streams[fsi] = CmFileStream { ..fst, offset = fst.offset + wn } }
+                    if let Ok(wn) = fs.write_fd(hfd, zb) {
+                        self.file_streams[fsi] = CmFileStream { ..fst, offset = fst.offset + wn }
+                    }
                 } else if h == 3 {
-                    if !self.emit_stderr(zb) { closed = true; break }
+                    if !self.emit_stderr(zb) {
+                        closed = true
+                        break
+                    }
                 } else {
-                    if !self.emit_stdout(zb) { closed = true; break }
+                    if !self.emit_stdout(zb) {
+                        closed = true
+                        break
+                    }
                 }
                 rem -= n
             }
@@ -747,8 +814,8 @@ impl ComponentRuntime {
             } else if in_h > 0 && in_h < self.h_kind.len() && self.h_kind[in_h] == HK_FS_IN_STREAM {
                 let fsi = self.h_idx[in_h]
                 let fst = self.file_streams[fsi]
-                discard fs.lseek_fd(self.fs_descs[fst.desc_idx].host_fd, fst.offset, fs.SEEK_START)
-                match fs.read_fd(self.fs_descs[fst.desc_idx].host_fd, want) {
+                discard fs.lseek_fd(self.fs_descs[fst.desc_idx].host_fd.raw(), fst.offset, fs.SEEK_START)
+                match fs.read_fd(self.fs_descs[fst.desc_idx].host_fd.raw(), want) {
                     Ok(ch) => {
                         if len(ch) == 0 { is_closed = true } else {
                             data = ch
@@ -779,20 +846,31 @@ impl ComponentRuntime {
             }
             if len(data) > 0 {
                 if out_h == 3 {
-                    if !self.emit_stderr(data) { discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?; return Ok(Some([])) }
+                    if !self.emit_stderr(data) {
+                        discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
+                        return Ok(Some([]))
+                    }
                 } else if out_h == 2 {
-                    if !self.emit_stdout(data) { discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?; return Ok(Some([])) }
+                    if !self.emit_stdout(data) {
+                        discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
+                        return Ok(Some([]))
+                    }
                 } else if out_h > 0 && out_h < self.h_kind.len() && self.h_kind[out_h] == HK_FS_OUT_STREAM {
                     let fsi = self.h_idx[out_h]
                     let fst = self.file_streams[fsi]
-                    let hfd = self.fs_descs[fst.desc_idx].host_fd
+                    let hfd = self.fs_descs[fst.desc_idx].host_fd.raw()
                     if fst.append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) } else { discard fs.lseek_fd(hfd, fst.offset, fs.SEEK_START) }
-                    if let Ok(wn) = fs.write_fd(hfd, data) { self.file_streams[fsi] = CmFileStream { ..fst, offset = fst.offset + wn } }
+                    if let Ok(wn) = fs.write_fd(hfd, data) {
+                        self.file_streams[fsi] = CmFileStream { ..fst, offset = fst.offset + wn }
+                    }
                 } else if out_h > 0 && out_h < self.h_kind.len() && self.h_kind[out_h] == HK_TCP_OUT_STREAM {
                     let ts = self.sockets_tcp[self.h_idx[out_h]]
                     if ts.fd >= 0 { discard net.raw_write(ts.fd, data) }
                 } else {
-                    if !self.emit_stdout(data) { discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?; return Ok(Some([])) }
+                    if !self.emit_stdout(data) {
+                        discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
+                        return Ok(Some([]))
+                    }
                 }
             }
             discard inst.memories[0].fill(retptr as UInt64, 0u8, 16u64, -1)?
@@ -819,7 +897,12 @@ impl ComponentRuntime {
         Ok(None)
     }
 
-    fn dispatch_wasi_io_input(inout self, fn_name Text, args List[Value], inout inst Instance) Result[Option[List[Value]], WasmError] {
+    fn dispatch_wasi_io_input(
+        inout self,
+        fn_name Text,
+        args List[Value],
+        inout inst Instance
+    ) Result[Option[List[Value]], WasmError] {
         if fn_name == "[method]output-stream.subscribe" || fn_name == "[method]input-stream.subscribe" {
             let ph = self.alloc_child_pollable((args[0].lo as UInt32) as Int, 0)?
             return Ok(Some([Value.i32(ph as Int32)]))
@@ -844,11 +927,14 @@ impl ComponentRuntime {
                 discard inst.memories[0].fill(retptr as UInt64, 0u8, 12u64, -1)?
                 return Ok(Some([]))
             }
-            discard fs.lseek_fd(fdesc.host_fd, fst.offset, fs.SEEK_START)
-            match fs.read_fd(fdesc.host_fd, want) {
+            discard fs.lseek_fd(fdesc.host_fd.raw(), fst.offset, fs.SEEK_START)
+            match fs.read_fd(fdesc.host_fd.raw(), want) {
                 Ok(chunk) => {
                     let got = len(chunk)
-                    if got == 0 { discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?; return Ok(Some([])) }
+                    if got == 0 {
+                        discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
+                        return Ok(Some([]))
+                    }
                     self.file_streams[fsi] = CmFileStream { ..fst, offset = fst.offset + got }
                     let dp = self.cabi_alloc(inst, 1, got)?
                     discard inst.memories[0].write_bytes_at(dp as UInt64, chunk, 0, got, -1)?
@@ -867,7 +953,10 @@ impl ComponentRuntime {
             let bidx = self.h_idx[h]
             let b = self.http_bodies[bidx]
             let rem = len(b.buf) - b.read_pos
-            if rem <= 0 { discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?; return Ok(Some([])) }
+            if rem <= 0 {
+                discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
+                return Ok(Some([]))
+            }
             let want = if max_n > 65536 { 65536 } else if max_n < 0 { 0 } else { max_n }
             let take = if want < rem { want } else { rem }
             let dp = if take > 0 { self.cabi_alloc(inst, 1, take)? } else { 0u32 }
@@ -880,7 +969,10 @@ impl ComponentRuntime {
         }
         if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_TCP_IN_STREAM {
             let ts = self.sockets_tcp[self.h_idx[h]]
-            if ts.fd < 0 || ts.local_rx_shutdown { discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?; return Ok(Some([])) }
+            if ts.fd < 0 || ts.local_rx_shutdown {
+                discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
+                return Ok(Some([]))
+            }
             let want = if max_n > 65536 { 65536 } else if max_n < 0 { 0 } else { max_n }
             if want == 0 {
                 if ts.rx_shutdown { discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)? }
@@ -903,7 +995,10 @@ impl ComponentRuntime {
                     return Ok(Some([]))
                 }
             }
-            if len(chunk) == 0 { discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?; return Ok(Some([])) }
+            if len(chunk) == 0 {
+                discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
+                return Ok(Some([]))
+            }
             let got = len(chunk)
             let dp = self.cabi_alloc(inst, 1, got)?
             discard inst.memories[0].write_bytes_at(dp as UInt64, chunk, 0, got, -1)?
@@ -918,7 +1013,10 @@ impl ComponentRuntime {
             return Ok(Some([]))
         }
         let rem = len(self.config.stdin_buf) - self.stdin_pos
-        if rem <= 0 { discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?; return Ok(Some([])) }
+        if rem <= 0 {
+            discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
+            return Ok(Some([]))
+        }
         let take = if max_n < rem { max_n } else { rem }
         let dp = self.cabi_alloc(inst, 1, take)?
         discard inst.memories[0].write_bytes_at(dp as UInt64, self.config.stdin_buf, self.stdin_pos, take, -1)?
@@ -957,7 +1055,13 @@ impl ComponentRuntime {
         true
     }
 
-    fn dispatch_wasi_poll_random_clocks(inout self, base_mod Text, fn_name Text, args List[Value], inout inst Instance) Result[Option[List[Value]], WasmError] {
+    fn dispatch_wasi_poll_random_clocks(
+        inout self,
+        base_mod Text,
+        fn_name Text,
+        args List[Value],
+        inout inst Instance
+    ) Result[Option[List[Value]], WasmError] {
         if base_mod == "wasi:io/poll" {
             if fn_name == "[method]pollable.block" {
                 let ph = (args[0].lo as UInt32) as Int
@@ -1019,7 +1123,12 @@ impl ComponentRuntime {
                 let arr_p = if rn > 0 { self.cabi_alloc(inst, 4, rn * 4)? } else { 0u32 }
                 var j = 0
                 while j < rn {
-                    discard inst.memories[0].store_u32((arr_p as UInt64) + ((j * 4) as UInt64), 0u64, ready[j] as UInt32, -1)?
+                    discard inst.memories[0].store_u32(
+                        (arr_p as UInt64) + ((j * 4) as UInt64),
+                        0u64,
+                        ready[j] as UInt32,
+                        -1
+                    )?
                     j += 1
                 }
                 discard inst.memories[0].store_u32(retptr as UInt64, 0u64, arr_p, -1)?
@@ -1027,21 +1136,28 @@ impl ComponentRuntime {
                 return Ok(Some([]))
             }
         }
-        if base_mod == "wasi:random/random" || base_mod == "wasi:random/insecure" || base_mod == "wasi:random/insecure-seed" {
+        if base_mod == "wasi:random/random" || base_mod == "wasi:random/insecure"
+            || base_mod == "wasi:random/insecure-seed" {
             if fn_name == "get-random-u64" || fn_name == "get-insecure-random-u64" {
                 return Ok(Some([Value.i64(self.next_rand_u64() as Int64)]))
             }
             if fn_name == "get-random-bytes" || fn_name == "get-insecure-random-bytes" {
                 let req_len = args[0].lo as Int
                 let retptr = args[1].lo as UInt32
-                if req_len < 0 || req_len > 67108864 { return Err(WasmError.resource_limit("random byte request out of bounds")) }
+                if req_len < 0 || req_len > 67108864 {
+                    return Err(WasmError.resource_limit("random byte request out of bounds"))
+                }
                 let bp = if req_len > 0 { self.cabi_alloc(inst, 1, req_len)? } else { 0u32 }
                 var buf = Bytes.zeroed(req_len)
                 var i = 0
                 while i < req_len {
                     let v = self.next_rand_u64()
                     var k = 0
-                    while k < 8 && i < req_len { buf[i] = ((v >> ((k * 8) as UInt64)) & 0xFFu64) as UInt8; i += 1; k += 1 }
+                    while k < 8 && i < req_len {
+                        buf[i] = ((v >> ((k * 8) as UInt64)) & 0xFFu64) as UInt8
+                        i += 1
+                        k += 1
+                    }
                 }
                 if req_len > 0 { discard inst.memories[0].write_bytes_at(bp as UInt64, buf, 0, req_len, -1)? }
                 discard inst.memories[0].store_u32(retptr as UInt64, 0u64, bp, -1)?
@@ -1111,7 +1227,12 @@ impl ComponentRuntime {
         Ok(None)
     }
 
-    fn dispatch_cm_stream_ops(inout self, fn_name Text, args List[Value], inout inst Instance) Result[Option[List[Value]], WasmError] {
+    fn dispatch_cm_stream_ops(
+        inout self,
+        fn_name Text,
+        args List[Value],
+        inout inst Instance
+    ) Result[Option[List[Value]], WasmError] {
         if str_contains(fn_name, "[stream-new-") {
             let packed = self.new_stream_pair()?
             return Ok(Some([Value.i64(packed as Int64)]))
@@ -1120,7 +1241,9 @@ impl ComponentRuntime {
             let h = (args[0].lo as UInt32) as Int
             let ptr = args[1].lo as UInt32
             let cnt = (args[2].lo as UInt32) as Int
-            if h <= 0 || h >= self.h_kind.len() || self.h_kind[h] != 2 { return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)])) }
+            if h <= 0 || h >= self.h_kind.len() || self.h_kind[h] != 2 {
+                return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)]))
+            }
             let sidx = self.h_idx[h]
             var st = self.streams[sidx]
             if !st.read_open && st.sink == 0 { return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)])) }
@@ -1137,7 +1260,7 @@ impl ComponentRuntime {
                 let take = if cnt > 65536 { 65536 } else { cnt }
                 if take > 0 && !is_unit && st.fs_desc_idx >= 0 && st.fs_desc_idx < self.fs_descs.len() {
                     let chunk = inst.memories[0].read_slice(ptr as UInt64, take, -1)?
-                    let hfd = self.fs_descs[st.fs_desc_idx].host_fd
+                    let hfd = self.fs_descs[st.fs_desc_idx].host_fd.raw()
                     if st.fs_append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) } else { discard fs.lseek_fd(hfd, st.fs_offset, fs.SEEK_START) }
                     match fs.write_fd(hfd, chunk) {
                         Ok(wn) => {
@@ -1145,7 +1268,13 @@ impl ComponentRuntime {
                             return Ok(Some([Value.i32((((wn as UInt32) << 4) | CM_STATUS_COMPLETED) as Int32)]))
                         }
                         Err(e) => {
-                            if st.linked_future_idx >= 0 { discard self.resolve_future_bytes(st.linked_future_idx, cm_make_p3_fs_err_bytes(cm_posix_err_to_fs(e)), inst)? }
+                            if st.linked_future_idx >= 0 {
+                                discard self.resolve_future_bytes(
+                                    st.linked_future_idx,
+                                    cm_make_p3_fs_err_bytes(cm_posix_err_to_fs(e)),
+                                    inst
+                                )?
+                            }
                             return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)]))
                         }
                     }
@@ -1155,9 +1284,16 @@ impl ComponentRuntime {
             if st.sink == 6 {
                 if st.tcp_sock_idx >= 0 && st.tcp_sock_idx < self.sockets_tcp.len() {
                     let ts = self.sockets_tcp[st.tcp_sock_idx]
-                    let peer_dead = ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len() && self.sockets_tcp[ts.peer_idx].fd < 0
+                    let peer_dead = ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len()
+                        && self.sockets_tcp[ts.peer_idx].fd < 0
                     if ts.fd < 0 || ts.tx_shutdown || peer_dead {
-                        if st.linked_future_idx >= 0 { discard self.resolve_future_bytes(st.linked_future_idx, cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET), inst)? }
+                        if st.linked_future_idx >= 0 {
+                            discard self.resolve_future_bytes(
+                                st.linked_future_idx,
+                                cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET),
+                                inst
+                            )?
+                        }
                         return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)]))
                     }
                     if cnt > 0 && !is_unit {
@@ -1172,7 +1308,13 @@ impl ComponentRuntime {
                             self.streams[sidx] = CmStream { ..st, has_pending_write = true, pending_write_ptr = ptr, pending_write_len = take }
                             return Ok(Some([Value.i32(CM_BLOCKED as Int32)]))
                         }
-                        if st.linked_future_idx >= 0 { discard self.resolve_future_bytes(st.linked_future_idx, cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET), inst)? }
+                        if st.linked_future_idx >= 0 {
+                            discard self.resolve_future_bytes(
+                                st.linked_future_idx,
+                                cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET),
+                                inst
+                            )?
+                        }
                         return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)]))
                     }
                 }
@@ -1192,7 +1334,13 @@ impl ComponentRuntime {
             if cnt > 0 && !is_unit {
                 if st.http_has_cl && ((len(st.buf) + cnt) as Int64) > st.http_expected_len {
                     let over = (len(st.buf) + cnt) as UInt64
-                    if st.linked_future_idx >= 0 { discard self.resolve_future_bytes(st.linked_future_idx, cm_make_http_body_size_err_bytes(over), inst)? }
+                    if st.linked_future_idx >= 0 {
+                        discard self.resolve_future_bytes(
+                            st.linked_future_idx,
+                            cm_make_http_body_size_err_bytes(over),
+                            inst
+                        )?
+                    }
                     if st.pending_http_subtask > 0 {
                         let sh = st.pending_http_subtask
                         let pws = st.pending_http_ws
@@ -1221,7 +1369,9 @@ impl ComponentRuntime {
             let h = (args[0].lo as UInt32) as Int
             let ptr = args[1].lo as UInt32
             let cap = (args[2].lo as UInt32) as Int
-            if h <= 0 || h >= self.h_kind.len() || self.h_kind[h] != 1 { return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)])) }
+            if h <= 0 || h >= self.h_kind.len() || self.h_kind[h] != 1 {
+                return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)]))
+            }
             let sidx = self.h_idx[h]
             var st = self.streams[sidx]
             if st.sink == 4 && st.dir_stream_idx >= 0 {
@@ -1235,7 +1385,9 @@ impl ComponentRuntime {
                     let nlen = ds.name_lens[ds.pos + k]
                     let ty = ds.types[ds.pos + k]
                     let np = if nlen > 0 { self.cabi_alloc(inst, 1, nlen)? } else { 0u32 }
-                    if nlen > 0 { discard inst.memories[0].write_bytes_at(np as UInt64, ds.names_blob, noff, nlen, -1)? }
+                    if nlen > 0 {
+                        discard inst.memories[0].write_bytes_at(np as UInt64, ds.names_blob, noff, nlen, -1)?
+                    }
                     let off = (ptr as UInt64) + ((k * 24) as UInt64)
                     discard inst.memories[0].fill(off, 0u8, 24u64, -1)?
                     discard inst.memories[0].store_u8(off, 0u64, ty, -1)?
@@ -1248,7 +1400,9 @@ impl ComponentRuntime {
             }
             if st.sink == 5 && st.tcp_sock_idx >= 0 {
                 let ls = self.sockets_tcp[st.tcp_sock_idx]
-                if ls.fd < 0 || ls.state != TCP_ST_LISTENING { return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)])) }
+                if ls.fd < 0 || ls.state != TCP_ST_LISTENING {
+                    return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)]))
+                }
                 let cfd = net.raw_tcp_accept(ls.fd)
                 if cfd < 0 {
                     if net.last_would_block() {
@@ -1265,7 +1419,9 @@ impl ComponentRuntime {
             if st.sink == 7 && st.tcp_sock_idx >= 0 {
                 let ts = self.sockets_tcp[st.tcp_sock_idx]
                 if ts.fd < 0 {
-                    if st.linked_future_idx >= 0 { discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)? }
+                    if st.linked_future_idx >= 0 {
+                        discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)?
+                    }
                     return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)]))
                 }
                 let want = if cap > 65536 { 65536 } else if cap < 0 { 0 } else { cap }
@@ -1275,12 +1431,15 @@ impl ComponentRuntime {
                 }
                 let chunk = net.raw_read(ts.fd, want)
                 if len(chunk) == 0 {
-                    let peer_pending = ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len() && ts.bytes_recvd < self.sockets_tcp[ts.peer_idx].bytes_sent
+                    let peer_pending = ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len()
+                        && ts.bytes_recvd < self.sockets_tcp[ts.peer_idx].bytes_sent
                     if (!ts.rx_shutdown || peer_pending) && net.last_would_block() {
                         self.streams[sidx] = CmStream { ..st, has_pending_read = true, pending_read_ptr = ptr, pending_read_cap = want }
                         return Ok(Some([Value.i32(CM_BLOCKED as Int32)]))
                     }
-                    if st.linked_future_idx >= 0 { discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)? }
+                    if st.linked_future_idx >= 0 {
+                        discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)?
+                    }
                     return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)]))
                 }
                 self.sockets_tcp[st.tcp_sock_idx] = CmTcpSocket { ..ts, bytes_recvd = ts.bytes_recvd + (len(chunk) as Int64) }
@@ -1289,17 +1448,25 @@ impl ComponentRuntime {
             }
             if st.sink == 8 && st.fs_desc_idx >= 0 {
                 let fd_rec = self.fs_descs[st.fs_desc_idx]
-                if !fd_rec.open || fd_rec.host_fd < 0 {
-                    if st.linked_future_idx >= 0 { discard self.resolve_future_bytes(st.linked_future_idx, cm_make_p3_fs_err_bytes(FS_ERR_BAD_DESC), inst)? }
+                if !fd_rec.open || !fd_rec.host_fd.is_valid() {
+                    if st.linked_future_idx >= 0 {
+                        discard self.resolve_future_bytes(
+                            st.linked_future_idx,
+                            cm_make_p3_fs_err_bytes(FS_ERR_BAD_DESC),
+                            inst
+                        )?
+                    }
                     return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)]))
                 }
                 let want = if cap > 65536 { 65536 } else if cap < 0 { 0 } else { cap }
-                discard fs.lseek_fd(fd_rec.host_fd, st.fs_offset, fs.SEEK_START)
-                match fs.read_fd(fd_rec.host_fd, want) {
+                discard fs.lseek_fd(fd_rec.host_fd.raw(), st.fs_offset, fs.SEEK_START)
+                match fs.read_fd(fd_rec.host_fd.raw(), want) {
                     Ok(chunk) => {
                         let got = len(chunk)
                         if got == 0 {
-                            if st.linked_future_idx >= 0 { discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)? }
+                            if st.linked_future_idx >= 0 {
+                                discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)?
+                            }
                             return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)]))
                         }
                         self.streams[sidx] = CmStream { ..st, fs_offset = st.fs_offset + got }
@@ -1307,7 +1474,13 @@ impl ComponentRuntime {
                         return Ok(Some([Value.i32((((got as UInt32) << 4) | CM_STATUS_COMPLETED) as Int32)]))
                     }
                     Err(e) => {
-                        if st.linked_future_idx >= 0 { discard self.resolve_future_bytes(st.linked_future_idx, cm_make_p3_fs_err_bytes(cm_posix_err_to_fs(e)), inst)? }
+                        if st.linked_future_idx >= 0 {
+                            discard self.resolve_future_bytes(
+                                st.linked_future_idx,
+                                cm_make_p3_fs_err_bytes(cm_posix_err_to_fs(e)),
+                                inst
+                            )?
+                        }
                         return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)]))
                     }
                 }
@@ -1328,8 +1501,12 @@ impl ComponentRuntime {
             let h = (args[0].lo as UInt32) as Int
             if h > 0 && h < self.h_kind.len() {
                 let sidx = self.h_idx[h]
-                if self.h_kind[h] == 1 { self.streams[sidx] = CmStream { ..self.streams[sidx], has_pending_read = false } }
-                else if self.h_kind[h] == 2 { self.streams[sidx] = CmStream { ..self.streams[sidx], has_pending_write = false } }
+                if self.h_kind[h] == 1 {
+                    self.streams[sidx] = CmStream { ..self.streams[sidx], has_pending_read = false }
+                }
+                else if self.h_kind[h] == 2 {
+                    self.streams[sidx] = CmStream { ..self.streams[sidx], has_pending_write = false }
+                }
             }
             return Ok(Some([Value.i32(CM_STATUS_CANCELLED as Int32)]))
         }
@@ -1349,7 +1526,9 @@ impl ComponentRuntime {
                     if ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len() {
                         self.sockets_tcp[ts.peer_idx] = CmTcpSocket { ..self.sockets_tcp[ts.peer_idx], rx_shutdown = true }
                     }
-                    if st.linked_future_idx >= 0 { discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)? }
+                    if st.linked_future_idx >= 0 {
+                        discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)?
+                    }
                     self.release_tcp_ref(st.tcp_sock_idx)
                 } else if st.http_has_cl && st.linked_future_idx >= 0 {
                     let got_n = len(st.buf) as Int64
@@ -1370,7 +1549,10 @@ impl ComponentRuntime {
                         self.streams[sidx] = CmStream { ..self.streams[sidx], pending_http_done = true }
                     }
                 }
-                if self.h_alive[h] { self.h_alive[h] = false; self.live_handles -= 1 }
+                if self.h_alive[h] {
+                    self.h_alive[h] = false
+                    self.live_handles -= 1
+                }
             }
             return Ok(Some([]))
         }
@@ -1381,17 +1563,27 @@ impl ComponentRuntime {
                 let st = self.streams[sidx]
                 self.streams[sidx] = CmStream { ..st, read_open = false, has_pending_read = false }
                 if st.sink == 7 && st.tcp_sock_idx >= 0 {
-                    if st.linked_future_idx >= 0 { discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)? }
+                    if st.linked_future_idx >= 0 {
+                        discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)?
+                    }
                     self.release_tcp_ref(st.tcp_sock_idx)
                 }
-                if self.h_alive[h] { self.h_alive[h] = false; self.live_handles -= 1 }
+                if self.h_alive[h] {
+                    self.h_alive[h] = false
+                    self.live_handles -= 1
+                }
             }
             return Ok(Some([]))
         }
         Ok(None)
     }
 
-    fn dispatch_cm_async_builtins(inout self, fn_name Text, args List[Value], inout inst Instance) Result[Option[List[Value]], WasmError] {
+    fn dispatch_cm_async_builtins(
+        inout self,
+        fn_name Text,
+        args List[Value],
+        inout inst Instance
+    ) Result[Option[List[Value]], WasmError] {
         if str_contains(fn_name, "[task-return]") {
             let disc = if args.len() > 0 { args[0].lo as UInt32 } else { 0u32 }
             self.task_returned = true
@@ -1405,10 +1597,20 @@ impl ComponentRuntime {
             }
             return Ok(Some([]))
         }
-        if fn_name == "[task-cancel]" { self.task_returned = true; self.task_exit_code = 1; return Ok(Some([])) }
+        if fn_name == "[task-cancel]" {
+            self.task_returned = true
+            self.task_exit_code = 1
+            return Ok(Some([]))
+        }
         if fn_name == "[context-get-0]" { return Ok(Some([Value.i32(self.context_0 as Int32)])) }
-        if fn_name == "[context-set-0]" { self.context_0 = if args.len() > 0 { args[0].lo as UInt32 } else { 0u32 }; return Ok(Some([])) }
-        if fn_name == "[thread-yield]" { discard self.poll_pending_io(inst)?; return Ok(Some([Value.i32(0i32)])) }
+        if fn_name == "[context-set-0]" {
+            self.context_0 = if args.len() > 0 { args[0].lo as UInt32 } else { 0u32 }
+            return Ok(Some([]))
+        }
+        if fn_name == "[thread-yield]" {
+            discard self.poll_pending_io(inst)?
+            return Ok(Some([Value.i32(0i32)]))
+        }
         if fn_name == "[waitable-set-new]" {
             let ws = self.wait_sets.len()
             self.wait_sets.push(CmWaitSet { active = true, events = [] })
@@ -1429,7 +1631,8 @@ impl ComponentRuntime {
                 else if k == 2 { self.streams[idx] = CmStream { ..self.streams[idx], write_ws = ws } }
                 else if k == 3 { self.futures[idx] = CmFuture { ..self.futures[idx], read_ws = ws } }
                 else if k == 4 { self.futures[idx] = CmFuture { ..self.futures[idx], write_ws = ws } }
-                else if k == HK_SUBTASK && idx >= 0 && idx < self.streams.len() && self.streams[idx].pending_http_subtask == wh {
+                else if k == HK_SUBTASK && idx >= 0 && idx < self.streams.len()
+                    && self.streams[idx].pending_http_subtask == wh {
                     let st = self.streams[idx]
                     if st.pending_http_done && ws > 0 {
                         self.streams[idx] = CmStream { ..st, pending_http_ws = ws, pending_http_subtask = 0, pending_http_done = false }
@@ -1465,11 +1668,15 @@ impl ComponentRuntime {
         if str_contains(fn_name, "[future-read-") {
             let h = (args[0].lo as UInt32) as Int
             let ptr = args[1].lo as UInt32
-            if h <= 0 || h >= self.h_kind.len() || self.h_kind[h] != 3 { return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)])) }
+            if h <= 0 || h >= self.h_kind.len() || self.h_kind[h] != 3 {
+                return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)]))
+            }
             let fidx = self.h_idx[h]
             let f = self.futures[fidx]
             if f.ready {
-                if len(f.val_bytes) > 0 { discard inst.memories[0].write_bytes_at(ptr as UInt64, f.val_bytes, 0, len(f.val_bytes), -1)? }
+                if len(f.val_bytes) > 0 {
+                    discard inst.memories[0].write_bytes_at(ptr as UInt64, f.val_bytes, 0, len(f.val_bytes), -1)?
+                }
                 else { discard inst.memories[0].store_u8(ptr as UInt64, 0u64, f.val_byte, -1)? }
                 return Ok(Some([Value.i32(CM_STATUS_COMPLETED as Int32)]))
             }
@@ -1479,7 +1686,9 @@ impl ComponentRuntime {
         }
         if str_contains(fn_name, "[future-write-") {
             let h = (args[0].lo as UInt32) as Int
-            if h <= 0 || h >= self.h_kind.len() || self.h_kind[h] != 4 { return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)])) }
+            if h <= 0 || h >= self.h_kind.len() || self.h_kind[h] != 4 {
+                return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)]))
+            }
             let v = inst.memories[0].load_u8((args[1].lo as UInt32) as UInt64, 0u64, -1)?
             discard self.resolve_future(self.h_idx[h], v, inst)?
             return Ok(Some([Value.i32(CM_STATUS_COMPLETED as Int32)]))
@@ -1487,7 +1696,10 @@ impl ComponentRuntime {
         if str_contains(fn_name, "[future-cancel-") { return Ok(Some([Value.i32(CM_STATUS_CANCELLED as Int32)])) }
         if str_contains(fn_name, "[future-drop-") {
             let h = if args.len() > 0 { (args[0].lo as UInt32) as Int } else { 0 }
-            if h > 0 && h < self.h_alive.len() && self.h_alive[h] { self.h_alive[h] = false; self.live_handles -= 1 }
+            if h > 0 && h < self.h_alive.len() && self.h_alive[h] {
+                self.h_alive[h] = false
+                self.live_handles -= 1
+            }
             return Ok(Some([]))
         }
         if str_contains(fn_name, "[resource-drop]") {
@@ -1511,26 +1723,30 @@ impl ComponentRuntime {
                     self.sockets_udp[idx] = CmUdpMeta { ..um, has_sock = false }
                 } else if k == HK_HTTP_REQ && idx >= 0 && idx < self.http_reqs.len() {
                     let req = self.http_reqs[idx]
-                    if !req.body_taken && req.p3_body_stream_h > 0 && req.p3_body_stream_h < self.h_kind.len() && self.h_kind[req.p3_body_stream_h] == 1 {
+                    if !req.body_taken && req.p3_body_stream_h > 0 && req.p3_body_stream_h < self.h_kind.len()
+                        && self.h_kind[req.p3_body_stream_h] == 1 {
                         let st_idx = self.h_idx[req.p3_body_stream_h]
                         self.streams[st_idx] = CmStream { ..self.streams[st_idx], read_open = false }
                     }
                 } else if k == HK_HTTP_RESP && idx >= 0 && idx < self.http_resps.len() {
                     let resp = self.http_resps[idx]
-                    if !resp.body_taken && resp.p3_body_stream_h > 0 && resp.p3_body_stream_h < self.h_kind.len() && self.h_kind[resp.p3_body_stream_h] == 1 {
+                    if !resp.body_taken && resp.p3_body_stream_h > 0 && resp.p3_body_stream_h < self.h_kind.len()
+                        && self.h_kind[resp.p3_body_stream_h] == 1 {
                         let st_idx = self.h_idx[resp.p3_body_stream_h]
                         self.streams[st_idx] = CmStream { ..self.streams[st_idx], read_open = false }
                     }
-                } else if k == HK_FS_DESC && idx >= 0 && idx < self.fs_descs.len() && self.fs_descs[idx].open && self.fs_descs[idx].host_fd >= 0 {
-                    discard fs.close_fd(self.fs_descs[idx].host_fd)
-                    self.fs_descs[idx] = CmFsDesc { ..self.fs_descs[idx], open = false, host_fd = -1 }
+                } else if k == HK_FS_DESC && idx >= 0 && idx < self.fs_descs.len() && self.fs_descs[idx].open
+                    && self.fs_descs[idx].host_fd.is_valid() {
+                    discard fs.close_fd(self.fs_descs[idx].host_fd.raw())
+                    self.fs_descs[idx] = CmFsDesc { ..self.fs_descs[idx], open = false, host_fd = INVALID_FD }
                 }
             }
             return Ok(Some([]))
         }
         if fn_name == "[subtask-drop]" || fn_name == "[subtask-cancel]" {
             let h = if args.len() > 0 { (args[0].lo as UInt32) as Int } else { 0 }
-            if fn_name == "[subtask-drop]" && h > 0 && h < self.h_alive.len() && self.h_alive[h] && self.h_kind[h] == HK_SUBTASK {
+            if fn_name == "[subtask-drop]" && h > 0 && h < self.h_alive.len() && self.h_alive[h]
+                && self.h_kind[h] == HK_SUBTASK {
                 self.h_alive[h] = false
                 self.live_handles -= 1
             }
@@ -1539,7 +1755,13 @@ impl ComponentRuntime {
         Ok(None)
     }
 
-    fn dispatch_wasi_cli(inout self, base_mod Text, fn_name Text, args List[Value], inout inst Instance) Result[Option[List[Value]], WasmError] {
+    fn dispatch_wasi_cli(
+        inout self,
+        base_mod Text,
+        fn_name Text,
+        args List[Value],
+        inout inst Instance
+    ) Result[Option[List[Value]], WasmError] {
         if base_mod == "wasi:cli/stdin" && fn_name == "read-via-stream" {
             let retptr = args[0].lo as UInt32
             let spack = self.new_stream_pair()?
@@ -1575,7 +1797,8 @@ impl ComponentRuntime {
         if base_mod == "wasi:cli/stdin" && fn_name == "get-stdin" { return Ok(Some([Value.i32(1i32)])) }
         if base_mod == "wasi:cli/stdout" && fn_name == "get-stdout" { return Ok(Some([Value.i32(2i32)])) }
         if base_mod == "wasi:cli/stderr" && fn_name == "get-stderr" { return Ok(Some([Value.i32(3i32)])) }
-        if base_mod == "wasi:cli/terminal-stdin" || base_mod == "wasi:cli/terminal-stdout" || base_mod == "wasi:cli/terminal-stderr" {
+        if base_mod == "wasi:cli/terminal-stdin" || base_mod == "wasi:cli/terminal-stdout"
+            || base_mod == "wasi:cli/terminal-stderr" {
             discard inst.memories[0].store_u8((args[0].lo as UInt32) as UInt64, 0u64, 0u8, -1)?
             return Ok(Some([]))
         }
@@ -1589,7 +1812,12 @@ impl ComponentRuntime {
                 let sp = if len(b) > 0 { self.cabi_alloc(inst, 1, len(b))? } else { 0u32 }
                 if len(b) > 0 { discard inst.memories[0].write_bytes_at(sp as UInt64, b, 0, len(b), -1)? }
                 discard inst.memories[0].store_u32((arr_ptr as UInt64) + ((i * 8) as UInt64), 0u64, sp, -1)?
-                discard inst.memories[0].store_u32((arr_ptr as UInt64) + ((i * 8 + 4) as UInt64), 0u64, len(b) as UInt32, -1)?
+                discard inst.memories[0].store_u32(
+                    (arr_ptr as UInt64) + ((i * 8 + 4) as UInt64),
+                    0u64,
+                    len(b) as UInt32,
+                    -1
+                )?
                 i += 1
             }
             discard inst.memories[0].store_u32(retptr as UInt64, 0u64, arr_ptr, -1)?
@@ -1643,7 +1871,13 @@ impl ComponentRuntime {
         Ok(None)
     }
 
-    pub fn dispatch(inout self, mod_name Text, fn_name Text, args List[Value], inout inst Instance) Result[List[Value], WasmError] {
+    pub fn dispatch(
+        inout self,
+        mod_name Text,
+        fn_name Text,
+        args List[Value],
+        inout inst Instance
+    ) Result[List[Value], WasmError] {
         let base_mod = strip_version(mod_name)
         if let Some(r) = self.dispatch_cm_stream_ops(fn_name, args, inst)? { return Ok(r) }
         if let Some(r) = self.dispatch_cm_async_builtins(fn_name, args, inst)? { return Ok(r) }
@@ -1735,7 +1969,12 @@ impl ComponentRuntime {
     }
 }
 
-fn call_component_export(inout rt ComponentRuntime, inout inst Instance, func_idx Int, args List[Value]) Result[List[Value], WasmError] {
+fn call_component_export(
+    inout rt ComponentRuntime,
+    inout inst Instance,
+    func_idx FuncIdx,
+    args List[Value]
+) Result[List[Value], WasmError] {
     var session = ExecSession.start(inst, func_idx, args)?
     var host_res List[Value] = []
     while true {
@@ -1774,7 +2013,10 @@ fn eval_comp_const_u64(code List[Instr], inout ctx NativeCtx) UInt64 {
         if op == OP_END { break }
         else if op == OP_I32_CONST || op == OP_F32_CONST { val = (ins.imm_a as UInt64) & 0xFFFFFFFFu64 }
         else if op == OP_I64_CONST || op == OP_F64_CONST { val = ins.imm_a as UInt64 }
-        else if op == OP_GLOBAL_GET { val = ctx.get_global_lo(ins.imm_a as Int) }
+        else if op == OP_GLOBAL_GET {
+            let gi_r = ins.imm_a as Int
+            if gi_r >= 0 { val = ctx.get_global_lo(GlobalIdx.from(gi_r)) }
+        }
         else if op == OP_REF_FUNC { val = ins.imm_a as UInt64 }
         i += 1
     }
@@ -1814,23 +2056,24 @@ fn make_native_mem_instance(vm ValidatedModule, nmem LinearMemory) Instance {
 
 fn call_component_export_native(
     inout ctx NativeCtx,
-    code_base Int,
+    code_base CodePtr,
     meta CompiledWasiModule,
     vm ValidatedModule,
     imp_mods List[Text],
     imp_names List[Text],
     inout rt ComponentRuntime,
     inout inst Instance,
-    func_idx Int,
+    func_idx FuncIdx,
     args List[Value],
 ) Result[List[Value], WasmError] {
-    if func_idx < 0 || func_idx >= meta.func_code_offs.len() {
+    let fidx_i = func_idx.raw()
+    if fidx_i < 0 || fidx_i >= meta.func_code_offs.len() {
         return Err(WasmError.link(f"invalid component export index {func_idx}"))
     }
     let a0 = if args.len() >= 1 { args[0].lo } else { 0u64 }
     let a1 = if args.len() >= 2 { args[1].lo } else { 0u64 }
     let a2 = if args.len() >= 3 { args[2].lo } else { 0u64 }
-    let entry_addr = code_base + meta.func_code_offs[func_idx]
+    let entry_addr = code_base.offset_by(meta.func_code_offs[fidx_i])
     var status = ctx.wasi_start_args(entry_addr, a0, a1, a2, args.len())
     while status == 1 {
         let imp_idx = ctx.host_imp_idx()
@@ -1838,7 +2081,7 @@ fn call_component_export_native(
             return Err(WasmError.link(f"invalid component native import index {imp_idx}"))
         }
         let nargs = ctx.host_nargs()
-        let sig = vm.raw.types[vm.func_type_index(imp_idx)].func_ty
+        let sig = vm.raw.types[vm.func_type_index(FuncIdx.from(imp_idx)).raw()].func_ty
         var call_args List[Value] = []
         var ai = 0
         while ai < nargs {
@@ -1860,7 +2103,7 @@ fn call_component_export_native(
         }
         return Err(WasmError.trap_err(trap, -1, f"native component trap: {trap.name()}"))
     }
-    let ft = vm.raw.types[vm.func_type_index(func_idx)].func_ty
+    let ft = vm.raw.types[vm.func_type_index(func_idx).raw()].func_ty
     if ft.results.len() == 1 {
         return Ok([Value { kind = ft.results[0].kind, lo = ctx.wasi_result(), hi = 0u64 }])
     }
@@ -1869,7 +2112,7 @@ fn call_component_export_native(
 
 fn run_component_native_body(
     inout ctx NativeCtx,
-    code_base Int,
+    code_base CodePtr,
     meta CompiledWasiModule,
     vm ValidatedModule,
     imp_mods List[Text],
@@ -1877,24 +2120,36 @@ fn run_component_native_body(
     inout rt ComponentRuntime,
     inout inst Instance,
     mem_bytes Int,
-    p3_run_idx Int,
-    p3_cb_idx Int,
-    p2_run_idx Int,
+    p3_run_idx FuncIdx,
+    p3_cb_idx FuncIdx,
+    p2_run_idx FuncIdx,
 ) Result[(Int, Bytes, Bytes), WasmError] {
     var di = 0
     while di < vm.raw.datas.len() {
         let seg = vm.raw.datas[di]
-        if (seg.mode as Int) == (SegmentMode.Active as Int) && seg.mem_idx == 0 {
+        if (seg.mode as Int) == (SegmentMode.Active as Int) && seg.mem_idx.raw() == 0 {
             let off = (eval_comp_const_u64(seg.offset_expr, ctx) as UInt32) as Int
             if off < 0 || off + len(seg.bytes) > mem_bytes {
                 return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "data segment out of bounds"))
             }
-            ctx.write_mem(off, seg.bytes)
+            ctx.write_mem(MemAddr.from(off), seg.bytes)
         }
         di += 1
     }
-    if vm.raw.has_start && vm.raw.start_func >= 0 && vm.raw.start_func < meta.func_code_offs.len() {
-        match call_component_export_native(ctx, code_base, meta, vm, imp_mods, imp_names, rt, inst, vm.raw.start_func, []) {
+    let sf_i = vm.raw.start_func.raw()
+    if vm.raw.has_start && sf_i >= 0 && sf_i < meta.func_code_offs.len() {
+        match call_component_export_native(
+            ctx,
+            code_base,
+            meta,
+            vm,
+            imp_mods,
+            imp_names,
+            rt,
+            inst,
+            vm.raw.start_func,
+            []
+        ) {
             Ok(_) => {}
             Err(e) => {
                 if (e.kind as Int) == (ErrorKind.Exit as Int) {
@@ -1904,8 +2159,19 @@ fn run_component_native_body(
             }
         }
     }
-    if p3_run_idx >= 0 {
-        let start_out = call_component_export_native(ctx, code_base, meta, vm, imp_mods, imp_names, rt, inst, p3_run_idx, [])
+    if p3_run_idx.is_valid() {
+        let start_out = call_component_export_native(
+            ctx,
+            code_base,
+            meta,
+            vm,
+            imp_mods,
+            imp_names,
+            rt,
+            inst,
+            p3_run_idx,
+            []
+        )
         match start_out {
             Err(e) => {
                 if (e.kind as Int) == (ErrorKind.Exit as Int) {
@@ -1942,11 +2208,11 @@ fn run_component_native_body(
                             }
                         }
                     }
-                    if p3_cb_idx < 0 { break }
+                    if !p3_cb_idx.is_valid() { break }
                     let cb_out = call_component_export_native(ctx, code_base, meta, vm, imp_mods, imp_names, rt, inst, p3_cb_idx, [
-                        Value.i32(ev.code as Int32),
-                        Value.i32(ev.waitable as Int32),
-                        Value.i32(ev.payload as Int32),
+                            Value.i32(ev.code as Int32),
+                            Value.i32(ev.waitable as Int32),
+                            Value.i32(ev.payload as Int32),
                     ])
                     match cb_out {
                         Err(e) => {
@@ -1963,8 +2229,19 @@ fn run_component_native_body(
             }
         }
     }
-    if p2_run_idx >= 0 {
-        let p2_out = call_component_export_native(ctx, code_base, meta, vm, imp_mods, imp_names, rt, inst, p2_run_idx, [])
+    if p2_run_idx.is_valid() {
+        let p2_out = call_component_export_native(
+            ctx,
+            code_base,
+            meta,
+            vm,
+            imp_mods,
+            imp_names,
+            rt,
+            inst,
+            p2_run_idx,
+            []
+        )
         match p2_out {
             Err(e) => {
                 if (e.kind as Int) == (ErrorKind.Exit as Int) {
@@ -1973,7 +2250,8 @@ fn run_component_native_body(
                 return Err(e)
             }
             Ok(vals) => {
-                let rc = if rt.exited { rt.exit_code } else if vals.len() > 0 && (vals[0].lo as UInt32) != 0u32 { 1 } else { 0 }
+                let rc = if rt.exited { rt.exit_code } else if vals.len() > 0
+                    && (vals[0].lo as UInt32) != 0u32 { 1 } else { 0 }
                 return Ok((rc, rt.stdout_captured, rt.stderr_captured))
             }
         }
@@ -1984,15 +2262,16 @@ fn run_component_native_body(
 fn run_component_native_arm64(
     vm ValidatedModule,
     cfg ComponentRunConfig,
-    realloc_idx Int,
-    p3_run_idx Int,
-    p3_cb_idx Int,
-    p2_run_idx Int,
+    realloc_idx FuncIdx,
+    p3_run_idx FuncIdx,
+    p3_cb_idx FuncIdx,
+    p2_run_idx FuncIdx,
 ) Result[(Int, Bytes, Bytes), WasmError] {
     if host_arch() != 1 {
         return Err(WasmError.native_unavailable("ARM64 component JIT requires ARM64 host"))
     }
-    if vm.raw.memories.len() != 1 || vm.raw.num_imported_mems > 0 || vm.raw.num_imported_tables > 0 || vm.raw.num_imported_globals > 0 {
+    if vm.raw.memories.len() != 1 || vm.raw.num_imported_mems > 0 || vm.raw.num_imported_tables > 0
+        || vm.raw.num_imported_globals > 0 {
         return Err(WasmError.native_unavailable("ARM64 component JIT requires 1 defined memory and only function imports"))
     }
     let (meta, pub_code) = compile_module_arm64_wasi(vm)?
@@ -2002,7 +2281,10 @@ fn run_component_native_arm64(
     let mem_max_bytes = if mem_lim.has_max { mem_lim.max * 65536 } else { 65536 * 65536 }
     var ctx = match NativeCtx.new_ex(mem_bytes, mem_max_bytes, 65536, vm.raw.globals.len(), false) {
         Ok(c) => c
-        Err(e) => { pcode.unpublish(); return Err(e) }
+        Err(e) => {
+            pcode.unpublish()
+            return Err(e)
+        }
     }
     var imp_mods List[Text] = []
     var imp_names List[Text] = []
@@ -2017,7 +2299,7 @@ fn run_component_native_arm64(
     }
     var gi = 0
     while gi < vm.raw.globals.len() {
-        ctx.set_global(gi, eval_comp_const_u64(vm.raw.globals[gi].init_expr, ctx), 0u64)
+        ctx.set_global(GlobalIdx.from(gi), eval_comp_const_u64(vm.raw.globals[gi].init_expr, ctx), 0u64)
         gi += 1
     }
     let code_base = pcode.base_addr()
@@ -2027,16 +2309,17 @@ fn run_component_native_arm64(
         var eli = 0
         while eli < vm.raw.elems.len() {
             let es = vm.raw.elems[eli]
-            if (es.mode as Int) == (SegmentMode.Active as Int) && es.table_idx == 0 {
+            if (es.mode as Int) == (SegmentMode.Active as Int) && es.table_idx.raw() == 0 {
                 let toff = (eval_comp_const_u64(es.offset_expr, ctx) as UInt32) as Int
                 if es.uses_exprs {
                     var k = 0
                     while k < es.init_exprs.len() {
                         let fidx = eval_comp_const_u64(es.init_exprs[k], ctx) as Int
                         if toff + k >= 0 && toff + k < tlen && fidx >= 0 && fidx < meta.func_code_offs.len() {
-                            let tidx = vm.func_type_index(fidx)
-                            let cid = if tidx >= 0 && tidx < meta.canon_type_ids.len() { meta.canon_type_ids[tidx] } else { 0 }
-                            ctx.table0_set(toff + k, code_base + meta.func_code_offs[fidx], cid)
+                            let tidx = vm.func_type_index(FuncIdx.from(fidx)).raw()
+                            let cid = if tidx >= 0
+                                && tidx < meta.canon_type_ids.len() { meta.canon_type_ids[tidx] } else { 0 }
+                            ctx.table0_set(toff + k, code_base.offset_by(meta.func_code_offs[fidx]), cid)
                         }
                         k += 1
                     }
@@ -2044,10 +2327,12 @@ fn run_component_native_arm64(
                     var k = 0
                     while k < es.func_indices.len() {
                         let fidx = es.func_indices[k]
-                        if toff + k >= 0 && toff + k < tlen && fidx >= 0 && fidx < meta.func_code_offs.len() {
-                            let tidx = vm.func_type_index(fidx)
-                            let cid = if tidx >= 0 && tidx < meta.canon_type_ids.len() { meta.canon_type_ids[tidx] } else { 0 }
-                            ctx.table0_set(toff + k, code_base + meta.func_code_offs[fidx], cid)
+                        let fidx_i = fidx.raw()
+                        if toff + k >= 0 && toff + k < tlen && fidx_i >= 0 && fidx_i < meta.func_code_offs.len() {
+                            let tidx = vm.func_type_index(fidx).raw()
+                            let cid = if tidx >= 0
+                                && tidx < meta.canon_type_ids.len() { meta.canon_type_ids[tidx] } else { 0 }
+                            ctx.table0_set(toff + k, code_base.offset_by(meta.func_code_offs[fidx_i]), cid)
                         }
                         k += 1
                     }
@@ -2061,9 +2346,24 @@ fn run_component_native_arm64(
     var inst = make_native_mem_instance(vm, nmem)
     var rt = ComponentRuntime.new(cfg, realloc_idx)
     rt.native_ctx_addr = ctx.raw_addr()
-    rt.native_realloc_addr = if realloc_idx >= 0 && realloc_idx < meta.func_code_offs.len() { code_base + meta.func_code_offs[realloc_idx] } else { 0 }
+    let r_i = realloc_idx.raw()
+    rt.native_realloc_addr = if r_i >= 0
+        && r_i < meta.func_code_offs.len() { code_base.offset_by(meta.func_code_offs[r_i]) } else { NULL_CODE }
 
-    let out = run_component_native_body(ctx, code_base, meta, vm, imp_mods, imp_names, rt, inst, mem_bytes, p3_run_idx, p3_cb_idx, p2_run_idx)
+    let out = run_component_native_body(
+        ctx,
+        code_base,
+        meta,
+        vm,
+        imp_mods,
+        imp_names,
+        rt,
+        inst,
+        mem_bytes,
+        p3_run_idx,
+        p3_cb_idx,
+        p2_run_idx
+    )
     rt.close_all_host_fds()
     ctx.close()
     pcode.unpublish()
@@ -2072,7 +2372,11 @@ fn run_component_native_arm64(
 
 // Run any WASI Preview 2 (`wasi:cli/run@0.2.*`) or Preview 3 (`[async-lift]wasi:cli/run@0.3.*`) Component!
 // `backend_mode`: 0 = Auto (ARM64 Native WASI JIT with seamless interpreter fallback), 1 = Interpreter, 2 = Native only.
-pub fn run_wasi_component_ex(comp_bytes Bytes, cfg ComponentRunConfig, backend_mode Int) Result[(Int, Bytes, Bytes), WasmError] {
+pub fn run_wasi_component_ex(
+    comp_bytes Bytes,
+    cfg ComponentRunConfig,
+    backend_mode Int
+) Result[(Int, Bytes, Bytes), WasmError] {
     ignore_sigpipe()
     if !is_component_binary(comp_bytes) {
         return Err(WasmError.decode(0, "input is not a WebAssembly Component binary"))
@@ -2094,7 +2398,7 @@ pub fn run_wasi_component_ex(comp_bytes Bytes, cfg ComponentRunConfig, backend_m
                     while ei < cand.raw.exports.len() {
                         let ex = cand.raw.exports[ei]
                         if (ex.kind as Int) == (ExternalKind.Func as Int) &&
-                           (str_contains(ex.name, "wasi:cli/run@0.3") || (str_contains(ex.name, "wasi:cli/run@0.2") && str_contains(ex.name, "#run"))) {
+                        (str_contains(ex.name, "wasi:cli/run@0.3") || (str_contains(ex.name, "wasi:cli/run@0.2") && str_contains(ex.name, "#run"))) {
                             found = true
                             break
                         }
@@ -2112,18 +2416,22 @@ pub fn run_wasi_component_ex(comp_bytes Bytes, cfg ComponentRunConfig, backend_m
     let unval = decode_module(core_mods[chosen_idx], feats, DecodeLimits.standard())?
     let vm = validate_module(unval, feats)?
 
-    var realloc_idx = -1
-    var p3_run_idx = -1
-    var p3_cb_idx = -1
-    var p2_run_idx = -1
+    var realloc_idx = NO_FUNC
+    var p3_run_idx = NO_FUNC
+    var p3_cb_idx = NO_FUNC
+    var p2_run_idx = NO_FUNC
     var ei = 0
     while ei < vm.raw.exports.len() {
         let ex = vm.raw.exports[ei]
         if (ex.kind as Int) == (ExternalKind.Func as Int) {
-            if ex.name == "cabi_realloc" { realloc_idx = ex.index }
-            else if str_contains(ex.name, "[callback][async-lift]wasi:cli/run@0.3") { p3_cb_idx = ex.index }
-            else if str_contains(ex.name, "[async-lift]wasi:cli/run@0.3") { p3_run_idx = ex.index }
-            else if str_contains(ex.name, "wasi:cli/run@0.2") && str_contains(ex.name, "#run") { p2_run_idx = ex.index }
+            if ex.name == "cabi_realloc" { realloc_idx = FuncIdx.from(ex.index) }
+            else if str_contains(ex.name, "[callback][async-lift]wasi:cli/run@0.3") {
+                p3_cb_idx = FuncIdx.from(ex.index)
+            }
+            else if str_contains(ex.name, "[async-lift]wasi:cli/run@0.3") { p3_run_idx = FuncIdx.from(ex.index) }
+            else if str_contains(ex.name, "wasi:cli/run@0.2") && str_contains(ex.name, "#run") {
+                p2_run_idx = FuncIdx.from(ex.index)
+            }
         }
         ei += 1
     }
@@ -2144,7 +2452,7 @@ pub fn run_wasi_component_ex(comp_bytes Bytes, cfg ComponentRunConfig, backend_m
     var rt = ComponentRuntime.new(cfg, realloc_idx)
 
     // Prefer WASI Preview 3 native async entrypoint if present!
-    if p3_run_idx >= 0 {
+    if p3_run_idx.is_valid() {
         let start_out = call_component_export(rt, inst, p3_run_idx, [])
         match start_out {
             Err(e) => {
@@ -2185,11 +2493,11 @@ pub fn run_wasi_component_ex(comp_bytes Bytes, cfg ComponentRunConfig, backend_m
                             }
                         }
                     }
-                    if p3_cb_idx < 0 { break }
+                    if !p3_cb_idx.is_valid() { break }
                     let cb_out = call_component_export(rt, inst, p3_cb_idx, [
-                        Value.i32(ev.code as Int32),
-                        Value.i32(ev.waitable as Int32),
-                        Value.i32(ev.payload as Int32),
+                            Value.i32(ev.code as Int32),
+                            Value.i32(ev.waitable as Int32),
+                            Value.i32(ev.payload as Int32),
                     ])
                     match cb_out {
                         Err(e) => {
@@ -2211,7 +2519,7 @@ pub fn run_wasi_component_ex(comp_bytes Bytes, cfg ComponentRunConfig, backend_m
     }
 
     // Fallback to WASI Preview 2 sync CLI entrypoint!
-    if p2_run_idx >= 0 {
+    if p2_run_idx.is_valid() {
         let p2_out = call_component_export(rt, inst, p2_run_idx, [])
         rt.close_all_host_fds()
         match p2_out {
@@ -2222,7 +2530,8 @@ pub fn run_wasi_component_ex(comp_bytes Bytes, cfg ComponentRunConfig, backend_m
                 return Err(e)
             }
             Ok(vals) => {
-                let rc = if rt.exited { rt.exit_code } else if vals.len() > 0 && (vals[0].lo as UInt32) != 0u32 { 1 } else { 0 }
+                let rc = if rt.exited { rt.exit_code } else if vals.len() > 0
+                    && (vals[0].lo as UInt32) != 0u32 { 1 } else { 0 }
                 return Ok((rc, rt.stdout_captured, rt.stderr_captured))
             }
         }
@@ -2244,7 +2553,7 @@ pub record ServedHttpResponse {
     cancelled Bool
 }
 
-fn prepare_p3_http_handler(comp_bytes Bytes) Result[(ValidatedModule, Int, Int, Int, List[Text], List[Text]), WasmError] {
+fn prepare_p3_http_handler(comp_bytes Bytes) Result[(ValidatedModule, FuncIdx, FuncIdx, FuncIdx, List[Text], List[Text]), WasmError] {
     if !is_component_binary(comp_bytes) {
         return Err(WasmError.decode(0, "input is not a WebAssembly Component binary"))
     }
@@ -2262,7 +2571,8 @@ fn prepare_p3_http_handler(comp_bytes Bytes) Result[(ValidatedModule, Int, Int, 
                 var ei = 0
                 while ei < cand.raw.exports.len() {
                     let ex = cand.raw.exports[ei]
-                    if (ex.kind as Int) == (ExternalKind.Func as Int) && str_contains(ex.name, "wasi:http/handler@0.3") {
+                    if (ex.kind as Int) == (ExternalKind.Func as Int)
+                        && str_contains(ex.name, "wasi:http/handler@0.3") {
                         chosen_idx = mi
                         break
                     }
@@ -2278,20 +2588,22 @@ fn prepare_p3_http_handler(comp_bytes Bytes) Result[(ValidatedModule, Int, Int, 
     }
     let unval = decode_module(core_mods[chosen_idx], feats, DecodeLimits.standard())?
     let vm = validate_module(unval, feats)?
-    var realloc_idx = -1
-    var handle_idx = -1
-    var cb_idx = -1
+    var realloc_idx = NO_FUNC
+    var handle_idx = NO_FUNC
+    var cb_idx = NO_FUNC
     var ei = 0
     while ei < vm.raw.exports.len() {
         let ex = vm.raw.exports[ei]
         if (ex.kind as Int) == (ExternalKind.Func as Int) {
-            if ex.name == "cabi_realloc" { realloc_idx = ex.index }
-            else if str_contains(ex.name, "[callback][async-lift]wasi:http/handler@0.3") { cb_idx = ex.index }
-            else if str_contains(ex.name, "[async-lift]wasi:http/handler@0.3") { handle_idx = ex.index }
+            if ex.name == "cabi_realloc" { realloc_idx = FuncIdx.from(ex.index) }
+            else if str_contains(ex.name, "[callback][async-lift]wasi:http/handler@0.3") {
+                cb_idx = FuncIdx.from(ex.index)
+            }
+            else if str_contains(ex.name, "[async-lift]wasi:http/handler@0.3") { handle_idx = FuncIdx.from(ex.index) }
         }
         ei += 1
     }
-    if handle_idx < 0 {
+    if !handle_idx.is_valid() {
         return Err(WasmError.link("component missing `[async-lift]wasi:http/handler@0.3.*#handle` export"))
     }
     var imp_mods List[Text] = []
@@ -2337,18 +2649,18 @@ fn setup_p3_incoming_http_request(
     discard rt.resolve_future_bytes(rt.h_idx[tf_rh], Bytes.zeroed(16), inst)?
     let ridx = rt.http_reqs.len()
     rt.http_reqs.push(CmHttpReq {
-        fields_h = fh,
-        method = method,
-        has_scheme = true,
-        scheme = "http",
-        has_authority = true,
-        authority = "127.0.0.1",
-        has_path = true,
-        path_query = path_query,
-        body_taken = false,
-        body_h = -1,
-        p3_body_stream_h = s_rh,
-        p3_trailers_fut_h = tf_rh,
+            fields_h = fh,
+            method = method,
+            has_scheme = true,
+            scheme = "http",
+            has_authority = true,
+            authority = "127.0.0.1",
+            has_path = true,
+            path_query = path_query,
+            body_taken = false,
+            body_h = -1,
+            p3_body_stream_h = s_rh,
+            p3_trailers_fut_h = tf_rh,
     })
     rt.alloc_handle(HK_HTTP_REQ, ridx)
 }
@@ -2357,7 +2669,8 @@ fn build_served_http_response(rt ComponentRuntime, cancelled Bool) ServedHttpRes
     var resp_status = if cancelled { 504 } else if rt.http_resp_is_err { 502 } else { 200 }
     var resp_headers List[(Text, Text)] = []
     var resp_body = Bytes.new(0)
-    if rt.http_task_returned && !rt.http_resp_is_err && rt.http_resp_handle > 0 && rt.http_resp_handle < rt.h_kind.len() && rt.h_kind[rt.http_resp_handle] == HK_HTTP_RESP {
+    if rt.http_task_returned && !rt.http_resp_is_err && rt.http_resp_handle > 0 && rt.http_resp_handle < rt.h_kind.len()
+        && rt.h_kind[rt.http_resp_handle] == HK_HTTP_RESP {
         let resp = rt.http_resps[rt.h_idx[rt.http_resp_handle]]
         resp_status = resp.status as Int
         if resp.fields_h > 0 && resp.fields_h < rt.h_kind.len() && rt.h_kind[resp.fields_h] == HK_HTTP_FIELDS {
@@ -2368,7 +2681,8 @@ fn build_served_http_response(rt ComponentRuntime, cancelled Bool) ServedHttpRes
                 fi += 1
             }
         }
-        if resp.p3_body_stream_h > 0 && resp.p3_body_stream_h < rt.h_kind.len() && rt.h_kind[resp.p3_body_stream_h] == 1 {
+        if resp.p3_body_stream_h > 0 && resp.p3_body_stream_h < rt.h_kind.len()
+            && rt.h_kind[resp.p3_body_stream_h] == 1 {
             let st_idx = rt.h_idx[resp.p3_body_stream_h]
             resp_body = rt.streams[st_idx].buf
         }
@@ -2385,9 +2699,9 @@ fn build_served_http_response(rt ComponentRuntime, cancelled Bool) ServedHttpRes
 
 fn handle_p3_http_prepared_interp(
     vm ValidatedModule,
-    realloc_idx Int,
-    handle_idx Int,
-    cb_idx Int,
+    realloc_idx FuncIdx,
+    handle_idx FuncIdx,
+    cb_idx FuncIdx,
     cfg ComponentRunConfig,
     method Text,
     path_query Text,
@@ -2433,11 +2747,11 @@ fn handle_p3_http_prepared_interp(
                 }
             }
         }
-        if cb_idx < 0 { break }
+        if !cb_idx.is_valid() { break }
         let cv = call_component_export(rt, inst, cb_idx, [
-            Value.i32(ev.code as Int32),
-            Value.i32(ev.waitable as Int32),
-            Value.i32(ev.payload as Int32),
+                Value.i32(ev.code as Int32),
+                Value.i32(ev.waitable as Int32),
+                Value.i32(ev.payload as Int32),
         ])?
         status = if cv.len() > 0 { cv[0].lo as UInt32 } else { 0u32 }
     }
@@ -2448,7 +2762,7 @@ fn handle_p3_http_prepared_interp(
 
 fn run_p3_http_native_body(
     inout ctx NativeCtx,
-    code_base Int,
+    code_base CodePtr,
     meta CompiledWasiModule,
     vm ValidatedModule,
     imp_mods List[Text],
@@ -2456,8 +2770,8 @@ fn run_p3_http_native_body(
     inout rt ComponentRuntime,
     inout inst Instance,
     mem_bytes Int,
-    handle_idx Int,
-    cb_idx Int,
+    handle_idx FuncIdx,
+    cb_idx FuncIdx,
     method Text,
     path_query Text,
     req_headers List[(Text, Text)],
@@ -2467,22 +2781,45 @@ fn run_p3_http_native_body(
     var di = 0
     while di < vm.raw.datas.len() {
         let seg = vm.raw.datas[di]
-        if (seg.mode as Int) == (SegmentMode.Active as Int) && seg.mem_idx == 0 {
+        if (seg.mode as Int) == (SegmentMode.Active as Int) && seg.mem_idx.raw() == 0 {
             let off = (eval_comp_const_u64(seg.offset_expr, ctx) as UInt32) as Int
             if off < 0 || off + len(seg.bytes) > mem_bytes {
                 return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "data segment out of bounds"))
             }
-            ctx.write_mem(off, seg.bytes)
+            ctx.write_mem(MemAddr.from(off), seg.bytes)
         }
         di += 1
     }
-    if vm.raw.has_start && vm.raw.start_func >= 0 && vm.raw.start_func < meta.func_code_offs.len() {
-        discard call_component_export_native(ctx, code_base, meta, vm, imp_mods, imp_names, rt, inst, vm.raw.start_func, [])?
+    let sf_i = vm.raw.start_func.raw()
+    if vm.raw.has_start && sf_i >= 0 && sf_i < meta.func_code_offs.len() {
+        discard call_component_export_native(
+            ctx,
+            code_base,
+            meta,
+            vm,
+            imp_mods,
+            imp_names,
+            rt,
+            inst,
+            vm.raw.start_func,
+            []
+        )?
     }
     let req_h = setup_p3_incoming_http_request(rt, inst, method, path_query, req_headers, req_body)?
     let deadline_ns = if timeout_ms > 0 { time.monotonic_ns() + timeout_ms * 1000000 } else { 0 }
     var cancelled = false
-    let start_vals = call_component_export_native(ctx, code_base, meta, vm, imp_mods, imp_names, rt, inst, handle_idx, [Value.i32(req_h as Int32)])?
+    let start_vals = call_component_export_native(
+        ctx,
+        code_base,
+        meta,
+        vm,
+        imp_mods,
+        imp_names,
+        rt,
+        inst,
+        handle_idx,
+        [Value.i32(req_h as Int32)]
+    )?
     var status = if start_vals.len() > 0 { start_vals[0].lo as UInt32 } else { 0u32 }
     var steps = 0
     while (status & 0xFu32) != 0u32 && steps < 1000000 {
@@ -2515,11 +2852,11 @@ fn run_p3_http_native_body(
                 }
             }
         }
-        if cb_idx < 0 { break }
+        if !cb_idx.is_valid() { break }
         let cv = call_component_export_native(ctx, code_base, meta, vm, imp_mods, imp_names, rt, inst, cb_idx, [
-            Value.i32(ev.code as Int32),
-            Value.i32(ev.waitable as Int32),
-            Value.i32(ev.payload as Int32),
+                Value.i32(ev.code as Int32),
+                Value.i32(ev.waitable as Int32),
+                Value.i32(ev.payload as Int32),
         ])?
         status = if cv.len() > 0 { cv[0].lo as UInt32 } else { 0u32 }
     }
@@ -2529,10 +2866,10 @@ fn run_p3_http_native_body(
 fn handle_p3_http_prepared_native(
     vm ValidatedModule,
     meta CompiledWasiModule,
-    code_base Int,
-    realloc_idx Int,
-    handle_idx Int,
-    cb_idx Int,
+    code_base CodePtr,
+    realloc_idx FuncIdx,
+    handle_idx FuncIdx,
+    cb_idx FuncIdx,
     imp_mods List[Text],
     imp_names List[Text],
     cfg ComponentRunConfig,
@@ -2548,7 +2885,7 @@ fn handle_p3_http_prepared_native(
     var ctx = NativeCtx.new_ex(mem_bytes, mem_max_bytes, 65536, vm.raw.globals.len(), false)?
     var gi = 0
     while gi < vm.raw.globals.len() {
-        ctx.set_global(gi, eval_comp_const_u64(vm.raw.globals[gi].init_expr, ctx), 0u64)
+        ctx.set_global(GlobalIdx.from(gi), eval_comp_const_u64(vm.raw.globals[gi].init_expr, ctx), 0u64)
         gi += 1
     }
     if vm.raw.tables.len() > 0 {
@@ -2557,16 +2894,17 @@ fn handle_p3_http_prepared_native(
         var eli = 0
         while eli < vm.raw.elems.len() {
             let es = vm.raw.elems[eli]
-            if (es.mode as Int) == (SegmentMode.Active as Int) && es.table_idx == 0 {
+            if (es.mode as Int) == (SegmentMode.Active as Int) && es.table_idx.raw() == 0 {
                 let toff = (eval_comp_const_u64(es.offset_expr, ctx) as UInt32) as Int
                 if es.uses_exprs {
                     var k = 0
                     while k < es.init_exprs.len() {
                         let fidx = eval_comp_const_u64(es.init_exprs[k], ctx) as Int
                         if toff + k >= 0 && toff + k < tlen && fidx >= 0 && fidx < meta.func_code_offs.len() {
-                            let tidx = vm.func_type_index(fidx)
-                            let cid = if tidx >= 0 && tidx < meta.canon_type_ids.len() { meta.canon_type_ids[tidx] } else { 0 }
-                            ctx.table0_set(toff + k, code_base + meta.func_code_offs[fidx], cid)
+                            let tidx = vm.func_type_index(FuncIdx.from(fidx)).raw()
+                            let cid = if tidx >= 0
+                                && tidx < meta.canon_type_ids.len() { meta.canon_type_ids[tidx] } else { 0 }
+                            ctx.table0_set(toff + k, code_base.offset_by(meta.func_code_offs[fidx]), cid)
                         }
                         k += 1
                     }
@@ -2574,10 +2912,12 @@ fn handle_p3_http_prepared_native(
                     var k = 0
                     while k < es.func_indices.len() {
                         let fidx = es.func_indices[k]
-                        if toff + k >= 0 && toff + k < tlen && fidx >= 0 && fidx < meta.func_code_offs.len() {
-                            let tidx = vm.func_type_index(fidx)
-                            let cid = if tidx >= 0 && tidx < meta.canon_type_ids.len() { meta.canon_type_ids[tidx] } else { 0 }
-                            ctx.table0_set(toff + k, code_base + meta.func_code_offs[fidx], cid)
+                        let fidx_i = fidx.raw()
+                        if toff + k >= 0 && toff + k < tlen && fidx_i >= 0 && fidx_i < meta.func_code_offs.len() {
+                            let tidx = vm.func_type_index(fidx).raw()
+                            let cid = if tidx >= 0
+                                && tidx < meta.canon_type_ids.len() { meta.canon_type_ids[tidx] } else { 0 }
+                            ctx.table0_set(toff + k, code_base.offset_by(meta.func_code_offs[fidx_i]), cid)
                         }
                         k += 1
                     }
@@ -2590,8 +2930,27 @@ fn handle_p3_http_prepared_native(
     var inst = make_native_mem_instance(vm, nmem)
     var rt = ComponentRuntime.new(cfg, realloc_idx)
     rt.native_ctx_addr = ctx.raw_addr()
-    rt.native_realloc_addr = if realloc_idx >= 0 && realloc_idx < meta.func_code_offs.len() { code_base + meta.func_code_offs[realloc_idx] } else { 0 }
-    let out = run_p3_http_native_body(ctx, code_base, meta, vm, imp_mods, imp_names, rt, inst, mem_bytes, handle_idx, cb_idx, method, path_query, req_headers, req_body, timeout_ms)
+    let r_i = realloc_idx.raw()
+    rt.native_realloc_addr = if r_i >= 0
+        && r_i < meta.func_code_offs.len() { code_base.offset_by(meta.func_code_offs[r_i]) } else { NULL_CODE }
+    let out = run_p3_http_native_body(
+        ctx,
+        code_base,
+        meta,
+        vm,
+        imp_mods,
+        imp_names,
+        rt,
+        inst,
+        mem_bytes,
+        handle_idx,
+        cb_idx,
+        method,
+        path_query,
+        req_headers,
+        req_body,
+        timeout_ms
+    )
     rt.close_all_host_fds()
     ctx.close()
     out
@@ -2621,7 +2980,10 @@ fn parse_http_request_from_fd(cfd Int) (Text, Text, List[(Text, Text)], Bytes) {
         let lines = head_txt.split("\r\n")
         if lines.len() > 0 {
             let parts = lines[0].split(" ")
-            if parts.len() >= 2 { method = parts[0]; path_q = parts[1] }
+            if parts.len() >= 2 {
+                method = parts[0]
+                path_q = parts[1]
+            }
         }
         var li = 1
         while li < lines.len() {
@@ -2679,12 +3041,28 @@ pub fn handle_wasi_p3_http_request_ex(
 ) Result[ServedHttpResponse, WasmError] {
     ignore_sigpipe()
     let (vm, realloc_idx, handle_idx, cb_idx, imp_mods, imp_names) = prepare_p3_http_handler(comp_bytes)?
-    let can_native = backend_mode != 1 && host_arch() == 1 && vm.raw.memories.len() == 1 && vm.raw.num_imported_mems == 0 && vm.raw.num_imported_tables == 0 && vm.raw.num_imported_globals == 0
+    let can_native = backend_mode != 1 && host_arch() == 1 && vm.raw.memories.len() == 1
+        && vm.raw.num_imported_mems == 0 && vm.raw.num_imported_tables == 0 && vm.raw.num_imported_globals == 0
     if can_native {
         match compile_module_arm64_wasi(vm) {
             Ok((meta, pub_code)) => {
                 var pcode = pub_code
-                let out = handle_p3_http_prepared_native(vm, meta, pcode.base_addr(), realloc_idx, handle_idx, cb_idx, imp_mods, imp_names, cfg, method, path_query, req_headers, req_body, timeout_ms)
+                let out = handle_p3_http_prepared_native(
+                    vm,
+                    meta,
+                    pcode.base_addr(),
+                    realloc_idx,
+                    handle_idx,
+                    cb_idx,
+                    imp_mods,
+                    imp_names,
+                    cfg,
+                    method,
+                    path_query,
+                    req_headers,
+                    req_body,
+                    timeout_ms
+                )
                 pcode.unpublish()
                 return out
             }
@@ -2695,7 +3073,18 @@ pub fn handle_wasi_p3_http_request_ex(
     } else if backend_mode == 2 {
         return Err(WasmError.native_unavailable("ARM64 component JIT unavailable for this HTTP handler"))
     }
-    handle_p3_http_prepared_interp(vm, realloc_idx, handle_idx, cb_idx, cfg, method, path_query, req_headers, req_body, timeout_ms)
+    handle_p3_http_prepared_interp(
+        vm,
+        realloc_idx,
+        handle_idx,
+        cb_idx,
+        cfg,
+        method,
+        path_query,
+        req_headers,
+        req_body,
+        timeout_ms
+    )
 }
 
 pub fn handle_wasi_p3_http_request(
@@ -2731,7 +3120,8 @@ pub fn serve_wasi_p3_http_tcp_ex(
     discard fs.write_fd(2, ready_msg)
     discard net.raw_set_nonblocking(lfd, true)
 
-    let can_native = backend_mode != 1 && host_arch() == 1 && vm.raw.memories.len() == 1 && vm.raw.num_imported_mems == 0 && vm.raw.num_imported_tables == 0 && vm.raw.num_imported_globals == 0
+    let can_native = backend_mode != 1 && host_arch() == 1 && vm.raw.memories.len() == 1
+        && vm.raw.num_imported_mems == 0 && vm.raw.num_imported_tables == 0 && vm.raw.num_imported_globals == 0
     if can_native {
         match compile_module_arm64_wasi(vm) {
             Ok((meta, pub_code)) => {
@@ -2747,7 +3137,22 @@ pub fn serve_wasi_p3_http_tcp_ex(
                         continue
                     }
                     let (method, path_q, req_hdrs, req_body) = parse_http_request_from_fd(cfd)
-                    let res = handle_p3_http_prepared_native(vm, meta, cbase, realloc_idx, handle_idx, cb_idx, imp_mods, imp_names, cfg, method, path_q, req_hdrs, req_body, timeout_ms)
+                    let res = handle_p3_http_prepared_native(
+                        vm,
+                        meta,
+                        cbase,
+                        realloc_idx,
+                        handle_idx,
+                        cb_idx,
+                        imp_mods,
+                        imp_names,
+                        cfg,
+                        method,
+                        path_q,
+                        req_hdrs,
+                        req_body,
+                        timeout_ms
+                    )
                     write_http_response_to_fd(cfd, res)
                     net.raw_close(cfd)
                     served += 1
@@ -2779,7 +3184,18 @@ pub fn serve_wasi_p3_http_tcp_ex(
             continue
         }
         let (method, path_q, req_hdrs, req_body) = parse_http_request_from_fd(cfd)
-        let res = handle_p3_http_prepared_interp(vm, realloc_idx, handle_idx, cb_idx, cfg, method, path_q, req_hdrs, req_body, timeout_ms)
+        let res = handle_p3_http_prepared_interp(
+            vm,
+            realloc_idx,
+            handle_idx,
+            cb_idx,
+            cfg,
+            method,
+            path_q,
+            req_hdrs,
+            req_body,
+            timeout_ms
+        )
         write_http_response_to_fd(cfd, res)
         net.raw_close(cfd)
         served += 1

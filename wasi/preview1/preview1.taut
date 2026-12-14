@@ -7,7 +7,7 @@ import std.collections
 import std.os.fs
 import std.os.io
 import std.time
-import wasmvm.wasm.{WasmError}
+import wasmvm.wasm.{WasmError, HostFd, INVALID_FD}
 import wasmvm.engine.memory.{LinearMemory}
 
 // Exact WASI Preview 1 errno constants (`wasi_snapshot_preview1.witx`)
@@ -135,8 +135,8 @@ pub record FdEntry {
     rights_inheriting UInt64
     guest_path Text
     host_path Text
-    host_fd Int
-    parent_host_fd Int
+    host_fd HostFd
+    parent_host_fd HostFd
     leaf_name Text
     offset Int
     data Bytes
@@ -221,32 +221,32 @@ pure fn decode_fstflags(atim UInt64, mtim UInt64, fst_flags Int) Result[(Int, In
         return Err(ERRNO_INVAL)
     }
     let a = if (fst_flags & FSTFLAGS_ATIM_NOW) != 0 { fs.UTIME_NOW }
-        else if (fst_flags & FSTFLAGS_ATIM) != 0 { atim as Int }
-        else { fs.UTIME_OMIT }
+    else if (fst_flags & FSTFLAGS_ATIM) != 0 { atim as Int }
+    else { fs.UTIME_OMIT }
     let m = if (fst_flags & FSTFLAGS_MTIM_NOW) != 0 { fs.UTIME_NOW }
-        else if (fst_flags & FSTFLAGS_MTIM) != 0 { mtim as Int }
-        else { fs.UTIME_OMIT }
+    else if (fst_flags & FSTFLAGS_MTIM) != 0 { mtim as Int }
+    else { fs.UTIME_OMIT }
     Ok((a, m))
 }
 
 record ResolvedAt {
-    parent_fd Int
+    parent_fd HostFd
     parent_owned Bool
     leaf Text
     trailing_slash Bool
 }
 
-fn close_dir_stack(stack List[Int], keep_top Bool) {
+fn close_dir_stack(stack List[HostFd], keep_top Bool) {
     let limit = if keep_top { stack.len() - 1 } else { stack.len() }
     var k = 1
     while k < limit {
-        discard fs.close_fd(stack[k])
+        discard fs.close_fd(stack[k].raw())
         k += 1
     }
 }
 
 // Pure-Taut sandboxed POSIX `*at` component walker (blocks `..` & absolute symlink escapes!).
-fn resolve_at_sandboxed(base_dirfd Int, rel_bytes Bytes, follow_final Bool) Result[ResolvedAt, UInt16] {
+fn resolve_at_sandboxed(base_dirfd HostFd, rel_bytes Bytes, follow_final Bool) Result[ResolvedAt, UInt16] {
     let n = len(rel_bytes)
     if n <= 0 { return Err(ERRNO_NOENT) }
     if has_nul_byte(rel_bytes) { return Err(ERRNO_INVAL) }
@@ -255,7 +255,7 @@ fn resolve_at_sandboxed(base_dirfd Int, rel_bytes Bytes, follow_final Bool) Resu
 
     var work = rel_bytes.to_text()
     var pos = 0
-    var dir_stack List[Int] = [base_dirfd]
+    var dir_stack List[HostFd] = [base_dirfd]
     var sym_hops = 0
     var trailing_slash = rel_bytes[n - 1] == 47u8
     var leaf = "."
@@ -287,7 +287,7 @@ fn resolve_at_sandboxed(base_dirfd Int, rel_bytes Bytes, follow_final Bool) Resu
             }
             let popped = dir_stack[dir_stack.len() - 1]
             discard dir_stack.pop()
-            discard fs.close_fd(popped)
+            discard fs.close_fd(popped.raw())
             if is_last {
                 leaf = "."
                 has_leaf = true
@@ -297,7 +297,7 @@ fn resolve_at_sandboxed(base_dirfd Int, rel_bytes Bytes, follow_final Bool) Resu
         }
 
         let cur_fd = dir_stack[dir_stack.len() - 1]
-        let st_r = fs.fstatat(cur_fd, comp, fs.AT_SYMLINK_NOFOLLOW)
+        let st_r = fs.fstatat(cur_fd.raw(), comp, fs.AT_SYMLINK_NOFOLLOW)
 
         if is_last {
             match st_r {
@@ -308,7 +308,7 @@ fn resolve_at_sandboxed(base_dirfd Int, rel_bytes Bytes, follow_final Bool) Resu
                             close_dir_stack(dir_stack, false)
                             return Err(ERRNO_LOOP)
                         }
-                        let target = match fs.readlinkat(cur_fd, comp) {
+                        let target = match fs.readlinkat(cur_fd.raw(), comp) {
                             Ok(t) => t
                             Err(e) => {
                                 close_dir_stack(dir_stack, false)
@@ -356,7 +356,7 @@ fn resolve_at_sandboxed(base_dirfd Int, rel_bytes Bytes, follow_final Bool) Resu
                 close_dir_stack(dir_stack, false)
                 return Err(ERRNO_LOOP)
             }
-            let target = match fs.readlinkat(cur_fd, comp) {
+            let target = match fs.readlinkat(cur_fd.raw(), comp) {
                 Ok(t) => t
                 Err(e) => {
                     close_dir_stack(dir_stack, false)
@@ -381,15 +381,15 @@ fn resolve_at_sandboxed(base_dirfd Int, rel_bytes Bytes, follow_final Bool) Resu
             close_dir_stack(dir_stack, false)
             return Err(ERRNO_NOTDIR)
         }
-        let next_fd = match fs.openat(cur_fd, comp, fs.O_RDONLY | fs.O_DIRECTORY | fs.O_NOFOLLOW, 0) {
-            Ok(fd) => fd
+        let next_fd = match fs.openat(cur_fd.raw(), comp, fs.O_RDONLY | fs.O_DIRECTORY | fs.O_NOFOLLOW, 0) {
+            Ok(fd) => HostFd.from(fd)
             Err(e) => {
                 close_dir_stack(dir_stack, false)
                 return Err(posix_err_to_wasi(e))
             }
         }
         if dir_stack.len() >= 128 {
-            discard fs.close_fd(next_fd)
+            discard fs.close_fd(next_fd.raw())
             close_dir_stack(dir_stack, false)
             return Err(ERRNO_LOOP)
         }
@@ -400,19 +400,19 @@ fn resolve_at_sandboxed(base_dirfd Int, rel_bytes Bytes, follow_final Bool) Resu
     let owned = dir_stack.len() > 1
     close_dir_stack(dir_stack, true)
     Ok(ResolvedAt {
-        parent_fd = final_parent,
-        parent_owned = owned,
-        leaf = if has_leaf { leaf } else { "." },
-        trailing_slash = trailing_slash,
+            parent_fd = final_parent,
+            parent_owned = owned,
+            leaf = if has_leaf { leaf } else { "." },
+            trailing_slash = trailing_slash,
     })
 }
 
 impl WasiP1Process {
     pub pure fn new(config WasiP1Config) WasiP1Process {
         var fds List[FdEntry] = [
-            FdEntry { open = true, is_preopen = false, is_dir = false, read_only = true, append = false, fdflags = 0u16, rights_base = RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET | RIGHT_POLL_FD_READWRITE, rights_inheriting = 0u64, guest_path = "/dev/stdin", host_path = "", host_fd = -1, parent_host_fd = -1, leaf_name = "", offset = 0, data = config.stdin_buf },
-            FdEntry { open = true, is_preopen = false, is_dir = false, read_only = false, append = true, fdflags = FDFLAGS_APPEND, rights_base = RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_GET | RIGHT_POLL_FD_READWRITE, rights_inheriting = 0u64, guest_path = "/dev/stdout", host_path = "", host_fd = -1, parent_host_fd = -1, leaf_name = "", offset = 0, data = Bytes.new(0) },
-            FdEntry { open = true, is_preopen = false, is_dir = false, read_only = false, append = true, fdflags = FDFLAGS_APPEND, rights_base = RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_GET | RIGHT_POLL_FD_READWRITE, rights_inheriting = 0u64, guest_path = "/dev/stderr", host_path = "", host_fd = -1, parent_host_fd = -1, leaf_name = "", offset = 0, data = Bytes.new(0) },
+            FdEntry { open = true, is_preopen = false, is_dir = false, read_only = true, append = false, fdflags = 0u16, rights_base = RIGHT_FD_READ | RIGHT_FD_FILESTAT_GET | RIGHT_POLL_FD_READWRITE, rights_inheriting = 0u64, guest_path = "/dev/stdin", host_path = "", host_fd = INVALID_FD, parent_host_fd = INVALID_FD, leaf_name = "", offset = 0, data = config.stdin_buf },
+            FdEntry { open = true, is_preopen = false, is_dir = false, read_only = false, append = true, fdflags = FDFLAGS_APPEND, rights_base = RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_GET | RIGHT_POLL_FD_READWRITE, rights_inheriting = 0u64, guest_path = "/dev/stdout", host_path = "", host_fd = INVALID_FD, parent_host_fd = INVALID_FD, leaf_name = "", offset = 0, data = Bytes.new(0) },
+            FdEntry { open = true, is_preopen = false, is_dir = false, read_only = false, append = true, fdflags = FDFLAGS_APPEND, rights_base = RIGHT_FD_WRITE | RIGHT_FD_FILESTAT_GET | RIGHT_POLL_FD_READWRITE, rights_inheriting = 0u64, guest_path = "/dev/stderr", host_path = "", host_fd = INVALID_FD, parent_host_fd = INVALID_FD, leaf_name = "", offset = 0, data = Bytes.new(0) },
         ]
         var i = 0
         while i < config.preopens.len() {
@@ -420,21 +420,21 @@ impl WasiP1Process {
             let r_inh = if p.read_only { RIGHTS_RO } else { RIGHTS_ALL }
             let r_base = r_inh & RIGHTS_DIR_BASE
             fds.push(FdEntry {
-                open = true,
-                is_preopen = true,
-                is_dir = true,
-                read_only = p.read_only,
-                append = false,
-                fdflags = 0u16,
-                rights_base = r_base,
-                rights_inheriting = r_inh,
-                guest_path = p.guest_path,
-                host_path = p.host_path,
-                host_fd = -1,
-                parent_host_fd = -1,
-                leaf_name = ".",
-                offset = 0,
-                data = Bytes.new(0),
+                    open = true,
+                    is_preopen = true,
+                    is_dir = true,
+                    read_only = p.read_only,
+                    append = false,
+                    fdflags = 0u16,
+                    rights_base = r_base,
+                    rights_inheriting = r_inh,
+                    guest_path = p.guest_path,
+                    host_path = p.host_path,
+                    host_fd = INVALID_FD,
+                    parent_host_fd = INVALID_FD,
+                    leaf_name = ".",
+                    offset = 0,
+                    data = Bytes.new(0),
             })
             i += 1
         }
@@ -493,16 +493,17 @@ impl WasiP1Process {
         Ok(out)
     }
 
-    fn ensure_host_fd(inout self, fd Int) Result[Int, UInt16] {
+    fn ensure_host_fd(inout self, fd Int) Result[HostFd, UInt16] {
         if fd < 3 || fd >= self.fds.len() || !self.fds[fd].open {
             return Err(ERRNO_BADF)
         }
-        if self.fds[fd].host_fd >= 0 {
+        if self.fds[fd].host_fd.is_valid() {
             return Ok(self.fds[fd].host_fd)
         }
         if self.fds[fd].is_preopen && len(self.fds[fd].host_path) > 0 {
             match fs.openat(fs.AT_FDCWD, self.fds[fd].host_path, fs.O_RDONLY | fs.O_DIRECTORY, 0) {
-                Ok(hfd) => {
+                Ok(raw_hfd) => {
+                    let hfd = HostFd.from(raw_hfd)
                     self.fds[fd] = FdEntry { ..self.fds[fd], host_fd = hfd }
                     return Ok(hfd)
                 }
@@ -516,9 +517,9 @@ impl WasiP1Process {
         var i = 3
         while i < self.fds.len() {
             if self.fds[i].open {
-                if self.fds[i].host_fd >= 0 { discard fs.close_fd(self.fds[i].host_fd) }
-                if self.fds[i].parent_host_fd >= 0 { discard fs.close_fd(self.fds[i].parent_host_fd) }
-                self.fds[i] = FdEntry { ..self.fds[i], open = false, host_fd = -1, parent_host_fd = -1 }
+                if self.fds[i].host_fd.is_valid() { discard fs.close_fd(self.fds[i].host_fd.raw()) }
+                if self.fds[i].parent_host_fd.is_valid() { discard fs.close_fd(self.fds[i].parent_host_fd.raw()) }
+                self.fds[i] = FdEntry { ..self.fds[i], open = false, host_fd = INVALID_FD, parent_host_fd = INVALID_FD }
             }
             i += 1
         }
@@ -726,12 +727,12 @@ impl WasiP1Process {
             if fd >= 3 && self.fds[fd].read_only { return Ok(ERRNO_ACCES as UInt32) }
             var total_written = 0
             var cur_off = write_off
-            var hfd = -1
+            var hfd = INVALID_FD
             var saved_pos = 0
             if fd >= 3 {
                 hfd = match self.ensure_host_fd(fd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
                 if is_p {
-                    saved_pos = match fs.lseek_fd(hfd, 0, fs.SEEK_CURRENT) { Ok(p) => p, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
+                    saved_pos = match fs.lseek_fd(hfd.raw(), 0, fs.SEEK_CURRENT) { Ok(p) => p, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
                 }
             }
             var i = 0
@@ -751,20 +752,20 @@ impl WasiP1Process {
                     return Ok(ERRNO_BADF as UInt32)
                 } else if l > 0 {
                     if is_p {
-                        match fs.lseek_fd(hfd, cur_off, fs.SEEK_START) {
+                        match fs.lseek_fd(hfd.raw(), cur_off, fs.SEEK_START) {
                             Ok(_) => {}
                             Err(e) => {
-                                discard fs.lseek_fd(hfd, saved_pos, fs.SEEK_START)
+                                discard fs.lseek_fd(hfd.raw(), saved_pos, fs.SEEK_START)
                                 return Ok(posix_err_to_wasi(e) as UInt32)
                             }
                         }
                     } else if self.fds[fd].append {
-                        discard fs.lseek_fd(hfd, 0, fs.SEEK_END)
+                        discard fs.lseek_fd(hfd.raw(), 0, fs.SEEK_END)
                     }
-                    let wr = match fs.write_fd(hfd, chunk) {
+                    let wr = match fs.write_fd(hfd.raw(), chunk) {
                         Ok(n) => n
                         Err(e) => {
-                            if is_p { discard fs.lseek_fd(hfd, saved_pos, fs.SEEK_START) }
+                            if is_p { discard fs.lseek_fd(hfd.raw(), saved_pos, fs.SEEK_START) }
                             return Ok(posix_err_to_wasi(e) as UInt32)
                         }
                     }
@@ -775,7 +776,7 @@ impl WasiP1Process {
                 i += 1
             }
             if fd >= 3 && is_p {
-                discard fs.lseek_fd(hfd, saved_pos, fs.SEEK_START)
+                discard fs.lseek_fd(hfd.raw(), saved_pos, fs.SEEK_START)
             }
             discard mem.store_u32(nwritten_ptr as UInt64, 0u64, total_written as UInt32, -1)?
             return Ok(ERRNO_SUCCESS as UInt32)
@@ -816,7 +817,7 @@ impl WasiP1Process {
                 let hfd = match self.ensure_host_fd(fd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
                 var saved_pos = 0
                 if is_p {
-                    saved_pos = match fs.lseek_fd(hfd, 0, fs.SEEK_CURRENT) { Ok(p) => p, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
+                    saved_pos = match fs.lseek_fd(hfd.raw(), 0, fs.SEEK_CURRENT) { Ok(p) => p, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
                 }
                 var cur_off = read_off
                 var i = 0
@@ -825,18 +826,18 @@ impl WasiP1Process {
                     let l = (mem.load_u32((iovs_ptr as UInt64) + ((i * 8 + 4) as UInt64), 0u64, -1)?) as Int
                     if l > 0 {
                         if is_p {
-                            match fs.lseek_fd(hfd, cur_off, fs.SEEK_START) {
+                            match fs.lseek_fd(hfd.raw(), cur_off, fs.SEEK_START) {
                                 Ok(_) => {}
                                 Err(e) => {
-                                    discard fs.lseek_fd(hfd, saved_pos, fs.SEEK_START)
+                                    discard fs.lseek_fd(hfd.raw(), saved_pos, fs.SEEK_START)
                                     return Ok(posix_err_to_wasi(e) as UInt32)
                                 }
                             }
                         }
-                        let tmp = match fs.read_fd(hfd, l) {
+                        let tmp = match fs.read_fd(hfd.raw(), l) {
                             Ok(b) => b
                             Err(e) => {
-                                if is_p { discard fs.lseek_fd(hfd, saved_pos, fs.SEEK_START) }
+                                if is_p { discard fs.lseek_fd(hfd.raw(), saved_pos, fs.SEEK_START) }
                                 return Ok(posix_err_to_wasi(e) as UInt32)
                             }
                         }
@@ -850,7 +851,7 @@ impl WasiP1Process {
                     }
                     i += 1
                 }
-                if is_p { discard fs.lseek_fd(hfd, saved_pos, fs.SEEK_START) }
+                if is_p { discard fs.lseek_fd(hfd.raw(), saved_pos, fs.SEEK_START) }
             }
             discard mem.store_u32(nread_ptr as UInt64, 0u64, total_read as UInt32, -1)?
             return Ok(ERRNO_SUCCESS as UInt32)
@@ -866,7 +867,7 @@ impl WasiP1Process {
             if !check_right(self.fds[fd], RIGHT_FD_SEEK) { return Ok(ERRNO_NOTCAPABLE as UInt32) }
             if whence < 0 || whence > 2 { return Ok(ERRNO_INVAL as UInt32) }
             let hfd = match self.ensure_host_fd(fd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
-            let next = match fs.lseek_fd(hfd, delta as Int, whence) {
+            let next = match fs.lseek_fd(hfd.raw(), delta as Int, whence) {
                 Ok(p) => p
                 Err(e) => return Ok(posix_err_to_wasi(e) as UInt32)
             }
@@ -881,7 +882,7 @@ impl WasiP1Process {
             if self.fds[fd].is_dir { return Ok(ERRNO_ISDIR as UInt32) }
             if !check_right(self.fds[fd], RIGHT_FD_TELL) { return Ok(ERRNO_NOTCAPABLE as UInt32) }
             let hfd = match self.ensure_host_fd(fd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
-            let pos = match fs.lseek_fd(hfd, 0, fs.SEEK_CURRENT) {
+            let pos = match fs.lseek_fd(hfd.raw(), 0, fs.SEEK_CURRENT) {
                 Ok(p) => p
                 Err(e) => return Ok(posix_err_to_wasi(e) as UInt32)
             }
@@ -891,9 +892,9 @@ impl WasiP1Process {
         if name == "fd_close" {
             let fd = (args[0] as UInt32) as Int
             if fd < 0 || fd >= self.fds.len() || !self.fds[fd].open { return Ok(ERRNO_BADF as UInt32) }
-            if self.fds[fd].host_fd >= 0 { discard fs.close_fd(self.fds[fd].host_fd) }
-            if self.fds[fd].parent_host_fd >= 0 { discard fs.close_fd(self.fds[fd].parent_host_fd) }
-            self.fds[fd] = FdEntry { ..self.fds[fd], open = false, host_fd = -1, parent_host_fd = -1 }
+            if self.fds[fd].host_fd.is_valid() { discard fs.close_fd(self.fds[fd].host_fd.raw()) }
+            if self.fds[fd].parent_host_fd.is_valid() { discard fs.close_fd(self.fds[fd].parent_host_fd.raw()) }
+            self.fds[fd] = FdEntry { ..self.fds[fd], open = false, host_fd = INVALID_FD, parent_host_fd = INVALID_FD }
             return Ok(ERRNO_SUCCESS as UInt32)
         }
         if name == "fd_renumber" {
@@ -902,10 +903,12 @@ impl WasiP1Process {
             if from_fd < 0 || from_fd >= self.fds.len() || !self.fds[from_fd].open { return Ok(ERRNO_BADF as UInt32) }
             if to_fd < 0 || to_fd >= self.fds.len() || !self.fds[to_fd].open { return Ok(ERRNO_BADF as UInt32) }
             if from_fd != to_fd {
-                if self.fds[to_fd].host_fd >= 0 { discard fs.close_fd(self.fds[to_fd].host_fd) }
-                if self.fds[to_fd].parent_host_fd >= 0 { discard fs.close_fd(self.fds[to_fd].parent_host_fd) }
+                if self.fds[to_fd].host_fd.is_valid() { discard fs.close_fd(self.fds[to_fd].host_fd.raw()) }
+                if self.fds[to_fd].parent_host_fd.is_valid() {
+                    discard fs.close_fd(self.fds[to_fd].parent_host_fd.raw())
+                }
                 self.fds[to_fd] = self.fds[from_fd]
-                self.fds[from_fd] = FdEntry { ..self.fds[from_fd], open = false, host_fd = -1, parent_host_fd = -1 }
+                self.fds[from_fd] = FdEntry { ..self.fds[from_fd], open = false, host_fd = INVALID_FD, parent_host_fd = INVALID_FD }
             }
             return Ok(ERRNO_SUCCESS as UInt32)
         }
@@ -976,7 +979,7 @@ impl WasiP1Process {
                 return Ok(ERRNO_SUCCESS as UInt32)
             }
             let hfd = match self.ensure_host_fd(fd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
-            let st = match fs.fstat(hfd) { Ok(s) => s, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
+            let st = match fs.fstat(hfd.raw()) { Ok(s) => s, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
             discard write_posix_filestat(mem, buf_ptr, st)?
             return Ok(ERRNO_SUCCESS as UInt32)
         }
@@ -990,12 +993,12 @@ impl WasiP1Process {
             let hfd = match self.ensure_host_fd(fd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
             if name == "fd_allocate" {
                 let target_end = (args[1] as Int) + (args[2] as Int)
-                let st = match fs.fstat(hfd) { Ok(s) => s, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
+                let st = match fs.fstat(hfd.raw()) { Ok(s) => s, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
                 if target_end > st.size {
-                    match fs.ftruncate(hfd, target_end) { Ok(_) => {}, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
+                    match fs.ftruncate(hfd.raw(), target_end) { Ok(_) => {}, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
                 }
             } else {
-                match fs.ftruncate(hfd, args[1] as Int) { Ok(_) => {}, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
+                match fs.ftruncate(hfd.raw(), args[1] as Int) { Ok(_) => {}, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
             }
             return Ok(ERRNO_SUCCESS as UInt32)
         }
@@ -1011,11 +1014,11 @@ impl WasiP1Process {
             let e = self.fds[fd]
             if e.is_dir {
                 let hfd = match self.ensure_host_fd(fd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
-                match fs.utimensat(hfd, ".", a_ns, m_ns, 0) { Ok(_) => {}, Err(pe) => return Ok(posix_err_to_wasi(pe) as UInt32) }
+                match fs.utimensat(hfd.raw(), ".", a_ns, m_ns, 0) { Ok(_) => {}, Err(pe) => return Ok(posix_err_to_wasi(pe) as UInt32) }
                 return Ok(ERRNO_SUCCESS as UInt32)
             }
-            if e.parent_host_fd >= 0 && len(e.leaf_name) > 0 {
-                match fs.utimensat(e.parent_host_fd, e.leaf_name, a_ns, m_ns, fs.AT_SYMLINK_NOFOLLOW) {
+            if e.parent_host_fd.is_valid() && len(e.leaf_name) > 0 {
+                match fs.utimensat(e.parent_host_fd.raw(), e.leaf_name, a_ns, m_ns, fs.AT_SYMLINK_NOFOLLOW) {
                     Ok(_) => return Ok(ERRNO_SUCCESS as UInt32)
                     Err(pe) => return Ok(posix_err_to_wasi(pe) as UInt32)
                 }
@@ -1032,7 +1035,7 @@ impl WasiP1Process {
             if !self.fds[fd].is_dir { return Ok(ERRNO_NOTDIR as UInt32) }
             if !check_right(self.fds[fd], RIGHT_FD_READDIR) { return Ok(ERRNO_NOTCAPABLE as UInt32) }
             let hfd = match self.ensure_host_fd(fd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
-            let names = match fs.readdir_fd(hfd) { Ok(l) => l, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
+            let names = match fs.readdir_fd(hfd.raw()) { Ok(l) => l, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
             var entries List[Text] = [".", ".."]
             var ni = 0
             while ni < names.len() {
@@ -1046,7 +1049,7 @@ impl WasiP1Process {
                 let nb = Bytes.from_text(nm)
                 var d_ino = 1u64
                 var d_type = FILETYPE_UNKNOWN
-                match fs.fstatat(hfd, nm, fs.AT_SYMLINK_NOFOLLOW) {
+                match fs.fstatat(hfd.raw(), nm, fs.AT_SYMLINK_NOFOLLOW) {
                     Ok(st) => {
                         d_ino = st.ino as UInt64
                         d_type = stat_to_wasi_ft(st)
@@ -1096,21 +1099,21 @@ impl WasiP1Process {
             let rel_b = mem.read_slice(path_ptr as UInt64, path_len, -1)?
             let r = match resolve_at_sandboxed(hfd, rel_b, (dirflags & 1) != 0) { Ok(x) => x, Err(ec) => return Ok(ec as UInt32) }
             if r.trailing_slash {
-                match fs.fstatat(r.parent_fd, r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
+                match fs.fstatat(r.parent_fd.raw(), r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
                     Ok(st) => {
                         if !st.is_dir {
-                            if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                             return Ok(ERRNO_NOTDIR as UInt32)
                         }
                     }
                     Err(e) => {
-                        if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                        if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                         return Ok(posix_err_to_wasi(e) as UInt32)
                     }
                 }
             }
-            let res = fs.utimensat(r.parent_fd, r.leaf, a_ns, m_ns, fs.AT_SYMLINK_NOFOLLOW)
-            if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+            let res = fs.utimensat(r.parent_fd.raw(), r.leaf, a_ns, m_ns, fs.AT_SYMLINK_NOFOLLOW)
+            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
             match res { Ok(_) => return Ok(ERRNO_SUCCESS as UInt32), Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
         }
         if name == "path_open" {
@@ -1126,8 +1129,12 @@ impl WasiP1Process {
             if dirfd < 0 || dirfd >= self.fds.len() || !self.fds[dirfd].open { return Ok(ERRNO_BADF as UInt32) }
             if !self.fds[dirfd].is_dir { return Ok(ERRNO_NOTDIR as UInt32) }
             if !check_right(self.fds[dirfd], RIGHT_PATH_OPEN) { return Ok(ERRNO_NOTCAPABLE as UInt32) }
-            if (oflags & OFLAGS_CREAT) != 0u16 && !check_right(self.fds[dirfd], RIGHT_PATH_CREATE_FILE) { return Ok(ERRNO_NOTCAPABLE as UInt32) }
-            if (oflags & OFLAGS_TRUNC) != 0u16 && !check_right(self.fds[dirfd], RIGHT_PATH_FILESTAT_SET_SIZE) { return Ok(ERRNO_NOTCAPABLE as UInt32) }
+            if (oflags & OFLAGS_CREAT) != 0u16 && !check_right(self.fds[dirfd], RIGHT_PATH_CREATE_FILE) {
+                return Ok(ERRNO_NOTCAPABLE as UInt32)
+            }
+            if (oflags & OFLAGS_TRUNC) != 0u16 && !check_right(self.fds[dirfd], RIGHT_PATH_FILESTAT_SET_SIZE) {
+                return Ok(ERRNO_NOTCAPABLE as UInt32)
+            }
             let hfd = match self.ensure_host_fd(dirfd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
             let rel_b = mem.read_slice(path_ptr as UInt64, path_len, -1)?
             let eff_base = fs_rights_base & self.fds[dirfd].rights_inheriting
@@ -1145,46 +1152,50 @@ impl WasiP1Process {
             var exists = false
             var is_dir = false
             var is_sym = false
-            match fs.fstatat(r.parent_fd, r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
-                Ok(st) => { exists = true; is_dir = st.is_dir; is_sym = st.is_symlink }
+            match fs.fstatat(r.parent_fd.raw(), r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
+                Ok(st) => {
+                    exists = true
+                    is_dir = st.is_dir
+                    is_sym = st.is_symlink
+                }
                 Err(_) => {}
             }
             if exists && is_sym {
-                if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                 return Ok((if want_dir { ERRNO_NOTDIR } else { ERRNO_LOOP }) as UInt32)
             }
             if r.trailing_slash {
                 if exists && !is_dir {
-                    if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                     return Ok(ERRNO_NOTDIR as UInt32)
                 }
                 if !exists {
-                    if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                     return Ok(ERRNO_NOENT as UInt32)
                 }
             }
             if want_dir || is_dir {
                 if !exists {
-                    if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                     return Ok(ERRNO_NOENT as UInt32)
                 }
                 if !is_dir {
-                    if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                     return Ok(ERRNO_NOTDIR as UInt32)
                 }
                 if want_write || want_creat || want_trunc {
-                    if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                     return Ok(ERRNO_ISDIR as UInt32)
                 }
-                let nfd_r = fs.openat(r.parent_fd, r.leaf, fs.O_RDONLY | fs.O_DIRECTORY | fs.O_NOFOLLOW, 0)
-                if r.parent_owned { discard fs.close_fd(r.parent_fd) }
-                let new_hfd = match nfd_r { Ok(h) => h, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
+                let nfd_r = fs.openat(r.parent_fd.raw(), r.leaf, fs.O_RDONLY | fs.O_DIRECTORY | fs.O_NOFOLLOW, 0)
+                if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                let new_hfd = match nfd_r { Ok(h) => HostFd.from(h), Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
                 let new_fd = self.alloc_fd_slot(FdEntry {
-                    open = true, is_preopen = false, is_dir = true,
-                    read_only = self.fds[dirfd].read_only, append = false,
-                    fdflags = fdflags, rights_base = eff_base & RIGHTS_DIR_BASE, rights_inheriting = eff_inh,
-                    guest_path = rel_b.to_text(), host_path = "", host_fd = new_hfd,
-                    parent_host_fd = -1, leaf_name = ".", offset = 0, data = Bytes.new(0),
+                        open = true, is_preopen = false, is_dir = true,
+                        read_only = self.fds[dirfd].read_only, append = false,
+                        fdflags = fdflags, rights_base = eff_base & RIGHTS_DIR_BASE, rights_inheriting = eff_inh,
+                        guest_path = rel_b.to_text(), host_path = "", host_fd = new_hfd,
+                        parent_host_fd = INVALID_FD, leaf_name = ".", offset = 0, data = Bytes.new(0),
                 })
                 discard mem.store_u32(out_fd_ptr as UInt64, 0u64, new_fd as UInt32, -1)?
                 return Ok(ERRNO_SUCCESS as UInt32)
@@ -1192,8 +1203,8 @@ impl WasiP1Process {
 
             // Regular file open
             var flags = if want_read && (want_write || want_trunc) { fs.O_RDWR }
-                else if want_write || want_trunc { fs.O_WRONLY }
-                else { fs.O_RDONLY }
+            else if want_write || want_trunc { fs.O_WRONLY }
+            else { fs.O_RDONLY }
             flags = flags | fs.O_NOFOLLOW
             if want_creat { flags = flags | fs.O_CREAT }
             if want_excl { flags = flags | fs.O_EXCL }
@@ -1202,32 +1213,33 @@ impl WasiP1Process {
             // so `fd_fdstat_set_flags` can toggle FDFLAGS_APPEND on/off without kernel fcntl.
             if (fdflags & FDFLAGS_NONBLOCK) != 0u16 { flags = flags | fs.O_NONBLOCK }
 
-            let nfd_r = fs.openat(r.parent_fd, r.leaf, flags, 438)
+            let nfd_r = fs.openat(r.parent_fd.raw(), r.leaf, flags, 438)
             // Keep an owned parent dir fd for `fd_filestat_set_times` via `utimensat`!
-            var kept_parent = -1
+            var kept_parent = INVALID_FD
             match nfd_r {
-                Ok(new_hfd) => {
+                Ok(new_hfd_raw) => {
+                    let new_hfd = HostFd.from(new_hfd_raw)
                     if r.parent_owned {
                         kept_parent = r.parent_fd
                     } else {
-                        match fs.openat(r.parent_fd, ".", fs.O_RDONLY | fs.O_DIRECTORY, 0) {
-                            Ok(dup_p) => { kept_parent = dup_p }
+                        match fs.openat(r.parent_fd.raw(), ".", fs.O_RDONLY | fs.O_DIRECTORY, 0) {
+                            Ok(dup_p) => { kept_parent = HostFd.from(dup_p) }
                             Err(_) => {}
                         }
                     }
                     let new_fd = self.alloc_fd_slot(FdEntry {
-                        open = true, is_preopen = false, is_dir = false,
-                        read_only = self.fds[dirfd].read_only || !want_write,
-                        append = (fdflags & FDFLAGS_APPEND) != 0u16,
-                        fdflags = fdflags, rights_base = eff_base & RIGHTS_FILE_BASE, rights_inheriting = 0u64,
-                        guest_path = rel_b.to_text(), host_path = "", host_fd = new_hfd,
-                        parent_host_fd = kept_parent, leaf_name = r.leaf, offset = 0, data = Bytes.new(0),
+                            open = true, is_preopen = false, is_dir = false,
+                            read_only = self.fds[dirfd].read_only || !want_write,
+                            append = (fdflags & FDFLAGS_APPEND) != 0u16,
+                            fdflags = fdflags, rights_base = eff_base & RIGHTS_FILE_BASE, rights_inheriting = 0u64,
+                            guest_path = rel_b.to_text(), host_path = "", host_fd = new_hfd,
+                            parent_host_fd = kept_parent, leaf_name = r.leaf, offset = 0, data = Bytes.new(0),
                     })
                     discard mem.store_u32(out_fd_ptr as UInt64, 0u64, new_fd as UInt32, -1)?
                     return Ok(ERRNO_SUCCESS as UInt32)
                 }
                 Err(e) => {
-                    if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                     return Ok(posix_err_to_wasi(e) as UInt32)
                 }
             }
@@ -1244,8 +1256,8 @@ impl WasiP1Process {
             let hfd = match self.ensure_host_fd(dirfd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
             let rel_b = mem.read_slice(path_ptr as UInt64, path_len, -1)?
             let r = match resolve_at_sandboxed(hfd, rel_b, (dirflags & 1) != 0) { Ok(x) => x, Err(ec) => return Ok(ec as UInt32) }
-            let st_r = fs.fstatat(r.parent_fd, r.leaf, fs.AT_SYMLINK_NOFOLLOW)
-            if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+            let st_r = fs.fstatat(r.parent_fd.raw(), r.leaf, fs.AT_SYMLINK_NOFOLLOW)
+            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
             let st = match st_r { Ok(s) => s, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
             if r.trailing_slash && !st.is_dir { return Ok(ERRNO_NOTDIR as UInt32) }
             discard write_posix_filestat(mem, buf_ptr, st)?
@@ -1261,8 +1273,8 @@ impl WasiP1Process {
             let hfd = match self.ensure_host_fd(dirfd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
             let rel_b = mem.read_slice(path_ptr as UInt64, path_len, -1)?
             let r = match resolve_at_sandboxed(hfd, rel_b, false) { Ok(x) => x, Err(ec) => return Ok(ec as UInt32) }
-            let res = fs.mkdirat(r.parent_fd, r.leaf, 511)
-            if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+            let res = fs.mkdirat(r.parent_fd.raw(), r.leaf, 511)
+            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
             match res { Ok(_) => return Ok(ERRNO_SUCCESS as UInt32), Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
         }
         if name == "path_remove_directory" {
@@ -1275,20 +1287,20 @@ impl WasiP1Process {
             let hfd = match self.ensure_host_fd(dirfd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
             let rel_b = mem.read_slice(path_ptr as UInt64, path_len, -1)?
             let r = match resolve_at_sandboxed(hfd, rel_b, false) { Ok(x) => x, Err(ec) => return Ok(ec as UInt32) }
-            match fs.fstatat(r.parent_fd, r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
+            match fs.fstatat(r.parent_fd.raw(), r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
                 Ok(st) => {
                     if !st.is_dir {
-                        if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                        if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                         return Ok(ERRNO_NOTDIR as UInt32)
                     }
                 }
                 Err(e) => {
-                    if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                     return Ok(posix_err_to_wasi(e) as UInt32)
                 }
             }
-            let res = fs.unlinkat(r.parent_fd, r.leaf, fs.AT_REMOVEDIR)
-            if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+            let res = fs.unlinkat(r.parent_fd.raw(), r.leaf, fs.AT_REMOVEDIR)
+            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
             match res { Ok(_) => return Ok(ERRNO_SUCCESS as UInt32), Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
         }
         if name == "path_unlink_file" {
@@ -1301,24 +1313,24 @@ impl WasiP1Process {
             let hfd = match self.ensure_host_fd(dirfd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
             let rel_b = mem.read_slice(path_ptr as UInt64, path_len, -1)?
             let r = match resolve_at_sandboxed(hfd, rel_b, false) { Ok(x) => x, Err(ec) => return Ok(ec as UInt32) }
-            match fs.fstatat(r.parent_fd, r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
+            match fs.fstatat(r.parent_fd.raw(), r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
                 Ok(st) => {
                     if st.is_dir {
-                        if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                        if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                         return Ok(ERRNO_ISDIR as UInt32)
                     }
                 }
                 Err(e) => {
-                    if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                     return Ok(posix_err_to_wasi(e) as UInt32)
                 }
             }
             if r.trailing_slash {
-                if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                 return Ok(ERRNO_NOTDIR as UInt32)
             }
-            let res = fs.unlinkat(r.parent_fd, r.leaf, 0)
-            if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+            let res = fs.unlinkat(r.parent_fd.raw(), r.leaf, 0)
+            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
             match res { Ok(_) => return Ok(ERRNO_SUCCESS as UInt32), Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
         }
         if name == "path_rename" {
@@ -1331,7 +1343,10 @@ impl WasiP1Process {
             if old_fd < 0 || old_fd >= self.fds.len() || !self.fds[old_fd].open { return Ok(ERRNO_BADF as UInt32) }
             if new_fd < 0 || new_fd >= self.fds.len() || !self.fds[new_fd].open { return Ok(ERRNO_BADF as UInt32) }
             if !self.fds[old_fd].is_dir || !self.fds[new_fd].is_dir { return Ok(ERRNO_NOTDIR as UInt32) }
-            if !check_right(self.fds[old_fd], RIGHT_PATH_RENAME_SOURCE) || !check_right(self.fds[new_fd], RIGHT_PATH_RENAME_TARGET) { return Ok(ERRNO_NOTCAPABLE as UInt32) }
+            if !check_right(self.fds[old_fd], RIGHT_PATH_RENAME_SOURCE)
+                || !check_right(self.fds[new_fd], RIGHT_PATH_RENAME_TARGET) {
+                return Ok(ERRNO_NOTCAPABLE as UInt32)
+            }
             let ohfd = match self.ensure_host_fd(old_fd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
             let nhfd = match self.ensure_host_fd(new_fd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
             let old_b = mem.read_slice(old_ptr as UInt64, old_len, -1)?
@@ -1340,27 +1355,27 @@ impl WasiP1Process {
             let rn = match resolve_at_sandboxed(nhfd, new_b, false) {
                 Ok(x) => x
                 Err(ec) => {
-                    if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
+                    if ro.parent_owned { discard fs.close_fd(ro.parent_fd.raw()) }
                     return Ok(ec as UInt32)
                 }
             }
-            match fs.fstatat(ro.parent_fd, ro.leaf, fs.AT_SYMLINK_NOFOLLOW) {
+            match fs.fstatat(ro.parent_fd.raw(), ro.leaf, fs.AT_SYMLINK_NOFOLLOW) {
                 Ok(ost) => {
                     if (ro.trailing_slash || rn.trailing_slash) && !ost.is_dir {
-                        if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
-                        if rn.parent_owned { discard fs.close_fd(rn.parent_fd) }
+                        if ro.parent_owned { discard fs.close_fd(ro.parent_fd.raw()) }
+                        if rn.parent_owned { discard fs.close_fd(rn.parent_fd.raw()) }
                         return Ok(ERRNO_NOTDIR as UInt32)
                     }
                 }
                 Err(e) => {
-                    if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
-                    if rn.parent_owned { discard fs.close_fd(rn.parent_fd) }
+                    if ro.parent_owned { discard fs.close_fd(ro.parent_fd.raw()) }
+                    if rn.parent_owned { discard fs.close_fd(rn.parent_fd.raw()) }
                     return Ok(posix_err_to_wasi(e) as UInt32)
                 }
             }
-            let res = fs.renameat(ro.parent_fd, ro.leaf, rn.parent_fd, rn.leaf)
-            if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
-            if rn.parent_owned { discard fs.close_fd(rn.parent_fd) }
+            let res = fs.renameat(ro.parent_fd.raw(), ro.leaf, rn.parent_fd.raw(), rn.leaf)
+            if ro.parent_owned { discard fs.close_fd(ro.parent_fd.raw()) }
+            if rn.parent_owned { discard fs.close_fd(rn.parent_fd.raw()) }
             match res { Ok(_) => return Ok(ERRNO_SUCCESS as UInt32), Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
         }
         if name == "path_symlink" {
@@ -1379,15 +1394,15 @@ impl WasiP1Process {
             if old_b[0] == 47u8 { return Ok(ERRNO_NOTCAPABLE as UInt32) }
             let r = match resolve_at_sandboxed(hfd, new_b, false) { Ok(x) => x, Err(ec) => return Ok(ec as UInt32) }
             if r.trailing_slash {
-                let ec = match fs.fstatat(r.parent_fd, r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
+                let ec = match fs.fstatat(r.parent_fd.raw(), r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
                     Ok(st) => if st.is_dir { ERRNO_EXIST } else { ERRNO_NOTDIR }
                     Err(_) => ERRNO_NOENT
                 }
-                if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                 return Ok(ec as UInt32)
             }
-            let res = fs.symlinkat(old_b.to_text(), r.parent_fd, r.leaf)
-            if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+            let res = fs.symlinkat(old_b.to_text(), r.parent_fd.raw(), r.leaf)
+            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
             match res { Ok(_) => return Ok(ERRNO_SUCCESS as UInt32), Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
         }
         if name == "path_readlink" {
@@ -1404,11 +1419,11 @@ impl WasiP1Process {
             let rel_b = mem.read_slice(path_ptr as UInt64, path_len, -1)?
             let r = match resolve_at_sandboxed(hfd, rel_b, false) { Ok(x) => x, Err(ec) => return Ok(ec as UInt32) }
             if r.trailing_slash {
-                if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                 return Ok(ERRNO_NOTDIR as UInt32)
             }
-            let target_r = fs.readlinkat(r.parent_fd, r.leaf)
-            if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+            let target_r = fs.readlinkat(r.parent_fd.raw(), r.leaf)
+            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
             let target = match target_r { Ok(t) => t, Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
             let tb = Bytes.from_text(target)
             let take = if len(tb) < buf_len { len(tb) } else { buf_len }
@@ -1427,7 +1442,10 @@ impl WasiP1Process {
             if old_fd < 0 || old_fd >= self.fds.len() || !self.fds[old_fd].open { return Ok(ERRNO_BADF as UInt32) }
             if new_fd < 0 || new_fd >= self.fds.len() || !self.fds[new_fd].open { return Ok(ERRNO_BADF as UInt32) }
             if !self.fds[old_fd].is_dir || !self.fds[new_fd].is_dir { return Ok(ERRNO_NOTDIR as UInt32) }
-            if !check_right(self.fds[old_fd], RIGHT_PATH_LINK_SOURCE) || !check_right(self.fds[new_fd], RIGHT_PATH_LINK_TARGET) { return Ok(ERRNO_NOTCAPABLE as UInt32) }
+            if !check_right(self.fds[old_fd], RIGHT_PATH_LINK_SOURCE)
+                || !check_right(self.fds[new_fd], RIGHT_PATH_LINK_TARGET) {
+                return Ok(ERRNO_NOTCAPABLE as UInt32)
+            }
             let ohfd = match self.ensure_host_fd(old_fd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
             let nhfd = match self.ensure_host_fd(new_fd) { Ok(h) => h, Err(ec) => return Ok(ec as UInt32) }
             let old_b = mem.read_slice(old_ptr as UInt64, old_len, -1)?
@@ -1436,18 +1454,18 @@ impl WasiP1Process {
             let rn = match resolve_at_sandboxed(nhfd, new_b, false) {
                 Ok(x) => x
                 Err(ec) => {
-                    if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
+                    if ro.parent_owned { discard fs.close_fd(ro.parent_fd.raw()) }
                     return Ok(ec as UInt32)
                 }
             }
             if ro.trailing_slash || rn.trailing_slash {
-                if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
-                if rn.parent_owned { discard fs.close_fd(rn.parent_fd) }
+                if ro.parent_owned { discard fs.close_fd(ro.parent_fd.raw()) }
+                if rn.parent_owned { discard fs.close_fd(rn.parent_fd.raw()) }
                 return Ok(ERRNO_NOENT as UInt32)
             }
-            let res = fs.linkat(ro.parent_fd, ro.leaf, rn.parent_fd, rn.leaf, 0)
-            if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
-            if rn.parent_owned { discard fs.close_fd(rn.parent_fd) }
+            let res = fs.linkat(ro.parent_fd.raw(), ro.leaf, rn.parent_fd.raw(), rn.leaf, 0)
+            if ro.parent_owned { discard fs.close_fd(ro.parent_fd.raw()) }
+            if rn.parent_owned { discard fs.close_fd(rn.parent_fd.raw()) }
             match res { Ok(_) => return Ok(ERRNO_SUCCESS as UInt32), Err(e) => return Ok(posix_err_to_wasi(e) as UInt32) }
         }
 
