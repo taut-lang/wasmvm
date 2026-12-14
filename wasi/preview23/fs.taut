@@ -3,7 +3,7 @@
 
 import std.collections
 import std.os.fs
-import wasmvm.wasm.{WasmError, Value}
+import wasmvm.wasm.{WasmError, Value, HostFd}
 import wasmvm.engine.state.{Instance}
 
 // WASI P2 filesystem error-code enum values
@@ -32,7 +32,7 @@ const FS_TYPE_FILE UInt8 = 6u8
 
 record CmFsDesc {
     open Bool
-    host_fd Int
+    host_fd HostFd
     is_dir Bool
     read_only Bool
     guest_path Text
@@ -56,7 +56,7 @@ record CmFileStream {
 }
 
 record CmResolvedAt {
-    parent_fd Int
+    parent_fd HostFd
     parent_owned Bool
     leaf Text
     trailing_slash Bool
@@ -124,16 +124,16 @@ fn cm_make_p3_fs_err_bytes(err_p2 UInt8) Bytes {
     b
 }
 
-fn cm_close_dir_stack(stack List[Int], keep_top Bool) {
+fn cm_close_dir_stack(stack List[HostFd], keep_top Bool) {
     let limit = if keep_top { stack.len() - 1 } else { stack.len() }
     var k = 1
     while k < limit {
-        discard fs.close_fd(stack[k])
+        discard fs.close_fd(stack[k].raw())
         k += 1
     }
 }
 
-fn cm_resolve_at_sandboxed(base_fd Int, rel Bytes, follow_final Bool) Result[CmResolvedAt, UInt8] {
+fn cm_resolve_at_sandboxed(base_fd HostFd, rel Bytes, follow_final Bool) Result[CmResolvedAt, UInt8] {
     let n = len(rel)
     if n <= 0 { return Err(FS_ERR_NO_ENTRY) }
     var ni = 0
@@ -146,7 +146,7 @@ fn cm_resolve_at_sandboxed(base_fd Int, rel Bytes, follow_final Bool) Result[CmR
 
     var work = rel.to_text()
     var pos = 0
-    var dir_stack List[Int] = [base_fd]
+    var dir_stack List[HostFd] = [base_fd]
     var sym_hops = 0
     var trailing_slash = rel[n - 1] == 47u8
     var leaf = "."
@@ -164,7 +164,11 @@ fn cm_resolve_at_sandboxed(base_fd Int, rel Bytes, follow_final Bool) Result[CmR
         let is_last = rest_p >= wlen
 
         if comp == "." {
-            if is_last { leaf = "."; has_leaf = true; break }
+            if is_last {
+                leaf = "."
+                has_leaf = true
+                break
+            }
             continue
         }
         if comp == ".." {
@@ -174,21 +178,31 @@ fn cm_resolve_at_sandboxed(base_fd Int, rel Bytes, follow_final Bool) Result[CmR
             }
             let popped = dir_stack[dir_stack.len() - 1]
             discard dir_stack.pop()
-            discard fs.close_fd(popped)
-            if is_last { leaf = "."; has_leaf = true; break }
+            discard fs.close_fd(popped.raw())
+            if is_last {
+                leaf = "."
+                has_leaf = true
+                break
+            }
             continue
         }
         let cur_fd = dir_stack[dir_stack.len() - 1]
-        let st_r = fs.fstatat(cur_fd, comp, fs.AT_SYMLINK_NOFOLLOW)
+        let st_r = fs.fstatat(cur_fd.raw(), comp, fs.AT_SYMLINK_NOFOLLOW)
         if is_last {
             match st_r {
                 Ok(st) => {
                     if st.is_symlink && (follow_final || trailing_slash) {
                         sym_hops += 1
-                        if sym_hops > 40 { cm_close_dir_stack(dir_stack, false); return Err(FS_ERR_LOOP) }
-                        let target = match fs.readlinkat(cur_fd, comp) {
+                        if sym_hops > 40 {
+                            cm_close_dir_stack(dir_stack, false)
+                            return Err(FS_ERR_LOOP)
+                        }
+                        let target = match fs.readlinkat(cur_fd.raw(), comp) {
                             Ok(t) => t
-                            Err(e) => { cm_close_dir_stack(dir_stack, false); return Err(cm_posix_err_to_fs(e)) }
+                            Err(e) => {
+                                cm_close_dir_stack(dir_stack, false)
+                                return Err(cm_posix_err_to_fs(e))
+                            }
                         }
                         if len(target) > 0 && target.byte_at(0) == 47 {
                             cm_close_dir_stack(dir_stack, false)
@@ -209,14 +223,23 @@ fn cm_resolve_at_sandboxed(base_fd Int, rel Bytes, follow_final Bool) Result[CmR
         }
         let st = match st_r {
             Ok(s) => s
-            Err(e) => { cm_close_dir_stack(dir_stack, false); return Err(cm_posix_err_to_fs(e)) }
+            Err(e) => {
+                cm_close_dir_stack(dir_stack, false)
+                return Err(cm_posix_err_to_fs(e))
+            }
         }
         if st.is_symlink {
             sym_hops += 1
-            if sym_hops > 40 { cm_close_dir_stack(dir_stack, false); return Err(FS_ERR_LOOP) }
-            let target = match fs.readlinkat(cur_fd, comp) {
+            if sym_hops > 40 {
+                cm_close_dir_stack(dir_stack, false)
+                return Err(FS_ERR_LOOP)
+            }
+            let target = match fs.readlinkat(cur_fd.raw(), comp) {
                 Ok(t) => t
-                Err(e) => { cm_close_dir_stack(dir_stack, false); return Err(cm_posix_err_to_fs(e)) }
+                Err(e) => {
+                    cm_close_dir_stack(dir_stack, false)
+                    return Err(cm_posix_err_to_fs(e))
+                }
             }
             if len(target) > 0 && target.byte_at(0) == 47 {
                 cm_close_dir_stack(dir_stack, false)
@@ -230,9 +253,12 @@ fn cm_resolve_at_sandboxed(base_fd Int, rel Bytes, follow_final Bool) Result[CmR
             cm_close_dir_stack(dir_stack, false)
             return Err(FS_ERR_NOT_DIR)
         }
-        let next_fd = match fs.openat(cur_fd, comp, fs.O_RDONLY | fs.O_DIRECTORY | fs.O_NOFOLLOW, 0) {
-            Ok(fd) => fd
-            Err(e) => { cm_close_dir_stack(dir_stack, false); return Err(cm_posix_err_to_fs(e)) }
+        let next_fd = match fs.openat(cur_fd.raw(), comp, fs.O_RDONLY | fs.O_DIRECTORY | fs.O_NOFOLLOW, 0) {
+            Ok(fd) => HostFd.from(fd)
+            Err(e) => {
+                cm_close_dir_stack(dir_stack, false)
+                return Err(cm_posix_err_to_fs(e))
+            }
         }
         dir_stack.push(next_fd)
     }
@@ -241,10 +267,10 @@ fn cm_resolve_at_sandboxed(base_fd Int, rel Bytes, follow_final Bool) Result[CmR
     let owned = dir_stack.len() > 1
     cm_close_dir_stack(dir_stack, true)
     Ok(CmResolvedAt {
-        parent_fd = final_parent,
-        parent_owned = owned,
-        leaf = if has_leaf { leaf } else { "." },
-        trailing_slash = trailing_slash,
+            parent_fd = final_parent,
+            parent_owned = owned,
+            leaf = if has_leaf { leaf } else { "." },
+            trailing_slash = trailing_slash,
     })
 }
 
@@ -262,12 +288,22 @@ fn write_fs_stat_times(inout inst Instance, base UInt64, off UInt64, st fs.Posix
     Ok(0)
 }
 
-fn write_fs_descriptor_stat_any(inout inst Instance, retptr UInt32, st fs.PosixStat, is_p3 Bool) Result[Int, WasmError] {
+fn write_fs_descriptor_stat_any(
+    inout inst Instance,
+    retptr UInt32,
+    st fs.PosixStat,
+    is_p3 Bool
+) Result[Int, WasmError] {
     let base = retptr as UInt64
     let total_sz = if is_p3 { 112u64 } else { 104u64 }
     discard inst.memories[0].fill(base, 0u8, total_sz, -1)?
     discard inst.memories[0].store_u8(base, 0u64, 0u8, -1)? // Result::Ok
-    discard inst.memories[0].store_u8(base + 8u64, 0u64, if is_p3 { cm_stat_to_dtype_p3(st) } else { cm_stat_to_dtype(st) }, -1)?
+    discard inst.memories[0].store_u8(
+        base + 8u64,
+        0u64,
+        if is_p3 { cm_stat_to_dtype_p3(st) } else { cm_stat_to_dtype(st) },
+        -1
+    )?
     let nlink_off = if is_p3 { 24u64 } else { 16u64 }
     let sz_off = if is_p3 { 32u64 } else { 24u64 }
     let times_off = if is_p3 { 40u64 } else { 32u64 }
@@ -276,8 +312,8 @@ fn write_fs_descriptor_stat_any(inout inst Instance, retptr UInt32, st fs.PosixS
     write_fs_stat_times(inst, base, times_off, st)
 }
 
-fn cm_build_dir_stream(hfd Int, is_p3 Bool) Result[CmDirStream, UInt8] {
-    match fs.readdir_fd(hfd) {
+fn cm_build_dir_stream(hfd HostFd, is_p3 Bool) Result[CmDirStream, UInt8] {
+    match fs.readdir_fd(hfd.raw()) {
         Err(e) => Err(cm_posix_err_to_fs(e))
         Ok(raw_names) => {
             var names_blob = Bytes.new(0)
@@ -289,7 +325,7 @@ fn cm_build_dir_stream(hfd Int, is_p3 Bool) Result[CmDirStream, UInt8] {
                 let nm = raw_names[i]
                 if nm != "." && nm != ".." {
                     var dt = if is_p3 { 7u8 } else { FS_TYPE_UNKNOWN }
-                    if let Ok(st) = fs.fstatat(hfd, nm, fs.AT_SYMLINK_NOFOLLOW) {
+                    if let Ok(st) = fs.fstatat(hfd.raw(), nm, fs.AT_SYMLINK_NOFOLLOW) {
                         dt = if is_p3 { cm_stat_to_dtype_p3(st) } else { cm_stat_to_dtype(st) }
                     }
                     let nb = Bytes.from_text(nm)
@@ -337,7 +373,7 @@ fn dispatch_fs_metadata(
         if !valid_d || !rt.fs_descs[didx].open {
             discard cm_write_err_u8(inst, retptr, fill16, eoff, cm_fs_err_for(FS_ERR_BAD_DESC, is_p3))?
         } else {
-            match fs.fstat(rt.fs_descs[didx].host_fd) {
+            match fs.fstat(rt.fs_descs[didx].host_fd.raw()) {
                 Ok(st) => { discard cm_write_ok_u8(inst, retptr, fill16, eoff, if is_p3 { cm_stat_to_dtype_p3(st) } else { cm_stat_to_dtype(st) })? }
                 Err(e) => { discard cm_write_err_u8(inst, retptr, fill16, eoff, cm_fs_err_for(cm_posix_err_to_fs(e), is_p3))? }
             }
@@ -350,7 +386,7 @@ fn dispatch_fs_metadata(
         if !valid_d || !rt.fs_descs[didx].open {
             discard cm_write_err_u8(inst, retptr, stat_sz, 8u64, cm_fs_err_for(FS_ERR_BAD_DESC, is_p3))?
         } else {
-            match fs.fstat(rt.fs_descs[didx].host_fd) {
+            match fs.fstat(rt.fs_descs[didx].host_fd.raw()) {
                 Ok(st) => { discard write_fs_descriptor_stat_any(inst, retptr, st, is_p3)? }
                 Err(e) => { discard cm_write_err_u8(inst, retptr, stat_sz, 8u64, cm_fs_err_for(cm_posix_err_to_fs(e), is_p3))? }
             }
@@ -376,15 +412,21 @@ fn dispatch_fs_metadata(
             retptr = args[4].lo as UInt32
         }
         if !valid_d || !rt.fs_descs[didx].open || !rt.fs_descs[didx].is_dir {
-            discard cm_write_err_u8(inst, retptr, stat_sz, 8u64, cm_fs_err_for(if valid_d { FS_ERR_NOT_DIR } else { FS_ERR_BAD_DESC }, is_p3))?
+            discard cm_write_err_u8(
+                inst,
+                retptr,
+                stat_sz,
+                8u64,
+                cm_fs_err_for(if valid_d { FS_ERR_NOT_DIR } else { FS_ERR_BAD_DESC }, is_p3)
+            )?
             return Ok(Some(cm_fs_ret_vals(is_async)))
         }
         let rel = inst.memories[0].read_slice(pptr as UInt64, plen, -1)?
         match cm_resolve_at_sandboxed(rt.fs_descs[didx].host_fd, rel, (path_flags & 1) != 0) {
             Err(ec) => { discard cm_write_err_u8(inst, retptr, stat_sz, 8u64, cm_fs_err_for(ec, is_p3))? }
             Ok(r) => {
-                let st_r = fs.fstatat(r.parent_fd, r.leaf, fs.AT_SYMLINK_NOFOLLOW)
-                if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                let st_r = fs.fstatat(r.parent_fd.raw(), r.leaf, fs.AT_SYMLINK_NOFOLLOW)
+                if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                 match st_r {
                     Ok(st) => { discard write_fs_descriptor_stat_any(inst, retptr, st, is_p3)? }
                     Err(e) => { discard cm_write_err_u8(inst, retptr, stat_sz, 8u64, cm_fs_err_for(cm_posix_err_to_fs(e), is_p3))? }
@@ -420,7 +462,7 @@ fn dispatch_fs_metadata(
         }
         var st_res Result[fs.PosixStat, UInt8] = Err(FS_ERR_IO)
         if fn_name == "[method]descriptor.metadata-hash" {
-            match fs.fstat(rt.fs_descs[didx].host_fd) {
+            match fs.fstat(rt.fs_descs[didx].host_fd.raw()) {
                 Ok(s) => { st_res = Ok(s) }
                 Err(e) => { st_res = Err(cm_posix_err_to_fs(e)) }
             }
@@ -428,8 +470,8 @@ fn dispatch_fs_metadata(
             let rel = inst.memories[0].read_slice(pptr as UInt64, plen, -1)?
             match cm_resolve_at_sandboxed(rt.fs_descs[didx].host_fd, rel, (path_flags & 1) != 0) {
                 Ok(r) => {
-                    let sr = fs.fstatat(r.parent_fd, r.leaf, fs.AT_SYMLINK_NOFOLLOW)
-                    if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                    let sr = fs.fstatat(r.parent_fd.raw(), r.leaf, fs.AT_SYMLINK_NOFOLLOW)
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                     match sr { Ok(s) => { st_res = Ok(s) }, Err(e) => { st_res = Err(cm_posix_err_to_fs(e)) } }
                 }
                 Err(ec) => { st_res = Err(ec) }
@@ -459,7 +501,7 @@ fn dispatch_fs_metadata(
         var ec = -1
         if !valid_d || !rt.fs_descs[didx].open { ec = FS_ERR_BAD_DESC as Int }
         else if rt.fs_descs[didx].read_only { ec = FS_ERR_NOT_PERMITTED as Int }
-        else if let Err(e) = fs.ftruncate(rt.fs_descs[didx].host_fd, sz) { ec = cm_posix_err_to_fs(e) as Int }
+        else if let Err(e) = fs.ftruncate(rt.fs_descs[didx].host_fd.raw(), sz) { ec = cm_posix_err_to_fs(e) as Int }
         discard cm_write_fs_unit_result(inst, retptr, ec, is_p3)?
         return Ok(Some(cm_fs_ret_vals(is_async)))
     }
@@ -469,8 +511,8 @@ fn dispatch_fs_metadata(
         var same = false
         if valid_d && other_h > 0 && other_h < rt.h_kind.len() && rt.h_kind[other_h] == HK_FS_DESC {
             let odidx = rt.h_idx[other_h]
-            if let Ok(s1) = fs.fstat(rt.fs_descs[didx].host_fd) {
-                if let Ok(s2) = fs.fstat(rt.fs_descs[odidx].host_fd) {
+            if let Ok(s1) = fs.fstat(rt.fs_descs[didx].host_fd.raw()) {
+                if let Ok(s2) = fs.fstat(rt.fs_descs[odidx].host_fd.raw()) {
                     same = s1.dev == s2.dev && s1.ino == s2.ino
                 }
             }
@@ -523,7 +565,13 @@ fn dispatch_fs_open_and_dir(
             retptr = args[6].lo as UInt32
         }
         if !valid_d || !rt.fs_descs[didx].open || !rt.fs_descs[didx].is_dir {
-            discard cm_write_err_u8(inst, retptr, fill16, 4u64, cm_fs_err_for(if valid_d { FS_ERR_NOT_DIR } else { FS_ERR_BAD_DESC }, is_p3))?
+            discard cm_write_err_u8(
+                inst,
+                retptr,
+                fill16,
+                4u64,
+                cm_fs_err_for(if valid_d { FS_ERR_NOT_DIR } else { FS_ERR_BAD_DESC }, is_p3)
+            )?
             return Ok(Some(cm_fs_ret_vals(is_async)))
         }
         let parent_d = rt.fs_descs[didx]
@@ -547,7 +595,7 @@ fn dispatch_fs_open_and_dir(
         }
         var exists = false
         var is_dir = false
-        if let Ok(st) = fs.fstatat(r.parent_fd, r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
+        if let Ok(st) = fs.fstatat(r.parent_fd.raw(), r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
             exists = true
             is_dir = st.is_dir
         }
@@ -559,7 +607,7 @@ fn dispatch_fs_open_and_dir(
             else if !is_dir { dir_ec = FS_ERR_NOT_DIR as Int }
             else if want_write || want_creat || want_trunc { dir_ec = FS_ERR_IS_DIR as Int }
             if dir_ec >= 0 {
-                if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                 discard cm_write_err_u8(inst, retptr, fill16, 4u64, cm_fs_err_for(dir_ec as UInt8, is_p3))?
                 return Ok(Some(cm_fs_ret_vals(is_async)))
             }
@@ -567,19 +615,19 @@ fn dispatch_fs_open_and_dir(
             open_is_dir = true
         } else {
             flags = if want_read && (want_write || want_trunc) { fs.O_RDWR }
-                else if want_write || want_trunc { fs.O_WRONLY }
-                else { fs.O_RDONLY }
+            else if want_write || want_trunc { fs.O_WRONLY }
+            else { fs.O_RDONLY }
             flags = flags | fs.O_NOFOLLOW
             if want_creat { flags = flags | fs.O_CREAT }
             if want_excl { flags = flags | fs.O_EXCL }
             if want_trunc { flags = flags | fs.O_TRUNC }
         }
-        let open_r = fs.openat(r.parent_fd, r.leaf, flags, 438)
-        if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+        let open_r = fs.openat(r.parent_fd.raw(), r.leaf, flags, 438)
+        if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
         match open_r {
             Ok(hfd) => {
                 let new_didx = rt.fs_descs.len()
-                rt.fs_descs.push(CmFsDesc { open = true, host_fd = hfd, is_dir = open_is_dir, read_only = parent_d.read_only || (!open_is_dir && !want_write), guest_path = rel.to_text(), host_path = "" })
+                rt.fs_descs.push(CmFsDesc { open = true, host_fd = HostFd.from(hfd), is_dir = open_is_dir, read_only = parent_d.read_only || (!open_is_dir && !want_write), guest_path = rel.to_text(), host_path = "" })
                 let nh = rt.alloc_handle(HK_FS_DESC, new_didx)?
                 discard cm_write_ok_u32(inst, retptr, fill16, 4u64, nh as UInt32)?
             }
@@ -599,7 +647,11 @@ fn dispatch_fs_open_and_dir(
             let fidx = rt.h_idx[f_rh]
             if !valid_d || !rt.fs_descs[didx].open || !rt.fs_descs[didx].is_dir {
                 rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], write_open = false }
-                discard rt.resolve_future_bytes(fidx, cm_make_p3_fs_err_bytes(if valid_d { FS_ERR_NOT_DIR } else { FS_ERR_BAD_DESC }), inst)?
+                discard rt.resolve_future_bytes(
+                    fidx,
+                    cm_make_p3_fs_err_bytes(if valid_d { FS_ERR_NOT_DIR } else { FS_ERR_BAD_DESC }),
+                    inst
+                )?
             } else {
                 match cm_build_dir_stream(rt.fs_descs[didx].host_fd, true) {
                     Ok(ds) => {
@@ -634,7 +686,8 @@ fn dispatch_fs_open_and_dir(
         return Ok(Some([]))
     }
 
-    if fn_name == "[method]descriptor.create-directory-at" || fn_name == "[method]descriptor.unlink-file-at" || fn_name == "[method]descriptor.remove-directory-at" {
+    if fn_name == "[method]descriptor.create-directory-at" || fn_name == "[method]descriptor.unlink-file-at"
+        || fn_name == "[method]descriptor.remove-directory-at" {
         let pptr = args[1].lo as UInt32
         let plen = (args[2].lo as UInt32) as Int
         let retptr = args[3].lo as UInt32
@@ -648,10 +701,12 @@ fn dispatch_fs_open_and_dir(
             match cm_resolve_at_sandboxed(rt.fs_descs[didx].host_fd, rel, false) {
                 Err(e) => { ec = e as Int }
                 Ok(r) => {
-                    let op_r = if fn_name == "[method]descriptor.create-directory-at" { fs.mkdirat(r.parent_fd, r.leaf, 511) }
-                        else if fn_name == "[method]descriptor.remove-directory-at" { fs.unlinkat(r.parent_fd, r.leaf, fs.AT_REMOVEDIR) }
-                        else { fs.unlinkat(r.parent_fd, r.leaf, 0) }
-                    if r.parent_owned { discard fs.close_fd(r.parent_fd) }
+                    let op_r = if fn_name == "[method]descriptor.create-directory-at" { fs.mkdirat(r.parent_fd.raw(), r.leaf, 511) }
+                    else if fn_name == "[method]descriptor.remove-directory-at" {
+                        fs.unlinkat(r.parent_fd.raw(), r.leaf, fs.AT_REMOVEDIR)
+                    }
+                    else { fs.unlinkat(r.parent_fd.raw(), r.leaf, 0) }
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
                     if let Err(e) = op_r { ec = cm_posix_err_to_fs(e) as Int }
                 }
             }
@@ -704,14 +759,14 @@ fn dispatch_fs_open_and_dir(
                     Err(e) => { ec = e as Int }
                     Ok(ro) => match cm_resolve_at_sandboxed(rt.fs_descs[ndidx].host_fd, nrel, false) {
                         Err(e) => {
-                            if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
+                            if ro.parent_owned { discard fs.close_fd(ro.parent_fd.raw()) }
                             ec = e as Int
                         }
                         Ok(rn) => {
-                            let res = if is_link { fs.linkat(ro.parent_fd, ro.leaf, rn.parent_fd, rn.leaf, 0) }
-                                else { fs.renameat(ro.parent_fd, ro.leaf, rn.parent_fd, rn.leaf) }
-                            if ro.parent_owned { discard fs.close_fd(ro.parent_fd) }
-                            if rn.parent_owned { discard fs.close_fd(rn.parent_fd) }
+                            let res = if is_link { fs.linkat(ro.parent_fd.raw(), ro.leaf, rn.parent_fd.raw(), rn.leaf, 0) }
+                            else { fs.renameat(ro.parent_fd.raw(), ro.leaf, rn.parent_fd.raw(), rn.leaf) }
+                            if ro.parent_owned { discard fs.close_fd(ro.parent_fd.raw()) }
+                            if rn.parent_owned { discard fs.close_fd(rn.parent_fd.raw()) }
                             if let Err(e) = res { ec = cm_posix_err_to_fs(e) as Int }
                         }
                     }
@@ -754,8 +809,8 @@ fn dispatch_fs_open_and_dir(
                 match cm_resolve_at_sandboxed(rt.fs_descs[didx].host_fd, nrel, false) {
                     Err(e) => { ec = e as Int }
                     Ok(rn) => {
-                        let res = fs.symlinkat(target.to_text(), rn.parent_fd, rn.leaf)
-                        if rn.parent_owned { discard fs.close_fd(rn.parent_fd) }
+                        let res = fs.symlinkat(target.to_text(), rn.parent_fd.raw(), rn.leaf)
+                        if rn.parent_owned { discard fs.close_fd(rn.parent_fd.raw()) }
                         if let Err(e) = res { ec = cm_posix_err_to_fs(e) as Int }
                     }
                 }
@@ -777,7 +832,8 @@ fn dispatch_fs_rw(
     didx Int,
     is_p3 Bool,
 ) Result[Option[List[Value]], WasmError] {
-    if fn_name == "[method]descriptor.read-via-stream" || fn_name == "[method]descriptor.write-via-stream" || fn_name == "[method]descriptor.append-via-stream" {
+    if fn_name == "[method]descriptor.read-via-stream" || fn_name == "[method]descriptor.write-via-stream"
+        || fn_name == "[method]descriptor.append-via-stream" {
         let is_append = fn_name == "[method]descriptor.append-via-stream"
         let is_write = fn_name != "[method]descriptor.read-via-stream"
         if is_p3 {
@@ -826,7 +882,7 @@ fn dispatch_fs_rw(
                 var cur_off = off
                 var err_b = Bytes.zeroed(16)
                 if len(st.buf) > 0 {
-                    let hfd = rt.fs_descs[didx].host_fd
+                    let hfd = rt.fs_descs[didx].host_fd.raw()
                     if is_append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) }
                     else { discard fs.lseek_fd(hfd, cur_off, fs.SEEK_START) }
                     match fs.write_fd(hfd, st.buf) {
@@ -874,8 +930,8 @@ fn dispatch_fs_rw(
             return Ok(Some([]))
         }
         let want = if max_len > 65536 { 65536 } else if max_len < 0 { 0 } else { max_len }
-        discard fs.lseek_fd(rt.fs_descs[didx].host_fd, off, fs.SEEK_START)
-        match fs.read_fd(rt.fs_descs[didx].host_fd, want) {
+        discard fs.lseek_fd(rt.fs_descs[didx].host_fd.raw(), off, fs.SEEK_START)
+        match fs.read_fd(rt.fs_descs[didx].host_fd.raw(), want) {
             Ok(chunk) => {
                 let got = len(chunk)
                 let dp = if got > 0 { rt.cabi_alloc(inst, 1, got)? } else { 0u32 }
@@ -883,7 +939,12 @@ fn dispatch_fs_rw(
                 discard inst.memories[0].store_u8(retptr as UInt64, 0u64, 0u8, -1)?
                 discard inst.memories[0].store_u32((retptr as UInt64) + 4u64, 0u64, dp, -1)?
                 discard inst.memories[0].store_u32((retptr as UInt64) + 8u64, 0u64, got as UInt32, -1)?
-                discard inst.memories[0].store_u8((retptr as UInt64) + 12u64, 0u64, if got == 0 && want > 0 { 1u8 } else { 0u8 }, -1)?
+                discard inst.memories[0].store_u8(
+                    (retptr as UInt64) + 12u64,
+                    0u64,
+                    if got == 0 && want > 0 { 1u8 } else { 0u8 },
+                    -1
+                )?
             }
             Err(e) => { discard cm_write_err_u8(inst, retptr, 0u64, 4u64, cm_posix_err_to_fs(e))? }
         }
@@ -905,8 +966,8 @@ fn dispatch_fs_rw(
             return Ok(Some([]))
         }
         let chunk = if bl > 0 { inst.memories[0].read_slice(bp as UInt64, bl, -1)? } else { Bytes.new(0) }
-        discard fs.lseek_fd(rt.fs_descs[didx].host_fd, off, fs.SEEK_START)
-        match fs.write_fd(rt.fs_descs[didx].host_fd, chunk) {
+        discard fs.lseek_fd(rt.fs_descs[didx].host_fd.raw(), off, fs.SEEK_START)
+        match fs.write_fd(rt.fs_descs[didx].host_fd.raw(), chunk) {
             Ok(wn) => {
                 discard inst.memories[0].store_u8(retptr as UInt64, 0u64, 0u8, -1)?
                 discard inst.memories[0].store_u64((retptr as UInt64) + 8u64, 0u64, wn as UInt64, -1)?
@@ -940,7 +1001,7 @@ fn dispatch_wasi_fs(
             let (gp, hp, ro) = rt.config.preopens[i]
             if let Ok(hfd) = fs.openat(fs.AT_FDCWD, hp, fs.O_RDONLY | fs.O_DIRECTORY, 0) {
                 let didx = rt.fs_descs.len()
-                rt.fs_descs.push(CmFsDesc { open = true, host_fd = hfd, is_dir = true, read_only = ro, guest_path = gp, host_path = hp })
+                rt.fs_descs.push(CmFsDesc { open = true, host_fd = HostFd.from(hfd), is_dir = true, read_only = ro, guest_path = gp, host_path = hp })
                 let dh = rt.alloc_handle(HK_FS_DESC, didx)?
                 handles.push(dh)
                 paths.push(gp)
@@ -1022,7 +1083,11 @@ fn dispatch_wasi_fs(
     let valid_d = dh > 0 && dh < rt.h_kind.len() && rt.h_kind[dh] == HK_FS_DESC
     let didx = if valid_d { rt.h_idx[dh] } else { -1 }
 
-    if let Some(r) = dispatch_fs_metadata(rt, fn_name, args, inst, valid_d, didx, packed_params, is_p3, is_async)? { return Ok(Some(r)) }
-    if let Some(r) = dispatch_fs_open_and_dir(rt, fn_name, args, inst, valid_d, didx, packed_params, is_p3, is_async)? { return Ok(Some(r)) }
+    if let Some(r) = dispatch_fs_metadata(rt, fn_name, args, inst, valid_d, didx, packed_params, is_p3, is_async)? {
+        return Ok(Some(r))
+    }
+    if let Some(r) = dispatch_fs_open_and_dir(rt, fn_name, args, inst, valid_d, didx, packed_params, is_p3, is_async)? {
+        return Ok(Some(r))
+    }
     dispatch_fs_rw(rt, fn_name, args, inst, valid_d, didx, is_p3)
 }

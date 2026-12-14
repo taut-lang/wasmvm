@@ -710,7 +710,10 @@ void taut_wasm_ctx_table0_init(int64_t ctx_addr, int64_t len) {
     free(ctx->table0_ptrs);
     free(ctx->table0_types);
     ctx->table0_ptrs = (uint64_t *)calloc((size_t)len, sizeof(uint64_t));
-    ctx->table0_types = (uint32_t *)calloc((size_t)len, sizeof(uint32_t));
+    ctx->table0_types = (uint32_t *)malloc((size_t)len * sizeof(uint32_t));
+    if (ctx->table0_types) {
+        memset(ctx->table0_types, 0xFF, (size_t)len * sizeof(uint32_t));
+    }
     ctx->table0_len = (uint64_t)len;
 }
 

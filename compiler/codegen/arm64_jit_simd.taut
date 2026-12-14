@@ -1,0 +1,830 @@
+// Complete ARM64 NEON Fixed-Width SIMD128 + Relaxed SIMD Tier-1 JIT Emitter (`wasmvm.compiler.codegen`).
+// Covers memory load/store/splat/zero/lane, const/splat/extract/replace, shuffle/swizzle (`TBL`),
+// bitwise/bitselect/any_true/all_true/bitmask, integer unary/binary/sat/cmp/shift/narrow/widen/pairwise/extmul/dot,
+// and complete f32x4/f64x2 arithmetic/rounding/min/max/pmin/pmax/cmp/conversions in native ARM64 NEON!
+
+import wasmvm.wasm.{RegIdx}
+import wasmvm.core.module.{ValidatedFunc, Instr, OP_BASE_FD, OP_LOCAL_SET}
+import wasmvm.platform.native.{WritableCodeBuf}
+
+pure fn simd_check_direct_local_dst(
+    code List[Instr],
+    pc Int,
+    n Int,
+    plan LocalPlan,
+    vstack List[VSlot],
+) Int {
+    if pc + 1 < n && code[pc + 1].op == OP_LOCAL_SET {
+        let tl = code[pc + 1].imm_a as Int
+        if tl >= 0 && tl < plan.hw_reg.len() && plan.hw_reg[tl] >= 0 && plan.val_class[tl] == 2 {
+            let lr = plan.hw_reg[tl] & 31
+            if !fp_reg_is_live_on_vstack(vstack, lr, plan) {
+                return lr
+            }
+        }
+    }
+    -1
+}
+
+pure fn simd_finish_v128(
+    inout buf WritableCodeBuf,
+    code List[Instr],
+    pc Int,
+    direct_l Int,
+    dst Reg,
+    plan LocalPlan,
+    inout st JitEmitState,
+) Int {
+    if direct_l >= 0 {
+        let tl = code[pc + 1].imm_a as Int
+        if st.fwd_v_val_local == tl {
+            st.fwd_v_local = -1
+            st.fwd_v_has_b16 = false
+        }
+        if st.fwd_l32_val_local == tl { st.fwd_l32_local = -1 }
+        return 2
+    }
+    push_v128_dst(buf, st.vstack, dst, plan)
+    1
+}
+
+pure fn emit_v128_imm_load(inout buf WritableCodeBuf, dst Reg, lo UInt64, hi UInt64) {
+    if lo == 0u64 && hi == 0u64 {
+        buf.emit_u32_le(a64_neon_raw2(0x4F00E400u32, dst, 0)) // MOVI Vd.16B, #0
+        return
+    }
+    emit_mov_u64(buf, 14, lo)
+    if lo == hi {
+        buf.emit_u32_le(a64_neon_raw2(0x4E080C00u32, dst, 14)) // DUP Vd.2D, X14
+    } else {
+        emit_mov_u64(buf, 15, hi)
+        buf.emit_u32_le(a64_neon_ins_d(dst, 14, 0))
+        buf.emit_u32_le(a64_neon_ins_d(dst, 15, 1))
+    }
+}
+
+pure fn emit_jit_simd_mem(
+    inout buf WritableCodeBuf,
+    ins Instr,
+    sub Int,
+    mem0_min_bytes Int,
+    mem0_is_shared Bool,
+    plan LocalPlan,
+    inout st JitEmitState,
+) Int {
+    let moff = ins.imm_a as UInt64
+    // v128.load
+    if sub == 0 {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        if !mem0_is_shared && a_s.kind == VK_LOCAL && st.fwd_v_local == a_s.reg && st.fwd_v_has_b16
+            && st.fwd_v_reg.is_valid()
+            && moff == 1u64 {
+            buf.emit_u32_le(a64_neon_ext_16b(dst, st.fwd_v_reg.raw() & 31, 7, 1))
+            st.fwd_v_has_b16 = false
+        } else if plan.mem0_guarded && a_s.kind == VK_LOCAL && moff <= 255u64 {
+            let base = ensure_local_ea_x17(buf, a_s, plan, st.ea_local)
+            if moff == 0u64 { buf.emit_u32_le(a64_ldst_fp_uimm(0, true, true, dst, base, 0)) }
+            else { buf.emit_u32_le(a64_ldst_fp_ur(0, true, true, dst, base, (moff as Int) & 255)) }
+        } else if plan.mem0_guarded && a_s.kind != VK_CONST32 && moff == 0u64 {
+            let ra = read_slot_reg(buf, a_s, 14, plan)
+            buf.emit_u32_le(a64_ldst_fp_reg(0, true, true, dst, 19, ra, true))
+        } else if plan.mem0_guarded && a_s.kind != VK_CONST32 && moff <= 255u64 {
+            let ra = read_slot_reg(buf, a_s, 14, plan)
+            buf.emit_u32_le(a64_add_uxtw(15, 19, ra))
+            buf.emit_u32_le(a64_ldst_fp_ur(0, true, true, dst, 15, (moff as Int) & 255))
+        } else {
+            let ea = emit_ea_for_simd(buf, a_s, moff, 16, mem0_min_bytes, plan, st.ea_local, st.cold_traps)
+            buf.emit_u32_le(a64_ldst_fp_uimm(0, true, true, dst, ea, 0))
+        }
+        push_v128_dst(buf, st.vstack, dst, plan)
+        return 1
+    }
+    // v128.store
+    if sub == 11 {
+        let v_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let vr = read_v128_reg(buf, v_s, 7, plan)
+        if plan.mem0_guarded && a_s.kind == VK_LOCAL && moff <= 255u64 {
+            let base = ensure_local_ea_x17(buf, a_s, plan, st.ea_local)
+            if moff == 0u64 { buf.emit_u32_le(a64_ldst_fp_uimm(0, true, false, vr, base, 0)) }
+            else { buf.emit_u32_le(a64_ldst_fp_ur(0, true, false, vr, base, (moff as Int) & 255)) }
+        } else if plan.mem0_guarded && a_s.kind != VK_CONST32 && moff == 0u64 {
+            let ra = read_slot_reg(buf, a_s, 14, plan)
+            buf.emit_u32_le(a64_ldst_fp_reg(0, true, false, vr, 19, ra, true))
+        } else if plan.mem0_guarded && a_s.kind != VK_CONST32 && moff <= 255u64 {
+            let ra = read_slot_reg(buf, a_s, 14, plan)
+            buf.emit_u32_le(a64_add_uxtw(15, 19, ra))
+            buf.emit_u32_le(a64_ldst_fp_ur(0, true, false, vr, 15, (moff as Int) & 255))
+        } else {
+            let ea = emit_ea_for_simd(buf, a_s, moff, 16, mem0_min_bytes, plan, st.ea_local, st.cold_traps)
+            buf.emit_u32_le(a64_ldst_fp_uimm(0, true, false, vr, ea, 0))
+        }
+        if !mem0_is_shared {
+            st.fwd_sc_local = -1
+            st.fwd_l32_local = -1
+            st.fwd_v_has_b16 = false
+            if moff == 0u64 && a_s.kind == VK_LOCAL && v_s.kind == VK_V128_LOCAL && v_s.reg >= 0
+                && v_s.reg < plan.hw_reg.len() && plan.hw_reg[v_s.reg] >= 0 {
+                st.fwd_v_local = a_s.reg
+                st.fwd_v_reg = RegIdx.from(plan.hw_reg[v_s.reg])
+                st.fwd_v_val_local = v_s.reg
+            } else {
+                st.fwd_v_local = -1
+            }
+        }
+        return 1
+    }
+    // v128.load{8x8,16x4,32x2}_{s,u} (sub 1..6)
+    if sub >= 1 && sub <= 6 {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        let ea = emit_ea_for_simd(buf, a_s, moff, 8, mem0_min_bytes, plan, st.ea_local, st.cold_traps)
+        buf.emit_u32_le(a64_ldst_fp_uimm(3, false, true, dst, ea, 0))
+        let wop = match sub {
+            1 => 0x0F08A400u32 // SSHLL 8H, 8B, #0
+            2 => 0x2F08A400u32 // USHLL 8H, 8B, #0
+            3 => 0x0F10A400u32 // SSHLL 4S, 4H, #0
+            4 => 0x2F10A400u32 // USHLL 4S, 4H, #0
+            5 => 0x0F20A400u32 // SSHLL 2D, 2S, #0
+            _ => 0x2F20A400u32 // USHLL 2D, 2S, #0
+        }
+        buf.emit_u32_le(a64_neon_raw2(wop, dst, dst))
+        push_v128_dst(buf, st.vstack, dst, plan)
+        return 1
+    }
+    // v128.load{8,16,32,64}_splat (sub 7..10)
+    if sub >= 7 && sub <= 10 {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        let w = if sub == 7 { 1 } else if sub == 8 { 2 } else if sub == 9 { 4 } else { 8 }
+        let ea = emit_ea_for_simd(buf, a_s, moff, w, mem0_min_bytes, plan, st.ea_local, st.cold_traps)
+        let ld1r = if sub == 7 { 0x4D40C000u32 } else if sub == 8 { 0x4D40C400u32 } else if sub == 9 { 0x4D40C800u32 } else { 0x4D40CC00u32 }
+        buf.emit_u32_le(a64_neon_raw2(ld1r, dst, ea))
+        push_v128_dst(buf, st.vstack, dst, plan)
+        return 1
+    }
+    // v128.load32_zero (92) / v128.load64_zero (93)
+    if sub == 92 || sub == 93 {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        let is64 = sub == 93
+        if !is64 && !mem0_is_shared && a_s.kind == VK_LOCAL && st.fwd_l32_local == a_s.reg && st.fwd_l32_reg.is_valid()
+            && moff == 0u64 {
+            buf.emit_u32_le(a64_neon_dup_s_elem(dst, st.fwd_l32_reg.raw() & 31, st.fwd_l32_lane & 3))
+        } else if !is64 && plan.mem0_guarded && a_s.kind == VK_LOCAL && moff == 0u64 {
+            let base = ensure_local_ea_x17(buf, a_s, plan, st.ea_local)
+            buf.emit_u32_le(a64_ldst_fp_uimm(2, false, true, dst, base, 0))
+        } else {
+            let ea = emit_ea_for_simd(
+                buf,
+                a_s,
+                moff,
+                if is64 { 8 } else { 4 },
+                mem0_min_bytes,
+                plan,
+                st.ea_local,
+                st.cold_traps
+            )
+            buf.emit_u32_le(a64_ldst_fp_uimm(if is64 { 3 } else { 2 }, false, true, dst, ea, 0))
+        }
+        push_v128_dst(buf, st.vstack, dst, plan)
+        return 1
+    }
+    // v128.load{8,16,32,64}_lane (84..87)
+    if sub >= 84 && sub <= 87 {
+        let w = if sub == 84 { 1 } else if sub == 85 { 2 } else if sub == 86 { 4 } else { 8 }
+        let lane = ins.aux as Int
+        let v_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        let vr = read_v128_reg(buf, v_s, dst, plan)
+        if vr != dst { buf.emit_u32_le(a64_neon_mov_16b(dst, vr)) }
+        if sub == 86 && !mem0_is_shared && a_s.kind == VK_LOCAL && st.fwd_l32_local == a_s.reg && st.fwd_l32_has_b4
+            && st.fwd_l32_reg.is_valid() && st.fwd_l32_lane == 3 && moff == 1u64 {
+            buf.emit_u32_le(a64_neon_ext_16b(7, st.fwd_l32_reg.raw() & 31, 7, 13))
+            buf.emit_u32_le(a64_neon_ins_s_elem0(dst, 7, lane & 3))
+            st.fwd_l32_has_b4 = false
+        } else {
+            let ea = emit_ea_for_simd(buf, a_s, moff, w, mem0_min_bytes, plan, st.ea_local, st.cold_traps)
+            buf.emit_u32_le(a64_neon_ldst_lane(true, w, dst, ea, lane))
+        }
+        push_v128_dst(buf, st.vstack, dst, plan)
+        return 1
+    }
+    // v128.store{8,16,32,64}_lane (88..91)
+    if sub >= 88 && sub <= 91 {
+        let w = if sub == 88 { 1 } else if sub == 89 { 2 } else if sub == 90 { 4 } else { 8 }
+        let lane = ins.aux as Int
+        let v_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let vr = read_v128_reg(buf, v_s, 7, plan)
+        let ea = emit_ea_for_simd(buf, a_s, moff, w, mem0_min_bytes, plan, st.ea_local, st.cold_traps)
+        buf.emit_u32_le(a64_neon_ldst_lane(false, w, vr, ea, lane))
+        if !mem0_is_shared {
+            st.fwd_sc_local = -1
+            st.fwd_v_local = -1
+            st.fwd_v_has_b16 = false
+            st.fwd_l32_has_b4 = false
+            if sub == 90 && moff == 0u64 && a_s.kind == VK_LOCAL && v_s.kind == VK_V128_LOCAL && v_s.reg >= 0
+                && v_s.reg < plan.hw_reg.len() && plan.hw_reg[v_s.reg] >= 0 {
+                st.fwd_l32_local = a_s.reg
+                st.fwd_l32_reg = RegIdx.from(plan.hw_reg[v_s.reg])
+                st.fwd_l32_val_local = v_s.reg
+                st.fwd_l32_lane = lane & 3
+            } else {
+                st.fwd_l32_local = -1
+            }
+        }
+        return 1
+    }
+    0
+}
+
+pure fn simd_lookup_3same_base(sub Int) UInt32 {
+    match sub {
+        // Bitwise
+        78 => 0x4E201C00u32 // AND 16B
+        79 => 0x4E601C00u32 // BIC 16B (v128.andnot)
+        80 => 0x4EA01C00u32 // ORR 16B
+        81 => 0x6E201C00u32 // EOR 16B
+        // i8x16 binary (110..123)
+        110 => 0x4E208400u32 // ADD 16B
+        111 => 0x4E200C00u32 // SQADD 16B
+        112 => 0x6E200C00u32 // UQADD 16B
+        113 => 0x6E208400u32 // SUB 16B
+        114 => 0x4E202C00u32 // SQSUB 16B
+        115 => 0x6E202C00u32 // UQSUB 16B
+        118 => 0x4E206C00u32 // SMIN 16B
+        119 => 0x6E206C00u32 // UMIN 16B
+        120 => 0x4E206400u32 // SMAX 16B
+        121 => 0x6E206400u32 // UMAX 16B
+        123 => 0x6E201400u32 // URHADD 16B (avgr_u)
+        // i16x8 binary (130, 142..159)
+        130 | 0x111 => 0x6E60B400u32 // SQRDMULH 8H (q15mulr_sat_s)
+        142 => 0x4E608400u32 // ADD 8H
+        143 => 0x4E600C00u32 // SQADD 8H
+        144 => 0x6E600C00u32 // UQADD 8H
+        145 => 0x6E608400u32 // SUB 8H
+        146 => 0x4E602C00u32 // SQSUB 8H
+        147 => 0x6E602C00u32 // UQSUB 8H
+        149 => 0x4E609C00u32 // MUL 8H
+        150 => 0x4E606C00u32 // SMIN 8H
+        151 => 0x6E606C00u32 // UMIN 8H
+        152 => 0x4E606400u32 // SMAX 8H
+        153 => 0x6E606400u32 // UMAX 8H
+        155 => 0x6E601400u32 // URHADD 8H
+        156 => 0x0E20C000u32 // SMULL 8H, 8B, 8B
+        157 => 0x4E20C000u32 // SMULL2 8H, 16B, 16B
+        158 => 0x2E20C000u32 // UMULL 8H, 8B, 8B
+        159 => 0x6E20C000u32 // UMULL2 8H, 16B, 16B
+        // i32x4 binary (174..191)
+        174 => 0x4EA08400u32 // ADD 4S
+        177 => 0x6EA08400u32 // SUB 4S
+        181 => 0x4EA09C00u32 // MUL 4S
+        182 => 0x4EA06C00u32 // SMIN 4S
+        183 => 0x6EA06C00u32 // UMIN 4S
+        184 => 0x4EA06400u32 // SMAX 4S
+        185 => 0x6EA06400u32 // UMAX 4S
+        188 => 0x0E60C000u32 // SMULL 4S, 4H, 4H
+        189 => 0x4E60C000u32 // SMULL2 4S, 8H, 8H
+        190 => 0x2E60C000u32 // UMULL 4S, 4H, 4H
+        191 => 0x6E60C000u32 // UMULL2 4S, 8H, 8H
+        // i64x2 binary (206, 209, 220..223)
+        206 => 0x4EE08400u32 // ADD 2D
+        209 => 0x6EE08400u32 // SUB 2D
+        220 => 0x0EA0C000u32 // SMULL 2D, 2S, 2S
+        221 => 0x4EA0C000u32 // SMULL2 2D, 4S, 4S
+        222 => 0x2EA0C000u32 // UMULL 2D, 2S, 2S
+        223 => 0x6EA0C000u32 // UMULL2 2D, 4S, 4S
+        // f32x4 binary (228..233 + relaxed min/max)
+        228 => 0x4E20D400u32 // FADD 4S
+        229 => 0x4EA0D400u32 // FSUB 4S
+        230 => 0x6E20DC00u32 // FMUL 4S
+        231 => 0x6E20FC00u32 // FDIV 4S
+        232 | 0x10D => 0x4EA0F400u32 // FMIN 4S
+        233 | 0x10E => 0x4E20F400u32 // FMAX 4S
+        // f64x2 binary (240..245 + relaxed min/max)
+        240 => 0x4E60D400u32 // FADD 2D
+        241 => 0x4EE0D400u32 // FSUB 2D
+        242 => 0x6E60DC00u32 // FMUL 2D
+        243 => 0x6E60FC00u32 // FDIV 2D
+        244 | 0x10F => 0x4EE0F400u32 // FMIN 2D
+        245 | 0x110 => 0x4E60F400u32 // FMAX 2D
+        // Swizzle (exact Wasm: out-of-range index -> 0)
+        14 | 0x100 => 0x4E000000u32 // TBL Vd.16B, {Vn.16B}, Vm.16B
+        _ => 0u32
+    }
+}
+
+pure fn simd_lookup_unary_base(sub Int) UInt32 {
+    match sub {
+        77  => 0x6E205800u32 // MVN 16B (v128.not)
+        96  => 0x4E20B800u32 // ABS 16B
+        97  => 0x6E20B800u32 // NEG 16B
+        98  => 0x4E205800u32 // CNT 16B (i8x16.popcnt)
+        103 => 0x4EA18800u32 // FRINTP 4S (f32x4.ceil)
+        104 => 0x4E219800u32 // FRINTM 4S (f32x4.floor)
+        105 => 0x4EA19800u32 // FRINTZ 4S (f32x4.trunc)
+        106 => 0x4E218800u32 // FRINTN 4S (f32x4.nearest)
+        116 => 0x4EE18800u32 // FRINTP 2D (f64x2.ceil)
+        117 => 0x4E619800u32 // FRINTM 2D (f64x2.floor)
+        122 => 0x4EE19800u32 // FRINTZ 2D (f64x2.trunc)
+        124 => 0x4E202800u32 // SADDLP 8H, 16B
+        125 => 0x6E202800u32 // UADDLP 8H, 16B
+        126 => 0x4E602800u32 // SADDLP 4S, 8H
+        127 => 0x6E602800u32 // UADDLP 4S, 8H
+        128 => 0x4E60B800u32 // ABS 8H
+        129 => 0x6E60B800u32 // NEG 8H
+        135 => 0x0F08A400u32 // SSHLL 8H, 8B, #0
+        136 => 0x4F08A400u32 // SSHLL2 8H, 16B, #0
+        137 => 0x2F08A400u32 // USHLL 8H, 8B, #0
+        138 => 0x6F08A400u32 // USHLL2 8H, 16B, #0
+        148 => 0x4E618800u32 // FRINTN 2D (f64x2.nearest)
+        160 => 0x4EA0B800u32 // ABS 4S
+        161 => 0x6EA0B800u32 // NEG 4S
+        167 => 0x0F10A400u32 // SSHLL 4S, 4H, #0
+        168 => 0x4F10A400u32 // SSHLL2 4S, 8H, #0
+        169 => 0x2F10A400u32 // USHLL 4S, 4H, #0
+        170 => 0x6F10A400u32 // USHLL2 4S, 8H, #0
+        192 => 0x4EE0B800u32 // ABS 2D
+        193 => 0x6EE0B800u32 // NEG 2D
+        199 => 0x0F20A400u32 // SSHLL 2D, 2S, #0
+        200 => 0x4F20A400u32 // SSHLL2 2D, 4S, #0
+        201 => 0x2F20A400u32 // USHLL 2D, 2S, #0
+        202 => 0x6F20A400u32 // USHLL2 2D, 4S, #0
+        224 => 0x4EA0F800u32 // FABS 4S
+        225 => 0x6EA0F800u32 // FNEG 4S
+        227 => 0x6EA1F800u32 // FSQRT 4S
+        236 => 0x4EE0F800u32 // FABS 2D
+        237 => 0x6EE0F800u32 // FNEG 2D
+        239 => 0x6EE1F800u32 // FSQRT 2D
+        248 | 0x101 => 0x4EA1B800u32 // FCVTZS 4S
+        249 | 0x102 => 0x6EA1B800u32 // FCVTZU 4S
+        250 => 0x4E21D800u32 // SCVTF 4S
+        251 => 0x6E21D800u32 // UCVTF 4S
+        94  => 0x0E616800u32 // FCVTN 2S, 2D (zeros upper 64 bits!)
+        95  => 0x0E617800u32 // FCVTL 2D, 2S
+        _ => 0u32
+    }
+}
+
+// Emit all SIMD128 comparisons (i8x16 35..44, i16x8 45..54, i32x4 55..64, f32x4 65..70, f64x2 71..76, i64x2 214..219)
+pure fn emit_jit_simd_cmp(
+    inout buf WritableCodeBuf,
+    sub Int,
+    code List[Instr],
+    pc Int,
+    n Int,
+    plan LocalPlan,
+    inout st JitEmitState,
+) Int {
+    let is_int_cmp = (sub >= 35 && sub <= 64) || (sub >= 214 && sub <= 219)
+    let is_fp_cmp = sub >= 65 && sub <= 76
+    if !is_int_cmp && !is_fp_cmp { return 0 }
+
+    let b_s = pop_vslot(st.vstack)
+    let a_s = pop_vslot(st.vstack)
+    let va = read_v128_reg(buf, a_s, 6, plan)
+    let vb = read_v128_reg(buf, b_s, 7, plan)
+    let direct_l = simd_check_direct_local_dst(code, pc, n, plan, st.vstack)
+    let dst = if direct_l >= 0 { direct_l & 31 } else { alloc_fp_dst(st.vstack.len()) }
+
+    if is_int_cmp {
+        let sz_bits = if sub <= 44 { 0u32 } else if sub <= 54 { 0x00400000u32 } else if sub <= 64 { 0x00800000u32 } else { 0x00C00000u32 }
+        // Normalize predicate: 0=eq, 1=ne, 2=lt_s, 3=lt_u, 4=gt_s, 5=gt_u, 6=le_s, 7=le_u, 8=ge_s, 9=ge_u
+        let kind = if sub <= 44 { sub - 35 }
+        else if sub <= 54 { sub - 45 }
+        else if sub <= 64 { sub - 55 }
+        else if sub == 214 { 0 }
+        else if sub == 215 { 1 }
+        else if sub == 216 { 2 }
+        else if sub == 217 { 4 }
+        else if sub == 218 { 6 }
+        else { 8 }
+        match kind {
+            0 => buf.emit_u32_le(a64_neon_raw3(0x6E208C00u32 | sz_bits, dst, va, vb)) // CMEQ
+            1 => {
+                buf.emit_u32_le(a64_neon_raw3(0x6E208C00u32 | sz_bits, dst, va, vb)) // CMEQ
+                buf.emit_u32_le(a64_neon_raw2(0x6E205800u32, dst, dst))              // MVN
+            }
+            2 => buf.emit_u32_le(a64_neon_raw3(0x4E203400u32 | sz_bits, dst, vb, va)) // CMGT(b, a)
+            3 => buf.emit_u32_le(a64_neon_raw3(0x6E203400u32 | sz_bits, dst, vb, va)) // CMHI(b, a)
+            4 => buf.emit_u32_le(a64_neon_raw3(0x4E203400u32 | sz_bits, dst, va, vb)) // CMGT(a, b)
+            5 => buf.emit_u32_le(a64_neon_raw3(0x6E203400u32 | sz_bits, dst, va, vb)) // CMHI(a, b)
+            6 => buf.emit_u32_le(a64_neon_raw3(0x4E203C00u32 | sz_bits, dst, vb, va)) // CMGE(b, a)
+            7 => buf.emit_u32_le(a64_neon_raw3(0x6E203C00u32 | sz_bits, dst, vb, va)) // CMHS(b, a)
+            8 => buf.emit_u32_le(a64_neon_raw3(0x4E203C00u32 | sz_bits, dst, va, vb)) // CMGE(a, b)
+            _ => buf.emit_u32_le(a64_neon_raw3(0x6E203C00u32 | sz_bits, dst, va, vb)) // CMHS(a, b)
+        }
+    } else {
+        let is64 = sub >= 71
+        let sz_bit = if is64 { 0x00400000u32 } else { 0u32 }
+        let kind = if is64 { sub - 71 } else { sub - 65 } // 0=eq, 1=ne, 2=lt, 3=gt, 4=le, 5=ge
+        match kind {
+            0 => buf.emit_u32_le(a64_neon_raw3(0x4E20E400u32 | sz_bit, dst, va, vb)) // FCMEQ
+            1 => {
+                buf.emit_u32_le(a64_neon_raw3(0x4E20E400u32 | sz_bit, dst, va, vb)) // FCMEQ
+                buf.emit_u32_le(a64_neon_raw2(0x6E205800u32, dst, dst))             // MVN (NaN != x -> all 1s!)
+            }
+            2 => buf.emit_u32_le(a64_neon_raw3(0x6EA0E400u32 | sz_bit, dst, vb, va)) // FCMGT(b, a)
+            3 => buf.emit_u32_le(a64_neon_raw3(0x6EA0E400u32 | sz_bit, dst, va, vb)) // FCMGT(a, b)
+            4 => buf.emit_u32_le(a64_neon_raw3(0x6E20E400u32 | sz_bit, dst, vb, va)) // FCMGE(b, a)
+            _ => buf.emit_u32_le(a64_neon_raw3(0x6E20E400u32 | sz_bit, dst, va, vb)) // FCMGE(a, b)
+        }
+    }
+    simd_finish_v128(buf, code, pc, direct_l, dst, plan, st)
+}
+
+pure fn emit_jit_simd_op(
+    inout buf WritableCodeBuf,
+    vf ValidatedFunc,
+    ins Instr,
+    code List[Instr],
+    pc Int,
+    n Int,
+    mem0_min_bytes Int,
+    mem0_is_shared Bool,
+    plan LocalPlan,
+    inout st JitEmitState,
+) Int {
+    let sub = (ins.op as Int) - (OP_BASE_FD as Int)
+
+    // 1. Memory loads, stores, splat-loads, zero-loads, lane loads/stores
+    let m_adv = emit_jit_simd_mem(buf, ins, sub, mem0_min_bytes, mem0_is_shared, plan, st)
+    if m_adv > 0 { return m_adv }
+
+    // 2. v128.const (12)
+    if sub == 12 {
+        let idx = ins.imm_a as Int
+        let hv = find_hoisted_v128_reg(plan, idx)
+        if hv >= 0 {
+            st.vstack.push(mk_v128_reg_slot(hv & 31))
+        } else {
+            let dst = alloc_fp_dst(st.vstack.len())
+            emit_v128_imm_load(buf, dst, vf.body.v128_lo[idx], vf.body.v128_hi[idx])
+            push_v128_dst(buf, st.vstack, dst, plan)
+        }
+        return 1
+    }
+
+    // 3. i8x16.shuffle (13) -> 2-table ARM64 `TBL Vd.16B, {V6.16B, V7.16B}, Vd.16B`
+    if sub == 13 {
+        let idx = ins.imm_a as Int
+        let b_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let va = read_v128_reg(buf, a_s, 6, plan)
+        if va != 6 { buf.emit_u32_le(a64_neon_mov_16b(6, va)) }
+        let vb = read_v128_reg(buf, b_s, 7, plan)
+        if vb != 7 { buf.emit_u32_le(a64_neon_mov_16b(7, vb)) }
+        let direct_l = simd_check_direct_local_dst(code, pc, n, plan, st.vstack)
+        let dst = if direct_l >= 0 { direct_l & 31 } else { alloc_fp_dst(st.vstack.len()) }
+        emit_v128_imm_load(buf, dst, vf.body.v128_lo[idx], vf.body.v128_hi[idx])
+        buf.emit_u32_le(a64_neon_raw3(0x4E002000u32, dst, 6, dst)) // TBL Vd.16B, {V6, V7}, Vd.16B
+        return simd_finish_v128(buf, code, pc, direct_l, dst, plan, st)
+    }
+
+    // 4. Splats (15..20)
+    if sub >= 15 && sub <= 20 {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        if sub == 15 || sub == 16 || sub == 17 || sub == 18 {
+            let ra = read_slot_reg(buf, a_s, 13, plan)
+            let dup_b = if sub == 15 { 0x4E010C00u32 } else if sub == 16 { 0x4E020C00u32 } else if sub == 17 { 0x4E040C00u32 } else { 0x4E080C00u32 }
+            buf.emit_u32_le(a64_neon_raw2(dup_b, dst, ra))
+        } else if sub == 19 {
+            let sa = read_f32_reg(buf, a_s, 6, plan)
+            buf.emit_u32_le(a64_neon_raw2(0x4E040400u32, dst, sa)) // DUP Vd.4S, Vn.S[0]
+        } else {
+            let da = read_f64_reg(buf, a_s, 6, plan)
+            buf.emit_u32_le(a64_neon_raw2(0x4E080400u32, dst, da)) // DUP Vd.2D, Vn.D[0]
+        }
+        push_v128_dst(buf, st.vstack, dst, plan)
+        return 1
+    }
+
+    // 5. Extract & Replace Lane (21..34)
+    if sub == 21 || sub == 22 || sub == 24 || sub == 25 || sub == 27 || sub == 29 {
+        let lane = ins.imm_a as Int
+        let v_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let vr = read_v128_reg(buf, v_s, 7, plan)
+        let is64 = sub == 29
+        let base_op = if sub == 21 || sub == 24 { 0x0E002C00u32 }
+        else if sub == 29 { 0x4E003C00u32 }
+        else { 0x0E003C00u32 }
+        let imm5 = if sub == 21 || sub == 22 { ((lane & 15) << 1) | 1 }
+        else if sub == 24 || sub == 25 { ((lane & 7) << 2) | 2 }
+        else if sub == 27 { ((lane & 3) << 3) | 4 }
+        else { ((lane & 1) << 4) | 8 }
+        buf.emit_u32_le(a64_neon_imm5_op(base_op, imm5 & 31, dst, vr))
+        push_gpr_dst(buf, st.vstack, dst, is64, -1i64, false, plan)
+        return 1
+    }
+    if sub == 31 || sub == 33 { // f32x4.extract_lane / f64x2.extract_lane
+        let lane = ins.imm_a as Int
+        let v_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        let vr = read_v128_reg(buf, v_s, 7, plan)
+        if sub == 31 {
+            let imm5 = ((lane & 3) << 3) | 4
+            buf.emit_u32_le(a64_neon_imm5_op(0x5E000400u32, imm5 & 31, dst, vr)) // DUP Sd, Vn.S[l]
+            push_f32_dst(buf, st.vstack, dst, plan)
+        } else {
+            let imm5 = ((lane & 1) << 4) | 8
+            buf.emit_u32_le(a64_neon_imm5_op(0x5E000400u32, imm5 & 31, dst, vr)) // DUP Dd, Vn.D[l]
+            push_f64_dst(buf, st.vstack, dst, plan)
+        }
+        return 1
+    }
+    if sub == 23 || sub == 26 || sub == 28 || sub == 30 || sub == 32 || sub == 34 { // replace_lane
+        let lane = ins.imm_a as Int
+        let val_s = pop_vslot(st.vstack)
+        let v_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        let vr = read_v128_reg(buf, v_s, dst, plan)
+        if vr != dst { buf.emit_u32_le(a64_neon_mov_16b(dst, vr)) }
+        if sub == 32 {
+            let sa = read_f32_reg(buf, val_s, 7, plan)
+            let imm5 = ((lane & 3) << 3) | 4
+            buf.emit_u32_le(a64_neon_imm5_op(0x6E000400u32, imm5 & 31, dst, sa))
+        } else if sub == 34 {
+            let da = read_f64_reg(buf, val_s, 7, plan)
+            let imm5 = ((lane & 1) << 4) | 8
+            buf.emit_u32_le(a64_neon_imm5_op(0x6E000400u32, imm5 & 31, dst, da))
+        } else {
+            let rv = read_slot_reg(buf, val_s, 14, plan)
+            let imm5 = if sub == 23 { ((lane & 15) << 1) | 1 }
+            else if sub == 26 { ((lane & 7) << 2) | 2 }
+            else if sub == 28 { ((lane & 3) << 3) | 4 }
+            else { ((lane & 1) << 4) | 8 }
+            buf.emit_u32_le(a64_neon_imm5_op(0x4E001C00u32, imm5 & 31, dst, rv))
+        }
+        push_v128_dst(buf, st.vstack, dst, plan)
+        return 1
+    }
+
+    // 6. All SIMD comparisons (35..76, 214..219)
+    let cmp_adv = emit_jit_simd_cmp(buf, sub, code, pc, n, plan, st)
+    if cmp_adv > 0 { return cmp_adv }
+
+    // 7. v128.bitselect & relaxed_laneselect (82, 0x109..0x10C)
+    if sub == 82 || (sub >= 0x109 && sub <= 0x10C) {
+        let c_s = pop_vslot(st.vstack)
+        let b_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let direct_l = simd_check_direct_local_dst(code, pc, n, plan, st.vstack)
+        let dst = if direct_l >= 0 { direct_l & 31 } else { alloc_fp_dst(st.vstack.len()) }
+        var va = read_v128_reg(buf, a_s, 6, plan)
+        if va == dst {
+            buf.emit_u32_le(a64_neon_mov_16b(6, va))
+            va = 6
+        }
+        var vb = read_v128_reg(buf, b_s, 7, plan)
+        if vb == dst {
+            buf.emit_u32_le(a64_neon_mov_16b(7, vb))
+            vb = 7
+        }
+        let vc = read_v128_reg(buf, c_s, dst, plan)
+        if vc != dst { buf.emit_u32_le(a64_neon_mov_16b(dst, vc)) }
+        buf.emit_u32_le(a64_neon_raw3(0x6E601C00u32, dst, va, vb)) // BSL Vd.16B, Va, Vb
+        return simd_finish_v128(buf, code, pc, direct_l, dst, plan, st)
+    }
+
+    // 8. v128.any_true (83) & all_true (99, 131, 163, 195)
+    if sub == 83 || sub == 99 || sub == 131 || sub == 163 || sub == 195 {
+        let a_s = pop_vslot(st.vstack)
+        let va = read_v128_reg(buf, a_s, 6, plan)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        if sub == 83 {
+            buf.emit_u32_le(a64_neon_raw3(0x6EA0A400u32, 7, va, va)) // UMAXP V7.4S, Va, Va
+            buf.emit_u32_le(a64_neon_imm5_op(0x4E003C00u32, 8, 14, 7)) // UMOV X14, V7.D[0]
+            buf.emit_u32_le(a64_cmp_imm(true, 14, 0))
+            buf.emit_u32_le(a64_cset(false, dst, COND_NE))
+        } else if sub == 195 {
+            buf.emit_u32_le(a64_neon_raw2(0x4EE09800u32, 7, va)) // CMEQ V7.2D, Va.2D, #0
+            buf.emit_u32_le(a64_neon_raw3(0x6EA0A400u32, 7, 7, 7)) // UMAXP V7.4S, V7, V7
+            buf.emit_u32_le(a64_neon_imm5_op(0x4E003C00u32, 8, 14, 7))
+            buf.emit_u32_le(a64_cmp_imm(true, 14, 0))
+            buf.emit_u32_le(a64_cset(false, dst, COND_EQ))
+        } else {
+            let uminv = if sub == 99 { 0x6E31A800u32 } else if sub == 131 { 0x6E71A800u32 } else { 0x6EB1A800u32 }
+            let imm5 = if sub == 99 { 1 } else if sub == 131 { 2 } else { 4 }
+            buf.emit_u32_le(a64_neon_raw2(uminv, 7, va))
+            buf.emit_u32_le(a64_neon_imm5_op(0x0E003C00u32, imm5, 14, 7))
+            buf.emit_u32_le(a64_cmp_imm(false, 14, 0))
+            buf.emit_u32_le(a64_cset(false, dst, COND_NE))
+        }
+        push_gpr_dst(buf, st.vstack, dst, false, 1i64, false, plan)
+        return 1
+    }
+
+    // 9. bitmask (100=i8x16, 132=i16x8, 164=i32x4, 196=i64x2)
+    if sub == 100 || sub == 132 || sub == 164 || sub == 196 {
+        let a_s = pop_vslot(st.vstack)
+        let va = read_v128_reg(buf, a_s, 6, plan)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        if sub == 100 {
+            buf.emit_u32_le(a64_neon_raw2(0x4F090400u32, 6, va)) // SSHR V6.16B, Va, #7
+            emit_v128_imm_load(buf, 7, 0x8040201008040201u64, 0x8040201008040201u64)
+            buf.emit_u32_le(a64_neon_raw3(0x4E201C00u32, 6, 6, 7)) // AND 16B
+            buf.emit_u32_le(a64_neon_raw3(0x4E20BC00u32, 6, 6, 6)) // ADDP 16B
+            buf.emit_u32_le(a64_neon_raw3(0x4E20BC00u32, 6, 6, 6)) // ADDP 16B
+            buf.emit_u32_le(a64_neon_raw3(0x4E20BC00u32, 6, 6, 6)) // ADDP 16B
+            buf.emit_u32_le(a64_neon_imm5_op(0x0E003C00u32, 2, dst, 6)) // UMOV Wd, V6.H[0]
+        } else if sub == 132 {
+            buf.emit_u32_le(a64_neon_raw2(0x4F110400u32, 6, va)) // SSHR V6.8H, Va, #15
+            emit_v128_imm_load(buf, 7, 0x0008000400020001u64, 0x0080004000200010u64)
+            buf.emit_u32_le(a64_neon_raw3(0x4E201C00u32, 6, 6, 7))
+            buf.emit_u32_le(a64_neon_raw2(0x4E71B800u32, 6, 6)) // ADDV H6, V6.8H
+            buf.emit_u32_le(a64_neon_imm5_op(0x0E003C00u32, 2, dst, 6))
+        } else if sub == 164 {
+            buf.emit_u32_le(a64_neon_raw2(0x4F210400u32, 6, va)) // SSHR V6.4S, Va, #31
+            emit_v128_imm_load(buf, 7, 0x0000000200000001u64, 0x0000000800000004u64)
+            buf.emit_u32_le(a64_neon_raw3(0x4E201C00u32, 6, 6, 7))
+            buf.emit_u32_le(a64_neon_raw2(0x4EB1B800u32, 6, 6)) // ADDV S6, V6.4S
+            buf.emit_u32_le(a64_neon_imm5_op(0x0E003C00u32, 4, dst, 6))
+        } else {
+            buf.emit_u32_le(a64_neon_raw2(0x6F410400u32, 6, va)) // USHR V6.2D, Va, #63
+            buf.emit_u32_le(a64_neon_imm5_op(0x4E003C00u32, 8, 14, 6)) // UMOV X14, V6.D[0]
+            buf.emit_u32_le(a64_neon_imm5_op(0x4E003C00u32, 24, 15, 6)) // UMOV X15, V6.D[1]
+            buf.emit_u32_le(a64_logic_shifted(false, 1, 0, dst, 14, 15, 1)) // ORR Wd, W14, W15, LSL #1
+        }
+        push_gpr_dst(buf, st.vstack, dst, false, 65535i64, false, plan)
+        return 1
+    }
+
+    // 10. Vector Shifts (i8x16 107..109, i16x8 139..141, i32x4 171..173, i64x2 203..205)
+    if (sub >= 107 && sub <= 109) || (sub >= 139 && sub <= 141) || (sub >= 171 && sub <= 173)
+        || (sub >= 203 && sub <= 205) {
+        let sh_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let va = read_v128_reg(buf, a_s, 6, plan)
+        let direct_l = simd_check_direct_local_dst(code, pc, n, plan, st.vstack)
+        let dst = if direct_l >= 0 { direct_l & 31 } else { alloc_fp_dst(st.vstack.len()) }
+        let r_sh = read_slot_reg(buf, sh_s, 14, plan)
+        let imms = if sub <= 109 { 2 } else if sub <= 141 { 3 } else if sub <= 173 { 4 } else { 5 }
+        let dup_op = if sub <= 109 { 0x4E010C00u32 } else if sub <= 141 { 0x4E020C00u32 } else if sub <= 173 { 0x4E040C00u32 } else { 0x4E080C00u32 }
+        let sz_bits = if sub <= 109 { 0u32 } else if sub <= 141 { 0x00400000u32 } else if sub <= 173 { 0x00800000u32 } else { 0x00C00000u32 }
+        let kind = if sub <= 109 { sub - 107 } else if sub <= 141 { sub - 139 } else if sub <= 173 { sub - 171 } else { sub - 203 }
+        buf.emit_u32_le(a64_and_imm32_mask(14, r_sh, imms))
+        if kind != 0 {
+            // Right shift uses negative shift count in ARM64 SSHL/USHL (`SUB X14, XZR, X14`)
+            buf.emit_u32_le(a64_sub_reg(true, false, 14, 31, 14))
+        }
+        buf.emit_u32_le(a64_neon_raw2(dup_op, 7, 14))
+        let shl_base = if kind == 2 { 0x6E204400u32 | sz_bits } else { 0x4E204400u32 | sz_bits }
+        buf.emit_u32_le(a64_neon_raw3(shl_base, dst, va, 7))
+        return simd_finish_v128(buf, code, pc, direct_l, dst, plan, st)
+    }
+
+    // 11. Narrowing (`i8x16.narrow_i16x8_{s,u}` 101/102, `i16x8.narrow_i32x4_{s,u}` 133/134)
+    if sub == 101 || sub == 102 || sub == 133 || sub == 134 {
+        let b_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        var va = read_v128_reg(buf, a_s, 6, plan)
+        var vb = read_v128_reg(buf, b_s, 7, plan)
+        let direct_l = simd_check_direct_local_dst(code, pc, n, plan, st.vstack)
+        let dst = if direct_l >= 0 { direct_l & 31 } else { alloc_fp_dst(st.vstack.len()) }
+        if vb == dst {
+            buf.emit_u32_le(a64_neon_mov_16b(7, vb))
+            vb = 7
+        }
+        let lo_op = if sub == 101 { 0x0E214800u32 } else if sub == 102 { 0x2E212800u32 } else if sub == 133 { 0x0E614800u32 } else { 0x2E612800u32 }
+        let hi_op = if sub == 101 { 0x4E214800u32 } else if sub == 102 { 0x6E212800u32 } else if sub == 133 { 0x4E614800u32 } else { 0x6E612800u32 }
+        buf.emit_u32_le(a64_neon_raw2(lo_op, dst, va))
+        buf.emit_u32_le(a64_neon_raw2(hi_op, dst, vb))
+        return simd_finish_v128(buf, code, pc, direct_l, dst, plan, st)
+    }
+
+    // 12. i32x4.dot_i16x8_s (186) -> `SMULL + SMULL2 + ADDP 4S` (3 NEON insns!)
+    if sub == 186 {
+        let b_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let va = read_v128_reg(buf, a_s, 6, plan)
+        let vb = read_v128_reg(buf, b_s, 7, plan)
+        let direct_l = simd_check_direct_local_dst(code, pc, n, plan, st.vstack)
+        let dst = if direct_l >= 0 { direct_l & 31 } else { alloc_fp_dst(st.vstack.len()) }
+        // Need 2 temps not aliasing inputs before ADDP: emit SMULL into dst if dst != va && dst != vb, else use v6/v7 carefully
+        var sa = va
+        var sb = vb
+        if sa == dst {
+            buf.emit_u32_le(a64_neon_mov_16b(6, sa))
+            sa = 6
+        }
+        if sb == dst {
+            buf.emit_u32_le(a64_neon_mov_16b(7, sb))
+            sb = 7
+        }
+        // Emit SMULL -> dst, SMULL2 -> v6 (after reading sa,sb into SMULL2? Careful if sa==6 or sb==6!)
+        // Safe order: if sa==6 && sb==7, store SMULL into dst, then SMULL2 into 6 (reads 6,7 before writing 6 -> valid in ARM64!), then ADDP dst, dst, 6!
+        buf.emit_u32_le(a64_neon_raw3(0x0E60C000u32, dst, sa, sb)) // SMULL dst.4S, sa.4H, sb.4H
+        buf.emit_u32_le(a64_neon_raw3(0x4E60C000u32, 6, sa, sb))   // SMULL2 v6.4S, sa.8H, sb.8H
+        buf.emit_u32_le(a64_neon_raw3(0x4EA0BC00u32, dst, dst, 6)) // ADDP dst.4S, dst.4S, v6.4S
+        return simd_finish_v128(buf, code, pc, direct_l, dst, plan, st)
+    }
+
+    // 13. i64x2.mul (213)
+    if sub == 213 {
+        let b_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        var va = read_v128_reg(buf, a_s, 6, plan)
+        var vb = read_v128_reg(buf, b_s, 7, plan)
+        let direct_l = simd_check_direct_local_dst(code, pc, n, plan, st.vstack)
+        let dst = if direct_l >= 0 { direct_l & 31 } else { alloc_fp_dst(st.vstack.len()) }
+        if va == dst {
+            buf.emit_u32_le(a64_neon_mov_16b(6, va))
+            va = 6
+        }
+        if vb == dst {
+            buf.emit_u32_le(a64_neon_mov_16b(7, vb))
+            vb = 7
+        }
+        buf.emit_u32_le(a64_neon_imm5_op(0x4E003C00u32, 8, 14, va))
+        buf.emit_u32_le(a64_neon_imm5_op(0x4E003C00u32, 8, 15, vb))
+        buf.emit_u32_le(a64_mul(true, 14, 14, 15))
+        buf.emit_u32_le(a64_neon_ins_d(dst, 14, 0))
+        buf.emit_u32_le(a64_neon_imm5_op(0x4E003C00u32, 24, 14, va))
+        buf.emit_u32_le(a64_neon_imm5_op(0x4E003C00u32, 24, 15, vb))
+        buf.emit_u32_le(a64_mul(true, 14, 14, 15))
+        buf.emit_u32_le(a64_neon_ins_d(dst, 14, 1))
+        return simd_finish_v128(buf, code, pc, direct_l, dst, plan, st)
+    }
+
+    // 14. f32x4/f64x2 pmin & pmax (234, 235, 246, 247) -> 2-insn `FCMGT + BSL`!
+    if sub == 234 || sub == 235 || sub == 246 || sub == 247 {
+        let b_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        var va = read_v128_reg(buf, a_s, 6, plan)
+        var vb = read_v128_reg(buf, b_s, 7, plan)
+        let direct_l = simd_check_direct_local_dst(code, pc, n, plan, st.vstack)
+        let dst = if direct_l >= 0 { direct_l & 31 } else { alloc_fp_dst(st.vstack.len()) }
+        if va == dst {
+            buf.emit_u32_le(a64_neon_mov_16b(6, va))
+            va = 6
+        }
+        if vb == dst {
+            buf.emit_u32_le(a64_neon_mov_16b(7, vb))
+            vb = 7
+        }
+        let is64 = sub >= 246
+        let fcmgt = if is64 { 0x6EE0E400u32 } else { 0x6EA0E400u32 }
+        if sub == 234 || sub == 246 {
+            // pmin: (b < a) ? b : a => FCMGT dst, a, b; BSL dst, b, a
+            buf.emit_u32_le(a64_neon_raw3(fcmgt, dst, va, vb))
+        } else {
+            // pmax: (a < b) ? b : a => FCMGT dst, b, a; BSL dst, b, a
+            buf.emit_u32_le(a64_neon_raw3(fcmgt, dst, vb, va))
+        }
+        buf.emit_u32_le(a64_neon_raw3(0x6E601C00u32, dst, vb, va)) // BSL dst, b, a
+        return simd_finish_v128(buf, code, pc, direct_l, dst, plan, st)
+    }
+
+    // 15. 2-step float/int conversions: `trunc_sat_f64x2_{s,u}_zero` (252,253) & `f64x2.convert_low_i32x4_{s,u}` (254,255)
+    if sub == 252 || sub == 253 || sub == 0x103 || sub == 0x104 || sub == 254 || sub == 255 {
+        let a_s = pop_vslot(st.vstack)
+        let va = read_v128_reg(buf, a_s, 6, plan)
+        let direct_l = simd_check_direct_local_dst(code, pc, n, plan, st.vstack)
+        let dst = if direct_l >= 0 { direct_l & 31 } else { alloc_fp_dst(st.vstack.len()) }
+        if sub == 252 || sub == 0x103 {
+            buf.emit_u32_le(a64_neon_raw2(0x4EE1B800u32, dst, va))  // FCVTZS Vd.2D, Va.2D
+            buf.emit_u32_le(a64_neon_raw2(0x0EA14800u32, dst, dst)) // SQXTN Vd.2S, Vd.2D (saturates & zeros upper 64b!)
+        } else if sub == 253 || sub == 0x104 {
+            buf.emit_u32_le(a64_neon_raw2(0x6EE1B800u32, dst, va))  // FCVTZU Vd.2D, Va.2D
+            buf.emit_u32_le(a64_neon_raw2(0x2EA14800u32, dst, dst)) // UQXTN Vd.2S, Vd.2D (saturates & zeros upper 64b!)
+        } else if sub == 254 {
+            buf.emit_u32_le(a64_neon_raw2(0x0F20A400u32, dst, va))  // SSHLL Vd.2D, Va.2S, #0
+            buf.emit_u32_le(a64_neon_raw2(0x4E61D800u32, dst, dst)) // SCVTF Vd.2D, Vd.2D
+        } else {
+            buf.emit_u32_le(a64_neon_raw2(0x2F20A400u32, dst, va))  // USHLL Vd.2D, Va.2S, #0
+            buf.emit_u32_le(a64_neon_raw2(0x6E61D800u32, dst, dst)) // UCVTF Vd.2D, Vd.2D
+        }
+        return simd_finish_v128(buf, code, pc, direct_l, dst, plan, st)
+    }
+
+    // 16. Table-driven 1-instruction NEON 3-same binary ops (bitwise, i8/16/32/64 arith/sat/min/max/avgr/extmul, f32/64 arith/min/max, swizzle)
+    let bin_base = simd_lookup_3same_base(sub)
+    if bin_base != 0u32 {
+        let b_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let va = read_v128_reg(buf, a_s, 6, plan)
+        let vb = read_v128_reg(buf, b_s, 7, plan)
+        let direct_l = simd_check_direct_local_dst(code, pc, n, plan, st.vstack)
+        let dst = if direct_l >= 0 { direct_l & 31 } else { alloc_fp_dst(st.vstack.len()) }
+        buf.emit_u32_le(a64_neon_raw3(bin_base, dst, va, vb))
+        return simd_finish_v128(buf, code, pc, direct_l, dst, plan, st)
+    }
+
+    // 17. Table-driven 1-instruction NEON unary ops (not, abs, neg, popcnt, widen, pairwise, f32/64 unary/rounding/convert)
+    let un_base = simd_lookup_unary_base(sub)
+    if un_base != 0u32 {
+        let a_s = pop_vslot(st.vstack)
+        let va = read_v128_reg(buf, a_s, 6, plan)
+        let direct_l = simd_check_direct_local_dst(code, pc, n, plan, st.vstack)
+        let dst = if direct_l >= 0 { direct_l & 31 } else { alloc_fp_dst(st.vstack.len()) }
+        buf.emit_u32_le(a64_neon_raw2(un_base, dst, va))
+        return simd_finish_v128(buf, code, pc, direct_l, dst, plan, st)
+    }
+
+    JIT_OP_UNSUPPORTED
+}
