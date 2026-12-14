@@ -1,0 +1,583 @@
+// Pure-Taut Native Execution Context (`taut_wasm_jit_ctx_t`) Lifecycle & Direct Memory/Table/Global Accessors.
+// Replaces ~360 LOC of boilerplate C11 getters/setters/allocators from `wx_shim.c`.
+// Exact byte offsets are statically verified by `_Static_assert` in `platform/native/wx_shim.c`.
+
+import std.collections
+import std.ffi
+import std.mem as mem
+import wasmvm.wasm.{CtxAddr}
+
+const CTX_STRUCT_BYTES       Int = 648
+const CTX_GUARD_RESERVE      Int = 8589934592 // 8 GiB virtual guard-page reservation
+const CTX_JIT_STACK_BYTES    Int = 2097152    // 2 MiB fiber JIT stack
+const CTX_VSTACK_SLOTS       Int = 65536
+const CTX_SCRATCH_WORDS      Int = 256
+const CTX_MAX_4GIB           Int = 4294967296
+
+const CTX_OFF_MEM0_BASE      Int = 0
+const CTX_OFF_MEM0_LEN       Int = 8
+const CTX_OFF_GLOBALS_PTR    Int = 16
+const CTX_OFF_GLOBALS_LEN    Int = 24
+const CTX_OFF_GC_BUMP_PTR    Int = 32
+const CTX_OFF_GC_SLOW_FN     Int = 48
+const CTX_OFF_MEM_GROW_FN    Int = 56
+const CTX_OFF_MEM0_MAX       Int = 64
+const CTX_OFF_MEM0_PAGE      Int = 72
+const CTX_OFF_TRAP_CODE      Int = 80
+const CTX_OFF_TRAP_OFFSET    Int = 88
+const CTX_OFF_FUEL           Int = 96
+const CTX_OFF_SCRATCH_BUF    Int = 112
+const CTX_OFF_GC_SLAB_LIST   Int = 136
+const CTX_OFF_MEM0_GUARDED   Int = 144
+const CTX_OFF_VSTACK_BASE    Int = 152
+const CTX_OFF_TABLE0_PTRS    Int = 160
+const CTX_OFF_TABLE0_TYPES   Int = 168
+const CTX_OFF_TABLE0_LEN     Int = 176
+const CTX_OFF_PENDING_IMP    Int = 224
+const CTX_OFF_PENDING_NARGS  Int = 232
+const CTX_OFF_PENDING_VSP    Int = 248
+const CTX_OFF_HOST_RET_VAL   Int = 256
+const CTX_OFF_HOST_HAS_RET   Int = 264
+const CTX_OFF_JIT_STACK      Int = 280
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_ctx_bind_helpers(ctx_addr Int, install_faults Int, need_gc Int) Int
+
+@ffi.c_src("wx_shim.c")
+extern "C" fn taut_wasm_gc_free_slabs(ctx_addr Int)
+
+// --- Direct OS Virtual-Memory Reservation for 8 GiB Guard Pages & 2 MiB Fiber Stack ---
+
+@target(os = "macos")
+extern "C" fn mmap(addr MutPtr[UInt8], length USize, prot Int32, flags Int32, fd Int32, offset Int) MutPtr[UInt8]
+@target(os = "macos")
+extern "C" fn mprotect(addr MutPtr[UInt8], length USize, prot Int32) Int32
+@target(os = "macos")
+extern "C" fn munmap(addr MutPtr[UInt8], length USize) Int32
+
+@target(os = "macos")
+fn _ctx_mmap_guard() Int {
+    // PROT_NONE = 0, MAP_PRIVATE|MAP_ANON = 0x1002 (4098)
+    let p = unsafe { mmap(0 as MutPtr[UInt8], CTX_GUARD_RESERVE as USize, 0i32, 4098i32, -1i32, 0) as Int }
+    if p == 0 || (p as ISize) == (-1 as ISize) { 0 } else { p }
+}
+
+@target(os = "macos")
+fn _ctx_mmap_rw(length Int) Int {
+    let p = unsafe { mmap(0 as MutPtr[UInt8], length as USize, 3i32, 4098i32, -1i32, 0) as Int }
+    if p == 0 || (p as ISize) == (-1 as ISize) { 0 } else { p }
+}
+
+@target(os = "macos")
+fn _ctx_mprotect_rw(base Int, length Int) Bool {
+    unsafe { mprotect(base as MutPtr[UInt8], length as USize, 3i32) == 0i32 }
+}
+
+@target(os = "macos")
+fn _ctx_munmap(base Int, length Int) {
+    if base != 0 && length > 0 {
+        unsafe { discard munmap(base as MutPtr[UInt8], length as USize) }
+    }
+}
+
+@target(os = "linux")
+extern "C" fn mmap(addr MutPtr[UInt8], length USize, prot Int32, flags Int32, fd Int32, offset Int) MutPtr[UInt8]
+@target(os = "linux")
+extern "C" fn mprotect(addr MutPtr[UInt8], length USize, prot Int32) Int32
+@target(os = "linux")
+extern "C" fn munmap(addr MutPtr[UInt8], length USize) Int32
+
+@target(os = "linux")
+fn _ctx_mmap_guard() Int {
+    // PROT_NONE = 0, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE = 0x4022 (16418)
+    let p = unsafe { mmap(0 as MutPtr[UInt8], CTX_GUARD_RESERVE as USize, 0i32, 16418i32, -1i32, 0) as Int }
+    if p == 0 || (p as ISize) == (-1 as ISize) { 0 } else { p }
+}
+
+@target(os = "linux")
+fn _ctx_mmap_rw(length Int) Int {
+    let p = unsafe { mmap(0 as MutPtr[UInt8], length as USize, 3i32, 34i32, -1i32, 0) as Int }
+    if p == 0 || (p as ISize) == (-1 as ISize) { 0 } else { p }
+}
+
+@target(os = "linux")
+fn _ctx_mprotect_rw(base Int, length Int) Bool {
+    unsafe { mprotect(base as MutPtr[UInt8], length as USize, 3i32) == 0i32 }
+}
+
+@target(os = "linux")
+fn _ctx_munmap(base Int, length Int) {
+    if base != 0 && length > 0 {
+        unsafe { discard munmap(base as MutPtr[UInt8], length as USize) }
+    }
+}
+
+@target(os = "windows")
+fn _ctx_mmap_guard() Int { 0 }
+@target(os = "windows")
+fn _ctx_mmap_rw(_length Int) Int { 0 }
+@target(os = "windows")
+fn _ctx_mprotect_rw(_base Int, _length Int) Bool { false }
+@target(os = "windows")
+fn _ctx_munmap(_base Int, _length Int) {}
+
+// --- Raw Field Helpers ---
+
+@inline
+fn _ctx_get_i64(ctx Int, off Int) Int {
+    unsafe { (ctx.wrapping_add(off) as Ptr[Int]).read() }
+}
+
+@inline
+fn _ctx_set_i64(ctx Int, off Int, v Int) {
+    unsafe { (ctx.wrapping_add(off) as MutPtr[Int]).write(v) }
+}
+
+@inline
+fn _ctx_get_u64(ctx Int, off Int) UInt64 {
+    unsafe { (ctx.wrapping_add(off) as Ptr[UInt64]).read() }
+}
+
+@inline
+fn _ctx_set_u64(ctx Int, off Int, v UInt64) {
+    unsafe { (ctx.wrapping_add(off) as MutPtr[UInt64]).write(v) }
+}
+
+// --- Context Lifecycle ---
+
+fn _ctx_alloc_zeroed(n Int) Int {
+    if n <= 0 { return 0 }
+    let p = unsafe { mem.alloc(n) }
+    let addr = p as Int
+    if addr != 0 {
+        unsafe { discard mem.memset(p, 0, n) }
+    }
+    addr
+}
+
+fn ctx_create_ex(mem_bytes Int, mem_max_bytes Int, page_bytes Int, num_globals Int, need_gc Int) Int {
+    let ctx = _ctx_alloc_zeroed(CTX_STRUCT_BYTES)
+    if ctx == 0 { return 0 }
+    let pb = if page_bytes > 0 { page_bytes } else { 65536 }
+    let mb = if mem_max_bytes > 0 { mem_max_bytes } else { CTX_MAX_4GIB }
+    _ctx_set_i64(ctx, CTX_OFF_MEM0_PAGE, pb)
+    _ctx_set_i64(ctx, CTX_OFF_MEM0_MAX, mb)
+
+    var is_guarded = 0
+    if mem_bytes > 0 || mem_max_bytes > 0 {
+        if pb == 65536 && mem_bytes >= 0 && (mem_bytes % 65536) == 0 {
+            let res = _ctx_mmap_guard()
+            if res == 0 {
+                unsafe { mem.free(ctx as MutPtr[UInt8], CTX_STRUCT_BYTES) }
+                return 0
+            }
+            if mem_bytes > 0 && !_ctx_mprotect_rw(res, mem_bytes) {
+                _ctx_munmap(res, CTX_GUARD_RESERVE)
+                unsafe { mem.free(ctx as MutPtr[UInt8], CTX_STRUCT_BYTES) }
+                return 0
+            }
+            _ctx_set_i64(ctx, CTX_OFF_MEM0_BASE, res)
+            _ctx_set_i64(ctx, CTX_OFF_MEM0_LEN, mem_bytes)
+            _ctx_set_i64(ctx, CTX_OFF_MEM0_GUARDED, 1)
+            is_guarded = 1
+        } else if mem_bytes > 0 {
+            let m = _ctx_alloc_zeroed(mem_bytes)
+            if m == 0 {
+                unsafe { mem.free(ctx as MutPtr[UInt8], CTX_STRUCT_BYTES) }
+                return 0
+            }
+            _ctx_set_i64(ctx, CTX_OFF_MEM0_BASE, m)
+            _ctx_set_i64(ctx, CTX_OFF_MEM0_LEN, mem_bytes)
+            _ctx_set_i64(ctx, CTX_OFF_MEM0_GUARDED, 0)
+        }
+    }
+
+    if num_globals > 0 {
+        let gp = _ctx_alloc_zeroed(num_globals * 16)
+        _ctx_set_i64(ctx, CTX_OFF_GLOBALS_PTR, gp)
+        _ctx_set_i64(ctx, CTX_OFF_GLOBALS_LEN, num_globals)
+    }
+
+    let sb = _ctx_alloc_zeroed(CTX_SCRATCH_WORDS * 8)
+    _ctx_set_i64(ctx, CTX_OFF_SCRATCH_BUF, sb)
+
+    let ok = unsafe { taut_wasm_ctx_bind_helpers(ctx, is_guarded, need_gc) }
+    if ok == 0 {
+        ctx_destroy(ctx)
+        return 0
+    }
+    ctx
+}
+
+fn ctx_destroy(ctx Int) {
+    if ctx == 0 { return }
+    let m0 = _ctx_get_i64(ctx, CTX_OFF_MEM0_BASE)
+    let mlen = _ctx_get_i64(ctx, CTX_OFF_MEM0_LEN)
+    let guarded = _ctx_get_i64(ctx, CTX_OFF_MEM0_GUARDED)
+    if m0 != 0 {
+        if guarded != 0 {
+            _ctx_munmap(m0, CTX_GUARD_RESERVE)
+        } else if mlen > 0 {
+            unsafe { mem.free(m0 as MutPtr[UInt8], mlen) }
+        }
+    }
+    let gp = _ctx_get_i64(ctx, CTX_OFF_GLOBALS_PTR)
+    let glen = _ctx_get_i64(ctx, CTX_OFF_GLOBALS_LEN)
+    if gp != 0 && glen > 0 {
+        unsafe { mem.free(gp as MutPtr[UInt8], glen * 16) }
+    }
+    unsafe { taut_wasm_gc_free_slabs(ctx) }
+    let sb = _ctx_get_i64(ctx, CTX_OFF_SCRATCH_BUF)
+    if sb != 0 {
+        unsafe { mem.free(sb as MutPtr[UInt8], CTX_SCRATCH_WORDS * 8) }
+    }
+    let vs = _ctx_get_i64(ctx, CTX_OFF_VSTACK_BASE)
+    if vs != 0 {
+        unsafe { mem.free(vs as MutPtr[UInt8], CTX_VSTACK_SLOTS * 8) }
+    }
+    let tp = _ctx_get_i64(ctx, CTX_OFF_TABLE0_PTRS)
+    let tt = _ctx_get_i64(ctx, CTX_OFF_TABLE0_TYPES)
+    let tlen = _ctx_get_i64(ctx, CTX_OFF_TABLE0_LEN)
+    if tp != 0 && tlen > 0 {
+        unsafe { mem.free(tp as MutPtr[UInt8], tlen * 8) }
+    }
+    if tt != 0 && tlen > 0 {
+        unsafe { mem.free(tt as MutPtr[UInt8], tlen * 4) }
+    }
+    let js = _ctx_get_i64(ctx, CTX_OFF_JIT_STACK)
+    if js != 0 {
+        _ctx_munmap(js, CTX_JIT_STACK_BYTES)
+    }
+    unsafe { mem.free(ctx as MutPtr[UInt8], CTX_STRUCT_BYTES) }
+}
+
+fn ctx_ensure_fiber_stacks(ctx Int) Bool {
+    if ctx == 0 { return false }
+    if _ctx_get_i64(ctx, CTX_OFF_VSTACK_BASE) == 0 {
+        let vs = _ctx_alloc_zeroed(CTX_VSTACK_SLOTS * 8)
+        if vs == 0 { return false }
+        _ctx_set_i64(ctx, CTX_OFF_VSTACK_BASE, vs)
+    }
+    if _ctx_get_i64(ctx, CTX_OFF_JIT_STACK) == 0 {
+        let js = _ctx_mmap_rw(CTX_JIT_STACK_BYTES)
+        if js == 0 { return false }
+        _ctx_set_i64(ctx, CTX_OFF_JIT_STACK, js)
+    }
+    true
+}
+
+// --- Table 0, Fiber Host-Yield, Globals, Trap, Fuel & GC Helpers ---
+
+fn ctx_table0_init(ctx Int, tlen Int) {
+    if ctx == 0 || tlen <= 0 { return }
+    let old_p = _ctx_get_i64(ctx, CTX_OFF_TABLE0_PTRS)
+    let old_t = _ctx_get_i64(ctx, CTX_OFF_TABLE0_TYPES)
+    let old_n = _ctx_get_i64(ctx, CTX_OFF_TABLE0_LEN)
+    if old_p != 0 && old_n > 0 { unsafe { mem.free(old_p as MutPtr[UInt8], old_n * 8) } }
+    if old_t != 0 && old_n > 0 { unsafe { mem.free(old_t as MutPtr[UInt8], old_n * 4) } }
+    let np = _ctx_alloc_zeroed(tlen * 8)
+    let nt = unsafe { mem.alloc(tlen * 4) }
+    if (nt as Int) != 0 {
+        unsafe { discard mem.memset(nt, 0xFF, tlen * 4) }
+    }
+    _ctx_set_i64(ctx, CTX_OFF_TABLE0_PTRS, np)
+    _ctx_set_i64(ctx, CTX_OFF_TABLE0_TYPES, nt as Int)
+    _ctx_set_i64(ctx, CTX_OFF_TABLE0_LEN, tlen)
+}
+
+fn ctx_table0_set(ctx Int, idx Int, fn_addr Int, type_id Int) {
+    if ctx == 0 || idx < 0 { return }
+    let tlen = _ctx_get_i64(ctx, CTX_OFF_TABLE0_LEN)
+    if idx >= tlen { return }
+    let tp = _ctx_get_i64(ctx, CTX_OFF_TABLE0_PTRS)
+    let tt = _ctx_get_i64(ctx, CTX_OFF_TABLE0_TYPES)
+    if tp != 0 {
+        unsafe { (tp.wrapping_add(idx * 8) as MutPtr[Int]).write(fn_addr) }
+    }
+    if tt != 0 {
+        unsafe { (tt.wrapping_add(idx * 4) as MutPtr[UInt32]).write(type_id as UInt32) }
+    }
+}
+
+fn ctx_wasi_result(ctx Int) UInt64 {
+    if ctx == 0 { return 0u64 }
+    let vs = _ctx_get_i64(ctx, CTX_OFF_VSTACK_BASE)
+    if vs == 0 { return 0u64 }
+    unsafe { (vs as Ptr[UInt64]).read() }
+}
+
+fn ctx_host_imp_idx(ctx Int) Int {
+    if ctx == 0 { -1 } else { _ctx_get_i64(ctx, CTX_OFF_PENDING_IMP) }
+}
+
+fn ctx_host_nargs(ctx Int) Int {
+    if ctx == 0 { 0 } else { _ctx_get_i64(ctx, CTX_OFF_PENDING_NARGS) }
+}
+
+fn ctx_host_arg(ctx Int, idx Int) UInt64 {
+    if ctx == 0 || idx < 0 { return 0u64 }
+    let nargs = _ctx_get_i64(ctx, CTX_OFF_PENDING_NARGS)
+    let vsp = _ctx_get_i64(ctx, CTX_OFF_PENDING_VSP)
+    if vsp == 0 || idx >= nargs { return 0u64 }
+    let off = (idx - nargs) * 8
+    unsafe { (vsp.wrapping_add(off) as Ptr[UInt64]).read() }
+}
+
+fn ctx_host_set_ret(ctx Int, val UInt64) {
+    if ctx != 0 {
+        _ctx_set_u64(ctx, CTX_OFF_HOST_RET_VAL, val)
+        _ctx_set_i64(ctx, CTX_OFF_HOST_HAS_RET, 1)
+    }
+}
+
+fn ctx_set_global(ctx Int, idx Int, lo UInt64, hi UInt64) {
+    if ctx == 0 || idx < 0 { return }
+    let glen = _ctx_get_i64(ctx, CTX_OFF_GLOBALS_LEN)
+    let gp = _ctx_get_i64(ctx, CTX_OFF_GLOBALS_PTR)
+    if gp != 0 && idx < glen {
+        unsafe {
+            (gp.wrapping_add(idx * 16) as MutPtr[UInt64]).write(lo)
+            (gp.wrapping_add(idx * 16 + 8) as MutPtr[UInt64]).write(hi)
+        }
+    }
+}
+
+fn ctx_get_global_lo(ctx Int, idx Int) UInt64 {
+    if ctx == 0 || idx < 0 { return 0u64 }
+    let glen = _ctx_get_i64(ctx, CTX_OFF_GLOBALS_LEN)
+    let gp = _ctx_get_i64(ctx, CTX_OFF_GLOBALS_PTR)
+    if gp != 0 && idx < glen {
+        return unsafe { (gp.wrapping_add(idx * 16) as Ptr[UInt64]).read() }
+    }
+    0u64
+}
+
+fn ctx_get_trap(ctx Int) UInt64 {
+    if ctx == 0 { 0u64 } else { _ctx_get_u64(ctx, CTX_OFF_TRAP_CODE) }
+}
+
+fn ctx_clear_trap(ctx Int) {
+    if ctx != 0 {
+        _ctx_set_i64(ctx, CTX_OFF_TRAP_CODE, 0)
+        _ctx_set_i64(ctx, CTX_OFF_TRAP_OFFSET, 0)
+    }
+}
+
+fn ctx_set_fuel(ctx Int, fuel Int) {
+    if ctx != 0 { _ctx_set_i64(ctx, CTX_OFF_FUEL, fuel) }
+}
+
+fn ctx_get_fuel(ctx Int) Int {
+    if ctx == 0 { 0 } else { _ctx_get_i64(ctx, CTX_OFF_FUEL) }
+}
+
+fn ctx_gc_alloc(ctx Int, _tag UInt32, type_id UInt32, fields Ptr[UInt64], count Int) UInt64 {
+    if ctx == 0 || count < 0 { return 0u64 }
+    let slow_fn = _ctx_get_i64(ctx, CTX_OFF_GC_SLOW_FN)
+    if slow_fn == 0 { return 0u64 }
+    let bytes = (count + 1) * 8
+    let hdr = (((count as UInt32) as UInt64) << 32u64) | (type_id as UInt64)
+    let obj = unsafe { c_call_ptr(slow_fn, ctx, bytes, hdr as Int) as UInt64 }
+    if obj == 0u64 { return 0u64 }
+    let payload = (obj as Int).wrapping_add(8)
+    let fbase = fields as Int
+    var i = 0
+    while i < count {
+        let v = if fbase != 0 {
+            unsafe { (fbase.wrapping_add(i * 8) as Ptr[UInt64]).read() }
+        } else {
+            0u64
+        }
+        unsafe { (payload.wrapping_add(i * 8) as MutPtr[UInt64]).write(v) }
+        i += 1
+    }
+    obj
+}
+
+fn ctx_gc_reset_if_single_slab(ctx Int) {
+    if ctx == 0 { return }
+    let slab = _ctx_get_i64(ctx, CTX_OFF_GC_SLAB_LIST)
+    if slab != 0 && _ctx_get_i64(slab, 0) == 0 {
+        let base = _ctx_get_i64(slab, 16)
+        _ctx_set_i64(ctx, CTX_OFF_GC_BUMP_PTR, base)
+    }
+}
+
+// --- Zero-Copy Native Linear Memory Bridge (used by `LinearMemory.from_native_ctx`) ---
+
+pub fn native_mem_len(ctx_addr CtxAddr) Int {
+    let ctx = ctx_addr.raw()
+    if ctx == 0 { 0 } else { _ctx_get_i64(ctx, CTX_OFF_MEM0_LEN) }
+}
+
+pub fn native_mem_load_u8(ctx_addr CtxAddr, off Int) UInt8 {
+    let ctx = ctx_addr.raw()
+    if ctx == 0 || off < 0 { return 0u8 }
+    let mlen = _ctx_get_i64(ctx, CTX_OFF_MEM0_LEN)
+    if off >= mlen { return 0u8 }
+    let base = _ctx_get_i64(ctx, CTX_OFF_MEM0_BASE)
+    unsafe { (base.wrapping_add(off) as Ptr[UInt8]).read() }
+}
+
+pub fn native_mem_load_u16(ctx_addr CtxAddr, off Int) UInt16 {
+    let ctx = ctx_addr.raw()
+    if ctx == 0 || off < 0 { return 0u16 }
+    let mlen = _ctx_get_i64(ctx, CTX_OFF_MEM0_LEN)
+    if mlen < 2 || off > mlen - 2 { return 0u16 }
+    let addr = _ctx_get_i64(ctx, CTX_OFF_MEM0_BASE).wrapping_add(off)
+    let b0 = unsafe { (addr as Ptr[UInt8]).read() as Int } & 255
+    let b1 = unsafe { (addr.wrapping_add(1) as Ptr[UInt8]).read() as Int } & 255
+    (b0 | (b1 << 8)) as UInt16
+}
+
+pub fn native_mem_load_u32(ctx_addr CtxAddr, off Int) UInt32 {
+    let ctx = ctx_addr.raw()
+    if ctx == 0 || off < 0 { return 0u32 }
+    let mlen = _ctx_get_i64(ctx, CTX_OFF_MEM0_LEN)
+    if mlen < 4 || off > mlen - 4 { return 0u32 }
+    let addr = _ctx_get_i64(ctx, CTX_OFF_MEM0_BASE).wrapping_add(off)
+    let b0 = unsafe { (addr as Ptr[UInt8]).read() as UInt32 }
+    let b1 = unsafe { (addr.wrapping_add(1) as Ptr[UInt8]).read() as UInt32 }
+    let b2 = unsafe { (addr.wrapping_add(2) as Ptr[UInt8]).read() as UInt32 }
+    let b3 = unsafe { (addr.wrapping_add(3) as Ptr[UInt8]).read() as UInt32 }
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+pub fn native_mem_load_u64(ctx_addr CtxAddr, off Int) UInt64 {
+    let ctx = ctx_addr.raw()
+    if ctx == 0 || off < 0 { return 0u64 }
+    let mlen = _ctx_get_i64(ctx, CTX_OFF_MEM0_LEN)
+    if mlen < 8 || off > mlen - 8 { return 0u64 }
+    let addr = _ctx_get_i64(ctx, CTX_OFF_MEM0_BASE).wrapping_add(off)
+    var acc UInt64 = 0u64
+    var k = 0
+    while k < 8 {
+        let b = unsafe { (addr.wrapping_add(k) as Ptr[UInt8]).read() as UInt64 }
+        acc = acc | (b << ((k * 8) as UInt64))
+        k += 1
+    }
+    acc
+}
+
+pub fn native_mem_store_u8(ctx_addr CtxAddr, off Int, val UInt8) {
+    let ctx = ctx_addr.raw()
+    if ctx == 0 || off < 0 { return }
+    let mlen = _ctx_get_i64(ctx, CTX_OFF_MEM0_LEN)
+    if off >= mlen { return }
+    let base = _ctx_get_i64(ctx, CTX_OFF_MEM0_BASE)
+    unsafe { (base.wrapping_add(off) as MutPtr[UInt8]).write(val) }
+}
+
+pub fn native_mem_store_u16(ctx_addr CtxAddr, off Int, val UInt16) {
+    let ctx = ctx_addr.raw()
+    if ctx == 0 || off < 0 { return }
+    let mlen = _ctx_get_i64(ctx, CTX_OFF_MEM0_LEN)
+    if mlen < 2 || off > mlen - 2 { return }
+    let addr = _ctx_get_i64(ctx, CTX_OFF_MEM0_BASE).wrapping_add(off)
+    let v = val as Int
+    unsafe {
+        (addr as MutPtr[UInt8]).write((v & 255) as UInt8)
+        (addr.wrapping_add(1) as MutPtr[UInt8]).write(((v >> 8) & 255) as UInt8)
+    }
+}
+
+pub fn native_mem_store_u32(ctx_addr CtxAddr, off Int, val UInt32) {
+    let ctx = ctx_addr.raw()
+    if ctx == 0 || off < 0 { return }
+    let mlen = _ctx_get_i64(ctx, CTX_OFF_MEM0_LEN)
+    if mlen < 4 || off > mlen - 4 { return }
+    let addr = _ctx_get_i64(ctx, CTX_OFF_MEM0_BASE).wrapping_add(off)
+    unsafe {
+        (addr as MutPtr[UInt8]).write((val & 255u32) as UInt8)
+        (addr.wrapping_add(1) as MutPtr[UInt8]).write(((val >> 8u32) & 255u32) as UInt8)
+        (addr.wrapping_add(2) as MutPtr[UInt8]).write(((val >> 16u32) & 255u32) as UInt8)
+        (addr.wrapping_add(3) as MutPtr[UInt8]).write(((val >> 24u32) & 255u32) as UInt8)
+    }
+}
+
+pub fn native_mem_store_u64(ctx_addr CtxAddr, off Int, val UInt64) {
+    let ctx = ctx_addr.raw()
+    if ctx == 0 || off < 0 { return }
+    let mlen = _ctx_get_i64(ctx, CTX_OFF_MEM0_LEN)
+    if mlen < 8 || off > mlen - 8 { return }
+    let addr = _ctx_get_i64(ctx, CTX_OFF_MEM0_BASE).wrapping_add(off)
+    var k = 0
+    while k < 8 {
+        let b = ((val >> ((k * 8) as UInt64)) & 255u64) as UInt8
+        unsafe { (addr.wrapping_add(k) as MutPtr[UInt8]).write(b) }
+        k += 1
+    }
+}
+
+pub fn native_mem_grow(ctx_addr CtxAddr, delta_pages Int) Int {
+    let ctx = ctx_addr.raw()
+    if ctx == 0 || delta_pages < 0 { return -1 }
+    let grow_fn = _ctx_get_i64(ctx, CTX_OFF_MEM_GROW_FN)
+    if grow_fn == 0 { return -1 }
+    unsafe { c_call_ptr(grow_fn, ctx, delta_pages) }
+}
+
+pub fn native_mem_fill(ctx_addr CtxAddr, dst Int, val UInt8, n Int) {
+    let ctx = ctx_addr.raw()
+    if ctx == 0 || dst < 0 || n <= 0 { return }
+    let mlen = _ctx_get_i64(ctx, CTX_OFF_MEM0_LEN)
+    if n > mlen || dst > mlen - n { return }
+    let base = _ctx_get_i64(ctx, CTX_OFF_MEM0_BASE)
+    unsafe { discard mem.memset(base.wrapping_add(dst) as MutPtr[UInt8], val as Int, n) }
+}
+
+pub fn native_mem_copy(ctx_addr CtxAddr, dst Int, src Int, n Int) {
+    let ctx = ctx_addr.raw()
+    if ctx == 0 || dst < 0 || src < 0 || n <= 0 || dst == src { return }
+    let mlen = _ctx_get_i64(ctx, CTX_OFF_MEM0_LEN)
+    if n > mlen || dst > mlen - n || src > mlen - n { return }
+    let base = _ctx_get_i64(ctx, CTX_OFF_MEM0_BASE)
+    let dp = base.wrapping_add(dst)
+    let sp = base.wrapping_add(src)
+    if dst < src {
+        var i = 0
+        while i < n {
+            unsafe {
+                let b = (sp.wrapping_add(i) as Ptr[UInt8]).read()
+                (dp.wrapping_add(i) as MutPtr[UInt8]).write(b)
+            }
+            i += 1
+        }
+    } else {
+        var i = n
+        while i > 0 {
+            i -= 1
+            unsafe {
+                let b = (sp.wrapping_add(i) as Ptr[UInt8]).read()
+                (dp.wrapping_add(i) as MutPtr[UInt8]).write(b)
+            }
+        }
+    }
+}
+
+pub fn native_mem_write_slice(ctx_addr CtxAddr, dst Int, src Bytes, src_off Int, cnt Int) {
+    let ctx = ctx_addr.raw()
+    if ctx == 0 || dst < 0 || cnt <= 0 || src_off < 0 || src_off + cnt > len(src) { return }
+    let mlen = _ctx_get_i64(ctx, CTX_OFF_MEM0_LEN)
+    if cnt > mlen || dst > mlen - cnt { return }
+    let base = _ctx_get_i64(ctx, CTX_OFF_MEM0_BASE)
+    discard ffi.with_bytes_slice(src, |ptr, _sz| {
+            let sptr = (ptr as Int).wrapping_add(src_off) as Ptr[UInt8]
+            unsafe { discard mem.memcpy(base.wrapping_add(dst) as MutPtr[UInt8], sptr, cnt) }
+            0
+    })
+}
+
+pub fn native_mem_read_slice(ctx_addr CtxAddr, src Int, cnt Int) Bytes {
+    let ctx = ctx_addr.raw()
+    if ctx == 0 || src < 0 || cnt <= 0 { return Bytes.new(0) }
+    let mlen = _ctx_get_i64(ctx, CTX_OFF_MEM0_LEN)
+    var out = Bytes.zeroed(cnt)
+    if cnt > mlen || src > mlen - cnt { return out }
+    let base = _ctx_get_i64(ctx, CTX_OFF_MEM0_BASE)
+    discard ffi.with_bytes_slice(out, |ptr, _sz| {
+            unsafe { discard mem.memcpy(ptr as MutPtr[UInt8], base.wrapping_add(src) as Ptr[UInt8], cnt) }
+            0
+    })
+    out
+}

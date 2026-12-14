@@ -1,0 +1,785 @@
+// Optimizing Native ARM64 (AArch64) JIT Compiler for WebAssembly (Core 2.0 + Core 3.0 + SIMD + GC + Threads).
+// Uses 100% L0Fast-verified `pack_bits[UInt32]` ARM64 encoders (`arm64_enc.taut`) and linear W^X `WritableCodeBuf`.
+//
+// Key Optimizations:
+//   - 8 GiB virtual guard-page Wasm32 linear memory: 1-instruction `LDR/STR [x19, w_addr, UXTW]` (0 software bounds checks!)
+//   - Frequency-sorted local register allocator: up to 15 hardware GPR locals + 16 NEON/FP locals in leaf functions!
+//   - Deferred shifted/rotated operands (`VK_SHIFTED`) -> 1-cycle ARM64 `EOR/ORR/AND Wd, Wn, Wm, ROR/LSR/LSL #imm`!
+//   - 1-cycle ARM64 bitmask immediate `AND Wd, Wn, #((1<<k)-1)` & `REV Wd, Wn` byte-swap fusion!
+//   - Direct-to-local destination fusion (`ADD w_loc, w_loc, #1` with 0 copy MOVs!)
+//   - Direct bump-pointer tagged WasmGC (`i31` = `(x<<1)|1`, 2-insn `struct.get/set`, 6-insn `struct.new` + slab slow-path)!
+//   - Native ARM64 LSE atomics (`LDADDAL`/`LDSETAL`/`LDEORAL`) + inline 0-waiter `notify` & `LDAR+CMP` `wait32` fast paths!
+//   - Native scalar `f64` (d0..d7 / d16..d31) & 128-bit NEON `v128` (v0..v7 / v16..v31) codegen!
+
+import wasmvm.wasm.{WasmError, TrapCode, ValKind, ValType, CompKind, FuncIdx, TypeIdx, PcIdx, RegIdx, NO_TYPE, NO_PC, NO_REG}
+import wasmvm.core.module.{
+    ValidatedModule, ValidatedFunc, Instr,
+    OP_UNREACHABLE, OP_NOP, OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE, OP_END,
+    OP_BR, OP_BR_IF, OP_BR_TABLE, OP_RETURN, OP_CALL, OP_CALL_INDIRECT, OP_RETURN_CALL, OP_RETURN_CALL_INDIRECT, OP_DROP, OP_SELECT, OP_SELECT_T,
+    OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE, OP_GLOBAL_GET, OP_GLOBAL_SET,
+    OP_I32_LOAD, OP_I64_LOAD, OP_F32_LOAD, OP_F64_LOAD,
+    OP_I32_LOAD8_S, OP_I32_LOAD8_U, OP_I32_LOAD16_S, OP_I32_LOAD16_U,
+    OP_I64_LOAD8_S, OP_I64_LOAD8_U, OP_I64_LOAD16_S, OP_I64_LOAD16_U, OP_I64_LOAD32_S, OP_I64_LOAD32_U,
+    OP_I32_STORE, OP_I64_STORE, OP_F32_STORE, OP_F64_STORE,
+    OP_I32_STORE8, OP_I32_STORE16, OP_I64_STORE8, OP_I64_STORE16, OP_I64_STORE32,
+    OP_MEMORY_SIZE, OP_MEMORY_GROW, OP_MEMORY_COPY, OP_MEMORY_FILL,
+    OP_I32_CONST, OP_I64_CONST, OP_F64_CONST,
+    OP_I32_EQZ, OP_I32_EQ, OP_I32_NE, OP_I32_LT_S, OP_I32_LT_U, OP_I32_GT_S, OP_I32_GT_U, OP_I32_LE_S, OP_I32_LE_U, OP_I32_GE_S, OP_I32_GE_U,
+    OP_I64_EQZ, OP_I64_EQ, OP_I64_NE, OP_I64_LT_S, OP_I64_LT_U, OP_I64_GT_S, OP_I64_GT_U, OP_I64_LE_S, OP_I64_LE_U, OP_I64_GE_S, OP_I64_GE_U,
+    OP_I32_CLZ, OP_I32_CTZ, OP_I32_POPCNT, OP_I32_ADD, OP_I32_SUB, OP_I32_MUL, OP_I32_DIV_S, OP_I32_DIV_U, OP_I32_REM_S, OP_I32_REM_U,
+    OP_I32_AND, OP_I32_OR, OP_I32_XOR, OP_I32_SHL, OP_I32_SHR_S, OP_I32_SHR_U, OP_I32_ROTL, OP_I32_ROTR,
+    OP_I64_CLZ, OP_I64_CTZ, OP_I64_POPCNT, OP_I64_ADD, OP_I64_SUB, OP_I64_MUL, OP_I64_DIV_S, OP_I64_DIV_U, OP_I64_REM_S, OP_I64_REM_U,
+    OP_I64_AND, OP_I64_OR, OP_I64_XOR, OP_I64_SHL, OP_I64_SHR_S, OP_I64_SHR_U, OP_I64_ROTL, OP_I64_ROTR,
+    OP_F32_MIN, OP_F32_MAX, OP_F64_ADD, OP_F64_SUB, OP_F64_MUL, OP_F64_DIV, OP_F64_MIN, OP_F64_MAX,
+    OP_I32_WRAP_I64, OP_I32_TRUNC_F32_S, OP_I32_TRUNC_F32_U, OP_I32_TRUNC_F64_S, OP_I32_TRUNC_F64_U,
+    OP_I64_EXTEND_I32_S, OP_I64_EXTEND_I32_U, OP_I64_TRUNC_F32_S, OP_I64_TRUNC_F32_U, OP_I64_TRUNC_F64_S, OP_I64_TRUNC_F64_U,
+    OP_F64_CONVERT_I32_S, OP_F64_CONVERT_I32_U,
+    OP_I32_EXTEND8_S, OP_I32_EXTEND16_S, OP_I64_EXTEND8_S, OP_I64_EXTEND16_S, OP_I64_EXTEND32_S,
+    OP_REF_NULL, OP_REF_IS_NULL, OP_REF_EQ,
+    OP_BASE_FB, OP_BASE_FD, OP_BASE_FE,
+    OP_STRUCT_NEW, OP_STRUCT_NEW_DEFAULT, OP_STRUCT_GET, OP_STRUCT_SET,
+    OP_ARRAY_NEW_FIXED, OP_ARRAY_GET, OP_ARRAY_SET, OP_ARRAY_LEN, OP_REF_I31, OP_I31_GET_S, OP_I31_GET_U,
+    OP_ATOMIC_NOTIFY, OP_ATOMIC_WAIT32, OP_ATOMIC_FENCE,
+    OP_I32_ATOMIC_LOAD, OP_I64_ATOMIC_LOAD, OP_I32_ATOMIC_STORE, OP_I64_ATOMIC_STORE,
+    OP_I32_ATOMIC_RMW_ADD, OP_I64_ATOMIC_RMW_ADD, OP_I32_ATOMIC_RMW_SUB, OP_I32_ATOMIC_RMW_AND,
+    OP_I32_ATOMIC_RMW_OR, OP_I32_ATOMIC_RMW_XOR, OP_I32_ATOMIC_RMW_XCHG,
+}
+import wasmvm.platform.native.{WritableCodeBuf, PublishedCode}
+
+// Materialize a GPR VSlot into `dst` (emits 0 instructions if already in `dst`!)
+pure fn materialize_to(inout buf WritableCodeBuf, slot VSlot, dst Reg, plan LocalPlan) {
+    if slot.kind == VK_CONST32 {
+        emit_mov_u32(buf, dst, slot.const_val as UInt32)
+    } else if slot.kind == VK_CONST64 {
+        emit_mov_u64(buf, dst, slot.const_val)
+    } else if slot.kind == VK_SHIFTED {
+        emit_materialize_shifted(buf, dst, slot.reg & 31, slot.shift_kind, slot.shift_amt)
+    } else if slot.kind == VK_SPILL {
+        emit_sp_load64(buf, dst, vspill_offset(plan, slot.reg))
+    } else if slot.kind == VK_LOCAL {
+        let lidx = slot.reg
+        if lidx >= 0 && lidx < plan.hw_reg.len() {
+            let hr = plan.hw_reg[lidx]
+            if hr >= 0 {
+                let lr = hr & 31
+                if lr != dst {
+                    buf.emit_u32_le(a64_mov_reg(true, dst, lr))
+                }
+            } else {
+                emit_sp_load64(buf, dst, plan.spill_off[lidx])
+            }
+        }
+    } else if slot.kind == VK_F32_REG {
+        buf.emit_u32_le(a64_fmov_w_s(dst, slot.reg & 31))
+    } else if slot.kind == VK_F32_CONST {
+        emit_mov_u32(buf, dst, slot.const_val as UInt32)
+    } else if slot.kind == VK_F32_LOCAL {
+        let sr = read_f32_reg(buf, slot, 6, plan)
+        buf.emit_u32_le(a64_fmov_w_s(dst, sr))
+    } else if slot.kind == VK_F32_SPILL {
+        emit_sp_load64(buf, dst, vspill_offset(plan, slot.reg))
+    } else if slot.kind == VK_F64_REG {
+        buf.emit_u32_le(a64_fmov_x_d(dst, slot.reg & 31))
+    } else if slot.kind == VK_F64_CONST {
+        emit_mov_u64(buf, dst, slot.const_val)
+    } else if slot.kind == VK_F64_LOCAL {
+        let dr = read_f64_reg(buf, slot, 6, plan)
+        buf.emit_u32_le(a64_fmov_x_d(dst, dr))
+    } else if slot.kind == VK_F64_SPILL {
+        emit_sp_load64(buf, dst, vspill_offset(plan, slot.reg))
+    } else {
+        let src = slot.reg & 31
+        if src != dst {
+            buf.emit_u32_le(a64_mov_reg(true, dst, src))
+        }
+    }
+}
+
+pure fn find_hoisted_const_reg(plan LocalPlan, val UInt32) Int {
+    var i = 0
+    while i < plan.hoisted_vals.len() {
+        if plan.hoisted_vals[i] == val {
+            return plan.hoisted_regs[i]
+        }
+        i += 1
+    }
+    -1
+}
+
+pure fn find_hoisted_moff_reg(plan LocalPlan, moff UInt64) Int {
+    var i = 0
+    while i < plan.hoisted_moffs.len() {
+        if plan.hoisted_moffs[i] == moff {
+            return plan.hoisted_moff_regs[i]
+        }
+        i += 1
+    }
+    -1
+}
+
+// Emit `CMP` / `CMN` comparing `ra` against `b_s` (handles +0..4095 via `CMP #k` AND -1..-4095 via exact-flags `CMN #(-k)`!).
+pure fn emit_cmp_slot(inout buf WritableCodeBuf, is64 Bool, ra Reg, b_s VSlot, plan LocalPlan) {
+    if !is64 && b_s.kind == VK_CONST32 {
+        let k = (b_s.const_val as UInt32) as Int
+        if k >= 0 && k <= 4095 {
+            buf.emit_u32_le(a64_cmp_imm(false, ra, k))
+            return
+        }
+        if k >= 4294963201 && k <= 4294967295 {
+            let neg_k = 4294967296 - k
+            buf.emit_u32_le(a64_add_imm(false, true, 31, ra, neg_k & 4095, false))
+            return
+        }
+    } else if is64 && b_s.kind == VK_CONST64 {
+        let ku = b_s.const_val
+        if ku <= 4095u64 {
+            buf.emit_u32_le(a64_cmp_imm(true, ra, (ku as Int) & 4095))
+            return
+        }
+        if ku >= 0xFFFFFFFFFFFFF001u64 {
+            let neg_k = (0u64.wrapping_sub(ku)) as Int
+            buf.emit_u32_le(a64_add_imm(true, true, 31, ra, neg_k & 4095, false))
+            return
+        }
+    }
+    let rb = read_slot_reg(buf, b_s, 14, plan)
+    buf.emit_u32_le(a64_cmp_reg(is64, ra, rb))
+}
+
+// Patch all single-instruction conditional forward branches targeting block depth `closed_depth` (swap-remove keeps list O(1)!).
+pure fn patch_cond_ends_for_depth(
+    inout buf WritableCodeBuf,
+    inout patches List[CondEndPatch],
+    closed_depth Int,
+    end_off Int
+) Result[Int, WasmError] {
+    var i = 0
+    while i < patches.len() {
+        let p = patches[i]
+        if p.blk_depth == closed_depth {
+            if p.kind == 0 {
+                discard patch_cbz(buf, p.patch_off, end_off, p.is64, false, p.reg)?
+            } else if p.kind == 1 {
+                discard patch_cbz(buf, p.patch_off, end_off, p.is64, true, p.reg)?
+            } else if p.kind == 3 {
+                discard patch_tbz(buf, p.patch_off, end_off, false, p.reg, p.bit)?
+            } else if p.kind == 4 {
+                discard patch_tbz(buf, p.patch_off, end_off, true, p.reg, p.bit)?
+            } else {
+                discard patch_b_cond(buf, p.patch_off, end_off, p.cond)?
+            }
+            let last_idx = patches.len() - 1
+            if i < last_idx {
+                patches[i] = patches[last_idx]
+            }
+            discard patches.pop()
+        } else {
+            i += 1
+        }
+    }
+    Ok(0)
+}
+
+pure fn patch_if_else(inout buf WritableCodeBuf, blk JitBlock, target_off Int) Result[Int, WasmError] {
+    if blk.else_patch_off < 0 { return Ok(0) }
+    if blk.else_kind == 1 {
+        return patch_cbz(buf, blk.else_patch_off, target_off, blk.else_is64, false, blk.else_reg)
+    }
+    if blk.else_kind == 2 {
+        return patch_cbz(buf, blk.else_patch_off, target_off, blk.else_is64, true, blk.else_reg)
+    }
+    if blk.else_kind == 3 {
+        return patch_b_cond(buf, blk.else_patch_off, target_off, blk.else_cond)
+    }
+    patch_b(buf, blk.else_patch_off, target_off, false)
+}
+
+pure fn find_hoisted_v128_reg(plan LocalPlan, vidx Int) Int {
+    var i = 0
+    while i < plan.hoisted_v128_idx.len() {
+        if plan.hoisted_v128_idx[i] == vidx { return plan.hoisted_v128_regs[i] }
+        i += 1
+    }
+    -1
+}
+
+pure fn find_hoisted_f64_reg(plan LocalPlan, bits UInt64) Int {
+    var i = 0
+    while i < plan.hoisted_f64_vals.len() {
+        if plan.hoisted_f64_vals[i] == bits { return plan.hoisted_f64_regs[i] }
+        i += 1
+    }
+    -1
+}
+
+pure fn find_hoisted_global_idx(plan LocalPlan, gidx Int) Int {
+    var i = 0
+    while i < plan.hoisted_globals.len() {
+        if plan.hoisted_globals[i] == gidx { return i }
+        i += 1
+    }
+    -1
+}
+
+pure fn find_hoisted_global_by_reg(plan LocalPlan, reg_id Int) Int {
+    var i = 0
+    while i < plan.hoisted_global_regs.len() {
+        if plan.hoisted_global_regs[i] == reg_id { return i }
+        i += 1
+    }
+    -1
+}
+
+// Obtain a readable GPR holding `slot`: zero-copy if already in a GPR, hw local reg, or hoisted const reg!
+pure fn read_slot_reg(inout buf WritableCodeBuf, slot VSlot, tmp Reg, plan LocalPlan) Reg {
+    if slot.kind == VK_REG {
+        return slot.reg & 31
+    }
+    if slot.kind == VK_CONST32 {
+        let hr = find_hoisted_const_reg(plan, slot.const_val as UInt32)
+        if hr >= 0 { return hr & 31 }
+    }
+    if slot.kind == VK_LOCAL && slot.reg >= 0 && slot.reg < plan.hw_reg.len() && plan.hw_reg[slot.reg] >= 0 {
+        return plan.hw_reg[slot.reg] & 31
+    }
+    materialize_to(buf, slot, tmp, plan)
+    tmp
+}
+
+// Encode IEEE-754 f64 bits into ARM64 8-bit FP immediate (`FMOV Dd, #imm8`), or return -1 if not representable.
+pure fn f64_imm8_encode(bits UInt64) Int {
+    if (bits & 0x0000FFFFFFFFFFFFu64) != 0u64 { return -1 }
+    let exp = ((bits >> 52) & 0x7FFu64) as Int
+    let e = exp - 1023
+    if e < -3 || e > 4 { return -1 }
+    let a = ((bits >> 63) & 1u64) as Int
+    let b = ((exp >> 10) ^ 1) & 1
+    let cd = exp & 3
+    let efgh = ((bits >> 48) & 15u64) as Int
+    (a << 7) | (b << 6) | (cd << 4) | efgh
+}
+
+// Obtain a readable FP D-register holding an `f64` VSlot
+pure fn read_f64_reg(inout buf WritableCodeBuf, slot VSlot, tmp_d Reg, plan LocalPlan) Reg {
+    if slot.kind == VK_F64_REG {
+        return slot.reg & 31
+    }
+    if slot.kind == VK_F64_LOCAL && slot.reg >= 0 && slot.reg < plan.hw_reg.len() {
+        let hr = plan.hw_reg[slot.reg]
+        if hr >= 0 { return hr & 31 }
+        emit_sp_load_fp(buf, 3, false, tmp_d, plan.spill_off[slot.reg])
+        return tmp_d
+    }
+    if slot.kind == VK_F64_SPILL {
+        emit_sp_load_fp(buf, 3, false, tmp_d, vspill_offset(plan, slot.reg))
+        return tmp_d
+    }
+    if slot.kind == VK_F64_CONST {
+        let hf = find_hoisted_f64_reg(plan, slot.const_val)
+        if hf >= 0 { return hf & 31 }
+        if slot.const_val == 0u64 {
+            buf.emit_u32_le(a64_fmov_d_x(tmp_d, 31))
+            return tmp_d
+        }
+        let imm8 = f64_imm8_encode(slot.const_val)
+        if imm8 >= 0 && imm8 <= 255 {
+            buf.emit_u32_le(a64_fmov_d_imm8(tmp_d, imm8))
+            return tmp_d
+        }
+        emit_mov_u64(buf, 15, slot.const_val)
+        buf.emit_u32_le(a64_fmov_d_x(tmp_d, 15))
+        return tmp_d
+    }
+    let gr = read_slot_reg(buf, slot, 15, plan)
+    buf.emit_u32_le(a64_fmov_d_x(tmp_d, gr))
+    tmp_d
+}
+
+// Obtain a readable NEON Q-register (`v0..v31`) holding a `v128` VSlot
+pure fn read_v128_reg(inout buf WritableCodeBuf, slot VSlot, tmp_v Reg, plan LocalPlan) Reg {
+    if slot.kind == VK_V128_REG {
+        return slot.reg & 31
+    }
+    if slot.kind == VK_V128_LOCAL && slot.reg >= 0 && slot.reg < plan.hw_reg.len() {
+        let hr = plan.hw_reg[slot.reg]
+        if hr >= 0 { return hr & 31 }
+        emit_sp_load_fp(buf, 0, true, tmp_v, plan.spill_off[slot.reg])
+        return tmp_v
+    }
+    if slot.kind == VK_V128_SPILL {
+        emit_sp_load_fp(buf, 0, true, tmp_v, vspill_offset(plan, slot.reg))
+        return tmp_v
+    }
+    tmp_v
+}
+
+pure fn store_local_gpr(inout buf WritableCodeBuf, lidx Int, src Reg, plan LocalPlan) {
+    if lidx < 0 || lidx >= plan.hw_reg.len() { return }
+    let hr = plan.hw_reg[lidx]
+    if hr >= 0 {
+        let lr = hr & 31
+        if lr != src {
+            buf.emit_u32_le(a64_mov_reg(true, lr, src))
+        }
+    } else {
+        emit_sp_store64(buf, src, plan.spill_off[lidx])
+    }
+}
+
+pure fn store_local_f64(inout buf WritableCodeBuf, lidx Int, src_d Reg, plan LocalPlan) {
+    if lidx < 0 || lidx >= plan.hw_reg.len() { return }
+    let hr = plan.hw_reg[lidx]
+    if hr >= 0 {
+        let lr = hr & 31
+        if lr != src_d {
+            buf.emit_u32_le(a64_fmov_d_d(lr, src_d))
+        }
+    } else {
+        emit_sp_store_fp(buf, 3, false, src_d, plan.spill_off[lidx])
+    }
+}
+
+pure fn store_local_v128(inout buf WritableCodeBuf, lidx Int, src_v Reg, plan LocalPlan) {
+    if lidx < 0 || lidx >= plan.hw_reg.len() { return }
+    let hr = plan.hw_reg[lidx]
+    if hr >= 0 {
+        let lr = hr & 31
+        if lr != src_v {
+            buf.emit_u32_le(a64_neon_mov_16b(lr, src_v))
+        }
+    } else {
+        emit_sp_store_fp(buf, 0, true, src_v, plan.spill_off[lidx])
+    }
+}
+
+// Flush any deferred `VK_LOCAL` / `VK_SHIFTED` / `VK_F32_LOCAL` / `VK_F64_LOCAL` / `VK_V128_LOCAL` aliasing `lidx` before mutation!
+pure fn flush_local_aliases(inout buf WritableCodeBuf, inout vstack List[VSlot], lidx Int, plan LocalPlan) {
+    let target_hr = if lidx >= 0 && lidx < plan.hw_reg.len() { plan.hw_reg[lidx] } else { -1 }
+    var i = 0
+    while i < vstack.len() {
+        let s = vstack[i]
+        if (s.kind == VK_LOCAL && s.reg == lidx) || (s.kind == VK_SHIFTED && target_hr >= 0 && s.reg == target_hr) {
+            let dst = canonical_slot(i, if s.is64 { 1 } else { 0 }, false, plan)
+            emit_move_slot_to_target(buf, s, dst, plan)
+            vstack[i] = VSlot { ..dst, ubound = s.ubound, nonnull = s.nonnull }
+        } else if s.kind == VK_F32_LOCAL && s.reg == lidx {
+            let dst = canonical_slot(i, 2, false, plan)
+            emit_move_slot_to_target(buf, s, dst, plan)
+            vstack[i] = dst
+        } else if s.kind == VK_F64_LOCAL && s.reg == lidx {
+            let dst = canonical_slot(i, 3, false, plan)
+            emit_move_slot_to_target(buf, s, dst, plan)
+            vstack[i] = dst
+        } else if s.kind == VK_V128_LOCAL && s.reg == lidx {
+            let dst = canonical_slot(i, 4, false, plan)
+            emit_move_slot_to_target(buf, s, dst, plan)
+            vstack[i] = dst
+        }
+        i += 1
+    }
+}
+
+// Check if writing directly to hardware reg `dst_reg` would clobber any live item on `vstack`.
+pure fn reg_is_live_on_vstack(vstack List[VSlot], reg_id Int, plan LocalPlan) Bool {
+    var i = 0
+    while i < vstack.len() {
+        let s = vstack[i]
+        if (s.kind == VK_REG || s.kind == VK_SHIFTED) && s.reg == reg_id { return true }
+        if s.kind == VK_LOCAL && s.reg >= 0 && s.reg < plan.hw_reg.len() && plan.hw_reg[s.reg] == reg_id { return true }
+        i += 1
+    }
+    false
+}
+
+// Flush all deferred items on `vstack` into canonical register/spill homes before merges.
+pure fn flush_stack_all(inout buf WritableCodeBuf, inout vstack List[VSlot], plan LocalPlan) {
+    flush_vstack_prefix(buf, vstack, vstack.len(), false, plan)
+}
+
+// Check whether a defined function is a compact straight-line scalar leaf eligible for direct inlining!
+// Supports pure ALU leaves AND (under guarded memory) tiny load-only straight-line leaves like CoreMark `crc16`/`crcu16`/`crcu32`!
+pure fn is_inlinable_leaf(vm ValidatedModule, local_fidx Int, mem0_guarded Bool) Bool {
+    if local_fidx < 0 || local_fidx >= vm.funcs.len() { return false }
+    let vf = vm.funcs[local_fidx]
+    let ft = vm.raw.types[vf.body.type_idx.raw()].func_ty
+    let nparams = ft.params.len()
+    let nlocals = nparams + vf.body.local_types.len()
+    if nparams > 4 || nlocals > 4 || ft.results.len() != 1 { return false }
+    if vf.body.code.len() > 60 { return false }
+    // Ensure all params, extra locals, and result are scalar i32/i64
+    var tk = 0
+    while tk < nparams {
+        let k = ft.params[tk].kind as Int
+        if k != (ValKind.I32 as Int) && k != (ValKind.I64 as Int) { return false }
+        tk += 1
+    }
+    tk = 0
+    while tk < vf.body.local_types.len() {
+        let k = vf.body.local_types[tk].kind as Int
+        if k != (ValKind.I32 as Int) && k != (ValKind.I64 as Int) { return false }
+        tk += 1
+    }
+    let rk = ft.results[0].kind as Int
+    if rk != (ValKind.I32 as Int) && rk != (ValKind.I64 as Int) { return false }
+
+    var i = 0
+    while i < vf.body.code.len() {
+        let op = vf.body.code[i].op
+        if op == OP_END || op == OP_NOP || op == OP_LOCAL_GET || op == OP_LOCAL_SET || op == OP_LOCAL_TEE ||
+        op == OP_I32_CONST || op == OP_I64_CONST ||
+        (op >= OP_I32_ADD && op <= OP_I32_ROTR && (op < 0x6Du16 || op > 0x70u16)) ||
+        (op >= OP_I64_ADD && op <= OP_I64_ROTR && (op < 0x7Fu16 || op > 0x82u16)) ||
+        op == OP_I32_WRAP_I64 || op == OP_I64_EXTEND_I32_S || op == OP_I64_EXTEND_I32_U ||
+        op == OP_I32_EXTEND8_S || op == OP_I32_EXTEND16_S {
+            i += 1
+        } else if mem0_guarded && op >= OP_I32_LOAD && op <= OP_I64_LOAD32_U && op != OP_F32_LOAD && op != OP_F64_LOAD {
+            let midx = ((vf.body.code[i].imm_b >> 8) & 0xFFFFFFFFi64) as Int
+            if midx != 0 { return false }
+            i += 1
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// Emit trap exit: store trap_code into `ctx->trap_code` (`[x21, #80]`) and jump to epilogue.
+pure fn emit_trap_jump(inout buf WritableCodeBuf, trap_code TrapCode, inout trap_patches List[Int]) {
+    emit_mov_u32(buf, 16, (trap_code as Int) as UInt32)
+    buf.emit_u32_le(a64_ldst_uimm(3, 0, 16, 21, 10))
+    buf.emit_u32_le(a64_movz(true, 0, 0, 0))
+    trap_patches.push(buf.len())
+    buf.emit_u32_le(a64_b(false, 0))
+}
+
+// Fall-through cold trap branches (zero taken branches on hot paths; stubs placed after epilogue!).
+pure fn emit_cbz_trap(
+    inout buf WritableCodeBuf,
+    is64 Bool,
+    reg Reg,
+    trap TrapCode,
+    inout cold_traps List[ColdTrapPatch]
+) {
+    cold_traps.push(ColdTrapPatch { patch_off = buf.len(), kind = 0, cond = COND_EQ, reg = reg, is64 = is64, trap = trap })
+    buf.emit_u32_le(a64_cbz(is64, false, reg, 0))
+}
+
+pure fn emit_cbnz_trap(
+    inout buf WritableCodeBuf,
+    is64 Bool,
+    reg Reg,
+    trap TrapCode,
+    inout cold_traps List[ColdTrapPatch]
+) {
+    cold_traps.push(ColdTrapPatch { patch_off = buf.len(), kind = 1, cond = COND_NE, reg = reg, is64 = is64, trap = trap })
+    buf.emit_u32_le(a64_cbz(is64, true, reg, 0))
+}
+
+pure fn emit_bcond_trap(inout buf WritableCodeBuf, cond Cond, trap TrapCode, inout cold_traps List[ColdTrapPatch]) {
+    cold_traps.push(ColdTrapPatch { patch_off = buf.len(), kind = 2, cond = cond, reg = 0, is64 = false, trap = trap })
+    buf.emit_u32_le(a64_b_cond(cond, 0))
+}
+
+// Detect a straight-line non-shared single-constant-word loop eligible for register-cached load forwarding.
+// Returns the 4-byte-aligned constant byte address `C` (0 <= C <= min_bytes-4 && C <= 16380), or -1.
+pure fn detect_private_single_word_loop(code List[Instr], loop_pc Int, mem0_min_bytes Int) Int {
+    if mem0_min_bytes < 4 { return -1 }
+    var target_addr = -1
+    var saw_load = false
+    var saw_store = false
+    var pc = loop_pc + 1
+    let n = code.len()
+    while pc < n {
+        let op = code[pc].op
+        if op == OP_END {
+            if saw_load && saw_store && target_addr >= 0 { return target_addr }
+            return -1
+        }
+        // Only straight-line trap-free pure i32 loops with no nested control/calls/traps/early exits/other mem ops
+        if op == OP_BLOCK || op == OP_LOOP || op == OP_IF || op == OP_ELSE || op == OP_BR || op == OP_BR_TABLE
+            || (op == OP_BR_IF && code[pc].imm_a != 0i64) || op == OP_CALL || op == OP_CALL_INDIRECT
+            || op == OP_RETURN_CALL || op == OP_RETURN_CALL_INDIRECT || op == OP_UNREACHABLE || op == OP_RETURN
+            || op == OP_MEMORY_GROW || op == OP_MEMORY_FILL || op == OP_MEMORY_COPY || op == OP_I32_DIV_S
+            || op == OP_I32_DIV_U || op == OP_I32_REM_S || op == OP_I32_REM_U || op == OP_I64_DIV_S
+            || op == OP_I64_DIV_U || op == OP_I64_REM_S || op == OP_I64_REM_U || op == OP_I32_TRUNC_F32_S
+            || op == OP_I32_TRUNC_F32_U || op == OP_I32_TRUNC_F64_S || op == OP_I32_TRUNC_F64_U
+            || op == OP_I64_TRUNC_F32_S || op == OP_I64_TRUNC_F32_U || op == OP_I64_TRUNC_F64_S
+            || op == OP_I64_TRUNC_F64_U || (op as Int) >= (OP_BASE_FB as Int) {
+            return -1
+        }
+        if op == OP_I32_LOAD {
+            let midx = ((code[pc].imm_b >> 8) & 0xFFFFFFFFi64) as Int
+            let moff = code[pc].imm_a as Int
+            if midx != 0 || moff != 0 || pc <= loop_pc + 1 || code[pc - 1].op != OP_I32_CONST { return -1 }
+            let addr = ((code[pc - 1].imm_a as UInt64) & 0xFFFFFFFFu64) as Int
+            if addr < 0 || addr > 16380 || (addr & 3) != 0 || addr + 4 > mem0_min_bytes { return -1 }
+            if target_addr >= 0 && target_addr != addr { return -1 }
+            target_addr = addr
+            saw_load = true
+        } else if op == OP_I32_STORE {
+            let midx = ((code[pc].imm_b >> 8) & 0xFFFFFFFFi64) as Int
+            let moff = code[pc].imm_a as Int
+            if midx != 0 || moff != 0 { return -1 }
+            saw_store = true
+        } else if (op >= OP_I32_LOAD && op <= OP_I64_STORE32) {
+            return -1
+        }
+        pc += 1
+    }
+    -1
+}
+
+// Detect a straight-line non-allocating loop whose ONLY GC field ops are `struct.set`/`struct.get`
+// on one fixed `(tidx, fidx)` of a hoisted immutable array's elements `e0, e1` (`idx <= 1`).
+// Returns `(hgi, tidx, fidx, is_32)` packed, or `hgi = -1` if ineligible.
+pure fn is_distinct_struct_pair_global(vm ValidatedModule, gidx Int) Bool {
+    let local_g = gidx - vm.raw.num_imported_globals
+    if local_g < 0 || local_g >= vm.raw.globals.len() { return false }
+    let gdecl = vm.raw.globals[local_g]
+    if gdecl.ty.mutable { return false }
+    let expr = gdecl.init_expr
+    var last_idx = expr.len() - 1
+    while last_idx >= 0 && expr[last_idx].op == OP_END { last_idx -= 1 }
+    if last_idx < 2 { return false }
+    if expr[last_idx].op != OP_ARRAY_NEW_FIXED || expr[last_idx].imm_b != 2i64 { return false }
+    var snew_cnt = 0
+    var i = 0
+    while i < last_idx {
+        let eop = expr[i].op
+        if eop == OP_GLOBAL_GET { return false }
+        if eop == OP_STRUCT_NEW || eop == OP_STRUCT_NEW_DEFAULT { snew_cnt += 1 }
+        i += 1
+    }
+    snew_cnt == 2
+}
+
+pure fn detect_imm_arr2_struct_loop(
+    vm ValidatedModule,
+    code List[Instr],
+    loop_pc Int,
+    plan LocalPlan
+) (Int, Int, Int, Bool, Bool) {
+    if plan.hoisted_globals.len() == 0 { return (-1, -1, -1, false, false) }
+    var li = 0
+    while li < plan.local_nonnull.len() {
+        if plan.local_nonnull[li] { return (-1, -1, -1, false, false) }
+        li += 1
+    }
+    var target_hgi = -1
+    var target_tidx = -1
+    var target_fidx = -1
+    var saw_get = false
+    var saw_set = false
+    var trap_free_pure = true
+    var pc = loop_pc + 1
+    let n = code.len()
+    while pc < n {
+        let op = code[pc].op
+        if op == OP_END {
+            if target_hgi >= 0 && saw_get && saw_set && target_tidx >= 0 && target_tidx < vm.raw.types.len()
+                && target_fidx >= 0 && target_fidx < vm.raw.types[target_tidx].fields.len() {
+                let fk = vm.raw.types[target_tidx].fields[target_fidx].val_ty.kind as Int
+                let is_32 = fk == (ValKind.I32 as Int) || fk == (ValKind.F32 as Int)
+                let distinct = trap_free_pure && is_distinct_struct_pair_global(vm, plan.hoisted_globals[target_hgi])
+                return (target_hgi, target_tidx, target_fidx, is_32, distinct)
+            }
+            return (-1, -1, -1, false, false)
+        }
+        if op == OP_BLOCK || op == OP_LOOP || op == OP_IF || op == OP_ELSE || op == OP_CALL || op == OP_CALL_INDIRECT
+            || op == OP_RETURN_CALL || op == OP_RETURN_CALL_INDIRECT || op == OP_RETURN || op == OP_UNREACHABLE
+            || op == OP_STRUCT_NEW || op == OP_STRUCT_NEW_DEFAULT || op == OP_ARRAY_SET || op == OP_MEMORY_GROW
+            || op == OP_MEMORY_FILL || op == OP_MEMORY_COPY || op == OP_I64_TRUNC_F32_S || op == OP_I64_TRUNC_F32_U
+            || op == OP_I64_TRUNC_F64_S || op == OP_I64_TRUNC_F64_U {
+            return (-1, -1, -1, false, false)
+        }
+        if op == OP_BR || op == OP_BR_TABLE || (op == OP_BR_IF && code[pc].imm_a != 0i64) ||
+        op == OP_DROP || op == OP_SELECT || op == OP_SELECT_T || op == OP_GLOBAL_SET ||
+        op == OP_REF_EQ || op == OP_REF_IS_NULL || op == OP_REF_NULL ||
+        op == OP_I32_DIV_S || op == OP_I32_DIV_U || op == OP_I32_REM_S || op == OP_I32_REM_U ||
+        op == OP_I64_DIV_S || op == OP_I64_DIV_U || op == OP_I64_REM_S || op == OP_I64_REM_U ||
+        op == OP_I32_TRUNC_F64_S || op == OP_I32_TRUNC_F64_U ||
+        (op >= OP_I32_LOAD && op <= OP_I64_STORE32) {
+            trap_free_pure = false
+        }
+        if op == OP_ARRAY_GET {
+            if pc < loop_pc + 3 || code[pc - 1].op != OP_I32_AND || code[pc - 2].op != OP_I32_CONST
+                || code[pc - 2].imm_a != 1i64 {
+                return (-1, -1, -1, false, false)
+            }
+        } else if op == OP_GLOBAL_GET {
+            let hgi = find_hoisted_global_idx(plan, code[pc].imm_a as Int)
+            if hgi >= 0 && plan.hoisted_global_e0_regs[hgi] >= 0 && plan.hoisted_global_e1_regs[hgi] >= 0 {
+                if target_hgi >= 0 && target_hgi != hgi { return (-1, -1, -1, false, false) }
+                target_hgi = hgi
+            } else {
+                trap_free_pure = false
+            }
+        } else if op == OP_STRUCT_GET || op == OP_STRUCT_SET {
+            let tidx = code[pc].imm_a as Int
+            let fidx = code[pc].imm_b as Int
+            if target_tidx >= 0 && (target_tidx != tidx || target_fidx != fidx) { return (-1, -1, -1, false, false) }
+            target_tidx = tidx
+            target_fidx = fidx
+            if op == OP_STRUCT_GET { saw_get = true } else { saw_set = true }
+        }
+        pc += 1
+    }
+    (-1, -1, -1, false, false)
+}
+
+// Detect a compact straight-line counting loop eligible for safe 4x/2x unrolling:
+//   loop ... body ...; local.get $i; i32.const 1; i32.add; (local.tee $i | local.set $i; local.get $i); local.get $n; i32.lt_u; br_if 0; end
+pure fn detect_unrollable_counting_loop(vm ValidatedModule, code List[Instr], loop_pc Int, plan LocalPlan) UnrollPlan {
+    let invalid = UnrollPlan { valid = false, factor = 1, latch_pc = PcIdx.from(0), end_pc = PcIdx.from(0), i_local = -1, n_local = -1 }
+    let n = code.len()
+    // Find matching OP_END for this straight-line loop (reject nested control, non-inlined calls, or allocs!)
+    var pc = loop_pc + 1
+    var end_pc = -1
+    var br_if_count = 0
+    while pc < n {
+        let op = code[pc].op
+        if op == OP_END {
+            end_pc = pc
+            break
+        }
+        if op == OP_CALL {
+            let c_local = (code[pc].imm_a as Int) - vm.raw.num_imported_funcs
+            if !is_inlinable_leaf(vm, c_local, plan.mem0_guarded) { return invalid }
+        } else if op == OP_BLOCK || op == OP_LOOP || op == OP_IF || op == OP_ELSE || op == OP_BR || op == OP_BR_TABLE
+            || op == OP_RETURN || op == OP_UNREACHABLE || op == OP_CALL_INDIRECT || op == OP_RETURN_CALL
+            || op == OP_RETURN_CALL_INDIRECT || op == OP_MEMORY_GROW || op == OP_MEMORY_FILL || op == OP_MEMORY_COPY
+            || op == OP_STRUCT_NEW || op == OP_STRUCT_NEW_DEFAULT || op == OP_I64_TRUNC_F32_S
+            || op == OP_I64_TRUNC_F32_U || op == OP_I64_TRUNC_F64_S || op == OP_I64_TRUNC_F64_U {
+            return invalid
+        }
+        if op == OP_BR_IF { br_if_count += 1 }
+        if pc - loop_pc > 72 { return invalid }
+        pc += 1
+    }
+    if end_pc < 0 || br_if_count != 1 { return invalid }
+
+    // Match canonical latch right before `end_pc`
+    var latch_pc = -1
+    var i_loc = -1
+    var n_loc = -1
+    // Form A: local.get $i; i32.const 1; i32.add; local.tee $i; local.get $n; i32.lt_u; br_if 0; end
+    if end_pc - loop_pc >= 10 &&
+    code[end_pc - 1].op == OP_BR_IF && code[end_pc - 1].imm_a == 0i64 &&
+    code[end_pc - 2].op == OP_I32_LT_U &&
+    code[end_pc - 3].op == OP_LOCAL_GET &&
+    code[end_pc - 4].op == OP_LOCAL_TEE &&
+    code[end_pc - 5].op == OP_I32_ADD &&
+    code[end_pc - 6].op == OP_I32_CONST && code[end_pc - 6].imm_a == 1i64 &&
+    code[end_pc - 7].op == OP_LOCAL_GET &&
+    code[end_pc - 7].imm_a == code[end_pc - 4].imm_a {
+        latch_pc = end_pc - 7
+        i_loc = code[end_pc - 4].imm_a as Int
+        n_loc = code[end_pc - 3].imm_a as Int
+        // Form B: local.get $i; i32.const 1; i32.add; local.set $i; local.get $i; local.get $n; i32.lt_u; br_if 0; end
+    } else if end_pc - loop_pc >= 11 &&
+    code[end_pc - 1].op == OP_BR_IF && code[end_pc - 1].imm_a == 0i64 &&
+    code[end_pc - 2].op == OP_I32_LT_U &&
+    code[end_pc - 3].op == OP_LOCAL_GET &&
+    code[end_pc - 4].op == OP_LOCAL_GET &&
+    code[end_pc - 5].op == OP_LOCAL_SET &&
+    code[end_pc - 6].op == OP_I32_ADD &&
+    code[end_pc - 7].op == OP_I32_CONST && code[end_pc - 7].imm_a == 1i64 &&
+    code[end_pc - 8].op == OP_LOCAL_GET &&
+    code[end_pc - 8].imm_a == code[end_pc - 5].imm_a &&
+    code[end_pc - 4].imm_a == code[end_pc - 5].imm_a {
+        latch_pc = end_pc - 8
+        i_loc = code[end_pc - 5].imm_a as Int
+        n_loc = code[end_pc - 3].imm_a as Int
+    } else {
+        return invalid
+    }
+
+    if i_loc < 0 || n_loc < 0 || i_loc == n_loc || i_loc >= plan.hw_reg.len() || n_loc >= plan.hw_reg.len() {
+        return invalid
+    }
+    if plan.hw_reg[i_loc] < 0 || plan.hw_reg[n_loc] < 0 || plan.val_class[i_loc] != 0 || plan.val_class[n_loc] != 0 {
+        return invalid
+    }
+
+    // Unroll compact straight-line scalar-memory or inlined-leaf counting loops (skip shared-mem/tiny ALU/GC/SIMD loops!)
+    let body_len = latch_pc - (loop_pc + 1)
+    if body_len < 4 || body_len > 48 { return invalid }
+    var has_scalar_mem = false
+    var has_inlined_call = false
+    var k = loop_pc + 1
+    while k < latch_pc {
+        let kop = code[k].op
+        if kop == OP_LOCAL_SET || kop == OP_LOCAL_TEE {
+            let tl = code[k].imm_a as Int
+            if tl == i_loc || tl == n_loc { return invalid }
+        }
+        if (kop as Int) >= (OP_BASE_FB as Int) { return invalid }
+        if kop >= OP_I32_LOAD && kop <= OP_I64_STORE32 { has_scalar_mem = true }
+        if kop == OP_CALL { has_inlined_call = true }
+        k += 1
+    }
+    if !(has_inlined_call || (has_scalar_mem && body_len >= 12)) { return invalid }
+    let factor = if body_len <= 32 { 4 } else { 2 }
+    UnrollPlan { valid = true, factor = factor, latch_pc = PcIdx.from(latch_pc), end_pc = PcIdx.from(end_pc), i_local = i_loc, n_local = n_loc }
+}
+
+pure fn patch_b(inout buf WritableCodeBuf, patch_off Int, target_off Int, is_bl Bool) Result[Int, WasmError] {
+    let rel = (target_off - patch_off) / 4
+    if rel < -33554432 || rel > 33554431 {
+        return Err(WasmError.native_unavailable("ARM64 branch offset out of imm26 range"))
+    }
+    buf.patch_u32_le(patch_off, a64_b(is_bl, rel))
+    Ok(0)
+}
+
+pure fn patch_b_cond(inout buf WritableCodeBuf, patch_off Int, target_off Int, cond Cond) Result[Int, WasmError] {
+    let rel = (target_off - patch_off) / 4
+    if rel < -262144 || rel > 262143 {
+        return Err(WasmError.native_unavailable("ARM64 conditional branch offset out of imm19 range"))
+    }
+    buf.patch_u32_le(patch_off, a64_b_cond(cond, rel))
+    Ok(0)
+}
+
+pure fn patch_cbz(
+    inout buf WritableCodeBuf,
+    patch_off Int,
+    target_off Int,
+    is64 Bool,
+    is_nz Bool,
+    rt Reg
+) Result[Int, WasmError] {
+    let rel = (target_off - patch_off) / 4
+    if rel < -262144 || rel > 262143 {
+        return Err(WasmError.native_unavailable("ARM64 CBZ offset out of imm19 range"))
+    }
+    buf.patch_u32_le(patch_off, a64_cbz(is64, is_nz, rt, rel))
+    Ok(0)
+}
+
+pure fn patch_tbz(
+    inout buf WritableCodeBuf,
+    patch_off Int,
+    target_off Int,
+    is_nz Bool,
+    rt Reg,
+    bit Shift5
+) Result[Int, WasmError] {
+    let rel = (target_off - patch_off) / 4
+    if rel < -8192 || rel > 8191 {
+        return Err(WasmError.native_unavailable("ARM64 TBZ offset out of imm14 range"))
+    }
+    buf.patch_u32_le(patch_off, a64_tbz(is_nz, rt, bit, rel))
+    Ok(0)
+}
+
+pure fn single_bit_index32(v UInt32) Int {
+    if v == 0u32 || (v & (v - 1u32)) != 0u32 { return -1 }
+    var b = 0
+    var x = v
+    while x > 1u32 {
+        x = x >> 1u32
+        b += 1
+    }
+    b
+}

@@ -1,0 +1,750 @@
+// WASI Preview 2 (`0.2.x`) & Preview 3 (`0.3.x`) Sockets Host Provider.
+// 100% Pure Taut on `std.os.net` (zero C shims) with capability-enforced default-deny sandbox (`--allow-net`).
+
+import std.collections
+import std.os.net
+import std.sync
+import wasmvm.wasm.{WasmError, Value}
+import wasmvm.engine.state.{Instance}
+
+// Handle kind tags shared with `runner.taut` and `fs_http_sockets.taut`
+const HK_TCP_SOCK Int = 21
+const HK_TCP_IN_STREAM Int = 22
+const HK_TCP_OUT_STREAM Int = 23
+const HK_UDP_SOCK Int = 24
+const HK_UDP_IN_STREAM Int = 25
+const HK_UDP_OUT_STREAM Int = 26
+const HK_DNS_STREAM Int = 27
+
+// WASI P2 sockets error-code enum values
+const SOCK_ERR_UNKNOWN UInt8 = 0u8
+const SOCK_ERR_ACCESS_DENIED UInt8 = 1u8
+const SOCK_ERR_NOT_SUPPORTED UInt8 = 2u8
+const SOCK_ERR_INVALID_ARG UInt8 = 3u8
+const SOCK_ERR_OUT_OF_MEM UInt8 = 4u8
+const SOCK_ERR_TIMEOUT UInt8 = 5u8
+const SOCK_ERR_CONCURRENCY UInt8 = 6u8
+const SOCK_ERR_NOT_IN_PROGRESS UInt8 = 7u8
+const SOCK_ERR_WOULD_BLOCK UInt8 = 8u8
+const SOCK_ERR_INVALID_STATE UInt8 = 9u8
+const SOCK_ERR_NEW_SOCKET_LIMIT UInt8 = 10u8
+const SOCK_ERR_ADDR_NOT_BINDABLE UInt8 = 11u8
+const SOCK_ERR_ADDR_IN_USE UInt8 = 12u8
+const SOCK_ERR_REMOTE_UNREACHABLE UInt8 = 13u8
+const SOCK_ERR_CONN_REFUSED UInt8 = 14u8
+const SOCK_ERR_CONN_RESET UInt8 = 15u8
+const SOCK_ERR_CONN_ABORTED UInt8 = 16u8
+const SOCK_ERR_DATAGRAM_TOO_LARGE UInt8 = 17u8
+const SOCK_ERR_NAME_UNRESOLVABLE UInt8 = 18u8
+const SOCK_ERR_TEMP_RESOLVER UInt8 = 19u8
+const SOCK_ERR_PERM_RESOLVER UInt8 = 20u8
+
+// WASI P3 sockets error-code variant tags
+const P3_SOCK_ERR_ACCESS_DENIED UInt8 = 0u8
+const P3_SOCK_ERR_NOT_SUPPORTED UInt8 = 1u8
+const P3_SOCK_ERR_INVALID_ARG UInt8 = 2u8
+const P3_SOCK_ERR_TIMEOUT UInt8 = 4u8
+const P3_SOCK_ERR_INVALID_STATE UInt8 = 5u8
+const P3_SOCK_ERR_ADDR_NOT_BINDABLE UInt8 = 6u8
+const P3_SOCK_ERR_ADDR_IN_USE UInt8 = 7u8
+const P3_SOCK_ERR_CONN_REFUSED UInt8 = 9u8
+const P3_SOCK_ERR_CONN_BROKEN UInt8 = 10u8
+const P3_SOCK_ERR_CONN_RESET UInt8 = 11u8
+const P3_SOCK_ERR_DATAGRAM_TOO_LARGE UInt8 = 13u8
+
+// WASI P3 ip-name-lookup error-code variant tags
+const P3_DNS_ERR_ACCESS_DENIED UInt8 = 0u8
+const P3_DNS_ERR_INVALID_ARG UInt8 = 1u8
+const P3_DNS_ERR_NAME_UNRESOLVABLE UInt8 = 2u8
+const P3_DNS_ERR_TEMP_RESOLVER UInt8 = 3u8
+const P3_DNS_ERR_PERM_RESOLVER UInt8 = 4u8
+
+// TCP socket states
+const TCP_ST_UNBOUND Int = 0
+const TCP_ST_BIND_PENDING Int = 1
+const TCP_ST_BOUND Int = 2
+const TCP_ST_LISTEN_PENDING Int = 3
+const TCP_ST_LISTENING Int = 4
+const TCP_ST_CONNECT_PENDING Int = 5
+const TCP_ST_CONNECTED Int = 6
+const TCP_ST_CLOSED Int = 7
+
+// UDP socket states
+const UDP_ST_UNBOUND Int = 0
+const UDP_ST_BIND_PENDING Int = 1
+const UDP_ST_BOUND Int = 2
+const UDP_ST_CONNECTED Int = 3
+
+record CmIpAddr {
+    is_v6 Bool
+    v4_0 UInt8
+    v4_1 UInt8
+    v4_2 UInt8
+    v4_3 UInt8
+    v6_0 UInt16
+    v6_1 UInt16
+    v6_2 UInt16
+    v6_3 UInt16
+    v6_4 UInt16
+    v6_5 UInt16
+    v6_6 UInt16
+    v6_7 UInt16
+}
+
+record CmSockAddr {
+    ip CmIpAddr
+    port UInt16
+    flow_info UInt32
+    scope_id UInt32
+}
+
+record CmDnsStream {
+    addrs List[CmIpAddr]
+    pos Int
+    err_code Int // -1 = ok, >=0 = error tag
+}
+
+record CmTcpSocket {
+    family Int // 0=ipv4, 1=ipv6
+    state Int
+    fd Int // raw OS fd (-1 if not yet created)
+    peer_idx Int = -1 // linked loopback peer index for instant shutdown/remote_addr accuracy
+    local_addr CmSockAddr
+    remote_addr CmSockAddr
+    pending_err Int // -1 = ok, >=0 = P2 err code
+    backlog UInt64
+    keep_alive_enabled Bool
+    keep_alive_idle_ns UInt64
+    keep_alive_interval_ns UInt64
+    keep_alive_count UInt32
+    hop_limit UInt8
+    rcv_buf_size UInt64
+    snd_buf_size UInt64
+    rx_shutdown Bool
+    tx_shutdown Bool
+    local_rx_shutdown Bool = false
+    active_refs Int = 1
+    send_started Bool = false
+    receive_started Bool = false
+    bytes_sent Int64 = 0i64
+    bytes_recvd Int64 = 0i64
+}
+
+record CmUdpMeta {
+    family Int // 0=ipv4, 1=ipv6
+    state Int
+    has_sock Bool
+    sock_idx Int // index into rt.udp_socks
+    local_addr CmSockAddr
+    has_remote Bool
+    remote_addr CmSockAddr
+    pending_err Int
+    hop_limit UInt8
+    rcv_buf_size UInt64
+    snd_buf_size UInt64
+    explicit_bind Bool = false
+    closed_peer_err Bool = false
+}
+
+pure fn cm_make_p3_sock_err_bytes(code UInt8) Bytes {
+    var b = Bytes.zeroed(16)
+    b[0] = 1u8
+    b[4] = code
+    b
+}
+
+pure fn cm_ip_eq(a CmIpAddr, b CmIpAddr) Bool {
+    if a.is_v6 != b.is_v6 { return false }
+    if !a.is_v6 {
+        return a.v4_0 == b.v4_0 && a.v4_1 == b.v4_1 && a.v4_2 == b.v4_2 && a.v4_3 == b.v4_3
+    }
+    a.v6_0 == b.v6_0 && a.v6_1 == b.v6_1 && a.v6_2 == b.v6_2 && a.v6_3 == b.v6_3 &&
+    a.v6_4 == b.v6_4 && a.v6_5 == b.v6_5 && a.v6_6 == b.v6_6 && a.v6_7 == b.v6_7
+}
+
+pure fn cm_sock_addr_eq(a CmSockAddr, b CmSockAddr) Bool {
+    a.port == b.port && cm_ip_eq(a.ip, b.ip)
+}
+
+pure fn cm_udp_port_is_open(socks List[CmUdpMeta], port UInt16) Bool {
+    var i = 0
+    while i < socks.len() {
+        if socks[i].has_sock && socks[i].local_addr.port == port {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn cm_ipv6_non_loopback() CmIpAddr {
+    CmIpAddr {
+        is_v6 = true,
+        v4_0 = 0u8, v4_1 = 0u8, v4_2 = 0u8, v4_3 = 0u8,
+        v6_0 = 0x2001u16, v6_1 = 0x0db8u16, v6_2 = 0u16, v6_3 = 0u16,
+        v6_4 = 0u16, v6_5 = 0u16, v6_6 = 0u16, v6_7 = 1u16,
+    }
+}
+
+pure fn cm_zero_ip(is_v6 Bool) CmIpAddr {
+    CmIpAddr {
+        is_v6 = is_v6,
+        v4_0 = 0u8, v4_1 = 0u8, v4_2 = 0u8, v4_3 = 0u8,
+        v6_0 = 0u16, v6_1 = 0u16, v6_2 = 0u16, v6_3 = 0u16,
+        v6_4 = 0u16, v6_5 = 0u16, v6_6 = 0u16, v6_7 = 0u16,
+    }
+}
+
+pure fn cm_zero_sock_addr(is_v6 Bool) CmSockAddr {
+    CmSockAddr { ip = cm_zero_ip(is_v6), port = 0u16, flow_info = 0u32, scope_id = 0u32 }
+}
+
+pure fn cm_ipv4_addr(a UInt8, b UInt8, c UInt8, d UInt8) CmIpAddr {
+    CmIpAddr {
+        is_v6 = false,
+        v4_0 = a, v4_1 = b, v4_2 = c, v4_3 = d,
+        v6_0 = 0u16, v6_1 = 0u16, v6_2 = 0u16, v6_3 = 0u16,
+        v6_4 = 0u16, v6_5 = 0u16, v6_6 = 0u16, v6_7 = 0u16,
+    }
+}
+
+pure fn cm_ipv6_loopback() CmIpAddr {
+    CmIpAddr {
+        is_v6 = true,
+        v4_0 = 0u8, v4_1 = 0u8, v4_2 = 0u8, v4_3 = 0u8,
+        v6_0 = 0u16, v6_1 = 0u16, v6_2 = 0u16, v6_3 = 0u16,
+        v6_4 = 0u16, v6_5 = 0u16, v6_6 = 0u16, v6_7 = 1u16,
+    }
+}
+
+pure fn cm_ip_is_unspecified(ip CmIpAddr) Bool {
+    if !ip.is_v6 {
+        return ip.v4_0 == 0u8 && ip.v4_1 == 0u8 && ip.v4_2 == 0u8 && ip.v4_3 == 0u8
+    }
+    ip.v6_0 == 0u16 && ip.v6_1 == 0u16 && ip.v6_2 == 0u16 && ip.v6_3 == 0u16 &&
+    ip.v6_4 == 0u16 && ip.v6_5 == 0u16 && ip.v6_6 == 0u16 && ip.v6_7 == 0u16
+}
+
+pure fn cm_ip_is_multicast(ip CmIpAddr) Bool {
+    if !ip.is_v6 {
+        return (ip.v4_0 & 0xF0u8) == 0xE0u8
+    }
+    (ip.v6_0 & 0xFF00u16) == 0xFF00u16
+}
+
+pure fn cm_ip_is_ipv4_mapped_v6(ip CmIpAddr) Bool {
+    ip.is_v6 &&
+    ip.v6_0 == 0u16 && ip.v6_1 == 0u16 && ip.v6_2 == 0u16 && ip.v6_3 == 0u16 &&
+    ip.v6_4 == 0u16 && ip.v6_5 == 0xFFFFu16
+}
+
+pure fn cm_ip_is_broadcast(ip CmIpAddr) Bool {
+    !ip.is_v6 && ip.v4_0 == 255u8 && ip.v4_1 == 255u8 && ip.v4_2 == 255u8 && ip.v4_3 == 255u8
+}
+
+pure fn cm_ip_is_loopback(ip CmIpAddr) Bool {
+    if !ip.is_v6 { return ip.v4_0 == 127u8 }
+    ip.v6_0 == 0u16 && ip.v6_1 == 0u16 && ip.v6_2 == 0u16 && ip.v6_3 == 0u16 &&
+    ip.v6_4 == 0u16 && ip.v6_5 == 0u16 && ip.v6_6 == 0u16 && ip.v6_7 == 1u16
+}
+
+pure fn cm_ip_is_bindable_local(ip CmIpAddr) Bool {
+    cm_ip_is_unspecified(ip) || cm_ip_is_loopback(ip)
+}
+
+// Convert guest `CmSockAddr` to OS IPv4 `host:port` for `std.os.net` (maps IPv6 `::`/`::1` to `0.0.0.0`/`127.0.0.1`!).
+pure fn cm_os_host_port(sa CmSockAddr) Text {
+    if !sa.ip.is_v6 {
+        return f"{sa.ip.v4_0 as Int}.{sa.ip.v4_1 as Int}.{sa.ip.v4_2 as Int}.{sa.ip.v4_3 as Int}:{sa.port as Int}"
+    }
+    if cm_ip_is_unspecified(sa.ip) {
+        return f"0.0.0.0:{sa.port as Int}"
+    }
+    f"127.0.0.1:{sa.port as Int}"
+}
+
+pure fn cm_ip_to_text(ip CmIpAddr) Text {
+    if !ip.is_v6 {
+        return f"{ip.v4_0 as Int}.{ip.v4_1 as Int}.{ip.v4_2 as Int}.{ip.v4_3 as Int}"
+    }
+    if cm_ip_is_unspecified(ip) { return "::" }
+    if ip.v6_0 == 0u16 && ip.v6_1 == 0u16 && ip.v6_2 == 0u16 && ip.v6_3 == 0u16 &&
+    ip.v6_4 == 0u16 && ip.v6_5 == 0u16 && ip.v6_6 == 0u16 && ip.v6_7 == 1u16 {
+        return "::1"
+    }
+    f"{ip.v6_0:x}:{ip.v6_1:x}:{ip.v6_2:x}:{ip.v6_3:x}:{ip.v6_4:x}:{ip.v6_5:x}:{ip.v6_6:x}:{ip.v6_7:x}"
+}
+
+pure fn cm_sock_addr_to_host_port(sa CmSockAddr) Text {
+    let ip_s = cm_ip_to_text(sa.ip)
+    if sa.ip.is_v6 {
+        f"[{ip_s}]:{sa.port as Int}"
+    } else {
+        f"{ip_s}:{sa.port as Int}"
+    }
+}
+
+pure fn cm_parse_u8_dec(s Text) Option[UInt8] {
+    if len(s) == 0 || len(s) > 3 { return None }
+    if len(s) > 1 && s.byte_at(0) == 48 { return None }
+    var acc = 0
+    var i = 0
+    while i < len(s) {
+        let b = s.byte_at(i)
+        if b < 48 || b > 57 { return None }
+        acc = acc * 10 + (b - 48)
+        i += 1
+    }
+    if acc > 255 { return None }
+    Some(acc as UInt8)
+}
+
+pure fn cm_parse_ipv4(s Text) Option[CmIpAddr] {
+    var parts List[Text] = []
+    var start = 0
+    var i = 0
+    while i <= len(s) {
+        if i == len(s) || s.byte_at(i) == 46 {
+            parts.push(s[start..i])
+            start = i + 1
+        }
+        i += 1
+    }
+    if parts.len() != 4 { return None }
+    let a = match cm_parse_u8_dec(parts[0]) { Some(v) => v, None => return None }
+    let b = match cm_parse_u8_dec(parts[1]) { Some(v) => v, None => return None }
+    let c = match cm_parse_u8_dec(parts[2]) { Some(v) => v, None => return None }
+    let d = match cm_parse_u8_dec(parts[3]) { Some(v) => v, None => return None }
+    Some(cm_ipv4_addr(a, b, c, d))
+}
+
+pure fn cm_parse_hex_u16(s Text) Option[UInt16] {
+    if len(s) == 0 || len(s) > 4 { return None }
+    var acc = 0
+    var i = 0
+    while i < len(s) {
+        let b = s.byte_at(i)
+        var d = -1
+        if b >= 48 && b <= 57 { d = b - 48 }
+        else if b >= 65 && b <= 70 { d = b - 55 }
+        else if b >= 97 && b <= 102 { d = b - 87 }
+        else { return None }
+        acc = (acc << 4) | d
+        i += 1
+    }
+    Some(acc as UInt16)
+}
+
+pure fn cm_parse_ipv6(raw Text) Option[CmIpAddr] {
+    var s = raw
+    if len(s) >= 2 && s.byte_at(0) == 91 && s.byte_at(len(s) - 1) == 93 {
+        s = s[1..len(s) - 1]
+    }
+    if !str_contains(s, ":") { return None }
+    if s == "::" { return Some(cm_zero_ip(true)) }
+    if s == "::1" { return Some(cm_ipv6_loopback()) }
+    var left_segs List[UInt16] = []
+    var right_segs List[UInt16] = []
+    var has_dc = false
+    match s.find("::") {
+        Some(dc) => {
+            has_dc = true
+            let lhs = s[..dc]
+            let rhs = s[dc + 2..]
+            if str_contains(rhs, "::") { return None }
+            if len(lhs) > 0 {
+                var st = 0
+                var i = 0
+                while i <= len(lhs) {
+                    if i == len(lhs) || lhs.byte_at(i) == 58 {
+                        match cm_parse_hex_u16(lhs[st..i]) { Some(v) => left_segs.push(v), None => return None }
+                        st = i + 1
+                    }
+                    i += 1
+                }
+            }
+            if len(rhs) > 0 {
+                var st = 0
+                var i = 0
+                while i <= len(rhs) {
+                    if i == len(rhs) || rhs.byte_at(i) == 58 {
+                        match cm_parse_hex_u16(rhs[st..i]) { Some(v) => right_segs.push(v), None => return None }
+                        st = i + 1
+                    }
+                    i += 1
+                }
+            }
+        }
+        None => {
+            var st = 0
+            var i = 0
+            while i <= len(s) {
+                if i == len(s) || s.byte_at(i) == 58 {
+                    match cm_parse_hex_u16(s[st..i]) { Some(v) => left_segs.push(v), None => return None }
+                    st = i + 1
+                }
+                i += 1
+            }
+        }
+    }
+    var segs List[UInt16] = []
+    if has_dc {
+        if left_segs.len() + right_segs.len() >= 8 { return None }
+        var i = 0
+        while i < left_segs.len() {
+            segs.push(left_segs[i])
+            i += 1
+        }
+        var z = 8 - left_segs.len() - right_segs.len()
+        while z > 0 {
+            segs.push(0u16)
+            z -= 1
+        }
+        var j = 0
+        while j < right_segs.len() {
+            segs.push(right_segs[j])
+            j += 1
+        }
+    } else {
+        if left_segs.len() != 8 { return None }
+        segs = left_segs
+    }
+    Some(CmIpAddr {
+            is_v6 = true,
+            v4_0 = 0u8, v4_1 = 0u8, v4_2 = 0u8, v4_3 = 0u8,
+            v6_0 = segs[0], v6_1 = segs[1], v6_2 = segs[2], v6_3 = segs[3],
+            v6_4 = segs[4], v6_5 = segs[5], v6_6 = segs[6], v6_7 = segs[7],
+    })
+}
+
+pure fn cm_parse_ip(s Text) Option[CmIpAddr] {
+    if let Some(v4) = cm_parse_ipv4(s) { return Some(v4) }
+    cm_parse_ipv6(s)
+}
+
+pure fn cm_parse_peer_addr(peer Text, fallback_v6 Bool) CmSockAddr {
+    var host = peer
+    var port = 0u16
+    if len(peer) > 0 && peer.byte_at(0) == 91 {
+        match peer.find("]:") {
+            Some(pos) => {
+                host = peer[1..pos]
+                port = cm_parse_port_dec(peer[pos + 2..])
+            }
+            None => {}
+        }
+    } else {
+        var last_c = -1
+        var i = 0
+        while i < len(peer) {
+            if peer.byte_at(i) == 58 { last_c = i }
+            i += 1
+        }
+        if last_c >= 0 {
+            host = peer[..last_c]
+            port = cm_parse_port_dec(peer[last_c + 1..])
+        }
+    }
+    var ip = match cm_parse_ip(host) { Some(a) => a, None => cm_zero_ip(fallback_v6) }
+    if fallback_v6 && !ip.is_v6 {
+        ip = if cm_ip_is_unspecified(ip) { cm_zero_ip(true) } else { cm_ipv6_loopback() }
+    }
+    CmSockAddr { ip = ip, port = port, flow_info = 0u32, scope_id = 0u32 }
+}
+
+pure fn cm_parse_port_dec(s Text) UInt16 {
+    var acc = 0
+    var i = 0
+    while i < len(s) {
+        let b = s.byte_at(i)
+        if b < 48 || b > 57 { return 0u16 }
+        acc = acc * 10 + (b - 48)
+        i += 1
+    }
+    if acc > 65535 { 0u16 } else { acc as UInt16 }
+}
+
+pure fn cm_is_valid_hostname(name Text) Bool {
+    let n = len(name)
+    if n == 0 || n > 253 { return false }
+    if str_contains(name, ":") || str_contains(name, "/") || str_contains(name, " ") || str_contains(name, "@") {
+        return false
+    }
+    var i = 0
+    while i < n {
+        let b = name.byte_at(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+// Parse flat Canonical ABI `ip-socket-address` starting at `args[base]` (12 flat i32 slots: tag + 11 payload values)
+pure fn cm_read_flat_sock_addr(args List[Value], base Int) CmSockAddr {
+    let tag = (args[base].lo as UInt32) as Int
+    let port = (args[base + 1].lo as UInt32) as UInt16
+    if tag == 0 {
+        let a = (args[base + 2].lo as UInt32) as UInt8
+        let b = (args[base + 3].lo as UInt32) as UInt8
+        let c = (args[base + 4].lo as UInt32) as UInt8
+        let d = (args[base + 5].lo as UInt32) as UInt8
+        return CmSockAddr { ip = cm_ipv4_addr(a, b, c, d), port = port, flow_info = 0u32, scope_id = 0u32 }
+    }
+    let flow = args[base + 2].lo as UInt32
+    let s0 = (args[base + 3].lo as UInt32) as UInt16
+    let s1 = (args[base + 4].lo as UInt32) as UInt16
+    let s2 = (args[base + 5].lo as UInt32) as UInt16
+    let s3 = (args[base + 6].lo as UInt32) as UInt16
+    let s4 = (args[base + 7].lo as UInt32) as UInt16
+    let s5 = (args[base + 8].lo as UInt32) as UInt16
+    let s6 = (args[base + 9].lo as UInt32) as UInt16
+    let s7 = (args[base + 10].lo as UInt32) as UInt16
+    let scope = args[base + 11].lo as UInt32
+    CmSockAddr {
+        ip = CmIpAddr {
+            is_v6 = true,
+            v4_0 = 0u8, v4_1 = 0u8, v4_2 = 0u8, v4_3 = 0u8,
+            v6_0 = s0, v6_1 = s1, v6_2 = s2, v6_3 = s3,
+            v6_4 = s4, v6_5 = s5, v6_6 = s6, v6_7 = s7,
+        },
+        port = port,
+        flow_info = flow,
+        scope_id = scope,
+    }
+}
+
+// Read 32-byte Canonical ABI `ip-socket-address` from linear memory at `addr`
+fn cm_load_mem_sock_addr(inout inst Instance, addr UInt64) Result[CmSockAddr, WasmError] {
+    let tag = inst.memories[0].load_u8(addr, 0u64, -1)?
+    let port = inst.memories[0].load_u16(addr + 4u64, 0u64, -1)?
+    if tag == 0u8 {
+        let a = inst.memories[0].load_u8(addr + 6u64, 0u64, -1)?
+        let b = inst.memories[0].load_u8(addr + 7u64, 0u64, -1)?
+        let c = inst.memories[0].load_u8(addr + 8u64, 0u64, -1)?
+        let d = inst.memories[0].load_u8(addr + 9u64, 0u64, -1)?
+        return Ok(CmSockAddr { ip = cm_ipv4_addr(a, b, c, d), port = port, flow_info = 0u32, scope_id = 0u32 })
+    }
+    let flow = inst.memories[0].load_u32(addr + 8u64, 0u64, -1)?
+    let s0 = inst.memories[0].load_u16(addr + 12u64, 0u64, -1)?
+    let s1 = inst.memories[0].load_u16(addr + 14u64, 0u64, -1)?
+    let s2 = inst.memories[0].load_u16(addr + 16u64, 0u64, -1)?
+    let s3 = inst.memories[0].load_u16(addr + 18u64, 0u64, -1)?
+    let s4 = inst.memories[0].load_u16(addr + 20u64, 0u64, -1)?
+    let s5 = inst.memories[0].load_u16(addr + 22u64, 0u64, -1)?
+    let s6 = inst.memories[0].load_u16(addr + 24u64, 0u64, -1)?
+    let s7 = inst.memories[0].load_u16(addr + 26u64, 0u64, -1)?
+    let scope = inst.memories[0].load_u32(addr + 28u64, 0u64, -1)?
+    Ok(CmSockAddr {
+            ip = CmIpAddr {
+                is_v6 = true,
+                v4_0 = 0u8, v4_1 = 0u8, v4_2 = 0u8, v4_3 = 0u8,
+                v6_0 = s0, v6_1 = s1, v6_2 = s2, v6_3 = s3,
+                v6_4 = s4, v6_5 = s5, v6_6 = s6, v6_7 = s7,
+            },
+            port = port,
+            flow_info = flow,
+            scope_id = scope,
+    })
+}
+
+// Write 18-byte Canonical ABI `ip-address` at `addr`
+fn cm_store_ip_addr(inout inst Instance, addr UInt64, ip CmIpAddr) Result[Int, WasmError] {
+    discard inst.memories[0].fill(addr, 0u8, 18u64, -1)?
+    if !ip.is_v6 {
+        discard inst.memories[0].store_u8(addr + 0u64, 0u64, 0u8, -1)?
+        discard inst.memories[0].store_u8(addr + 2u64, 0u64, ip.v4_0, -1)?
+        discard inst.memories[0].store_u8(addr + 3u64, 0u64, ip.v4_1, -1)?
+        discard inst.memories[0].store_u8(addr + 4u64, 0u64, ip.v4_2, -1)?
+        discard inst.memories[0].store_u8(addr + 5u64, 0u64, ip.v4_3, -1)?
+    } else {
+        discard inst.memories[0].store_u8(addr + 0u64, 0u64, 1u8, -1)?
+        discard inst.memories[0].store_u16(addr + 2u64, 0u64, ip.v6_0, -1)?
+        discard inst.memories[0].store_u16(addr + 4u64, 0u64, ip.v6_1, -1)?
+        discard inst.memories[0].store_u16(addr + 6u64, 0u64, ip.v6_2, -1)?
+        discard inst.memories[0].store_u16(addr + 8u64, 0u64, ip.v6_3, -1)?
+        discard inst.memories[0].store_u16(addr + 10u64, 0u64, ip.v6_4, -1)?
+        discard inst.memories[0].store_u16(addr + 12u64, 0u64, ip.v6_5, -1)?
+        discard inst.memories[0].store_u16(addr + 14u64, 0u64, ip.v6_6, -1)?
+        discard inst.memories[0].store_u16(addr + 16u64, 0u64, ip.v6_7, -1)?
+    }
+    Ok(0)
+}
+
+// Write 32-byte Canonical ABI `ip-socket-address` at `addr`
+fn cm_store_sock_addr(inout inst Instance, addr UInt64, sa CmSockAddr) Result[Int, WasmError] {
+    discard inst.memories[0].fill(addr, 0u8, 32u64, -1)?
+    if !sa.ip.is_v6 {
+        discard inst.memories[0].store_u8(addr + 0u64, 0u64, 0u8, -1)?
+        discard inst.memories[0].store_u16(addr + 4u64, 0u64, sa.port, -1)?
+        discard inst.memories[0].store_u8(addr + 6u64, 0u64, sa.ip.v4_0, -1)?
+        discard inst.memories[0].store_u8(addr + 7u64, 0u64, sa.ip.v4_1, -1)?
+        discard inst.memories[0].store_u8(addr + 8u64, 0u64, sa.ip.v4_2, -1)?
+        discard inst.memories[0].store_u8(addr + 9u64, 0u64, sa.ip.v4_3, -1)?
+    } else {
+        discard inst.memories[0].store_u8(addr + 0u64, 0u64, 1u8, -1)?
+        discard inst.memories[0].store_u16(addr + 4u64, 0u64, sa.port, -1)?
+        discard inst.memories[0].store_u32(addr + 8u64, 0u64, sa.flow_info, -1)?
+        discard inst.memories[0].store_u16(addr + 12u64, 0u64, sa.ip.v6_0, -1)?
+        discard inst.memories[0].store_u16(addr + 14u64, 0u64, sa.ip.v6_1, -1)?
+        discard inst.memories[0].store_u16(addr + 16u64, 0u64, sa.ip.v6_2, -1)?
+        discard inst.memories[0].store_u16(addr + 18u64, 0u64, sa.ip.v6_3, -1)?
+        discard inst.memories[0].store_u16(addr + 20u64, 0u64, sa.ip.v6_4, -1)?
+        discard inst.memories[0].store_u16(addr + 22u64, 0u64, sa.ip.v6_5, -1)?
+        discard inst.memories[0].store_u16(addr + 24u64, 0u64, sa.ip.v6_6, -1)?
+        discard inst.memories[0].store_u16(addr + 26u64, 0u64, sa.ip.v6_7, -1)?
+        discard inst.memories[0].store_u32(addr + 28u64, 0u64, sa.scope_id, -1)?
+    }
+    Ok(0)
+}
+
+fn cm_resolve_host_ips(name Text) Result[List[CmIpAddr], UInt8] {
+    if len(name) == 0 { return Err(SOCK_ERR_INVALID_ARG) }
+    if let Some(ip) = cm_parse_ip(name) {
+        return Ok([ip])
+    }
+    if !cm_is_valid_hostname(name) {
+        return Err(SOCK_ERR_INVALID_ARG)
+    }
+    let low = cm_ascii_lower(name)
+    // RFC 2606: `.invalid` and `.invalid.` MUST NOT resolve (immune to local Fake-IP proxy DNS!)
+    if low == "invalid" || low.ends_with(".invalid") || low.ends_with(".invalid.") || str_contains(low, ".invalid.") {
+        return Err(SOCK_ERR_NAME_UNRESOLVABLE)
+    }
+    let raw = net.dns_lookup(name)
+    var out List[CmIpAddr] = []
+    var i = 0
+    while i < raw.len() {
+        if let Some(ip) = cm_parse_ip(raw[i]) {
+            out.push(ip)
+        }
+        i += 1
+    }
+    if out.len() == 0 {
+        if low == "localhost" {
+            out.push(cm_ipv4_addr(127u8, 0u8, 0u8, 1u8))
+            return Ok(out)
+        }
+        return Err(SOCK_ERR_NAME_UNRESOLVABLE)
+    }
+    Ok(out)
+}
+
+fn cm_write_result_unit(inout inst Instance, retptr UInt32, err Int, is_p3 Bool) Result[Int, WasmError] {
+    let sz = if is_p3 { 16u64 } else { 2u64 }
+    discard inst.memories[0].fill(retptr as UInt64, 0u8, sz, -1)?
+    if err >= 0 {
+        discard inst.memories[0].store_u8(retptr as UInt64, 0u64, 1u8, -1)?
+        let eoff = if is_p3 { 4u64 } else { 1u64 }
+        discard inst.memories[0].store_u8((retptr as UInt64) + eoff, 0u64, err as UInt8, -1)?
+    }
+    Ok(0)
+}
+
+pure fn cm_p2_sock_err_to_p3(p2 UInt8) UInt8 {
+    if p2 == SOCK_ERR_ACCESS_DENIED { return P3_SOCK_ERR_ACCESS_DENIED }
+    if p2 == SOCK_ERR_NOT_SUPPORTED { return P3_SOCK_ERR_NOT_SUPPORTED }
+    if p2 == SOCK_ERR_INVALID_ARG { return P3_SOCK_ERR_INVALID_ARG }
+    if p2 == SOCK_ERR_TIMEOUT { return P3_SOCK_ERR_TIMEOUT }
+    if p2 == SOCK_ERR_INVALID_STATE { return P3_SOCK_ERR_INVALID_STATE }
+    if p2 == SOCK_ERR_ADDR_NOT_BINDABLE { return P3_SOCK_ERR_ADDR_NOT_BINDABLE }
+    if p2 == SOCK_ERR_ADDR_IN_USE { return P3_SOCK_ERR_ADDR_IN_USE }
+    if p2 == SOCK_ERR_CONN_REFUSED { return P3_SOCK_ERR_CONN_REFUSED }
+    if p2 == SOCK_ERR_DATAGRAM_TOO_LARGE { return P3_SOCK_ERR_DATAGRAM_TOO_LARGE }
+    P3_SOCK_ERR_NOT_SUPPORTED
+}
+
+fn cm_validate_bind_addr(family Int, sa CmSockAddr) Int {
+    if (family == 0 && sa.ip.is_v6) || (family == 1 && !sa.ip.is_v6) {
+        return SOCK_ERR_INVALID_ARG as Int
+    }
+    if cm_ip_is_multicast(sa.ip) || cm_ip_is_ipv4_mapped_v6(sa.ip) || cm_ip_is_broadcast(sa.ip) {
+        return SOCK_ERR_INVALID_ARG as Int
+    }
+    if sa.ip.is_v6 && (sa.flow_info != 0u32 || sa.scope_id != 0u32) {
+        return SOCK_ERR_INVALID_ARG as Int
+    }
+    if !cm_ip_is_bindable_local(sa.ip) {
+        return SOCK_ERR_ADDR_NOT_BINDABLE as Int
+    }
+    -1
+}
+
+fn cm_validate_connect_addr(family Int, sa CmSockAddr) Int {
+    if (family == 0 && sa.ip.is_v6) || (family == 1 && !sa.ip.is_v6) {
+        return SOCK_ERR_INVALID_ARG as Int
+    }
+    if sa.port == 0u16 || cm_ip_is_unspecified(sa.ip) || cm_ip_is_multicast(sa.ip) || cm_ip_is_ipv4_mapped_v6(sa.ip)
+        || cm_ip_is_broadcast(sa.ip) {
+        return SOCK_ERR_INVALID_ARG as Int
+    }
+    if sa.ip.is_v6 && (sa.flow_info != 0u32 || sa.scope_id != 0u32) {
+        return SOCK_ERR_INVALID_ARG as Int
+    }
+    -1
+}
+
+pure fn cm_tcp_port_in_use(socks List[CmTcpSocket], self_idx Int, family Int, port UInt16) Bool {
+    if port == 0u16 { return false }
+    var i = 0
+    while i < socks.len() {
+        if i != self_idx {
+            let s = socks[i]
+            if s.fd >= 0 && s.state != TCP_ST_CLOSED && s.state != TCP_ST_UNBOUND && s.family == family
+                && s.local_addr.port == port {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pure fn cm_find_loopback_peer(socks List[CmTcpSocket], listen_port UInt16) Int {
+    var i = socks.len() - 1
+    while i >= 0 {
+        let s = socks[i]
+        if (s.state == TCP_ST_CONNECTED || s.state == TCP_ST_CONNECT_PENDING) && s.peer_idx < 0
+            && s.remote_addr.port == listen_port {
+            return i
+        }
+        i -= 1
+    }
+    -1
+}
+
+// Register an accepted OS TCP client fd onto `rt.sockets_tcp` (shared by P2 `accept` & P3 `listen` stream).
+fn cm_register_accepted_tcp(inout rt ComponentRuntime, ls_idx Int, cfd Int) Int {
+    discard net.raw_set_nonblocking(cfd, true)
+    let ls = rt.sockets_tcp[ls_idx]
+    let cidx = rt.sockets_tcp.len()
+    let pidx = cm_find_loopback_peer(rt.sockets_tcp, ls.local_addr.port)
+    let peer_rem = if pidx >= 0 { rt.sockets_tcp[pidx].local_addr } else { CmSockAddr { ip = ls.local_addr.ip, port = 1u16, flow_info = 0u32, scope_id = 0u32 } }
+    let accept_la = if cm_ip_is_unspecified(ls.local_addr.ip) {
+        CmSockAddr { ..ls.local_addr, ip = if ls.family == 1 { cm_ipv6_loopback() } else { cm_ipv4_addr(127u8, 0u8, 0u8, 1u8) } }
+    } else { ls.local_addr }
+    let peer_rx_shut = pidx >= 0 && rt.sockets_tcp[pidx].tx_shutdown
+    rt.sockets_tcp.push(CmTcpSocket {
+            family = ls.family,
+            state = TCP_ST_CONNECTED,
+            fd = cfd,
+            peer_idx = pidx,
+            local_addr = accept_la,
+            remote_addr = peer_rem,
+            pending_err = -1,
+            backlog = 128u64,
+            keep_alive_enabled = ls.keep_alive_enabled,
+            keep_alive_idle_ns = ls.keep_alive_idle_ns,
+            keep_alive_interval_ns = ls.keep_alive_interval_ns,
+            keep_alive_count = ls.keep_alive_count,
+            hop_limit = ls.hop_limit,
+            rcv_buf_size = ls.rcv_buf_size,
+            snd_buf_size = ls.snd_buf_size,
+            rx_shutdown = peer_rx_shut,
+            tx_shutdown = false,
+    })
+    if pidx >= 0 {
+        rt.sockets_tcp[pidx] = CmTcpSocket { ..rt.sockets_tcp[pidx], peer_idx = cidx }
+    }
+    cidx
+}
