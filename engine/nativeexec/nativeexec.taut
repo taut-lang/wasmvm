@@ -2,11 +2,11 @@
 // Uses 8 GiB hardware guard-page linear memory + direct bump-pointer WasmGC slabs + zero-cgo C-ABI entry!
 
 import wasmvm.wasm.{WasmError, TrapCode, CompKind}
-import wasmvm.core.module.{ValidatedModule, SegmentMode, Instr, OP_END, OP_I32_CONST, OP_I64_CONST, OP_REF_NULL, OP_STRUCT_NEW, OP_ARRAY_NEW_FIXED}
+import wasmvm.core.module.{ValidatedModule, SegmentMode, Instr, OP_END, OP_I32_CONST, OP_I64_CONST, OP_F32_CONST, OP_F64_CONST, OP_BASE_FD, OP_REF_NULL, OP_REF_FUNC, OP_STRUCT_NEW, OP_ARRAY_NEW_FIXED}
 import wasmvm.platform.native.{PublishedCode, NativeCtx, host_arch}
 import wasmvm.compiler.codegen.{
     CompiledNativeModule, compile_module_arm64, compile_module_arm64_ex, compile_module_amd64,
-    compile_module_kova_tier2_native, should_auto_tier2,
+    compile_module_kova_tier2_native, should_auto_tier2, compute_canon_type_ids,
 }
 
 pub linear record NativeInstance {
@@ -30,11 +30,16 @@ impl NativeInstance {
         NativeInstance.instantiate_with_tier(vm, metered, fuel, if metered { 1 } else { 0 })
     }
 
-    pub fn instantiate_with_tier(vm ValidatedModule, metered Bool, fuel Int, tier_mode Int) Result[NativeInstance, WasmError] {
+    pub fn instantiate_with_tier(
+        vm ValidatedModule,
+        metered Bool,
+        fuel Int,
+        tier_mode Int
+    ) Result[NativeInstance, WasmError] {
         let arch = host_arch()
         let try_t2 = !metered && (tier_mode == 2 || (tier_mode == 0 && should_auto_tier2(vm, arch)))
         var uses_pinned = false
-        let (meta, pub_code) = if try_t2 {
+        let (meta, pub_code_init) = if try_t2 {
             match compile_module_kova_tier2_native(vm, 4) {
                 Ok((m2, c2)) => {
                     uses_pinned = true
@@ -50,6 +55,7 @@ impl NativeInstance {
         } else {
             compile_module_arm64_ex(vm, metered)?
         }
+        var pub_code = pub_code_init
         let has_mem = vm.raw.memories.len() > 0
         let page_bytes = if has_mem { vm.raw.memories[0].limits.page_bytes() } else { 65536 }
         let mem_bytes = if has_mem { vm.raw.memories[0].limits.min * page_bytes } else { 0 }
@@ -94,12 +100,60 @@ impl NativeInstance {
             di += 1
         }
 
-        // Initialize globals (including WasmGC struct.new / array.new_fixed global initializers!)
+        // Initialize globals (including f32/f64/v128 and WasmGC struct.new / array.new_fixed global initializers!)
         var gi = 0
         while gi < vm.raw.globals.len() {
-            let gval = eval_native_const(vm.raw.globals[gi].init_expr, vm, ctx)
-            ctx.set_global(gi, gval, 0u64)
+            let (glo, ghi) = eval_native_const_pair(vm.raw.globals[gi].init_expr, vm, ctx)
+            ctx.set_global(gi, glo, ghi)
             gi += 1
+        }
+
+        // Initialize table 0 & active element segments for native `call_indirect` (Tier-1 & Tier-2!)
+        if vm.raw.tables.len() > 0 {
+            let tlen = vm.raw.tables[0].ty.limits.min
+            if tlen > 0 {
+                ctx.table0_init(tlen)
+            }
+            let canon_ids = compute_canon_type_ids(vm)
+            let base_addr = pub_code.base_addr()
+            let n_imps = vm.raw.num_imported_funcs
+            var eli = 0
+            while eli < vm.raw.elems.len() {
+                let es = vm.raw.elems[eli]
+                if (es.mode as Int) == (SegmentMode.Active as Int) && es.table_idx == 0 {
+                    let toff = (eval_native_const(es.offset_expr, vm, ctx) as UInt32) as Int
+                    if es.uses_exprs {
+                        var k = 0
+                        while k < es.init_exprs.len() {
+                            let fidx = eval_elem_func_idx(es.init_exprs[k])
+                            let local_f = fidx - n_imps
+                            if fidx >= 0 && toff + k >= 0 && toff + k < tlen && local_f >= 0
+                                && local_f < meta.func_internal_offsets.len()
+                                && (uses_pinned || meta.supported[local_f]) {
+                                let tidx = vm.func_type_index(fidx)
+                                let cid = if tidx >= 0 && tidx < canon_ids.len() { canon_ids[tidx] } else { 0 }
+                                ctx.table0_set(toff + k, base_addr + meta.func_internal_offsets[local_f], cid)
+                            }
+                            k += 1
+                        }
+                    } else {
+                        var k = 0
+                        while k < es.func_indices.len() {
+                            let fidx = es.func_indices[k]
+                            let local_f = fidx - n_imps
+                            if toff + k >= 0 && toff + k < tlen && local_f >= 0
+                                && local_f < meta.func_internal_offsets.len()
+                                && (uses_pinned || meta.supported[local_f]) {
+                                let tidx = vm.func_type_index(fidx)
+                                let cid = if tidx >= 0 && tidx < canon_ids.len() { canon_ids[tidx] } else { 0 }
+                                ctx.table0_set(toff + k, base_addr + meta.func_internal_offsets[local_f], cid)
+                            }
+                            k += 1
+                        }
+                    }
+                }
+                eli += 1
+            }
         }
 
         if metered {
@@ -107,11 +161,11 @@ impl NativeInstance {
         }
 
         Ok(NativeInstance {
-            module = vm,
-            meta = meta,
-            code = pub_code,
-            ctx = ctx,
-            uses_pinned = uses_pinned,
+                module = vm,
+                meta = meta,
+                code = pub_code,
+                ctx = ctx,
+                uses_pinned = uses_pinned,
         })
     }
 
@@ -170,16 +224,51 @@ impl NativeInstance {
     }
 }
 
+pure fn eval_elem_func_idx(code List[Instr]) Int {
+    var i = 0
+    while i < code.len() {
+        let op = code[i].op
+        if op == OP_END { break }
+        if op == OP_REF_FUNC { return code[i].imm_a as Int }
+        if op == OP_REF_NULL { return -1 }
+        i += 1
+    }
+    -1
+}
+
 fn eval_native_const(code List[Instr], vm ValidatedModule, inout ctx NativeCtx) UInt64 {
+    let (lo, _) = eval_native_const_pair(code, vm, ctx)
+    lo
+}
+
+fn eval_native_const_pair(code List[Instr], vm ValidatedModule, inout ctx NativeCtx) (UInt64, UInt64) {
     var stk List[UInt64] = []
+    var stk_hi List[UInt64] = []
     var i = 0
     while i < code.len() {
         let ins = code[i]
         let op = ins.op
         if op == OP_END { break }
-        else if op == OP_I32_CONST { stk.push((ins.imm_a as UInt64) & 0xFFFFFFFFu64) }
-        else if op == OP_I64_CONST { stk.push(ins.imm_a as UInt64) }
-        else if op == OP_REF_NULL { stk.push(0u64) }
+        else if op == OP_I32_CONST || op == OP_F32_CONST {
+            stk.push((ins.imm_a as UInt64) & 0xFFFFFFFFu64)
+            stk_hi.push(0u64)
+        }
+        else if op == OP_I64_CONST || op == OP_F64_CONST {
+            stk.push(ins.imm_a as UInt64)
+            stk_hi.push(0u64)
+        }
+        else if (op as Int) == (OP_BASE_FD as Int) + 12 {
+            stk.push(ins.imm_a as UInt64)
+            stk_hi.push(ins.imm_b as UInt64)
+        }
+        else if op == OP_REF_NULL {
+            stk.push(0u64)
+            stk_hi.push(0u64)
+        }
+        else if op == OP_REF_FUNC {
+            stk.push(ins.imm_a as UInt64)
+            stk_hi.push(0u64)
+        }
         else if op == OP_STRUCT_NEW {
             let tidx = ins.imm_a as Int
             let fcnt = if tidx >= 0 && tidx < vm.raw.types.len() { vm.raw.types[tidx].fields.len() } else { 0 }
@@ -192,9 +281,13 @@ fn eval_native_const(code List[Instr], vm ValidatedModule, inout ctx NativeCtx) 
                 }
                 k += 1
             }
-            while stk.len() > base && base >= 0 { discard stk.pop() }
+            while stk.len() > base && base >= 0 {
+                discard stk.pop()
+                discard stk_hi.pop()
+            }
             let h = ctx.gc_alloc(3u32, tidx as UInt32, fields)
             stk.push(h)
+            stk_hi.push(0u64)
         } else if op == OP_ARRAY_NEW_FIXED {
             let tidx = ins.imm_a as Int
             let cnt = ins.imm_b as Int
@@ -207,11 +300,15 @@ fn eval_native_const(code List[Instr], vm ValidatedModule, inout ctx NativeCtx) 
                 }
                 k += 1
             }
-            while stk.len() > base && base >= 0 { discard stk.pop() }
+            while stk.len() > base && base >= 0 {
+                discard stk.pop()
+                discard stk_hi.pop()
+            }
             let h = ctx.gc_alloc(4u32, tidx as UInt32, elems)
             stk.push(h)
+            stk_hi.push(0u64)
         }
         i += 1
     }
-    if stk.len() > 0 { stk[stk.len() - 1] } else { 0u64 }
+    if stk.len() > 0 { (stk[stk.len() - 1], stk_hi[stk.len() - 1]) } else { (0u64, 0u64) }
 }
