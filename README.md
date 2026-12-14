@@ -91,8 +91,8 @@ Measured directly via `./bin/wasmvm spectest` and `./bin/wasmvm run` against the
 ## Live Head-to-Head Benchmarks
 
 Both benchmark harnesses cache results by SHA-256 of the runtime binary and benchmark `.wasm`/input in `.bench-cache/results_cache.json` (unchanged baselines are reused automatically; pass `--refresh taut-llvm,taut-kova` or `--force` to re-run):
-- **Authoritative Suites (CoreMark 1.0 + Bytecode Alliance Sightglass)**: `python3 scripts/bench_authoritative.py --suite all`
-- **22-Workload Core/SIMD/GC/Threads/SHA-256 Suite**: `python3 scripts/bench_compare.py`
+- **Authoritative Suites (CoreMark 1.0 + Bytecode Alliance Sightglass)**: `taut run tools/bench/main.taut -- --suite all`
+- **Single-Workload Micro Benchmark CLI**: `./bin/wasmvm-kova bench --backend native --export run <file.wasm> <seed> <iters>`
 
 ### 1. Official CoreMark 1.0 Wasm (`Iterations/Sec`; higher is better)
 

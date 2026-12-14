@@ -1,0 +1,341 @@
+name: WasmVM CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  WASM_TOOLS_VERSION: "1.264.0"
+  BENCH_FIXTURES_SHA: "aff370714578d7c8a4579b247d7a76af2962a0b6"
+  SPEC_CORE3_SHA: "9d36019973201a19f9c9ebb0f10828b2fe2374aa"
+  WASI_TESTSUITE_SHA: "3db7f5d1bf71ef31024aa153807e2f243b2e6d24"
+  WASI_THREADS_SHA: "f8ea03cc0ffbde143415e945497de112f6f9fd53"
+
+jobs:
+  ci:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS ARM64 (Kova + LLVM AOT + Core 3.0 + WASI P1 + Threads)
+            runner: macos-15
+            wasm_tools_arch: aarch64-macos
+            run_kova: "true"
+            run_xcheck: "true"
+          - name: Linux x86_64 (Kova + LLVM AOT + Core 3.0 + WASI P1 + Threads)
+            runner: ubuntu-24.04
+            wasm_tools_arch: x86_64-linux
+            run_kova: "true"
+            run_xcheck: "false"
+          - name: Linux ARM64 (LLVM AOT + Core 3.0 + WASI P1 + Threads)
+            runner: ubuntu-24.04-arm
+            wasm_tools_arch: aarch64-linux
+            run_kova: "false"
+            run_xcheck: "false"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Taut & Kova Toolchain (taut-kit)
+        id: toolchain
+        uses: taut-lang/taut-kit/.github/actions/setup-taut-kova@main
+        with:
+          require-libkova: ${{ matrix.run_kova }}
+          libkova-env-var: TAUT_WASMVM_LIBKOVA
+
+      - name: Cache Taut incremental verification & object cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/taut-cache
+          key: taut-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ steps.toolchain.outputs.kova_sha_short }}-${{ github.sha }}
+          restore-keys: |
+            taut-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.taut_sha_short }}-${{ steps.toolchain.outputs.kova_sha_short }}-
+
+      - name: Policy Ratchet Gate (Zero .py, <= 1500 LOC/.taut, Slim C TCB)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY_FILES=$(find . -name '*.py' -not -path './.git/*' -not -path './.bench-cache/*')
+          if [ -n "$PY_FILES" ]; then
+            echo "ERROR: Python files are forbidden in wasmvm:"
+            echo "$PY_FILES"
+            exit 1
+          fi
+          if [ -f engine/memory/shared_mem.c ]; then
+            echo "ERROR: engine/memory/shared_mem.c must remain deleted (replaced by std.sync.futex)"
+            exit 1
+          fi
+          WX_LINES=$(wc -l < platform/native/wx_shim.c)
+          if [ "$WX_LINES" -ge 350 ]; then
+            echo "ERROR: platform/native/wx_shim.c exceeds 350 LOC ($WX_LINES lines)"
+            exit 1
+          fi
+          MAX_LOC=0
+          MAX_FILE=""
+          while IFS= read -r f; do
+            n=$(wc -l < "$f")
+            if [ "$n" -gt "$MAX_LOC" ]; then
+              MAX_LOC=$n
+              MAX_FILE=$f
+            fi
+            if [ "$n" -gt 1500 ]; then
+              echo "ERROR: $f exceeds 1500 LOC ($n lines)"
+              exit 1
+            fi
+          done < <(find . -name '*.taut' -not -path './.git/*' -not -path './target/*')
+          if grep -rn '/Users/' --include='*.taut' . >/dev/null 2>&1; then
+            echo "ERROR: Hardcoded /Users/ paths are forbidden in .taut sources:"
+            grep -rn '/Users/' --include='*.taut' .
+            exit 1
+          fi
+          echo "POLICY GATE PASS: 0 .py, 0 /Users/ paths, 0 shared_mem.c, wx_shim.c=${WX_LINES}L (<350), max .taut=${MAX_LOC}L ($MAX_FILE <=1500)"
+
+      - name: Format Check
+        shell: bash
+        run: taut fmt --check .
+
+      - name: Formal Verification (L0Fast + L1-Z3 + Cross-Target + L2-b ModelCheck)
+        shell: bash
+        run: |
+          set -euo pipefail
+          taut check cmd/wasmvm
+          taut check tools/bench/main.taut
+          if [ "${{ matrix.run_xcheck }}" = "true" ]; then
+            for tgt in linux-x86_64 linux-arm64; do
+              taut check --target "$tgt" cmd/wasmvm
+            done
+          fi
+          taut modelcheck protocols/protocols.taut
+
+      - name: Cache Benchmark Test Fixtures (cpunion/wasmvm)
+        id: bench_fixtures_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/bench-fixtures
+          key: wasmvm-bench-fixtures-v1-${{ env.BENCH_FIXTURES_SHA }}
+
+      - name: Fetch Pinned Benchmark Test Fixtures (sparse, on cache miss)
+        if: steps.bench_fixtures_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEST="${{ runner.temp }}/bench-fixtures"
+          rm -rf "$DEST"
+          git init -q "$DEST"
+          git -C "$DEST" remote add origin https://github.com/cpunion/wasmvm.git
+          git -C "$DEST" sparse-checkout init --cone
+          git -C "$DEST" sparse-checkout set \
+            benchmarks/embedded/fixtures \
+            benchmarks/modern \
+            benchmarks/applications/fixtures \
+            benchmarks/native
+          git -C "$DEST" fetch -q --depth 1 --filter=blob:none origin "${BENCH_FIXTURES_SHA}"
+          git -C "$DEST" checkout -q FETCH_HEAD
+          rm -rf "$DEST/.git"
+
+      - name: Export WASMVM_BENCH_DIR
+        shell: bash
+        run: echo "WASMVM_BENCH_DIR=${{ runner.temp }}/bench-fixtures/benchmarks" >> "$GITHUB_ENV"
+
+      - name: Workspace Unit Tests (Kova + LLVM AOT Perceus live=0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.run_kova }}" = "true" ]; then
+            taut test --workspace --backend kova
+          fi
+          taut test --workspace --backend aot
+
+      - name: Build Standalone Binaries & Benchmark Tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          if [ "${{ matrix.run_kova }}" = "true" ]; then
+            taut build --backend kova --opt O2 cmd/wasmvm -o bin/wasmvm-kova
+            ./bin/wasmvm-kova version
+            ./bin/wasmvm-kova bench-p3 --requests 50
+          fi
+          taut build --backend llvm --opt O2 cmd/wasmvm -o bin/wasmvm
+          ./bin/wasmvm version
+          ./bin/wasmvm bench-p3 --requests 50
+          taut build --backend llvm --opt O2 tools/bench/main.taut -o bin/wasmvm-bench
+
+      - name: Cache Official Spec Fixtures (Core 3.0 + WASI P1 + wasi-threads + wasm-tools)
+        id: specs_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/wasm-specs-ci
+          key: wasm-specs-v1-${{ matrix.wasm_tools_arch }}-${{ env.WASM_TOOLS_VERSION }}-${{ env.SPEC_CORE3_SHA }}-${{ env.WASI_TESTSUITE_SHA }}-${{ env.WASI_THREADS_SHA }}
+
+      - name: Prepare Pinned Official Spec Suites (on cache miss)
+        if: steps.specs_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="${{ runner.temp }}/wasm-specs-ci"
+          rm -rf "$ROOT"
+          mkdir -p "$ROOT/bin" "$ROOT/core3" "$ROOT/wasi-threads"
+
+          # 1. Prebuilt wasm-tools binary
+          WT_NAME="wasm-tools-${WASM_TOOLS_VERSION}-${{ matrix.wasm_tools_arch }}"
+          curl -fsSL "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VERSION}/${WT_NAME}.tar.gz" \
+            | tar -xz -C "$ROOT"
+          cp "$ROOT/${WT_NAME}/wasm-tools" "$ROOT/bin/wasm-tools"
+          chmod +x "$ROOT/bin/wasm-tools"
+          rm -rf "$ROOT/${WT_NAME}"
+
+          # 2. WebAssembly Core 3.0 spec (`wg-3.0`) -> script.json + .wasm
+          git init -q "$ROOT/spec-src"
+          git -C "$ROOT/spec-src" remote add origin https://github.com/WebAssembly/spec.git
+          git -C "$ROOT/spec-src" fetch -q --depth 1 origin "${SPEC_CORE3_SHA}"
+          git -C "$ROOT/spec-src" checkout -q FETCH_HEAD
+          for w in $(find "$ROOT/spec-src/test/core" -name '*.wast' | sort); do
+            rel="${w#$ROOT/spec-src/test/core/}"
+            slug=$(echo "${rel%.wast}" | tr '/' '_')
+            out="$ROOT/core3/$slug"
+            mkdir -p "$out"
+            "$ROOT/bin/wasm-tools" json-from-wast --wasm-dir "$out" -o "$out/script.json" "$w"
+          done
+          rm -rf "$ROOT/spec-src"
+
+          # 3. Official WASI P1 testsuite (`prod/testsuite-all`)
+          git init -q "$ROOT/wasi-p1"
+          git -C "$ROOT/wasi-p1" remote add origin https://github.com/WebAssembly/wasi-testsuite.git
+          git -C "$ROOT/wasi-p1" fetch -q --depth 1 origin "${WASI_TESTSUITE_SHA}"
+          git -C "$ROOT/wasi-p1" checkout -q FETCH_HEAD
+          rm -rf "$ROOT/wasi-p1/.git"
+
+          # 4. Official wasi-threads `.wat` suite -> `.wasm`
+          git init -q "$ROOT/threads-src"
+          git -C "$ROOT/threads-src" remote add origin https://github.com/WebAssembly/wasi-threads.git
+          git -C "$ROOT/threads-src" fetch -q --depth 1 origin "${WASI_THREADS_SHA}"
+          git -C "$ROOT/threads-src" checkout -q FETCH_HEAD
+          for wat in "$ROOT/threads-src/test/testsuite/"*.wat; do
+            base=$(basename "$wat" .wat)
+            "$ROOT/bin/wasm-tools" parse "$wat" -o "$ROOT/wasi-threads/${base}.wasm"
+            if [ -f "$ROOT/threads-src/test/testsuite/${base}.json" ]; then
+              cp "$ROOT/threads-src/test/testsuite/${base}.json" "$ROOT/wasi-threads/${base}.json"
+            fi
+          done
+          rm -rf "$ROOT/threads-src"
+
+      - name: Run Official Core 3.0, WASI P1 & wasi-threads Conformance Suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="${{ runner.temp }}/wasm-specs-ci"
+          BINS=("./bin/wasmvm")
+          if [ "${{ matrix.run_kova }}" = "true" ]; then
+            BINS=("./bin/wasmvm-kova" "./bin/wasmvm")
+          fi
+
+          for BIN in "${BINS[@]}"; do
+            echo "=== Conformance: $BIN ==="
+
+            # 1. Core 3.0
+            c_ok=0
+            c_fail=0
+            for s in "$ROOT"/core3/*/script.json; do
+              set +e
+              sout=$("$BIN" spectest --profile core3 "$s" 2>&1)
+              rc=$?
+              set -e
+              if [ "$rc" -eq 0 ]; then
+                c_ok=$((c_ok + 1))
+              else
+                echo "CORE3 FAIL: $(basename "$(dirname "$s")") (rc=$rc): $sout"
+                c_fail=$((c_fail + 1))
+              fi
+            done
+            echo "[$BIN] Core 3.0: ${c_ok} PASS, ${c_fail} FAIL"
+            [ "$c_fail" -eq 0 ]
+
+            # 2. WASI P1 (72 official AssemblyScript + C + Rust tests)
+            p_ok=0
+            p_fail=0
+            for suite in assemblyscript c rust; do
+              sdir="$ROOT/wasi-p1/tests/$suite/testsuite/wasm32-wasip1"
+              for w in "$sdir"/*.wasm; do
+                jf="${w%.wasm}.json"
+                exp_rc=0
+                has_out=0
+                exp_out=""
+                cmd=("$BIN" run --wasi)
+                td=""
+                if [ -f "$jf" ]; then
+                  exp_rc=$(jq -r '.exit_code // 0' "$jf")
+                  if jq -e 'has("stdout")' "$jf" >/dev/null; then
+                    has_out=1
+                    exp_out=$(jq -r '.stdout' "$jf")
+                  fi
+                  while IFS= read -r d; do
+                    [ -z "$d" ] && continue
+                    [ -z "$td" ] && td=$(mktemp -d)
+                    if [ -d "$sdir/$d" ]; then
+                      cp -R "$sdir/$d" "$td/$d"
+                    else
+                      mkdir -p "$td/$d"
+                    fi
+                    cmd+=("--dir=${d}=${td}/${d}")
+                  done < <(jq -r '(.dirs // [])[]' "$jf")
+                  while IFS= read -r -d '' kv; do
+                    cmd+=("--env" "$kv")
+                  done < <(jq -j '(.env // {}) | to_entries[] | "\(.key)=\(.value)\u0000"' "$jf")
+                fi
+                cmd+=("$w")
+                if [ -f "$jf" ]; then
+                  while IFS= read -r -d '' a; do
+                    cmd+=("$a")
+                  done < <(jq -j '(.args // [])[] | "\(tostring)\u0000"' "$jf")
+                fi
+                set +e
+                out=$("${cmd[@]}" 2>/tmp/wasip1_err.txt)
+                rc=$?
+                set -e
+                [ -n "$td" ] && rm -rf "$td"
+                if [ "$rc" -eq "$exp_rc" ] && { [ "$has_out" -eq 0 ] || [ "$out" = "$exp_out" ]; }; then
+                  p_ok=$((p_ok + 1))
+                else
+                  echo "WASI-P1 FAIL: $suite/$(basename "$w") rc=$rc (exp $exp_rc)"
+                  head -c 160 /tmp/wasip1_err.txt; echo
+                  p_fail=$((p_fail + 1))
+                fi
+              done
+            done
+            echo "[$BIN] WASI P1: ${p_ok} PASS, ${p_fail} FAIL"
+            [ "$p_fail" -eq 0 ]
+
+            # 3. wasi-threads (14 official .wat tests)
+            t_ok=0
+            t_fail=0
+            for w in "$ROOT"/wasi-threads/*.wasm; do
+              jf="${w%.wasm}.json"
+              exp_rc=0
+              [ -f "$jf" ] && exp_rc=$(jq -r '.exit_code // 0' "$jf")
+              set +e
+              "$BIN" run --wasi --wasi-threads "$w" >/dev/null 2>&1
+              rc=$?
+              set -e
+              if [ "$rc" -eq "$exp_rc" ]; then
+                t_ok=$((t_ok + 1))
+              else
+                echo "THREADS FAIL: $(basename "$w") rc=$rc (exp $exp_rc)"
+                t_fail=$((t_fail + 1))
+              fi
+            done
+            echo "[$BIN] wasi-threads: ${t_ok} PASS, ${t_fail} FAIL"
+            [ "$t_fail" -eq 0 ]
+          done

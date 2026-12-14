@@ -1,0 +1,1145 @@
+// Optimizing Native ARM64 (AArch64) JIT Compiler for WebAssembly (Core 2.0 + Core 3.0 + SIMD + GC + Threads).
+// Uses 100% L0Fast-verified `pack_bits[UInt32]` ARM64 encoders (`arm64_enc.taut`) and linear W^X `WritableCodeBuf`.
+//
+// Key Optimizations:
+//   - 8 GiB virtual guard-page Wasm32 linear memory: 1-instruction `LDR/STR [x19, w_addr, UXTW]` (0 software bounds checks!)
+//   - Frequency-sorted local register allocator: up to 15 hardware GPR locals + 16 NEON/FP locals in leaf functions!
+//   - Deferred shifted/rotated operands (`VK_SHIFTED`) -> 1-cycle ARM64 `EOR/ORR/AND Wd, Wn, Wm, ROR/LSR/LSL #imm`!
+//   - 1-cycle ARM64 bitmask immediate `AND Wd, Wn, #((1<<k)-1)` & `REV Wd, Wn` byte-swap fusion!
+//   - Direct-to-local destination fusion (`ADD w_loc, w_loc, #1` with 0 copy MOVs!)
+//   - Direct bump-pointer tagged WasmGC (`i31` = `(x<<1)|1`, 2-insn `struct.get/set`, 6-insn `struct.new` + slab slow-path)!
+//   - Native ARM64 LSE atomics (`LDADDAL`/`LDSETAL`/`LDEORAL`) + inline 0-waiter `notify` & `LDAR+CMP` `wait32` fast paths!
+//   - Native scalar `f64` (d0..d7 / d16..d31) & 128-bit NEON `v128` (v0..v7 / v16..v31) codegen!
+
+import wasmvm.wasm.{WasmError, TrapCode, ValKind, ValType, CompKind, FuncIdx, TypeIdx, PcIdx, RegIdx, NO_TYPE, NO_PC, NO_REG}
+import wasmvm.core.module.{
+    ValidatedModule, ValidatedFunc, Instr,
+    OP_UNREACHABLE, OP_NOP, OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE, OP_END,
+    OP_BR, OP_BR_IF, OP_BR_TABLE, OP_RETURN, OP_CALL, OP_CALL_INDIRECT, OP_RETURN_CALL, OP_RETURN_CALL_INDIRECT, OP_DROP, OP_SELECT, OP_SELECT_T,
+    OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE, OP_GLOBAL_GET, OP_GLOBAL_SET,
+    OP_I32_LOAD, OP_I64_LOAD, OP_F32_LOAD, OP_F64_LOAD,
+    OP_I32_LOAD8_S, OP_I32_LOAD8_U, OP_I32_LOAD16_S, OP_I32_LOAD16_U,
+    OP_I64_LOAD8_S, OP_I64_LOAD8_U, OP_I64_LOAD16_S, OP_I64_LOAD16_U, OP_I64_LOAD32_S, OP_I64_LOAD32_U,
+    OP_I32_STORE, OP_I64_STORE, OP_F32_STORE, OP_F64_STORE,
+    OP_I32_STORE8, OP_I32_STORE16, OP_I64_STORE8, OP_I64_STORE16, OP_I64_STORE32,
+    OP_MEMORY_SIZE, OP_MEMORY_GROW, OP_MEMORY_COPY, OP_MEMORY_FILL,
+    OP_I32_CONST, OP_I64_CONST, OP_F64_CONST,
+    OP_I32_EQZ, OP_I32_EQ, OP_I32_NE, OP_I32_LT_S, OP_I32_LT_U, OP_I32_GT_S, OP_I32_GT_U, OP_I32_LE_S, OP_I32_LE_U, OP_I32_GE_S, OP_I32_GE_U,
+    OP_I64_EQZ, OP_I64_EQ, OP_I64_NE, OP_I64_LT_S, OP_I64_LT_U, OP_I64_GT_S, OP_I64_GT_U, OP_I64_LE_S, OP_I64_LE_U, OP_I64_GE_S, OP_I64_GE_U,
+    OP_I32_CLZ, OP_I32_CTZ, OP_I32_POPCNT, OP_I32_ADD, OP_I32_SUB, OP_I32_MUL, OP_I32_DIV_S, OP_I32_DIV_U, OP_I32_REM_S, OP_I32_REM_U,
+    OP_I32_AND, OP_I32_OR, OP_I32_XOR, OP_I32_SHL, OP_I32_SHR_S, OP_I32_SHR_U, OP_I32_ROTL, OP_I32_ROTR,
+    OP_I64_CLZ, OP_I64_CTZ, OP_I64_POPCNT, OP_I64_ADD, OP_I64_SUB, OP_I64_MUL, OP_I64_DIV_S, OP_I64_DIV_U, OP_I64_REM_S, OP_I64_REM_U,
+    OP_I64_AND, OP_I64_OR, OP_I64_XOR, OP_I64_SHL, OP_I64_SHR_S, OP_I64_SHR_U, OP_I64_ROTL, OP_I64_ROTR,
+    OP_F32_MIN, OP_F32_MAX, OP_F64_ADD, OP_F64_SUB, OP_F64_MUL, OP_F64_DIV, OP_F64_MIN, OP_F64_MAX,
+    OP_I32_WRAP_I64, OP_I32_TRUNC_F32_S, OP_I32_TRUNC_F32_U, OP_I32_TRUNC_F64_S, OP_I32_TRUNC_F64_U,
+    OP_I64_EXTEND_I32_S, OP_I64_EXTEND_I32_U, OP_I64_TRUNC_F32_S, OP_I64_TRUNC_F32_U, OP_I64_TRUNC_F64_S, OP_I64_TRUNC_F64_U,
+    OP_F64_CONVERT_I32_S, OP_F64_CONVERT_I32_U,
+    OP_I32_EXTEND8_S, OP_I32_EXTEND16_S, OP_I64_EXTEND8_S, OP_I64_EXTEND16_S, OP_I64_EXTEND32_S,
+    OP_REF_NULL, OP_REF_IS_NULL, OP_REF_EQ,
+    OP_BASE_FB, OP_BASE_FD, OP_BASE_FE,
+    OP_STRUCT_NEW, OP_STRUCT_NEW_DEFAULT, OP_STRUCT_GET, OP_STRUCT_SET,
+    OP_ARRAY_NEW_FIXED, OP_ARRAY_GET, OP_ARRAY_SET, OP_ARRAY_LEN, OP_REF_I31, OP_I31_GET_S, OP_I31_GET_U,
+    OP_ATOMIC_NOTIFY, OP_ATOMIC_WAIT32, OP_ATOMIC_FENCE,
+    OP_I32_ATOMIC_LOAD, OP_I64_ATOMIC_LOAD, OP_I32_ATOMIC_STORE, OP_I64_ATOMIC_STORE,
+    OP_I32_ATOMIC_RMW_ADD, OP_I64_ATOMIC_RMW_ADD, OP_I32_ATOMIC_RMW_SUB, OP_I32_ATOMIC_RMW_AND,
+    OP_I32_ATOMIC_RMW_OR, OP_I32_ATOMIC_RMW_XOR, OP_I32_ATOMIC_RMW_XCHG,
+}
+import wasmvm.platform.native.{WritableCodeBuf, PublishedCode}
+
+pure fn emit_jit_scalar_and_mem(
+    inout buf WritableCodeBuf,
+    vm ValidatedModule,
+    ins Instr,
+    code List[Instr],
+    pc Int,
+    n Int,
+    mem0_min_bytes Int,
+    mem0_is_shared Bool,
+    fiber_traps Bool,
+    plan LocalPlan,
+    inout st JitEmitState,
+) Result[Int, WasmError] {
+    let op = ins.op
+    if op == OP_LOCAL_GET {
+        let lidx = ins.imm_a as Int
+        if lidx >= 0 && lidx < plan.val_class.len() {
+            let vc = plan.val_class[lidx]
+            if vc == 1 {
+                st.vstack.push(VSlot { kind = VK_F64_LOCAL, reg = lidx, const_val = 0u64, is64 = true, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+            } else if vc == 2 {
+                st.vstack.push(VSlot { kind = VK_V128_LOCAL, reg = lidx, const_val = 0u64, is64 = true, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+            } else if vc == 3 {
+                st.vstack.push(VSlot { kind = VK_F32_LOCAL, reg = lidx, const_val = 0u64, is64 = false, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+            } else {
+                st.vstack.push(VSlot { kind = VK_LOCAL, reg = lidx, const_val = 0u64, is64 = false, ubound = st.local_ubound[lidx], shift_kind = 0, shift_amt = 0, nonnull = plan.local_nonnull[lidx] })
+            }
+            return Ok(1)
+        }
+        return Ok(JIT_OP_UNSUPPORTED)
+    }
+    if op == OP_LOCAL_SET || op == OP_LOCAL_TEE {
+        let lidx = ins.imm_a as Int
+        if lidx < 0 || lidx >= plan.val_class.len() { return Ok(JIT_OP_UNSUPPORTED) }
+        let v = pop_vslot(st.vstack)
+        flush_local_aliases(buf, st.vstack, lidx, plan)
+        st.invalidate_local(lidx)
+        let vc = plan.val_class[lidx]
+        if vc == 1 {
+            let hr = plan.hw_reg[lidx]
+            if hr >= 0 {
+                let dr = read_f64_reg(buf, v, hr & 31, plan)
+                if dr != (hr & 31) { buf.emit_u32_le(a64_fmov_d_d(hr & 31, dr)) }
+                if op == OP_LOCAL_TEE {
+                    st.vstack.push(VSlot { kind = VK_F64_LOCAL, reg = lidx, const_val = 0u64, is64 = true, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+                }
+            } else {
+                let dr = read_f64_reg(buf, v, 7, plan)
+                store_local_f64(buf, lidx, dr, plan)
+                if op == OP_LOCAL_TEE {
+                    if st.vstack.len() < MAX_FP_STK_REGS {
+                        push_f64_dst(buf, st.vstack, dr, plan)
+                    } else {
+                        st.vstack.push(VSlot { kind = VK_F64_LOCAL, reg = lidx, const_val = 0u64, is64 = true, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+                    }
+                }
+            }
+        } else if vc == 2 {
+            let hr = plan.hw_reg[lidx]
+            if hr >= 0 {
+                let vr = read_v128_reg(buf, v, hr & 31, plan)
+                if vr != (hr & 31) { buf.emit_u32_le(a64_neon_mov_16b(hr & 31, vr)) }
+                if op == OP_LOCAL_TEE {
+                    st.vstack.push(VSlot { kind = VK_V128_LOCAL, reg = lidx, const_val = 0u64, is64 = true, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+                }
+            } else {
+                let vr = read_v128_reg(buf, v, 7, plan)
+                store_local_v128(buf, lidx, vr, plan)
+                if op == OP_LOCAL_TEE {
+                    if st.vstack.len() < MAX_FP_STK_REGS {
+                        push_v128_dst(buf, st.vstack, vr, plan)
+                    } else {
+                        st.vstack.push(VSlot { kind = VK_V128_LOCAL, reg = lidx, const_val = 0u64, is64 = true, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+                    }
+                }
+            }
+        } else if vc == 3 {
+            let hr = plan.hw_reg[lidx]
+            if hr >= 0 {
+                let sr = read_f32_reg(buf, v, hr & 31, plan)
+                if sr != (hr & 31) { buf.emit_u32_le(a64_fmov_s_s(hr & 31, sr)) }
+                if op == OP_LOCAL_TEE {
+                    st.vstack.push(VSlot { kind = VK_F32_LOCAL, reg = lidx, const_val = 0u64, is64 = false, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+                }
+            } else {
+                let sr = read_f32_reg(buf, v, 7, plan)
+                store_local_f32(buf, lidx, sr, plan)
+                if op == OP_LOCAL_TEE {
+                    if st.vstack.len() < MAX_FP_STK_REGS {
+                        push_f32_dst(buf, st.vstack, sr, plan)
+                    } else {
+                        st.vstack.push(VSlot { kind = VK_F32_LOCAL, reg = lidx, const_val = 0u64, is64 = false, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+                    }
+                }
+            }
+        } else {
+            let hr = plan.hw_reg[lidx]
+            st.local_ubound[lidx] = v.ubound
+            if hr >= 0 {
+                materialize_to(buf, v, hr & 31, plan)
+                if op == OP_LOCAL_TEE {
+                    st.vstack.push(VSlot { kind = VK_LOCAL, reg = lidx, const_val = 0u64, is64 = v.is64, ubound = v.ubound, shift_kind = 0, shift_amt = 0, nonnull = plan.local_nonnull[lidx] })
+                }
+            } else {
+                let r = read_slot_reg(buf, v, 13, plan)
+                store_local_gpr(buf, lidx, r, plan)
+                if op == OP_LOCAL_TEE {
+                    if v.kind == VK_CONST32 || v.kind == VK_CONST64 {
+                        st.vstack.push(v)
+                    } else if st.vstack.len() < plan.max_stk_regs {
+                        push_gpr_dst(buf, st.vstack, r, v.is64, v.ubound, plan.local_nonnull[lidx], plan)
+                    } else {
+                        st.vstack.push(VSlot { kind = VK_LOCAL, reg = lidx, const_val = 0u64, is64 = v.is64, ubound = v.ubound, shift_kind = 0, shift_amt = 0, nonnull = plan.local_nonnull[lidx] })
+                    }
+                }
+            }
+        }
+        return Ok(1)
+    }
+    if op == OP_I32_CONST {
+        let u = (ins.imm_a as UInt64) & 0xFFFFFFFFu64
+        st.vstack.push(mk_const32_slot(u, u as Int64))
+        return Ok(1)
+    }
+    if op == OP_I64_CONST {
+        let u = ins.imm_a as UInt64
+        let ub = if (u as Int64) >= 0i64 { u as Int64 } else { -1i64 }
+        st.vstack.push(mk_const64_slot(u, ub))
+        return Ok(1)
+    }
+    if op == OP_F64_CONST {
+        st.vstack.push(VSlot { kind = VK_F64_CONST, reg = 0, const_val = ins.imm_a as UInt64, is64 = true, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+        return Ok(1)
+    }
+    if op == OP_DROP {
+        discard pop_vslot(st.vstack)
+        return Ok(1)
+    }
+    if op == OP_SELECT || op == OP_SELECT_T {
+        let cond = pop_vslot(st.vstack)
+        let v2 = pop_vslot(st.vstack)
+        let v1 = pop_vslot(st.vstack)
+        let rc = read_slot_reg(buf, cond, 15, plan)
+        if is_f64_slot(v1) {
+            let dst = alloc_fp_dst(st.vstack.len())
+            let d1 = read_f64_reg(buf, v1, 6, plan)
+            let d2 = read_f64_reg(buf, v2, 7, plan)
+            buf.emit_u32_le(a64_cmp_imm(false, rc, 0))
+            buf.emit_u32_le(a64_fcsel(true, dst, d1, d2, COND_NE))
+            push_f64_dst(buf, st.vstack, dst, plan)
+        } else if is_f32_slot(v1) {
+            let dst = alloc_fp_dst(st.vstack.len())
+            let s1 = read_f32_reg(buf, v1, 6, plan)
+            let s2 = read_f32_reg(buf, v2, 7, plan)
+            buf.emit_u32_le(a64_cmp_imm(false, rc, 0))
+            buf.emit_u32_le(a64_fcsel(false, dst, s1, s2, COND_NE))
+            push_f32_dst(buf, st.vstack, dst, plan)
+        } else {
+            let r1 = if (v1.kind == VK_CONST32 || v1.kind == VK_CONST64) && v1.const_val == 0u64 { 31 }
+            else { read_slot_reg(buf, v1, 13, plan) }
+            let r2 = if (v2.kind == VK_CONST32 || v2.kind == VK_CONST64) && v2.const_val == 0u64 { 31 }
+            else { read_slot_reg(buf, v2, 14, plan) }
+            buf.emit_u32_le(a64_cmp_imm(false, rc, 0))
+            if pc + 1 < n && (code[pc + 1].op == OP_LOCAL_SET || code[pc + 1].op == OP_LOCAL_TEE) {
+                let tl = code[pc + 1].imm_a as Int
+                if tl >= 0 && tl < plan.hw_reg.len() && plan.hw_reg[tl] >= 0 && plan.val_class[tl] == 0 {
+                    let lr = plan.hw_reg[tl] & 31
+                    if !reg_is_live_on_vstack(st.vstack, lr, plan) {
+                        buf.emit_u32_le(a64_csel(true, lr, r1, r2, COND_NE))
+                        st.local_ubound[tl] = -1i64
+                        st.invalidate_local(tl)
+                        if code[pc + 1].op == OP_LOCAL_TEE {
+                            st.vstack.push(VSlot { kind = VK_LOCAL, reg = tl, const_val = 0u64, is64 = v1.is64, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+                        }
+                        return Ok(2)
+                    }
+                }
+            }
+            let dst = alloc_gpr_dst(st.vstack.len(), plan)
+            buf.emit_u32_le(a64_csel(true, dst, r1, r2, COND_NE))
+            push_gpr_dst(buf, st.vstack, dst, v1.is64, -1i64, false, plan)
+        }
+        return Ok(1)
+    }
+    if op >= OP_I32_ADD && op <= OP_I32_ROTR && (op < 0x6Du16 || op > 0x70u16) {
+        if st.priv_loop_addr >= 0 && pc + 1 < n && code[pc + 1].op == OP_I32_STORE {
+            let b_s = pop_vslot(st.vstack)
+            let a_s = pop_vslot(st.vstack)
+            emit_i32_binop_into(buf, op, a_s, b_s, 16, plan)
+            st.vstack.push(mk_reg_slot(16, false, -1i64))
+        } else {
+            emit_i32_binop(buf, op, st.vstack, plan)
+        }
+        return Ok(1)
+    }
+    if op >= OP_I64_ADD && op <= OP_I64_ROTR && (op < 0x7Fu16 || op > 0x82u16) {
+        emit_i64_binop(buf, op, st.vstack, plan)
+        return Ok(1)
+    }
+    if op == OP_I32_DIV_S || op == OP_I32_DIV_U || op == OP_I32_REM_S || op == OP_I32_REM_U ||
+    op == OP_I64_DIV_S || op == OP_I64_DIV_U || op == OP_I64_REM_S || op == OP_I64_REM_U {
+        let is64 = op >= OP_I64_DIV_S
+        let is_signed = op == OP_I32_DIV_S || op == OP_I32_REM_S || op == OP_I64_DIV_S || op == OP_I64_REM_S
+        let is_rem = op == OP_I32_REM_S || op == OP_I32_REM_U || op == OP_I64_REM_S || op == OP_I64_REM_U
+        let b_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let ra = read_slot_reg(buf, a_s, 13, plan)
+        // Fast strength-reduction for 32-bit power-of-2 constant divisors (0 division-unit stall!)
+        if !is64 && b_s.kind == VK_CONST32 {
+            let dv = b_s.const_val as UInt32
+            let sh = single_bit_index32(dv)
+            if sh >= 0 && sh <= 30 {
+                if !is_signed && !is_rem {
+                    if sh == 0 { if dst != ra { buf.emit_u32_le(a64_mov_reg(false, dst, ra)) } }
+                    else { buf.emit_u32_le(a64_ubfm(false, dst, ra, sh, 31)) }
+                    push_gpr_dst(buf, st.vstack, dst, false, (0xFFFFFFFFu64 >> (sh as UInt64)) as Int64, false, plan)
+                    return Ok(1)
+                }
+                if !is_signed && is_rem {
+                    if sh == 0 { buf.emit_u32_le(a64_movz(false, dst, 0, 0)) }
+                    else { buf.emit_u32_le(a64_and_imm32_mask(dst, ra, (sh - 1) & 30)) }
+                    push_gpr_dst(buf, st.vstack, dst, false, ((dv - 1u32) as Int) as Int64, false, plan)
+                    return Ok(1)
+                }
+                if is_signed && sh >= 1 {
+                    let mask = dv - 1u32
+                    buf.emit_u32_le(a64_cmp_imm(false, ra, 0))
+                    if (mask as Int) <= 4095 {
+                        buf.emit_u32_le(a64_add_imm(false, false, 15, ra, (mask as Int) & 4095, false))
+                    } else {
+                        emit_mov_u32(buf, 14, mask)
+                        buf.emit_u32_le(a64_add_reg(false, false, 15, ra, 14))
+                    }
+                    buf.emit_u32_le(a64_csel(false, 15, 15, ra, COND_LT))
+                    if !is_rem {
+                        buf.emit_u32_le(a64_sbfm(false, dst, 15, sh, 31))
+                    } else {
+                        let (bm_r, bm_s) = encode_bitmask32(0xFFFFFFFFu32 ^ mask)
+                        if bm_r >= 0 && bm_r <= 31 && bm_s >= 0 && bm_s <= 30 {
+                            buf.emit_u32_le(a64_logic_imm32(0, 15, 15, bm_r, bm_s))
+                            buf.emit_u32_le(a64_sub_reg(false, false, dst, ra, 15))
+                        } else {
+                            buf.emit_u32_le(a64_sbfm(false, 15, 15, sh, 31))
+                            buf.emit_u32_le(a64_sub_shifted(false, dst, ra, 15, 0, sh))
+                        }
+                    }
+                    push_gpr_dst(buf, st.vstack, dst, false, -1i64, false, plan)
+                    return Ok(1)
+                }
+            }
+        }
+        let rb = read_slot_reg(buf, b_s, 14, plan)
+        emit_cbz_trap(buf, is64, rb, TrapCode.IntegerDivideByZero, st.cold_traps)
+        if is_signed && !is_rem {
+            // Check INT_MIN / -1 -> IntegerOverflow (cold branch, 0 taken branches on hot path!)
+            buf.emit_u32_le(a64_add_imm(is64, true, 31, rb, 1, false)) // CMN rb, #1 (EQ iff rb == -1)
+            let not_m1 = buf.len()
+            buf.emit_u32_le(a64_b_cond(COND_NE, 0))
+            if is64 { emit_mov_u64(buf, 15, 0x8000000000000000u64) }
+            else { emit_mov_u32(buf, 15, 0x80000000u32) }
+            buf.emit_u32_le(a64_cmp_reg(is64, ra, 15))
+            emit_bcond_trap(buf, COND_EQ, TrapCode.IntegerOverflow, st.cold_traps)
+            discard patch_b_cond(buf, not_m1, buf.len(), COND_NE)?
+        }
+        if is_rem {
+            buf.emit_u32_le(a64_div(is64, is_signed, 15, ra, rb))
+            buf.emit_u32_le(a64_msub(is64, dst, 15, rb, ra))
+        } else {
+            buf.emit_u32_le(a64_div(is64, is_signed, dst, ra, rb))
+        }
+        push_gpr_dst(buf, st.vstack, dst, is64, -1i64, false, plan)
+        return Ok(1)
+    }
+    if op == OP_I32_EQZ || op == OP_I64_EQZ {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let ra = read_slot_reg(buf, a_s, 13, plan)
+        buf.emit_u32_le(a64_cmp_imm(op == OP_I64_EQZ, ra, 0))
+        buf.emit_u32_le(a64_cset(false, dst, COND_EQ))
+        push_gpr_dst(buf, st.vstack, dst, false, 1i64, false, plan)
+        return Ok(1)
+    }
+    if (op >= OP_I32_EQ && op <= OP_I32_GE_U) || (op >= OP_I64_EQ && op <= OP_I64_GE_U) {
+        let is64 = op >= OP_I64_EQ
+        let b_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let ra = read_slot_reg(buf, a_s, 13, plan)
+        emit_cmp_slot(buf, is64, ra, b_s, plan)
+        buf.emit_u32_le(a64_cset(false, dst, wasm_cmp_to_a64_cond(op)))
+        push_gpr_dst(buf, st.vstack, dst, false, 1i64, false, plan)
+        return Ok(1)
+    }
+    if op == OP_I32_CLZ || op == OP_I64_CLZ {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let ra = read_slot_reg(buf, a_s, 13, plan)
+        buf.emit_u32_le(a64_clz(op == OP_I64_CLZ, dst, ra))
+        push_gpr_dst(buf, st.vstack, dst, op == OP_I64_CLZ, 64i64, false, plan)
+        return Ok(1)
+    }
+    if op == OP_I32_CTZ || op == OP_I64_CTZ {
+        let is64 = op == OP_I64_CTZ
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let ra = read_slot_reg(buf, a_s, 13, plan)
+        buf.emit_u32_le(a64_rbit(is64, 15, ra))
+        buf.emit_u32_le(a64_clz(is64, dst, 15))
+        push_gpr_dst(buf, st.vstack, dst, is64, 64i64, false, plan)
+        return Ok(1)
+    }
+    if op == OP_I32_POPCNT || op == OP_I64_POPCNT {
+        let is64 = op == OP_I64_POPCNT
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let ra = read_slot_reg(buf, a_s, 13, plan)
+        if !is64 {
+            buf.emit_u32_le(a64_mov_reg(false, 15, ra)) // zero upper 32 bits
+            buf.emit_u32_le(a64_fmov_d_x(6, 15))
+        } else {
+            buf.emit_u32_le(a64_fmov_d_x(6, ra))
+        }
+        buf.emit_u32_le(a64_neon_cnt_8b(6, 6))
+        buf.emit_u32_le(a64_neon_addv_8b(6, 6))
+        buf.emit_u32_le(a64_neon_umov_b0(dst, 6))
+        push_gpr_dst(buf, st.vstack, dst, is64, 64i64, false, plan)
+        return Ok(1)
+    }
+    if op == OP_F64_ADD || op == OP_F64_SUB || op == OP_F64_MUL || op == OP_F64_DIV {
+        let b_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        let da = read_f64_reg(buf, a_s, 6, plan)
+        let db = read_f64_reg(buf, b_s, 7, plan)
+        let op2 = if op == OP_F64_MUL { 0 } else if op == OP_F64_DIV { 1 } else if op == OP_F64_ADD { 2 } else { 3 }
+        buf.emit_u32_le(a64_fbinop(true, op2, dst, da, db))
+        push_f64_dst(buf, st.vstack, dst, plan)
+        return Ok(1)
+    }
+    if op == OP_F64_CONVERT_I32_U || op == OP_F64_CONVERT_I32_S {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_fp_dst(st.vstack.len())
+        let ra = read_slot_reg(buf, a_s, 13, plan)
+        if op == OP_F64_CONVERT_I32_U { buf.emit_u32_le(a64_ucvtf_d_w(dst, ra)) }
+        else { buf.emit_u32_le(a64_scvtf_d_w(dst, ra)) }
+        push_f64_dst(buf, st.vstack, dst, plan)
+        return Ok(1)
+    }
+    if op == OP_I32_WRAP_I64 || op == OP_I64_EXTEND_I32_U || op == OP_I64_EXTEND_I32_S || op == OP_I32_EXTEND8_S
+        || op == OP_I32_EXTEND16_S || op == OP_I64_EXTEND8_S || op == OP_I64_EXTEND16_S || op == OP_I64_EXTEND32_S {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let ra = read_slot_reg(buf, a_s, 13, plan)
+        if op == OP_I32_WRAP_I64 {
+            buf.emit_u32_le(a64_mov_reg(false, dst, ra))
+            push_gpr_dst(buf, st.vstack, dst, false, -1i64, false, plan)
+        } else if op == OP_I64_EXTEND_I32_U {
+            buf.emit_u32_le(a64_mov_reg(false, dst, ra))
+            push_gpr_dst(buf, st.vstack, dst, true, a_s.ubound, false, plan)
+        } else if op == OP_I64_EXTEND_I32_S {
+            buf.emit_u32_le(a64_sbfm(true, dst, ra, 0, 31))
+            push_gpr_dst(buf, st.vstack, dst, true, -1i64, false, plan)
+        } else {
+            let is64 = op >= OP_I64_EXTEND8_S
+            let imms = if op == OP_I32_EXTEND8_S || op == OP_I64_EXTEND8_S { 7 } else if op == OP_I32_EXTEND16_S
+                || op == OP_I64_EXTEND16_S { 15 } else { 31 }
+            buf.emit_u32_le(a64_sbfm(is64, dst, ra, 0, imms))
+            push_gpr_dst(buf, st.vstack, dst, is64, -1i64, false, plan)
+        }
+        return Ok(1)
+    }
+    if op >= OP_I32_LOAD && op <= OP_I64_LOAD32_U {
+        let mem_idx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64) as Int
+        if mem_idx != 0 { return Ok(JIT_OP_UNSUPPORTED) }
+        let moff = ins.imm_a as UInt64
+        let a_s = pop_vslot(st.vstack)
+        if st.priv_loop_addr >= 0 && op == OP_I32_LOAD && moff == 0u64 && a_s.kind == VK_CONST32
+            && (a_s.const_val as Int) == st.priv_loop_addr {
+            st.vstack.push(mk_reg_slot(16, false, -1i64))
+        } else if !mem0_is_shared && op == OP_I32_LOAD8_U && a_s.kind == VK_LOCAL && st.fwd_sc_local == a_s.reg
+            && st.fwd_sc_val_local >= 0 && moff >= st.fwd_sc_off
+            && moff + 1u64 <= st.fwd_sc_off + (st.fwd_sc_width as UInt64) {
+            let delta = (moff - st.fwd_sc_off) as Int
+            let src_r = plan.hw_reg[st.fwd_sc_val_local] & 31
+            let bit_lsb = (delta * 8) & 31
+            if delta == 1 && st.local_ubound[st.fwd_sc_val_local] >= 0i64
+                && st.local_ubound[st.fwd_sc_val_local] <= 65535i64 {
+                st.vstack.push(mk_shifted_slot(src_r, 1, 8))
+            } else {
+                let dst = alloc_gpr_dst(st.vstack.len(), plan)
+                buf.emit_u32_le(a64_ubfm(false, dst, src_r, bit_lsb, (bit_lsb + 7) & 31))
+                push_gpr_dst(buf, st.vstack, dst, false, 255i64, false, plan)
+            }
+        } else {
+            let is_f32 = op == OP_F32_LOAD
+            let is_f64 = op == OP_F64_LOAD
+            let is_fp = is_f32 || is_f64
+            let width = if op == OP_I32_LOAD8_U || op == OP_I32_LOAD8_S || op == OP_I64_LOAD8_U
+                || op == OP_I64_LOAD8_S { 1 }
+            else if op == OP_I32_LOAD16_U || op == OP_I32_LOAD16_S || op == OP_I64_LOAD16_U || op == OP_I64_LOAD16_S {
+                2
+            }
+            else if op == OP_I64_LOAD || is_f64 { 8 }
+            else { 4 }
+            let sz_code = if width == 1 { 0 } else if width == 2 { 1 } else if width == 4 { 2 } else { 3 }
+            let opc = if op == OP_I32_LOAD8_S || op == OP_I32_LOAD16_S { 3 }
+            else if op == OP_I64_LOAD8_S || op == OP_I64_LOAD16_S || op == OP_I64_LOAD32_S { 2 }
+            else { 1 }
+            let ub = if op == OP_I32_LOAD8_U || op == OP_I64_LOAD8_U { 255i64 }
+            else if op == OP_I32_LOAD16_U || op == OP_I64_LOAD16_U { 65535i64 }
+            else { -1i64 }
+            let is64_res = op == OP_I64_LOAD || (op >= OP_I64_LOAD8_S && op <= OP_I64_LOAD32_U)
+            // Direct-to-local scalar load fusion (`load + local.set/tee` -> 0 copy MOVs, 2-insn pointer chase!)
+            if pc + 1 < n && (code[pc + 1].op == OP_LOCAL_SET || code[pc + 1].op == OP_LOCAL_TEE) {
+                let tl = code[pc + 1].imm_a as Int
+                let want_vc = if is_f64 { 1 } else if is_f32 { 3 } else { 0 }
+                if tl >= 0 && tl < plan.hw_reg.len() && plan.hw_reg[tl] >= 0 && plan.val_class[tl] == want_vc {
+                    let lr = plan.hw_reg[tl] & 31
+                    let live = if is_fp { fp_reg_is_live_on_vstack(st.vstack, lr, plan) } else { reg_is_live_on_vstack(st.vstack, lr, plan) }
+                    if !live {
+                        emit_mem_load(
+                            buf,
+                            a_s,
+                            moff,
+                            width,
+                            sz_code,
+                            opc,
+                            lr,
+                            is_fp,
+                            mem0_min_bytes,
+                            plan,
+                            st.ea_local,
+                            st.cold_traps
+                        )
+                        st.invalidate_local(tl)
+                        if !is_fp { st.local_ubound[tl] = ub }
+                        if code[pc + 1].op == OP_LOCAL_TEE {
+                            if is_f64 {
+                                st.vstack.push(VSlot { kind = VK_F64_LOCAL, reg = tl, const_val = 0u64, is64 = true, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+                            } else if is_f32 {
+                                st.vstack.push(VSlot { kind = VK_F32_LOCAL, reg = tl, const_val = 0u64, is64 = false, ubound = -1i64, shift_kind = 0, shift_amt = 0, nonnull = false })
+                            } else {
+                                st.vstack.push(VSlot { kind = VK_LOCAL, reg = tl, const_val = 0u64, is64 = is64_res, ubound = ub, shift_kind = 0, shift_amt = 0, nonnull = false })
+                            }
+                        }
+                        return Ok(2)
+                    }
+                }
+            }
+            let dst = if is_fp { alloc_fp_dst(st.vstack.len()) } else { alloc_gpr_dst(st.vstack.len(), plan) }
+            emit_mem_load(
+                buf,
+                a_s,
+                moff,
+                width,
+                sz_code,
+                opc,
+                dst,
+                is_fp,
+                mem0_min_bytes,
+                plan,
+                st.ea_local,
+                st.cold_traps
+            )
+            if is_f64 {
+                push_f64_dst(buf, st.vstack, dst, plan)
+            } else if is_f32 {
+                push_f32_dst(buf, st.vstack, dst, plan)
+            } else {
+                push_gpr_dst(buf, st.vstack, dst, is64_res, ub, false, plan)
+            }
+        }
+        return Ok(1)
+    }
+    if op >= OP_I32_STORE && op <= OP_I64_STORE32 {
+        let mem_idx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64) as Int
+        if mem_idx != 0 { return Ok(JIT_OP_UNSUPPORTED) }
+        let moff = ins.imm_a as UInt64
+        let v_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let is_f32 = op == OP_F32_STORE
+        let is_f64 = op == OP_F64_STORE
+        let is_fp = is_f32 || is_f64
+        let width = if op == OP_I32_STORE8 || op == OP_I64_STORE8 { 1 }
+        else if op == OP_I32_STORE16 || op == OP_I64_STORE16 { 2 }
+        else if op == OP_I64_STORE || is_f64 { 8 }
+        else { 4 }
+        let sz_code = if width == 1 { 0 } else if width == 2 { 1 } else if width == 4 { 2 } else { 3 }
+        let rv = if is_f64 { read_f64_reg(buf, v_s, 7, plan) }
+        else if is_f32 { read_f32_reg(buf, v_s, 7, plan) }
+        else if (v_s.kind == VK_CONST32 || v_s.kind == VK_CONST64) && v_s.const_val == 0u64 { 31 }
+        else { read_slot_reg(buf, v_s, 13, plan) }
+        if st.priv_loop_addr >= 0 && op == OP_I32_STORE && moff == 0u64 && a_s.kind == VK_CONST32
+            && (a_s.const_val as Int) == st.priv_loop_addr {
+            if rv != 16 { buf.emit_u32_le(a64_mov_reg(false, 16, rv)) }
+        } else {
+            emit_mem_store(buf, a_s, moff, width, sz_code, rv, is_fp, mem0_min_bytes, plan, st.ea_local, st.cold_traps)
+            if st.priv_loop_addr >= 0 {
+                buf.emit_u32_le(a64_ldst_uimm(2, 1, 16, 19, (st.priv_loop_addr / 4) & 4095))
+            }
+        }
+        if !mem0_is_shared {
+            if op == OP_I32_STORE8 && a_s.kind == VK_LOCAL && st.fwd_v_local == a_s.reg && moff == 16u64 {
+                buf.emit_u32_le(a64_neon_ins_b0(7, rv))
+                st.fwd_v_has_b16 = true
+            } else {
+                st.fwd_v_local = -1
+                st.fwd_v_has_b16 = false
+            }
+            if op == OP_I32_STORE8 && a_s.kind == VK_LOCAL && st.fwd_l32_local == a_s.reg && moff == 4u64
+                && st.fwd_l32_lane == 3 {
+                buf.emit_u32_le(a64_neon_ins_b0(7, rv))
+                st.fwd_l32_has_b4 = true
+            } else if !(op == OP_I32_STORE8 && a_s.kind == VK_LOCAL && st.fwd_l32_local == a_s.reg && moff >= 4u64) {
+                st.fwd_l32_local = -1
+                st.fwd_l32_has_b4 = false
+            } else {
+                st.fwd_l32_has_b4 = false
+            }
+            if !is_fp && (width == 2 || width == 4) && a_s.kind == VK_LOCAL && v_s.kind == VK_LOCAL && v_s.reg >= 0
+                && v_s.reg < plan.hw_reg.len() && plan.hw_reg[v_s.reg] >= 0 && plan.val_class[v_s.reg] == 0 {
+                st.fwd_sc_local = a_s.reg
+                st.fwd_sc_off = moff
+                st.fwd_sc_width = width
+                st.fwd_sc_val_local = v_s.reg
+            } else {
+                st.fwd_sc_local = -1
+            }
+        }
+        return Ok(1)
+    }
+    if op == OP_MEMORY_SIZE {
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, dst, 21, 1))
+        if vm.raw.memories.len() > 0 && vm.raw.memories[0].limits.page_size_log2 == 16 {
+            buf.emit_u32_le(a64_ubfm(true, dst, dst, 16, 63))
+        }
+        push_gpr_dst(buf, st.vstack, dst, false, 65536i64, false, plan)
+        return Ok(1)
+    }
+    if op == OP_MEMORY_GROW {
+        st.clear_fwd()
+        let d_s = pop_vslot(st.vstack)
+        spill_live_vstack_for_call(buf, st.vstack, st.vstack.len(), plan)
+        let rd = read_slot_reg(buf, d_s, 1, plan)
+        buf.emit_u32_le(a64_mov_reg(false, 1, rd)) // zero-extend u32 delta -> x1
+        buf.emit_u32_le(a64_mov_reg(true, 0, 21))
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 16, 21, 7))
+        buf.emit_u32_le(a64_blr(16))
+        if !plan.mem0_guarded { buf.emit_u32_le(a64_ldst_uimm(3, 1, 20, 21, 1)) }
+        push_gpr_dst(buf, st.vstack, 0, false, -1i64, false, plan)
+        return Ok(1)
+    }
+    if op == OP_MEMORY_FILL || op == OP_MEMORY_COPY {
+        st.clear_fwd()
+        let len_s = pop_vslot(st.vstack)
+        let val_s = pop_vslot(st.vstack)
+        let dst_s = pop_vslot(st.vstack)
+        let keep_n = st.vstack.len()
+        spill_live_vstack_for_call(buf, st.vstack, keep_n, plan)
+        var bulk_args List[VSlot] = [dst_s, val_s, len_s]
+        // Materialize (dst -> x1, val/src -> x2, len -> x3) safely!
+        let r1 = read_slot_reg(buf, bulk_args[0], 13, plan)
+        if r1 != 13 { buf.emit_u32_le(a64_mov_reg(true, 13, r1)) }
+        let r2 = read_slot_reg(buf, bulk_args[1], 14, plan)
+        if r2 != 14 { buf.emit_u32_le(a64_mov_reg(true, 14, r2)) }
+        let r3 = read_slot_reg(buf, bulk_args[2], 15, plan)
+        if r3 != 15 { buf.emit_u32_le(a64_mov_reg(true, 15, r3)) }
+        buf.emit_u32_le(a64_mov_reg(true, 0, 21))
+        buf.emit_u32_le(a64_mov_reg(true, 1, 13))
+        buf.emit_u32_le(a64_mov_reg(true, 2, 14))
+        buf.emit_u32_le(a64_mov_reg(true, 3, 15))
+        let fn_slot = if op == OP_MEMORY_COPY { 25 } else { 16 }
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 16, 21, fn_slot))
+        buf.emit_u32_le(a64_blr(16))
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 15, 21, 10))
+        discard emit_check_ctx_trap(buf, fiber_traps, st.trap_patches)?
+        return Ok(1)
+    }
+    if op == OP_GLOBAL_GET {
+        let gidx = ins.imm_a as Int
+        let hgi = find_hoisted_global_idx(plan, gidx)
+        if hgi >= 0 {
+            let greg = plan.hoisted_global_regs[hgi] & 31
+            if plan.hoisted_global_nonnull[hgi] { st.vstack.push(mk_nonnull_reg_slot(greg, true)) }
+            else { st.vstack.push(mk_reg_slot(greg, true, -1i64)) }
+        } else {
+            let gvk = global_val_kind(vm, gidx)
+            buf.emit_u32_le(a64_ldst_uimm(3, 1, 15, 21, 2))
+            if (gvk as Int) == (ValKind.F64 as Int) {
+                let dst = alloc_fp_dst(st.vstack.len())
+                if gidx >= 0 && gidx < 2048 {
+                    buf.emit_u32_le(a64_ldst_fp_uimm(3, false, true, dst, 15, gidx * 2))
+                } else {
+                    emit_mov_u32(buf, 14, (gidx * 16) as UInt32)
+                    buf.emit_u32_le(a64_ldst_fp_reg(3, false, true, dst, 15, 14, false))
+                }
+                push_f64_dst(buf, st.vstack, dst, plan)
+            } else if (gvk as Int) == (ValKind.F32 as Int) {
+                let dst = alloc_fp_dst(st.vstack.len())
+                if gidx >= 0 && gidx < 1024 {
+                    buf.emit_u32_le(a64_ldst_fp_uimm(2, false, true, dst, 15, gidx * 4))
+                } else {
+                    emit_mov_u32(buf, 14, (gidx * 16) as UInt32)
+                    buf.emit_u32_le(a64_ldst_fp_reg(2, false, true, dst, 15, 14, false))
+                }
+                push_f32_dst(buf, st.vstack, dst, plan)
+            } else if (gvk as Int) == (ValKind.V128 as Int) {
+                let dst = alloc_fp_dst(st.vstack.len())
+                if gidx >= 0 && gidx < 4096 {
+                    buf.emit_u32_le(a64_ldst_fp_uimm(0, true, true, dst, 15, gidx))
+                } else {
+                    emit_mov_u32(buf, 14, (gidx * 16) as UInt32)
+                    buf.emit_u32_le(a64_ldst_fp_reg(0, true, true, dst, 15, 14, false))
+                }
+                push_v128_dst(buf, st.vstack, dst, plan)
+            } else {
+                let dst = alloc_gpr_dst(st.vstack.len(), plan)
+                if gidx >= 0 && gidx < 2048 {
+                    buf.emit_u32_le(a64_ldst_uimm(3, 1, dst, 15, gidx * 2))
+                } else {
+                    emit_mov_u32(buf, 14, (gidx * 16) as UInt32)
+                    buf.emit_u32_le(a64_ldst_reg(3, 1, dst, 15, 14, false))
+                }
+                let lg = gidx - vm.raw.num_imported_globals
+                let g_nn = lg >= 0 && lg < vm.raw.globals.len()
+                    && (vm.raw.globals[lg].ty.val_ty.kind as Int) == (ValKind.Ref as Int)
+                    && !vm.raw.globals[lg].ty.val_ty.ref_ty.nullable
+                let is64_g = (gvk as Int) != (ValKind.I32 as Int)
+                push_gpr_dst(buf, st.vstack, dst, is64_g, -1i64, g_nn, plan)
+            }
+        }
+        return Ok(1)
+    }
+    if op == OP_GLOBAL_SET {
+        let gidx = ins.imm_a as Int
+        let v_s = pop_vslot(st.vstack)
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 15, 21, 2))
+        if is_f64_slot(v_s) {
+            let dr = read_f64_reg(buf, v_s, 6, plan)
+            if gidx >= 0 && gidx < 2048 {
+                buf.emit_u32_le(a64_ldst_fp_uimm(3, false, false, dr, 15, gidx * 2))
+            } else {
+                emit_mov_u32(buf, 14, (gidx * 16) as UInt32)
+                buf.emit_u32_le(a64_ldst_fp_reg(3, false, false, dr, 15, 14, false))
+            }
+        } else if is_f32_slot(v_s) {
+            let sr = read_f32_reg(buf, v_s, 6, plan)
+            if gidx >= 0 && gidx < 1024 {
+                buf.emit_u32_le(a64_ldst_fp_uimm(2, false, false, sr, 15, gidx * 4))
+            } else {
+                emit_mov_u32(buf, 14, (gidx * 16) as UInt32)
+                buf.emit_u32_le(a64_ldst_fp_reg(2, false, false, sr, 15, 14, false))
+            }
+        } else if is_v128_slot(v_s) {
+            let vr = read_v128_reg(buf, v_s, 6, plan)
+            if gidx >= 0 && gidx < 4096 {
+                buf.emit_u32_le(a64_ldst_fp_uimm(0, true, false, vr, 15, gidx))
+            } else {
+                emit_mov_u32(buf, 14, (gidx * 16) as UInt32)
+                buf.emit_u32_le(a64_ldst_fp_reg(0, true, false, vr, 15, 14, false))
+            }
+        } else {
+            let rv = read_slot_reg(buf, v_s, 13, plan)
+            if gidx >= 0 && gidx < 2048 {
+                buf.emit_u32_le(a64_ldst_uimm(3, 0, rv, 15, gidx * 2))
+            } else {
+                emit_mov_u32(buf, 14, (gidx * 16) as UInt32)
+                buf.emit_u32_le(a64_ldst_reg(3, 0, rv, 15, 14, false))
+            }
+        }
+        return Ok(1)
+    }
+    Ok(JIT_OP_UNHANDLED)
+}
+
+pure fn emit_jit_gc_op(
+    inout buf WritableCodeBuf,
+    vm ValidatedModule,
+    ins Instr,
+    code List[Instr],
+    pc Int,
+    n Int,
+    plan LocalPlan,
+    inout st JitEmitState,
+) Result[Int, WasmError] {
+    let op = ins.op
+    if op == OP_REF_NULL {
+        st.vstack.push(mk_const64_slot(0u64, 0i64))
+        return Ok(1)
+    }
+    if op == OP_REF_IS_NULL {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let ra = read_slot_reg(buf, a_s, 13, plan)
+        buf.emit_u32_le(a64_cmp_imm(true, ra, 0))
+        buf.emit_u32_le(a64_cset(false, dst, COND_EQ))
+        push_gpr_dst(buf, st.vstack, dst, false, 1i64, false, plan)
+        return Ok(1)
+    }
+    if op == OP_REF_EQ {
+        let b_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let ra = read_slot_reg(buf, a_s, 13, plan)
+        let rb = read_slot_reg(buf, b_s, 14, plan)
+        buf.emit_u32_le(a64_cmp_reg(true, ra, rb))
+        buf.emit_u32_le(a64_cset(false, dst, COND_EQ))
+        push_gpr_dst(buf, st.vstack, dst, false, 1i64, false, plan)
+        return Ok(1)
+    }
+    if op == OP_REF_I31 {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let ra = read_slot_reg(buf, a_s, 13, plan)
+        buf.emit_u32_le(a64_add_reg(false, false, dst, ra, ra))
+        buf.emit_u32_le(a64_orr_imm32_low1(dst, dst))
+        push_gpr_dst(buf, st.vstack, dst, true, -1i64, false, plan)
+        return Ok(1)
+    }
+    if op == OP_I31_GET_S || op == OP_I31_GET_U {
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let ra = read_slot_reg(buf, a_s, 13, plan)
+        if !a_s.nonnull { emit_cbz_trap(buf, true, ra, TrapCode.NullReference, st.cold_traps) }
+        if op == OP_I31_GET_S { buf.emit_u32_le(a64_sbfm(false, dst, ra, 1, 31)) }
+        else { buf.emit_u32_le(a64_ubfm(false, dst, ra, 1, 31)) }
+        push_gpr_dst(buf, st.vstack, dst, false, -1i64, false, plan)
+        return Ok(1)
+    }
+    if op == OP_STRUCT_NEW || op == OP_STRUCT_NEW_DEFAULT {
+        st.ea_local = -1
+        let tidx = ins.imm_a as Int
+        let fcnt = vm.raw.types[tidx].fields.len()
+        let total_bytes = (fcnt + 1) * 8
+        if total_bytes > 4088 { return Ok(JIT_OP_UNSUPPORTED) }
+        var field_slots List[VSlot] = []
+        if op == OP_STRUCT_NEW {
+            var k = 0
+            while k < fcnt {
+                field_slots.push(pop_vslot(st.vstack))
+                k += 1
+            }
+        }
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let hdr_word = (((fcnt as UInt64) & 0xFFFFFFFFu64) << 32) | ((tidx as UInt64) & 0xFFFFFFFFu64)
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 14, 21, 4))
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 15, 21, 5))
+        buf.emit_u32_le(a64_add_imm(true, false, 16, 14, total_bytes, false))
+        buf.emit_u32_le(a64_cmp_reg(true, 16, 15))
+        let fast_ok = buf.len()
+        buf.emit_u32_le(a64_b_cond(COND_LS, 0))
+        let keep_n = st.vstack.len()
+        emit_save_caller_vstack(buf, st.vstack, keep_n, plan)
+        if op == OP_STRUCT_NEW && fcnt > 0 {
+            var fk = 0
+            while fk < fcnt {
+                let fr = read_slot_reg(buf, field_slots[fcnt - 1 - fk], 15, plan)
+                emit_sp_store64(buf, fr, vspill_offset(plan, keep_n + fk))
+                fk += 1
+            }
+        }
+        buf.emit_u32_le(a64_mov_reg(true, 0, 21))
+        emit_mov_u64(buf, 1, total_bytes as UInt64)
+        emit_mov_u64(buf, 2, hdr_word)
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 16, 21, 6))
+        buf.emit_u32_le(a64_blr(16))
+        buf.emit_u32_le(a64_mov_reg(true, 14, 0))
+        emit_restore_caller_vstack(buf, st.vstack, keep_n, plan)
+        if op == OP_STRUCT_NEW && fcnt > 0 {
+            var fk = 0
+            while fk < fcnt {
+                emit_sp_load64(buf, 15, vspill_offset(plan, keep_n + fk))
+                buf.emit_u32_le(a64_ldst_uimm(3, 0, 15, 14, (fk + 1) & 4095))
+                fk += 1
+            }
+        } else {
+            var fk = 0
+            while fk < fcnt {
+                buf.emit_u32_le(a64_ldst_uimm(3, 0, 31, 14, (fk + 1) & 4095))
+                fk += 1
+            }
+        }
+        let slow_done = buf.len()
+        buf.emit_u32_le(a64_b(false, 0))
+        discard patch_b_cond(buf, fast_ok, buf.len(), COND_LS)?
+        buf.emit_u32_le(a64_ldst_uimm(3, 0, 16, 21, 4))
+        emit_mov_u64(buf, 15, hdr_word)
+        buf.emit_u32_le(a64_ldst_uimm(3, 0, 15, 14, 0))
+        var fi_st = 0
+        while fi_st < fcnt {
+            if op == OP_STRUCT_NEW {
+                let sl = field_slots[fcnt - 1 - fi_st]
+                let fr = read_slot_reg(buf, sl, 17, plan)
+                buf.emit_u32_le(a64_ldst_uimm(3, 0, fr, 14, (fi_st + 1) & 4095))
+            } else {
+                buf.emit_u32_le(a64_ldst_uimm(3, 0, 31, 14, (fi_st + 1) & 4095))
+            }
+            fi_st += 1
+        }
+        discard patch_b(buf, slow_done, buf.len(), false)?
+        if dst != 14 { buf.emit_u32_le(a64_mov_reg(true, dst, 14)) }
+        push_gpr_dst(buf, st.vstack, dst, true, -1i64, true, plan)
+        return Ok(1)
+    }
+    if op == OP_STRUCT_GET {
+        let tidx = ins.imm_a as Int
+        let fidx = ins.imm_b as Int
+        let h_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let rh = read_slot_reg(buf, h_s, 13, plan)
+        if !h_s.nonnull { emit_cbz_trap(buf, true, rh, TrapCode.NullStructRef, st.cold_traps) }
+        if st.arr_sh_hgi >= 0 && tidx == st.arr_sh_tidx.raw() && fidx == st.arr_sh_fidx {
+            st.flush_arr_shadow(buf, plan)
+            if st.arr_sh_distinct && h_s.kind == VK_ARR_IDX {
+                buf.emit_u32_le(a64_cmp_imm(false, h_s.reg & 31, 0))
+            } else {
+                let e0 = plan.hoisted_global_e0_regs[st.arr_sh_hgi] & 31
+                buf.emit_u32_le(a64_cmp_reg(true, rh, e0))
+            }
+            buf.emit_u32_le(a64_csel(!st.arr_sh_is32, dst, 16, 17, COND_EQ))
+            push_gpr_dst(buf, st.vstack, dst, !st.arr_sh_is32, -1i64, false, plan)
+        } else {
+            let is_32 = tidx >= 0 && tidx < vm.raw.types.len() && fidx >= 0 && fidx < vm.raw.types[tidx].fields.len()
+                && ((vm.raw.types[tidx].fields[fidx].val_ty.kind as Int) == (ValKind.I32 as Int) || (vm.raw.types[tidx].fields[fidx].val_ty.kind as Int) == (ValKind.F32 as Int))
+            if is_32 { buf.emit_u32_le(a64_ldst_uimm(2, 1, dst, rh, ((fidx + 1) * 2) & 4095)) }
+            else { buf.emit_u32_le(a64_ldst_uimm(3, 1, dst, rh, (fidx + 1) & 4095)) }
+            let f_nn = tidx >= 0 && tidx < vm.raw.types.len() && fidx >= 0 && fidx < vm.raw.types[tidx].fields.len()
+                && (vm.raw.types[tidx].fields[fidx].val_ty.kind as Int) == (ValKind.Ref as Int)
+                && !vm.raw.types[tidx].fields[fidx].val_ty.ref_ty.nullable
+            push_gpr_dst(buf, st.vstack, dst, !is_32 || f_nn, -1i64, f_nn, plan)
+        }
+        return Ok(1)
+    }
+    if op == OP_STRUCT_SET {
+        let tidx = ins.imm_a as Int
+        let fidx = ins.imm_b as Int
+        let v_s = pop_vslot(st.vstack)
+        let h_s = pop_vslot(st.vstack)
+        let rv = read_slot_reg(buf, v_s, 14, plan)
+        if st.arr_sh_hgi >= 0 && st.arr_sh_distinct && h_s.kind == VK_ARR_IDX && tidx == st.arr_sh_tidx.raw()
+            && fidx == st.arr_sh_fidx {
+            st.flush_arr_shadow(buf, plan)
+            let idx_r = h_s.reg & 31
+            if idx_r != 13 { buf.emit_u32_le(a64_mov_reg(true, 13, idx_r)) }
+            if rv != 14 { buf.emit_u32_le(a64_mov_reg(true, 14, rv)) }
+            st.arr_sh_last_rh = 13
+            st.arr_sh_last_rv = 14
+            return Ok(1)
+        }
+        let rh = read_slot_reg(buf, h_s, 13, plan)
+        if !h_s.nonnull { emit_cbz_trap(buf, true, rh, TrapCode.NullStructRef, st.cold_traps) }
+        let is_32 = tidx >= 0 && tidx < vm.raw.types.len() && fidx >= 0 && fidx < vm.raw.types[tidx].fields.len()
+            && ((vm.raw.types[tidx].fields[fidx].val_ty.kind as Int) == (ValKind.I32 as Int) || (vm.raw.types[tidx].fields[fidx].val_ty.kind as Int) == (ValKind.F32 as Int))
+        if is_32 { buf.emit_u32_le(a64_ldst_uimm(2, 0, rv, rh, ((fidx + 1) * 2) & 4095)) }
+        else { buf.emit_u32_le(a64_ldst_uimm(3, 0, rv, rh, (fidx + 1) & 4095)) }
+        if st.arr_sh_hgi >= 0 && tidx == st.arr_sh_tidx.raw() && fidx == st.arr_sh_fidx {
+            st.flush_arr_shadow(buf, plan)
+            if rh != 13 { buf.emit_u32_le(a64_mov_reg(true, 13, rh)) }
+            if rv != 14 { buf.emit_u32_le(a64_mov_reg(true, 14, rv)) }
+            st.arr_sh_last_rh = 13
+            st.arr_sh_last_rv = 14
+        }
+        if h_s.kind == VK_LOCAL && pc + 2 < n && code[pc + 1].op == OP_LOCAL_GET
+            && (code[pc + 1].imm_a as Int) == h_s.reg && code[pc + 2].op == OP_STRUCT_GET
+            && (code[pc + 2].imm_b as Int) == fidx {
+            if pc + 3 < n && code[pc + 3].op == OP_LOCAL_SET {
+                let tl = code[pc + 3].imm_a as Int
+                if tl >= 0 && tl < plan.hw_reg.len() && plan.hw_reg[tl] >= 0 && plan.val_class[tl] == 0 {
+                    let lr = plan.hw_reg[tl] & 31
+                    if lr != rv { buf.emit_u32_le(a64_mov_reg(v_s.is64, lr, rv)) }
+                    st.local_ubound[tl] = v_s.ubound
+                    if st.ea_local == tl { st.ea_local = -1 }
+                    return Ok(4)
+                }
+            }
+            push_gpr_dst(buf, st.vstack, rv, v_s.is64, v_s.ubound, false, plan)
+            return Ok(3)
+        }
+        return Ok(1)
+    }
+    if op == OP_ARRAY_GET {
+        let tidx = ins.imm_a as Int
+        let idx_s = pop_vslot(st.vstack)
+        let h_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let ri = read_slot_reg(buf, idx_s, 14, plan)
+        let hgi = if h_s.kind == VK_REG { find_hoisted_global_by_reg(plan, h_s.reg) } else { -1 }
+        if hgi >= 0 && plan.hoisted_global_len_regs[hgi] >= 0 && plan.hoisted_global_data_regs[hgi] >= 0 {
+            let lreg = plan.hoisted_global_len_regs[hgi] & 31
+            let dreg = plan.hoisted_global_data_regs[hgi] & 31
+            if idx_s.ubound >= 0i64 && idx_s.ubound <= 1i64 && plan.hoisted_global_e0_regs[hgi] >= 0
+                && plan.hoisted_global_e1_regs[hgi] >= 0 {
+                if st.arr_sh_hgi == hgi && pc + 1 < n && code[pc + 1].op == OP_STRUCT_GET
+                    && (code[pc + 1].imm_a as Int) == st.arr_sh_tidx.raw()
+                    && (code[pc + 1].imm_b as Int) == st.arr_sh_fidx {
+                    if !st.arr_sh_distinct {
+                        buf.emit_u32_le(a64_cmp_reg(false, ri, lreg))
+                        emit_bcond_trap(buf, COND_HS, TrapCode.OutOfBoundsArrayAccess, st.cold_traps)
+                    }
+                    buf.emit_u32_le(a64_cmp_imm(false, ri, 0))
+                    if st.arr_sh_last_rh >= 0 && st.arr_sh_last_rv >= 0 {
+                        if st.arr_sh_distinct {
+                            buf.emit_u32_le(a64_csel(!st.arr_sh_is32, dst, 16, 17, COND_EQ))
+                            buf.emit_u32_le(a64_cmp_reg(false, ri, 13))
+                            buf.emit_u32_le(a64_csel(!st.arr_sh_is32, dst, 14, dst, COND_EQ))
+                            st.flush_arr_shadow(buf, plan)
+                        } else {
+                            let e0 = plan.hoisted_global_e0_regs[hgi] & 31
+                            let e1 = plan.hoisted_global_e1_regs[hgi] & 31
+                            buf.emit_u32_le(a64_csel(true, 15, e0, e1, COND_EQ))
+                            buf.emit_u32_le(a64_csel(!st.arr_sh_is32, dst, 16, 17, COND_EQ))
+                            buf.emit_u32_le(a64_cmp_reg(true, 15, 13))
+                            buf.emit_u32_le(a64_csel(!st.arr_sh_is32, dst, 14, dst, COND_EQ))
+                            st.flush_arr_shadow(buf, plan)
+                        }
+                    } else {
+                        buf.emit_u32_le(a64_csel(!st.arr_sh_is32, dst, 16, 17, COND_EQ))
+                    }
+                    push_gpr_dst(buf, st.vstack, dst, !st.arr_sh_is32, -1i64, false, plan)
+                    return Ok(2)
+                }
+                if st.arr_sh_hgi == hgi && st.arr_sh_distinct && st.vstack.len() < plan.max_stk_regs {
+                    if dst != ri { buf.emit_u32_le(a64_mov_reg(true, dst, ri)) }
+                    st.vstack.push(VSlot { kind = VK_ARR_IDX, reg = dst, const_val = 0u64, is64 = false, ubound = 1i64, shift_kind = 0, shift_amt = 0, nonnull = true })
+                    return Ok(1)
+                }
+                buf.emit_u32_le(a64_cmp_reg(false, ri, lreg))
+                emit_bcond_trap(buf, COND_HS, TrapCode.OutOfBoundsArrayAccess, st.cold_traps)
+                let e0 = plan.hoisted_global_e0_regs[hgi] & 31
+                let e1 = plan.hoisted_global_e1_regs[hgi] & 31
+                buf.emit_u32_le(a64_cmp_imm(false, ri, 0))
+                buf.emit_u32_le(a64_csel(true, dst, e0, e1, COND_EQ))
+            } else {
+                buf.emit_u32_le(a64_cmp_reg(false, ri, lreg))
+                emit_bcond_trap(buf, COND_HS, TrapCode.OutOfBoundsArrayAccess, st.cold_traps)
+                buf.emit_u32_le(a64_ldst_reg_scaled(3, 1, dst, dreg, ri, true))
+            }
+        } else {
+            let rh = read_slot_reg(buf, h_s, 13, plan)
+            if !h_s.nonnull { emit_cbz_trap(buf, true, rh, TrapCode.NullArrayRef, st.cold_traps) }
+            buf.emit_u32_le(a64_ldst_uimm(2, 1, 15, rh, 1))
+            buf.emit_u32_le(a64_cmp_reg(false, ri, 15))
+            emit_bcond_trap(buf, COND_HS, TrapCode.OutOfBoundsArrayAccess, st.cold_traps)
+            buf.emit_u32_le(a64_add_imm(true, false, 16, rh, 8, false))
+            buf.emit_u32_le(a64_ldst_reg_scaled(3, 1, dst, 16, ri, true))
+        }
+        let elem_nn = tidx >= 0 && tidx < vm.raw.types.len()
+            && (vm.raw.types[tidx].elem_field.val_ty.kind as Int) == (ValKind.Ref as Int)
+            && !vm.raw.types[tidx].elem_field.val_ty.ref_ty.nullable
+        push_gpr_dst(buf, st.vstack, dst, true, -1i64, elem_nn, plan)
+        return Ok(1)
+    }
+    if op == OP_ARRAY_SET {
+        st.ea_local = -1
+        let v_s = pop_vslot(st.vstack)
+        let idx_s = pop_vslot(st.vstack)
+        let h_s = pop_vslot(st.vstack)
+        let rv = read_slot_reg(buf, v_s, 17, plan)
+        let ri = read_slot_reg(buf, idx_s, 16, plan)
+        let rh = read_slot_reg(buf, h_s, 13, plan)
+        if !h_s.nonnull { emit_cbz_trap(buf, true, rh, TrapCode.NullArrayRef, st.cold_traps) }
+        buf.emit_u32_le(a64_ldst_uimm(2, 1, 14, rh, 1))
+        buf.emit_u32_le(a64_cmp_reg(false, ri, 14))
+        emit_bcond_trap(buf, COND_HS, TrapCode.OutOfBoundsArrayAccess, st.cold_traps)
+        buf.emit_u32_le(a64_add_imm(true, false, 15, rh, 8, false))
+        buf.emit_u32_le(a64_ldst_reg_scaled(3, 0, rv, 15, ri, true))
+        return Ok(1)
+    }
+    if op == OP_ARRAY_LEN {
+        let h_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let rh = read_slot_reg(buf, h_s, 13, plan)
+        if !h_s.nonnull { emit_cbz_trap(buf, true, rh, TrapCode.NullArrayRef, st.cold_traps) }
+        buf.emit_u32_le(a64_ldst_uimm(2, 1, dst, rh, 1))
+        push_gpr_dst(buf, st.vstack, dst, false, -1i64, false, plan)
+        return Ok(1)
+    }
+    Ok(JIT_OP_UNHANDLED)
+}
+
+pure fn emit_jit_atomic_op(
+    inout buf WritableCodeBuf,
+    ins Instr,
+    code List[Instr],
+    pc Int,
+    n Int,
+    mem0_min_bytes Int,
+    plan LocalPlan,
+    inout st JitEmitState,
+) Int {
+    let op = ins.op
+    if op == OP_ATOMIC_FENCE {
+        buf.emit_u32_le(0xD5033BBFu32)
+        return 1
+    }
+    if op == OP_ATOMIC_NOTIFY {
+        let moff = ins.imm_a as UInt64
+        let _cnt_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let ea = emit_atomic_ea(buf, a_s, moff, 4, mem0_min_bytes, plan, st.ea_local, st.trap_patches, st.cold_traps)
+        buf.emit_u32_le(a64_ldst_uimm(2, 1, 16, ea, 0))
+        buf.emit_u32_le(a64_movz(false, dst, 0, 0))
+        push_gpr_dst(buf, st.vstack, dst, false, 0i64, false, plan)
+        return 1
+    }
+    if op == OP_ATOMIC_WAIT32 {
+        let moff = ins.imm_a as UInt64
+        let _timeout_s = pop_vslot(st.vstack)
+        let exp_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let rexp = read_slot_reg(buf, exp_s, 13, plan)
+        let ea = emit_atomic_ea(buf, a_s, moff, 4, mem0_min_bytes, plan, st.ea_local, st.trap_patches, st.cold_traps)
+        buf.emit_u32_le(a64_ldar_stlr(false, true, 15, ea))
+        buf.emit_u32_le(a64_cmp_reg(false, 15, rexp))
+        buf.emit_u32_le(a64_cset(false, dst, COND_EQ))
+        buf.emit_u32_le(a64_add_imm(false, false, dst, dst, 1, false))
+        push_gpr_dst(buf, st.vstack, dst, false, 2i64, false, plan)
+        return 1
+    }
+    if op == OP_I32_ATOMIC_LOAD || op == OP_I64_ATOMIC_LOAD {
+        let is64 = op == OP_I64_ATOMIC_LOAD
+        let moff = ins.imm_a as UInt64
+        let a_s = pop_vslot(st.vstack)
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        let ea = emit_atomic_ea(
+            buf,
+            a_s,
+            moff,
+            if is64 { 8 } else { 4 },
+            mem0_min_bytes,
+            plan,
+            st.ea_local,
+            st.trap_patches,
+            st.cold_traps
+        )
+        buf.emit_u32_le(a64_ldar_stlr(is64, true, dst, ea))
+        push_gpr_dst(buf, st.vstack, dst, is64, -1i64, false, plan)
+        return 1
+    }
+    if op == OP_I32_ATOMIC_STORE || op == OP_I64_ATOMIC_STORE {
+        let is64 = op == OP_I64_ATOMIC_STORE
+        let moff = ins.imm_a as UInt64
+        let v_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let rv = read_slot_reg(buf, v_s, 13, plan)
+        let ea = emit_atomic_ea(
+            buf,
+            a_s,
+            moff,
+            if is64 { 8 } else { 4 },
+            mem0_min_bytes,
+            plan,
+            st.ea_local,
+            st.trap_patches,
+            st.cold_traps
+        )
+        buf.emit_u32_le(a64_ldar_stlr(is64, false, rv, ea))
+        return 1
+    }
+    if op == OP_I32_ATOMIC_RMW_ADD || op == OP_I64_ATOMIC_RMW_ADD || op == OP_I32_ATOMIC_RMW_OR
+        || op == OP_I32_ATOMIC_RMW_XOR {
+        let is64 = op == OP_I64_ATOMIC_RMW_ADD
+        let width = if is64 { 8 } else { 4 }
+        let sz_code = if is64 { 3 } else { 2 }
+        let opc3 = if op == OP_I32_ATOMIC_RMW_OR { 3 } else if op == OP_I32_ATOMIC_RMW_XOR { 2 } else { 0 }
+        let moff = ins.imm_a as UInt64
+        let rhs_s = pop_vslot(st.vstack)
+        let a_s = pop_vslot(st.vstack)
+        let rv = read_slot_reg(buf, rhs_s, 13, plan)
+        let ea = emit_atomic_ea(
+            buf,
+            a_s,
+            moff,
+            width,
+            mem0_min_bytes,
+            plan,
+            st.ea_local,
+            st.trap_patches,
+            st.cold_traps
+        )
+        if pc + 1 < n && code[pc + 1].op == OP_DROP {
+            buf.emit_u32_le(a64_ldop_al(sz_code, opc3, rv, ea, 31))
+            return 2
+        }
+        let dst = alloc_gpr_dst(st.vstack.len(), plan)
+        buf.emit_u32_le(a64_ldop_al(sz_code, opc3, rv, ea, dst))
+        push_gpr_dst(buf, st.vstack, dst, is64, -1i64, false, plan)
+        return 1
+    }
+    JIT_OP_UNHANDLED
+}
+
+// (`emit_jit_simd_op` lives in `compiler/codegen/arm64_jit_simd.taut`.)

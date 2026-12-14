@@ -1,0 +1,226 @@
+// Pure-Taut Authoritative WebAssembly Benchmark Runner (`tools/bench/main.taut`).
+// Replaces legacy Python benchmark scripts (`scripts/bench_authoritative.py`, `scripts/bench_compare.py`)
+// with a zero-dependency native Taut CLI supporting CoreMark 1.0, Sightglass, and micro-benchmark parity.
+
+import std.collections
+import std.os.args as args
+import std.os.fs as fs
+import std.os.io as io
+import std.os.process as process
+import std.text
+import std.time as time
+
+record RuntimeSpec {
+    id   Text
+    path Text
+}
+
+record SightglassCase {
+    name     Text
+    expected Text
+}
+
+fn sort_ints(xs List[Int]) List[Int] {
+    var out = xs
+    let n = out.len()
+    var i = 1
+    while i < n {
+        let key = out[i]
+        var j = i - 1
+        while j >= 0 && out[j] > key {
+            out[j + 1] = out[j]
+            j -= 1
+        }
+        out[j + 1] = key
+        i += 1
+    }
+    out
+}
+
+fn median_ms(samples List[Int]) Int {
+    let n = samples.len()
+    if n == 0 { return 0 }
+    let s = sort_ints(samples)
+    s[n / 2]
+}
+
+fn extract_coremark_score(txt Text) Text {
+    let lines = txt.split("\n")
+    var i = 0
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with("CoreMark 1.0 :") || ln.starts_with("Iterations/Sec") {
+            match ln.find(":") {
+                Some(pos) => {
+                    let rest = ln[pos + 1..].trim()
+                    let parts = rest.split(" ")
+                    if parts.len() > 0 && !parts[0].is_empty() {
+                        return parts[0]
+                    }
+                }
+                None => {}
+            }
+        }
+        i += 1
+    }
+    "N/A"
+}
+
+fn detect_runtimes(custom_bin Text) List[RuntimeSpec] {
+    var rts List[RuntimeSpec] = []
+    if !custom_bin.is_empty() {
+        if fs.exists(custom_bin) {
+            rts.push(RuntimeSpec { id = "custom", path = custom_bin })
+        }
+        return rts
+    }
+    if fs.exists("bin/wasmvm-kova") {
+        rts.push(RuntimeSpec { id = "taut-kova", path = "bin/wasmvm-kova" })
+    }
+    if fs.exists("bin/wasmvm") {
+        rts.push(RuntimeSpec { id = "taut-llvm", path = "bin/wasmvm" })
+    }
+    rts
+}
+
+fn run_coremark(rts List[RuntimeSpec], tier Text) Int {
+    let cm = ".bench-cache/fixtures/coremark.wasm"
+    if !fs.exists(cm) {
+        io.eprintln(f"skip coremark: fixture not found at {cm}")
+        return 0
+    }
+    io.println("== CoreMark 1.0 Wasm ==")
+    var failed = 0
+    var i = 0
+    while i < rts.len() {
+        let rt = rts[i]
+        let t0 = time.monotonic_ms()
+        let out = process.Process.spawn_capture(
+            rt.path,
+            ["run", "--wasi", f"--backend={tier}", cm],
+        )
+        let dt = time.monotonic_ms() - t0
+        let combined = out.stdout ++ "\n" ++ out.stderr
+        let score = extract_coremark_score(combined)
+        let crc_ok = combined.contains("Correct operation validated")
+        if out.is_ok() && crc_ok {
+            io.println(f"  {rt.id}: score={score} iter/s  crc=OK  wall={dt}ms")
+        } else {
+            io.eprintln(f"  {rt.id}: FAIL rc={out.exit_code} crc={crc_ok} wall={dt}ms")
+            failed += 1
+        }
+        i += 1
+    }
+    failed
+}
+
+fn run_sightglass(rts List[RuntimeSpec], samples Int, tier Text) Int {
+    let sg_root = ".bench-cache/fixtures/sightglass"
+    if !fs.exists(sg_root) {
+        io.eprintln(f"skip sightglass: fixture dir not found at {sg_root}")
+        return 0
+    }
+    let cases = [
+        SightglassCase { name = "blake3-scalar", expected = "benchmark.stdout.expected" },
+        SightglassCase { name = "bz2", expected = "benchmark.stdout.expected" },
+        SightglassCase { name = "gcc-loops", expected = "default.stdout.expected" },
+        SightglassCase { name = "hashset", expected = "" },
+        SightglassCase { name = "pulldown-cmark", expected = "" },
+        SightglassCase { name = "quicksort", expected = "benchmark.stdout.expected" },
+        SightglassCase { name = "regex", expected = "benchmark.stdout.expected" },
+        SightglassCase { name = "richards", expected = "" },
+        SightglassCase { name = "rust-compression", expected = "benchmark.stdout.expected" },
+        SightglassCase { name = "rust-json", expected = "benchmark.stdout.expected" },
+        SightglassCase { name = "rust-protobuf", expected = "benchmark.stdout.expected" },
+    ]
+    io.println("== Bytecode Alliance Sightglass (median wall ms) ==")
+    var failed = 0
+    var ci = 0
+    while ci < cases.len() {
+        let c = cases[ci]
+        let bdir = f"{sg_root}/{c.name}"
+        let wp = f"{bdir}/benchmark.wasm"
+        if !fs.exists(wp) {
+            ci += 1
+            continue
+        }
+        var exp_out = ""
+        var has_exp = false
+        if !c.expected.is_empty() {
+            let ep = f"{bdir}/{c.expected}"
+            if fs.exists(ep) {
+                match fs.read_bytes(ep) {
+                    Ok(bs) => {
+                        exp_out = bs.to_text().trim()
+                        has_exp = true
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        var row = f"  {c.name}:"
+        var ri = 0
+        while ri < rts.len() {
+            let rt = rts[ri]
+            var times List[Int] = []
+            var ok = true
+            var si = 0
+            let total_runs = if samples > 0 { samples + 1 } else { 2 }
+            while si < total_runs {
+                let t0 = time.monotonic_ms()
+                let out = process.Process.spawn_capture(
+                    rt.path,
+                    ["run", "--wasi", f"--backend={tier}", f"--dir=.={bdir}", wp],
+                )
+                let dt = time.monotonic_ms() - t0
+                if !out.is_ok() {
+                    ok = false
+                    break
+                }
+                if si == 0 && has_exp && out.stdout.trim() != exp_out {
+                    ok = false
+                    break
+                }
+                if si > 0 {
+                    times.push(dt)
+                }
+                si += 1
+            }
+            if ok {
+                let med = median_ms(times)
+                row = row ++ f"  {rt.id}={med}ms"
+            } else {
+                row = row ++ f"  {rt.id}=FAIL"
+                failed += 1
+            }
+            ri += 1
+        }
+        io.println(row)
+        ci += 1
+    }
+    failed
+}
+
+fn main() Int {
+    let cli = args.parse_current(["suite", "samples", "bin", "tier"])
+    let suite = cli.get_opt_or("suite", "coremark")
+    let tier = cli.get_opt_or("tier", "native")
+    let custom_bin = cli.get_opt_or("bin", "")
+    let samples = match cli.get_int_opt("samples", 3) {
+        Ok(n) => if n > 0 { n } else { 3 }
+        Err(_) => 3
+    }
+    let rts = detect_runtimes(custom_bin)
+    if rts.len() == 0 {
+        io.eprintln("error: no wasmvm binary found (build bin/wasmvm-kova or pass --bin <path>)")
+        return 1
+    }
+    var failed = 0
+    if suite == "coremark" || suite == "all" {
+        failed += run_coremark(rts, tier)
+    }
+    if suite == "sightglass" || suite == "all" {
+        failed += run_sightglass(rts, samples, tier)
+    }
+    if failed > 0 { 1 } else { 0 }
+}
