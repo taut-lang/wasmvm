@@ -12,7 +12,7 @@ import wasmvm.wasm.{
 import wasmvm.binary.{Reader}
 import wasmvm.core.module.{
     RawModule, UnvalidatedModule, ExternalKind, ImportDecl, ExportDecl,
-    GlobalDecl, TableDecl, ElemSegment, DataSegment, SegmentMode, FuncBody, Instr, OP_BASE_FD,
+    GlobalDecl, TableDecl, ElemSegment, DataSegment, SegmentMode, FuncBody, Instr, OP_BASE_FC, OP_BASE_FD, OP_BASE_FB,
 }
 
 pub record DecodeLimits {
@@ -86,25 +86,21 @@ pure fn decode_limits(inout r Reader, features FeatureSet, is_memory Bool) Resul
     if is_shared && (!is_memory || !features.has(FEAT_THREADS)) {
         return Err(WasmError.decode(off, "shared limits require threads memory"))
     }
-    if is_shared && !has_max {
-        return Err(WasmError.validate(off, "shared memory must have maximum"))
-    }
     if is_mem64 && !features.has(FEAT_MEMORY64) {
         return Err(WasmError.unsupported(off, "memory64/table64 limits require memory64"))
     }
     if has_page_size && (!is_memory || !features.has(FEAT_CUSTOM_PAGE_SIZES)) {
-        return Err(WasmError.unsupported(off, "custom page size requires custom-page-sizes"))
+        return Err(WasmError.decode(off, "malformed limits flags"))
     }
-    let min_u64 = if is_mem64 { r.read_u64_leb()? } else { r.read_u32_leb()? as UInt64 }
+    let use_u64 = is_mem64 || features.has(FEAT_MEMORY64)
+    let min_u64 = if use_u64 { r.read_u64_leb()? } else { r.read_u32_leb()? as UInt64 }
     let max_u64 = if has_max {
-        if is_mem64 { r.read_u64_leb()? } else { r.read_u32_leb()? as UInt64 }
+        if use_u64 { r.read_u64_leb()? } else { r.read_u32_leb()? as UInt64 }
     } else {
         0u64
     }
-    if has_max && max_u64 < min_u64 {
-        return Err(WasmError.validate(off, "size minimum must not be greater than maximum"))
-    }
-    // Clamp u64 table64 / pagesize=1 memory64 limits > i64::MAX (0x7FFFFFFFFFFFFFFF) safely into positive signed Int.
+    let raw_bounds_invalid = has_max && max_u64 < min_u64
+    // Clamp u64 limits > i64::MAX (0x7FFFFFFFFFFFFFFF) safely into positive signed Int (validated in validator).
     let max_i64_u = 0x7FFFFFFFFFFFFFFFu64
     var page_log2 = 16
     if has_page_size {
@@ -113,10 +109,9 @@ pure fn decode_limits(inout r Reader, features FeatureSet, is_memory Bool) Resul
             return Err(WasmError.decode(off, "invalid custom page size exponent"))
         }
     }
-    let allow_clamp = !is_memory || page_log2 == 0
-    let min_v = if allow_clamp && min_u64 > max_i64_u { max_i64_u as Int } else { min_u64 as Int }
-    let max_v = if allow_clamp && max_u64 > max_i64_u { max_i64_u as Int } else { max_u64 as Int }
-    Limits.new(min_v, max_v, has_max, is_mem64, is_shared, page_log2)
+    let min_v = if min_u64 > max_i64_u { max_i64_u as Int } else { min_u64 as Int }
+    let max_v = if max_u64 > max_i64_u { max_i64_u as Int } else { max_u64 as Int }
+    Limits.decoded(min_v, max_v, has_max, is_mem64, is_shared, page_log2, raw_bounds_invalid)
 }
 
 pure fn decode_field_type(inout r Reader, features FeatureSet) Result[FieldType, WasmError] {
@@ -158,13 +153,14 @@ pure fn decode_sub_type(
         discard r.read_byte()?
         is_final = b == 0x4F
         let sn = r.read_u32_leb()? as Int
-        if sn > 1 {
-            return Err(WasmError.validate(off, "multiple supertypes"))
-        }
         var si = 0
         while si < sn {
             let sup_v = r.read_u32_leb()? as Int
-            supers.push(TypeIdx.from(sup_v))
+            // Decode the entire vector completely so trailing malformed bytes are never masked;
+            // retain up to 2 entries so validation cleanly enforces the single-supertype rule.
+            if supers.len() < 2 {
+                supers.push(TypeIdx.from(sup_v))
+            }
             si += 1
         }
         b = r.peek_byte()? as Int
@@ -655,13 +651,28 @@ pure fn decode_module_ex(
                     let ldecl_n = br.read_u32_leb()? as Int
                     let ft_i = m.func_type_indices[i]
                     var fb = FuncBody.empty_with_cap(ft_i, body_sz / 2 + 4)
+                    var ldecl_cnts List[Int] = []
+                    var ldecl_vts List[ValType] = []
+                    var total_locals UInt64 = 0u64
                     var li = 0
                     while li < ldecl_n {
-                        let lcnt = br.read_u32_leb()? as Int
-                        if fb.local_types.len() + lcnt > limits.max_locals {
-                            return Err(WasmError.resource_limit("too many locals"))
-                        }
+                        let lcnt_u = br.read_u32_leb()? as UInt64
                         let lvt = decode_val_type(br, features)?
+                        total_locals = total_locals.wrapping_add(lcnt_u)
+                        if total_locals > 0xFFFFFFFFu64 {
+                            return Err(WasmError.decode(br.position(), "too many locals"))
+                        }
+                        ldecl_cnts.push(lcnt_u as Int)
+                        ldecl_vts.push(lvt)
+                        li += 1
+                    }
+                    if total_locals > (limits.max_locals as UInt64) {
+                        return Err(WasmError.resource_limit("too many locals"))
+                    }
+                    li = 0
+                    while li < ldecl_cnts.len() {
+                        let lcnt = ldecl_cnts[li]
+                        let lvt = ldecl_vts[li]
                         var k = 0
                         while k < lcnt {
                             fb.local_types.push(lvt)
@@ -670,6 +681,17 @@ pure fn decode_module_ex(
                         li += 1
                     }
                     discard decode_expr_into(br, features, fb, limits.max_instrs_per_func)?
+                    if !m.has_data_count {
+                        var ci_dc = 0
+                        while ci_dc < fb.code.len() {
+                            let cop = fb.code[ci_dc].op as Int
+                            if cop == ((OP_BASE_FC as Int) + 8) || cop == ((OP_BASE_FC as Int) + 9)
+                                || cop == ((OP_BASE_FB as Int) + 0x09) || cop == ((OP_BASE_FB as Int) + 0x12) {
+                                return Err(WasmError.decode(fb.code[ci_dc].offset as Int, "data count section required"))
+                            }
+                            ci_dc += 1
+                        }
+                    }
                     if !br.is_eof() {
                         return Err(WasmError.decode(br.position(), "section size mismatch: trailing bytes in function body"))
                     }

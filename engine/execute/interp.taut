@@ -122,9 +122,7 @@ fn run_interp_loop(
             let h = handlers[handlers.len() - 1]
             discard handlers.pop()
             let h_depth = h.frame_depth as Int
-            if h_depth == frames.len() && (pc - 1 >= (h.end_pc as Int) || pc - 1 < (h.try_pc as Int)) {
-                continue
-            }
+            if h_depth > frames.len() { continue }
             while frames.len() > h_depth {
                 if let Some(caller) = frames.pop() {
                     ltop = lbase
@@ -138,6 +136,9 @@ fn run_interp_loop(
                     code_len = code.len()
                     has_v128 = func_uses_v128(inst.module, vf)
                 }
+            }
+            if pc - 1 >= (h.end_pc as Int) || pc - 1 < (h.try_pc as Int) {
+                continue
             }
             let ps = h.pool_start as Int
             let pn = h.pool_count as Int
@@ -180,6 +181,7 @@ fn run_interp_loop(
                     discard arity
                     sp = out_sp
                     pc = tpc
+                    if handlers.len() > 0 { prune_handlers_for_pc(handlers, frames.len(), pc) }
                     caught = true
                     break
                 }
@@ -193,8 +195,8 @@ fn run_interp_loop(
         }
     }
 
-    // Inject results from a completed host call if resuming
-    if session.pending_host_rcnt > 0 || host_results.len() > 0 {
+    // Inject results from a completed host call if resuming (including zero-result host tail calls!)
+    if session.pending_host_rcnt > 0 || host_results.len() > 0 || session.pending_host_tail {
         ensure_capacity(slo, sp + host_results.len() + 16)
         ensure_capacity(inst.stack_hi, sp + host_results.len() + 16)
         var hi = 0
@@ -217,6 +219,7 @@ fn run_interp_loop(
                 }
             }
             sp = sbase + cur_arity
+            if handlers.len() > 0 { prune_handlers_on_exit_frame(handlers, frames.len()) }
             pc = code_len
         }
     }
@@ -243,6 +246,7 @@ fn run_interp_loop(
                 session.finished = true
                 return Ok(StepOutcome.Done(out))
             }
+            if handlers.len() > 0 { prune_handlers_on_exit_frame(handlers, frames.len()) }
             if let Some(caller) = frames.pop() {
                 ltop = lbase
                 cur_func = caller.func_idx as Int
@@ -275,10 +279,16 @@ fn run_interp_loop(
             OP_LOCAL_GET => {
                 let idx = lbase + (ins.imm_a as Int)
                 // Superinstruction 1: hot loop tail `local.get i; i32.const 1; i32.add; local.tee i; local.get n; i32.lt_u; br_if` (7 -> 1!)
-                if !has_v128 && pc + 5 < code_len && code[pc].op == OP_I32_CONST && code[pc].imm_a == 1i64
+                // P1-01 & P1-05: Only fuse when fuel metering is off, no try_table handlers are active,
+                // target is a backward loop branch, and branch stack transformation is provably identity!
+                if !fuel_on && !has_v128 && handlers.len() == 0 && pc + 5 < code_len
+                    && code[pc].op == OP_I32_CONST && code[pc].imm_a == 1i64
                     && code[pc + 1].op == OP_I32_ADD && code[pc + 2].op == OP_LOCAL_TEE
                     && code[pc + 2].imm_a == ins.imm_a && code[pc + 3].op == OP_LOCAL_GET
-                    && code[pc + 4].op == OP_I32_LT_U && code[pc + 5].op == OP_BR_IF {
+                    && code[pc + 4].op == OP_I32_LT_U && code[pc + 5].op == OP_BR_IF
+                    && (vf.branch_target_pc[pc + 5] as Int) < pc + 5
+                    && (vf.branch_arity[pc + 5] as Int) == 0
+                    && sbase + (vf.branch_keep_height[pc + 5] as Int) == sp {
                     let nv = ((llo[idx] as UInt32).wrapping_add(1u32)) as UInt64
                     llo[idx] = nv
                     let limit_v = llo[lbase + (code[pc + 3].imm_a as Int)] as UInt32
@@ -307,8 +317,8 @@ fn run_interp_loop(
             }
             OP_I32_CONST => {
                 let c32 = (ins.imm_a as UInt64) as UInt32
-                // Superinstruction 2: fuse `i32.const K` directly with following ALU op (2 -> 1!)
-                if pc < code_len && sp > 0 {
+                // Superinstruction 2: fuse `i32.const K` directly with following ALU op (2 -> 1, disabled when fuel metered!)
+                if !fuel_on && pc < code_len && sp > 0 {
                     let nop = code[pc].op
                     if nop == OP_I32_ADD {
                         slo[sp - 1] = ((slo[sp - 1] as UInt32).wrapping_add(c32)) as UInt64
@@ -422,7 +432,7 @@ fn run_interp_loop(
             OP_I32_NE => {
                 sp -= 1
                 let cond = (slo[sp - 1] as UInt32) != (slo[sp] as UInt32)
-                if pc < code_len && code[pc].op == OP_BR_IF {
+                if !fuel_on && !has_v128 && handlers.len() == 0 && pc < code_len && code[pc].op == OP_BR_IF {
                     sp -= 1
                     if cond {
                         let arity = vf.branch_arity[pc] as Int
@@ -439,14 +449,16 @@ fn run_interp_loop(
                             }
                             sp = keep + arity
                         }
-                        pc = vf.branch_target_pc[pc] as Int
+                        let target = vf.branch_target_pc[pc] as Int
+                        if target < pc && inst.canceled { return Err(WasmError.canceled("execution canceled")) }
+                        pc = target
                     } else { pc += 1 }
                 } else { slo[sp - 1] = if cond { 1u64 } else { 0u64 } }
             }
             OP_I32_LT_U => {
                 sp -= 1
                 let cond = (slo[sp - 1] as UInt32) < (slo[sp] as UInt32)
-                if pc < code_len && code[pc].op == OP_BR_IF {
+                if !fuel_on && !has_v128 && handlers.len() == 0 && pc < code_len && code[pc].op == OP_BR_IF {
                     sp -= 1
                     if cond {
                         let arity = vf.branch_arity[pc] as Int
@@ -463,7 +475,9 @@ fn run_interp_loop(
                             }
                             sp = keep + arity
                         }
-                        pc = vf.branch_target_pc[pc] as Int
+                        let target = vf.branch_target_pc[pc] as Int
+                        if target < pc && inst.canceled { return Err(WasmError.canceled("execution canceled")) }
+                        pc = target
                     } else { pc += 1 }
                 } else { slo[sp - 1] = if cond { 1u64 } else { 0u64 } }
             }
@@ -797,6 +811,7 @@ fn run_interp_loop(
                     }
                     sp = keep + arity
                     pc = vf.branch_target_pc[bpc] as Int
+                    if handlers.len() > 0 { prune_handlers_for_pc(handlers, frames.len(), pc) }
                 }
             }
             OP_BR => {
@@ -815,8 +830,12 @@ fn run_interp_loop(
                 }
                 sp = keep + arity
                 pc = vf.branch_target_pc[bpc] as Int
+                if handlers.len() > 0 { prune_handlers_for_pc(handlers, frames.len(), pc) }
             }
-            OP_NOP | OP_BLOCK | OP_LOOP | OP_END => {}
+            OP_NOP | OP_BLOCK | OP_LOOP => {}
+            OP_END => {
+                if handlers.len() > 0 { prune_handlers_for_pc(handlers, frames.len(), pc) }
+            }
             OP_TRY_TABLE => {
                 let tpc = pc - 1
                 let packed = ins.imm_b as UInt64
@@ -866,10 +885,7 @@ fn run_interp_loop(
                     let h = handlers[handlers.len() - 1]
                     discard handlers.pop()
                     let h_depth = h.frame_depth as Int
-                    // If handler is in current frame, check pc is still inside [try_pc, end_pc)
-                    if h_depth == frames.len() && (pc - 1 >= (h.end_pc as Int) || pc - 1 < (h.try_pc as Int)) {
-                        continue
-                    }
+                    if h_depth > frames.len() { continue }
                     // Unwind call frames down to h_depth
                     while frames.len() > h_depth {
                         if let Some(caller) = frames.pop() {
@@ -884,6 +900,10 @@ fn run_interp_loop(
                             code_len = code.len()
                             has_v128 = func_uses_v128(inst.module, vf)
                         }
+                    }
+                    // Verify pc-1 (throw or call site) lies within [try_pc, end_pc)
+                    if pc - 1 >= (h.end_pc as Int) || pc - 1 < (h.try_pc as Int) {
+                        continue
                     }
                     // Check catch clauses in declaration order
                     let ps = h.pool_start as Int
@@ -927,6 +947,7 @@ fn run_interp_loop(
                             discard arity
                             sp = out_sp
                             pc = tpc
+                            if handlers.len() > 0 { prune_handlers_for_pc(handlers, frames.len(), pc) }
                             caught = true
                             break
                         }
@@ -987,6 +1008,7 @@ fn run_interp_loop(
                     }
                 }
                 sp = sbase + cur_arity
+                if handlers.len() > 0 { prune_handlers_on_exit_frame(handlers, frames.len()) }
                 pc = code_len
             }
             OP_CALL | OP_RETURN_CALL => {
@@ -1005,6 +1027,9 @@ fn run_interp_loop(
                         ak += 1
                     }
                     sp = arg_base
+                    if op == OP_RETURN_CALL && handlers.len() > 0 {
+                        prune_handlers_on_exit_frame(handlers, frames.len())
+                    }
                     let (mname, fname) = inst.module.imported_func_name(fidx_id)
                     session.frames = frames
                     session.handlers = handlers
@@ -1025,25 +1050,30 @@ fn run_interp_loop(
                 let cvf = inst.module.funcs[c_local]
                 let clocals = pcnt + cvf.body.local_types.len()
                 let callee_v128 = func_uses_v128(inst.module, cvf)
+                let copy_hi = callee_v128 || has_v128
                 if op == OP_RETURN_CALL {
                     if lbase + clocals > inst.config.max_stack_slots
                         || sbase + (cvf.max_stack as Int) > inst.config.max_stack_slots {
                         return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "call stack exhausted"))
                     }
+                    let req_stk = if sp > sbase + (cvf.max_stack as Int) { sp } else { sbase + (cvf.max_stack as Int) }
                     ensure_capacity(llo, lbase + clocals + 32)
-                    if callee_v128 { ensure_capacity(inst.locals_hi, lbase + clocals + 32) }
+                    ensure_capacity(slo, req_stk + 32)
+                    ensure_capacity(inst.stack_hi, req_stk + 32)
+                    if copy_hi { ensure_capacity(inst.locals_hi, lbase + clocals + 32) }
                     let arg_base = sp - pcnt
                     var k = 0
                     while k < pcnt {
                         llo[lbase + k] = slo[arg_base + k]
-                        if callee_v128 { inst.locals_hi[lbase + k] = inst.stack_hi[arg_base + k] }
+                        if copy_hi { inst.locals_hi[lbase + k] = inst.stack_hi[arg_base + k] }
                         k += 1
                     }
                     while k < clocals {
                         llo[lbase + k] = 0u64
-                        if callee_v128 { inst.locals_hi[lbase + k] = 0u64 }
+                        if copy_hi { inst.locals_hi[lbase + k] = 0u64 }
                         k += 1
                     }
+                    if handlers.len() > 0 { prune_handlers_on_exit_frame(handlers, frames.len()) }
                     ltop = lbase + clocals
                     sp = sbase
                     cur_func = c_local
@@ -1068,10 +1098,10 @@ fn run_interp_loop(
                     if slo.len() < arg_base + (cvf.max_stack as Int) + 32 {
                         ensure_capacity(slo, arg_base + (cvf.max_stack as Int) + 64)
                     }
-                    if callee_v128 {
-                        ensure_capacity(inst.locals_hi, next_ltop + 32)
-                        ensure_capacity(inst.stack_hi, arg_base + (cvf.max_stack as Int) + 32)
+                    if inst.stack_hi.len() < arg_base + (cvf.max_stack as Int) + 32 {
+                        ensure_capacity(inst.stack_hi, arg_base + (cvf.max_stack as Int) + 64)
                     }
+                    if callee_v128 { ensure_capacity(inst.locals_hi, next_ltop + 32) }
                     var k = 0
                     while k < pcnt {
                         llo[next_lbase + k] = slo[arg_base + k]
@@ -1129,6 +1159,9 @@ fn run_interp_loop(
                         sp -= 1
                         let tbl_idx = inst.resolve_table(ins.imm_b as Int)
                         let idx = if inst.tables[tbl_idx].limits.is_memory64 { slo[sp] } else { slo[sp] & 0xFFFFFFFFu64 }
+                        if idx >= (inst.tables[tbl_idx].len() as UInt64) {
+                            return Err(WasmError.trap_err(TrapCode.UndefinedElement, off, "undefined element"))
+                        }
                         fref = inst.tables[tbl_idx].get(idx, off)?
                         if fref == 0u64 {
                             return Err(WasmError.trap_err(TrapCode.UninitializedElement, off, "uninitialized element"))
@@ -1156,6 +1189,7 @@ fn run_interp_loop(
                             ak += 1
                         }
                         sp = arg_base
+                        if is_tail && handlers.len() > 0 { prune_handlers_on_exit_frame(handlers, frames.len()) }
                         session.frames = frames; session.handlers = handlers; session.cur_func = cur_func; session.pc = PcIdx.from(pc)
                         session.lbase = lbase; session.ltop = ltop; session.sbase = sbase; session.sp = sp
                         session.cur_arity = cur_arity; session.pending_host_tail = is_tail; session.pending_host_rcnt = rcnt
@@ -1182,6 +1216,7 @@ fn run_interp_loop(
                             ak += 1
                         }
                         sp = arg_base
+                        if is_tail && handlers.len() > 0 { prune_handlers_on_exit_frame(handlers, frames.len()) }
                         let (mname, fname) = inst.module.imported_func_name(fidx_id)
                         session.frames = frames; session.handlers = handlers; session.cur_func = cur_func; session.pc = PcIdx.from(pc)
                         session.lbase = lbase; session.ltop = ltop; session.sbase = sbase; session.sp = sp
@@ -1190,24 +1225,33 @@ fn run_interp_loop(
                     }
                     let cvf = inst.module.funcs[c_local]
                     let clocals = pcnt + cvf.body.local_types.len()
+                    let callee_v128 = func_uses_v128(inst.module, cvf)
+                    let copy_hi = callee_v128 || has_v128
                     if is_tail {
                         if lbase + clocals > inst.config.max_stack_slots
                             || sbase + (cvf.max_stack as Int) > inst.config.max_stack_slots {
                             return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "call stack exhausted"))
                         }
+                        let req_stk = if sp > sbase + (cvf.max_stack as Int) { sp } else { sbase + (cvf.max_stack as Int) }
                         ensure_capacity(llo, lbase + clocals + 32)
+                        ensure_capacity(slo, req_stk + 32)
+                        ensure_capacity(inst.stack_hi, req_stk + 32)
+                        if copy_hi { ensure_capacity(inst.locals_hi, lbase + clocals + 32) }
                         let arg_base = sp - pcnt
                         var k = 0
                         while k < pcnt {
                             llo[lbase + k] = slo[arg_base + k]
+                            if copy_hi { inst.locals_hi[lbase + k] = inst.stack_hi[arg_base + k] }
                             k += 1
                         }
                         while k < clocals {
                             llo[lbase + k] = 0u64
+                            if copy_hi { inst.locals_hi[lbase + k] = 0u64 }
                             k += 1
                         }
+                        if handlers.len() > 0 { prune_handlers_on_exit_frame(handlers, frames.len()) }
                         ltop = lbase + clocals; sp = sbase; cur_func = c_local; pc = 0; cur_arity = rcnt
-                        vf = cvf; code = vf.body.code; code_len = code.len(); has_v128 = func_uses_v128(inst.module, cvf)
+                        vf = cvf; code = vf.body.code; code_len = code.len(); has_v128 = callee_v128
                     } else {
                         if frames.len() >= inst.config.max_call_depth {
                             return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "call stack exhausted"))
@@ -1220,18 +1264,22 @@ fn run_interp_loop(
                         }
                         ensure_capacity(llo, next_ltop + 32)
                         ensure_capacity(slo, arg_base + (cvf.max_stack as Int) + 32)
+                        ensure_capacity(inst.stack_hi, arg_base + (cvf.max_stack as Int) + 32)
+                        if copy_hi { ensure_capacity(inst.locals_hi, next_ltop + 32) }
                         var k = 0
                         while k < pcnt {
                             llo[next_lbase + k] = slo[arg_base + k]
+                            if copy_hi { inst.locals_hi[next_lbase + k] = inst.stack_hi[arg_base + k] }
                             k += 1
                         }
                         while k < clocals {
                             llo[next_lbase + k] = 0u64
+                            if copy_hi { inst.locals_hi[next_lbase + k] = 0u64 }
                             k += 1
                         }
                         frames.push(CallFrame { func_idx = cur_func as Int32, pc = pc as Int32, locals_base = lbase as Int32, stack_base = sbase as Int32, result_arity = cur_arity as Int32 })
                         lbase = next_lbase; ltop = next_ltop; sbase = arg_base; sp = arg_base
-                        cur_func = c_local; pc = 0; cur_arity = rcnt; vf = cvf; code = vf.body.code; code_len = code.len(); has_v128 = func_uses_v128(inst.module, cvf)
+                        cur_func = c_local; pc = 0; cur_arity = rcnt; vf = cvf; code = vf.body.code; code_len = code.len(); has_v128 = callee_v128
                     }
                 } else if op == OP_BR_TABLE {
                     sp -= 1
@@ -1261,6 +1309,7 @@ fn run_interp_loop(
                         }
                     }
                     sp = keep + arity; pc = tpc
+                    if handlers.len() > 0 { prune_handlers_for_pc(handlers, frames.len(), pc) }
                 } else if op == OP_TABLE_GET {
                     let tidx = inst.resolve_table(ins.imm_a as Int)
                     let idx = if inst.tables[tidx].limits.is_memory64 { slo[sp - 1] } else { slo[sp - 1] & 0xFFFFFFFFu64 }
@@ -1285,10 +1334,12 @@ fn run_interp_loop(
                             var k = 0
                             while k < arity {
                                 slo[keep + k] = slo[src + k]
+                                if has_v128 { inst.stack_hi[keep + k] = inst.stack_hi[src + k] }
                                 k += 1
                             }
                         }
                         sp = keep + arity; pc = vf.branch_target_pc[bpc] as Int
+                        if handlers.len() > 0 { prune_handlers_for_pc(handlers, frames.len(), pc) }
                     }
                 } else if (op as Int) == (OP_BASE_FB as Int) + 0x18 || (op as Int) == (OP_BASE_FB as Int) + 0x19 {
                     // br_on_cast / br_on_cast_fail
@@ -1313,6 +1364,7 @@ fn run_interp_loop(
                         }
                         sp = keep + arity
                         pc = vf.branch_target_pc[bpc] as Int
+                        if handlers.len() > 0 { prune_handlers_for_pc(handlers, frames.len(), pc) }
                     }
                 } else if (op as Int) == (OP_BASE_FB as Int) + 0x1C { // ref.i31 fast inline!
                     slo[sp - 1] = make_i31(slo[sp - 1] as UInt32)

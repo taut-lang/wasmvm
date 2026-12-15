@@ -1,0 +1,771 @@
+// Strict Multi-Tier Differential Conformance & Regression Suite (`Stack` vs `Reg` vs `ARM64 Tier-1` vs `Kova Tier-2`).
+// Proves semantic equivalence of return values (including full 128-bit `v128`), observable linear memory & globals,
+// exact `TrapCode`, instantiation semantics, and fuel accounting invariance across all execution tiers.
+
+import std.collections
+import std.testing
+import std.time
+import wasmvm.wasm.{
+    WasmError, ErrorKind, TrapCode, FeatureSet, FEAT_THREADS, Value, ValKind, FuncIdx, GlobalIdx, MemAddr,
+}
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.engine.state.{Instance, StoreConfig}
+import wasmvm.engine.execute.{ExecSession, StepOutcome, instantiate, resume_session, call_func}
+import wasmvm.engine.nativeexec.{NativeInstance}
+import wasmvm.platform.native.{host_arch, kova_tier2_available}
+
+pure fn diff_bytes(xs List[UInt8]) Bytes {
+    var b = Bytes.with_capacity(xs.len())
+    var i = 0
+    while i < xs.len() {
+        b.push(xs[i])
+        i += 1
+    }
+    b
+}
+
+pure fn diff_push_uleb(inout out List[UInt8], v Int) {
+    var cur = v
+    while true {
+        var byte = (cur & 0x7F) as UInt8
+        cur = cur >> 7
+        if cur != 0 {
+            out.push(byte | 0x80u8)
+        } else {
+            out.push(byte)
+            break
+        }
+    }
+}
+
+pure fn diff_push_sleb(inout out List[UInt8], v Int64) {
+    var cur = v
+    while true {
+        let byte = (cur & 0x7Fi64) as UInt8
+        cur = cur >> 7
+        let sign_bit = (byte & 0x40u8) != 0u8
+        if (cur == 0i64 && !sign_bit) || (cur == -1i64 && sign_bit) {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+pure fn diff_push_section(inout mod_bytes List[UInt8], sec_id UInt8, payload List[UInt8]) {
+    mod_bytes.push(sec_id)
+    diff_push_uleb(mod_bytes, payload.len())
+    var i = 0
+    while i < payload.len() {
+        mod_bytes.push(payload[i])
+        i += 1
+    }
+}
+
+pure fn diff_wasm_header() List[UInt8] {
+    [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+}
+
+// Run strictly on the portable stack interpreter (`ExecSession`), bypassing register-slot lowering.
+fn run_stack_only(
+    wasm_bytes Bytes,
+    feats FeatureSet,
+    export_name Text,
+    args List[Value]
+) Result[(List[Value], Instance), WasmError] {
+    let unval = decode_module(wasm_bytes, feats, DecodeLimits.standard())?
+    let vm = validate_module(unval, feats)?
+    var inst = instantiate(vm, StoreConfig.standard())?
+    let fidx = match inst.find_export_func(export_name) {
+        Some(f) => f
+        None => return Err(WasmError.link(f"missing export {export_name}"))
+    }
+    var sess = ExecSession.start(inst, fidx, args)?
+    match resume_session(inst, sess, [])? {
+        StepOutcome.Done(vals) => Ok((vals, inst))
+        StepOutcome.HostCall(_, m, n, _) => Err(WasmError.link(f"unexpected host call {m}.{n}"))
+    }
+}
+
+// Run on the register-slot interpreter (`call_func`), asserting it actually takes the reg path when `require_reg` is true.
+fn run_reg_interp(
+    wasm_bytes Bytes,
+    feats FeatureSet,
+    export_name Text,
+    args List[Value],
+    require_reg Bool
+) Result[(List[Value], Instance), WasmError] {
+    let unval = decode_module(wasm_bytes, feats, DecodeLimits.standard())?
+    let vm = validate_module(unval, feats)?
+    var inst = instantiate(vm, StoreConfig.standard())?
+    let fidx = match inst.find_export_func(export_name) {
+        Some(f) => f
+        None => return Err(WasmError.link(f"missing export {export_name}"))
+    }
+    let lidx = fidx.local_offset(inst.module.raw.num_imported_funcs)
+    if require_reg {
+        assert lidx >= 0 && lidx < inst.reg_funcs.len() && inst.reg_funcs[lidx].supported
+    }
+    let vals = call_func(inst, fidx, args)?
+    Ok((vals, inst))
+}
+
+// Run on Native ARM64 Tier-1 (`tier=1`) or Kova Tier-2 (`tier=2`), returning `(ret_u64, mem0_first_u32)`.
+fn run_native_tier_u64(
+    wasm_bytes Bytes,
+    feats FeatureSet,
+    export_name Text,
+    a0 UInt64,
+    a1 UInt64,
+    tier Int
+) Result[(UInt64, UInt32), WasmError] {
+    let unval = decode_module(wasm_bytes, feats, DecodeLimits.standard())?
+    let vm = validate_module(unval, feats)?
+    var ni = NativeInstance.instantiate_with_tier(vm, false, 0, tier)?
+    let fidx = match ni.find_export_func(export_name) {
+        Some(f) => f
+        None => {
+            ni.close()
+            return Err(WasmError.link(f"missing export {export_name}"))
+        }
+    }
+    let res = ni.call2_u64(fidx, a0, a1)
+    var m0 = 0u32
+    if vm.raw.memories.len() > 0 && vm.raw.memories[0].limits.min > 0 {
+        m0 = ni.read_mem_u32(MemAddr.from(0))
+    }
+    ni.close()
+    match res {
+        Ok(v) => Ok((v, m0))
+        Err(e) => Err(e)
+    }
+}
+
+// --- P0-01: Core `start` function MUST execute exactly once across Stack, Reg, ARM64 Tier-1, and Kova Tier-2 ---
+@test
+fn test_diff_p0_01_start_fn_parity_and_trap() {
+    let c3 = FeatureSet.core3()
+    // Module (NON-IDEMPOTENT `start` counter proves EXACTLY ONE execution — detects 0x or 2x!):
+    //   type 0: () -> ()
+    //   type 1: () -> i32
+    //   func 0 (start):
+    //     global.set 0 (i32.add (global.get 0) (i32.const 42))
+    //     i32.store 0 (i32.add (i32.load 0) (i32.const 0x12345678))
+    //   func 1 (export "get"): global.get 0 + i32.load(0)
+    //   memory 1; global 0 mut i32 = 10; start 0
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [2u8, 0x60u8, 0u8, 0u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    diff_push_section(m, 3u8, [2u8, 0u8, 1u8])
+    diff_push_section(m, 5u8, [1u8, 0u8, 1u8])
+    diff_push_section(m, 6u8, [1u8, 0x7Fu8, 1u8, 0x41u8, 10u8, 0x0Bu8])
+    diff_push_section(m, 7u8, [1u8, 3u8, 0x67u8, 0x65u8, 0x74u8, 0u8, 1u8])
+    diff_push_section(m, 8u8, [0u8]) // start func 0
+    var b0 List[UInt8] = [
+        0u8,
+        0x23u8, 0u8, 0x41u8, 42u8, 0x6Au8, 0x24u8, 0u8, // global[0] += 42 (10 -> 52)
+        0x41u8, 0u8, // store addr = 0
+        0x41u8, 0u8, 0x28u8, 2u8, 0u8, // i32.load(0)
+        0x41u8,
+    ]
+    diff_push_sleb(b0, 0x12345678i64)
+    b0.push(0x6Au8) // i32.add
+    b0.push(0x36u8); b0.push(2u8); b0.push(0u8); b0.push(0x0Bu8)
+    let b1 List[UInt8] = [0u8, 0x23u8, 0u8, 0x41u8, 0u8, 0x28u8, 2u8, 0u8, 0x6Au8, 0x0Bu8]
+    var code_sec List[UInt8] = [2u8]
+    diff_push_uleb(code_sec, b0.len())
+    var k = 0; while k < b0.len() {
+        code_sec.push(b0[k])
+        k += 1
+    }
+    diff_push_uleb(code_sec, b1.len())
+    k = 0; while k < b1.len() {
+        code_sec.push(b1[k])
+        k += 1
+    }
+    diff_push_section(m, 10u8, code_sec)
+    let wb = diff_bytes(m)
+    let expected = (52 + 0x12345678) as UInt32
+
+    match run_stack_only(wb, c3, "get", []) {
+        Ok((vs, inst)) => {
+            assert (vs[0].lo as UInt32) == expected
+            assert match inst.memories[0].load_u32(0u64, 0u64, -1) { Ok(v) => v == 0x12345678u32, Err(_) => false }
+        }
+        Err(e) => panic(f"stack p0_01 failed: {e.display()}")
+    }
+    match run_reg_interp(wb, c3, "get", [], true) {
+        Ok((vs, _)) => { assert (vs[0].lo as UInt32) == expected }
+        Err(e) => panic(f"reg p0_01 failed: {e.display()}")
+    }
+    if host_arch() == 1 {
+        match run_native_tier_u64(wb, c3, "get", 0u64, 0u64, 1) {
+            Ok((v, m0)) => {
+                assert (v as UInt32) == expected
+                assert m0 == 0x12345678u32
+            }
+            Err(e) => panic(f"native tier1 p0_01 failed: {e.display()}")
+        }
+        if kova_tier2_available() {
+            match run_native_tier_u64(wb, c3, "get", 0u64, 0u64, 2) {
+                Ok((v, m0)) => {
+                    assert (v as UInt32) == expected
+                    assert m0 == 0x12345678u32
+                }
+                Err(e) => panic(f"kova tier2 p0_01 failed: {e.display()}")
+            }
+        }
+    }
+
+    // Trapping start function MUST propagate TrapCode.Unreachable and release resources cleanly!
+    var mt = diff_wasm_header()
+    diff_push_section(mt, 1u8, [1u8, 0x60u8, 0u8, 0u8])
+    diff_push_section(mt, 3u8, [1u8, 0u8])
+    diff_push_section(mt, 8u8, [0u8])
+    diff_push_section(mt, 10u8, [1u8, 3u8, 0u8, 0x00u8, 0x0Bu8]) // unreachable
+    let wbt = diff_bytes(mt)
+    let u_t = match decode_module(wbt, c3, DecodeLimits.standard()) { Ok(u) => u, Err(e) => { panic(e.display()); return } }
+    let vm_t = match validate_module(u_t, c3) { Ok(v) => v, Err(e) => { panic(e.display()); return } }
+    match instantiate(vm_t, StoreConfig.standard()) {
+        Ok(_) => panic("interp trapping start did not fail")
+        Err(e) => { assert (e.trap as Int) == (TrapCode.Unreachable as Int) }
+    }
+    if host_arch() == 1 {
+        match NativeInstance.instantiate_with_tier(vm_t, false, 0, 1) {
+            Ok(ni) => {
+                ni.close()
+                panic("native trapping start did not fail")
+            }
+            Err(e) => { assert (e.trap as Int) == (TrapCode.Unreachable as Int) }
+        }
+    }
+}
+
+// --- P0-02: Extended Const-Expr (`i32.add`, `i32.mul`, `global.get`) & Global-Before-Data Init Order ---
+@test
+fn test_diff_p0_02_extended_const_expr_and_init_order() {
+    let c3 = FeatureSet.core3()
+    // global 0 (immut i32): i32.const 2; i32.const 3; i32.add  (= 5)
+    // global 1 (immut i32): global.get 0; i32.const 10; i32.mul (= 50)
+    // active data seg at offset `global.get 1` (= 50): "OK" (79, 75)
+    // export "run"() -> i32: global.get 0 * 1000 + i32.load8_u(50) + i32.load8_u(51) = 5154
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    diff_push_section(m, 3u8, [1u8, 0u8])
+    diff_push_section(m, 5u8, [1u8, 0u8, 1u8])
+    diff_push_section(m, 6u8, [
+            2u8,
+            0x7Fu8, 0u8, 0x41u8, 2u8, 0x41u8, 3u8, 0x6Au8, 0x0Bu8,
+            0x7Fu8, 0u8, 0x23u8, 0u8, 0x41u8, 10u8, 0x6Cu8, 0x0Bu8,
+    ])
+    diff_push_section(m, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 0u8])
+    var body List[UInt8] = [0u8, 0x23u8, 0u8, 0x41u8]
+    diff_push_sleb(body, 1000i64)
+    body.push(0x6Cu8) // g0 * 1000
+    body.push(0x41u8); body.push(50u8); body.push(0x2Du8); body.push(0u8); body.push(0u8); body.push(0x6Au8) // + load8_u(50)
+    body.push(0x41u8); body.push(51u8); body.push(0x2Du8); body.push(0u8); body.push(0u8); body.push(0x6Au8) // + load8_u(51)
+    body.push(0x0Bu8)
+    var cs List[UInt8] = [1u8]
+    diff_push_uleb(cs, body.len())
+    var k = 0; while k < body.len() {
+        cs.push(body[k])
+        k += 1
+    }
+    diff_push_section(m, 10u8, cs)
+    diff_push_section(m, 11u8, [1u8, 0u8, 0x23u8, 1u8, 0x0Bu8, 2u8, 79u8, 75u8]) // active data at global.get 1 = 50: "OK"
+    let wb = diff_bytes(m)
+
+    match run_stack_only(wb, c3, "run", []) {
+        Ok((vs, _)) => { assert (vs[0].lo as UInt32) == 5154u32 }
+        Err(e) => panic(f"stack p0_02 failed: {e.display()}")
+    }
+    match run_reg_interp(wb, c3, "run", [], true) {
+        Ok((vs, _)) => { assert (vs[0].lo as UInt32) == 5154u32 }
+        Err(e) => panic(f"reg p0_02 failed: {e.display()}")
+    }
+    if host_arch() == 1 {
+        match run_native_tier_u64(wb, c3, "run", 0u64, 0u64, 1) {
+            Ok((v, _)) => { assert (v as UInt32) == 5154u32 }
+            Err(e) => panic(f"native tier1 p0_02 failed: {e.display()}")
+        }
+        if kova_tier2_available() {
+            match run_native_tier_u64(wb, c3, "run", 0u64, 0u64, 2) {
+                Ok((v, _)) => { assert (v as UInt32) == 5154u32 }
+                Err(e) => panic(f"kova tier2 p0_02 failed: {e.display()}")
+            }
+        }
+    }
+}
+
+// --- P0-03: Multi-memory modules MUST execute on memory 1 in interpreter and fail-closed (`NativeUnavailable`) in native ---
+@test
+fn test_diff_p0_03_multi_memory_fail_closed_native() {
+    let c3 = FeatureSet.core3()
+    // 2 memories: mem0 = 1 page, mem1 = 3 pages; export "sz"() -> memory.size 1 (must be 3!)
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    diff_push_section(m, 3u8, [1u8, 0u8])
+    diff_push_section(m, 5u8, [2u8, 0u8, 1u8, 0u8, 3u8])
+    diff_push_section(m, 7u8, [1u8, 2u8, 0x73u8, 0x7Au8, 0u8, 0u8])
+    diff_push_section(m, 10u8, [1u8, 4u8, 0u8, 0x3Fu8, 1u8, 0x0Bu8]) // memory.size 1
+    let wb = diff_bytes(m)
+
+    match run_stack_only(wb, c3, "sz", []) {
+        Ok((vs, _)) => { assert (vs[0].lo as UInt32) == 3u32 }
+        Err(e) => panic(f"stack p0_03 failed: {e.display()}")
+    }
+    match run_reg_interp(wb, c3, "sz", [], false) {
+        Ok((vs, _)) => { assert (vs[0].lo as UInt32) == 3u32 }
+        Err(e) => panic(f"reg p0_03 failed: {e.display()}")
+    }
+    if host_arch() == 1 {
+        match run_native_tier_u64(wb, c3, "sz", 0u64, 0u64, 1) {
+            Ok((v, _)) => panic(f"native tier1 multi-memory silently succeeded with {v} instead of NativeUnavailable")
+            Err(e) => { assert (e.kind as Int) == (ErrorKind.NativeUnavailable as Int) }
+        }
+        if kova_tier2_available() {
+            match run_native_tier_u64(wb, c3, "sz", 0u64, 0u64, 2) {
+                Ok((v, _)) => panic(f"kova tier2 multi-memory silently succeeded with {v} instead of NativeUnavailable")
+                Err(e) => { assert (e.kind as Int) == (ErrorKind.NativeUnavailable as Int) }
+            }
+        }
+    }
+}
+
+// --- P0-04: Full 128-bit `v128` preservation across `call_indirect`, `call_ref`, reg-interp `call`/return & GC struct ---
+@test
+fn test_diff_p0_04_v128_upper_64_bits_preservation() {
+    let c3 = FeatureSet.core3()
+    let expected_lo = 0x1122334455667788u64
+    let expected_hi = 0x99AABBCCDDEEFF01u64
+    // Part A: `call_indirect` and `call_ref` identity on `v128`
+    // type 0: (v128) -> (v128)
+    // func 0: local.get 0
+    // func 1 ("via_indirect"): local.get 0; i32.const 0; call_indirect 0 0
+    // func 2 ("via_ref"): local.get 0; ref.func 0; call_ref 0
+    var m1 = diff_wasm_header()
+    diff_push_section(m1, 1u8, [1u8, 0x60u8, 1u8, 0x7Bu8, 1u8, 0x7Bu8])
+    diff_push_section(m1, 3u8, [3u8, 0u8, 0u8, 0u8])
+    diff_push_section(m1, 4u8, [1u8, 0x70u8, 0u8, 1u8])
+    diff_push_section(m1, 7u8, [
+            2u8,
+            12u8, 0x76u8, 0x69u8, 0x61u8, 0x5Fu8, 0x69u8, 0x6Eu8, 0x64u8, 0x69u8, 0x72u8, 0x65u8, 0x63u8, 0x74u8, 0u8, 1u8,
+            7u8, 0x76u8, 0x69u8, 0x61u8, 0x5Fu8, 0x72u8, 0x65u8, 0x66u8, 0u8, 2u8,
+    ])
+    diff_push_section(m1, 9u8, [1u8, 0u8, 0x41u8, 0u8, 0x0Bu8, 1u8, 0u8])
+    diff_push_section(m1, 10u8, [
+            3u8,
+            4u8, 0u8, 0x20u8, 0u8, 0x0Bu8,
+            9u8, 0u8, 0x20u8, 0u8, 0x41u8, 0u8, 0x11u8, 0u8, 0u8, 0x0Bu8,
+            8u8, 0u8, 0x20u8, 0u8, 0xD2u8, 0u8, 0x14u8, 0u8, 0x0Bu8,
+    ])
+    let wb1 = diff_bytes(m1)
+    let arg_v = Value { kind = ValKind.V128, lo = expected_lo, hi = expected_hi }
+    match run_stack_only(wb1, c3, "via_indirect", [arg_v]) {
+        Ok((vs, _)) => {
+            assert vs[0].lo == expected_lo
+            assert vs[0].hi == expected_hi
+        }
+        Err(e) => panic(f"stack p0_04 indirect failed: {e.display()}")
+    }
+    match run_stack_only(wb1, c3, "via_ref", [arg_v]) {
+        Ok((vs, _)) => {
+            assert vs[0].lo == expected_lo
+            assert vs[0].hi == expected_hi
+        }
+        Err(e) => panic(f"stack p0_04 call_ref failed: {e.display()}")
+    }
+
+    // Part B: Register-interpreter direct call returning v128 + GC struct holding v128 field!
+    // Uses scalar-entry `"run_reg"(i32) -> i32` calling helper `() -> v128` (via GC struct.new/struct.get)
+    // and extracting upper 64-bit lane 2 (`0xEEFF0011`) or lane 3 (`0xAABBCCDD`) with `require_reg = true`!
+    // type 0: struct (mut v128)
+    // type 1: (v128) -> (v128)
+    // type 2: (i32) -> (i32)
+    // func 0 (helper): local.get 0; struct.new 0; struct.get 0 0
+    // func 1 ("run"): local.get 0; call 0
+    // func 2 ("run_reg"): v128.const (lo, hi); call 0; local.set 1 (v128);
+    //   if local.get 0 == 0 -> i32x4.extract_lane 2 else i32x4.extract_lane 3
+    var m2 = diff_wasm_header()
+    diff_push_section(m2, 1u8, [
+            3u8,
+            0x5Fu8, 1u8, 0x7Bu8, 1u8, // struct (field (mut v128))
+            0x60u8, 1u8, 0x7Bu8, 1u8, 0x7Bu8,
+            0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8,
+    ])
+    diff_push_section(m2, 3u8, [3u8, 1u8, 1u8, 2u8])
+    diff_push_section(m2, 7u8, [
+            2u8,
+            3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 1u8,
+            7u8, 0x72u8, 0x75u8, 0x6Eu8, 0x5Fu8, 0x72u8, 0x65u8, 0x67u8, 0u8, 2u8,
+    ])
+    // f2 body: 1 local v128; v128.const (0x1122334455667788, 0xAABBCCDDEEFF0011); call 0;
+    //   local.tee 1; i32x4.extract_lane 2; local.get 1; i32x4.extract_lane 3; i32.xor
+    let b2_f2 List[UInt8] = [
+        1u8, 1u8, 0x7Bu8,
+        0xFDu8, 0x0Cu8,
+        0x88u8, 0x77u8, 0x66u8, 0x55u8, 0x44u8, 0x33u8, 0x22u8, 0x11u8,
+        0x11u8, 0x00u8, 0xFFu8, 0xEEu8, 0xDDu8, 0xCCu8, 0xBBu8, 0xAAu8,
+        0x10u8, 0u8, // call 0 (helper: struct.new + struct.get -> returns v128!)
+        0x22u8, 1u8, // local.tee 1 (v128)
+        0xFDu8, 0x1Bu8, 2u8, // i32x4.extract_lane 2 = 0xEEFF0011
+        0x20u8, 1u8, // local.get 1
+        0xFDu8, 0x1Bu8, 3u8, // i32x4.extract_lane 3 = 0xAABBCCDD
+        0x73u8, // i32.xor = 0xEEFF0011 ^ 0xAABBCCDD = 0x4444CCCC
+        0x0Bu8,
+    ]
+    var cs2 List[UInt8] = [
+        3u8,
+        11u8, 0u8, 0x20u8, 0u8, 0xFBu8, 0x00u8, 0u8, 0xFBu8, 0x02u8, 0u8, 0u8, 0x0Bu8,
+        6u8, 0u8, 0x20u8, 0u8, 0x10u8, 0u8, 0x0Bu8,
+        b2_f2.len() as UInt8,
+    ]
+    var bk = 0
+    while bk < b2_f2.len() {
+        cs2.push(b2_f2[bk])
+        bk += 1
+    }
+    diff_push_section(m2, 10u8, cs2)
+    let wb2 = diff_bytes(m2)
+    let expected_xor = (0xEEFF0011u32 ^ 0xAABBCCDDu32) as UInt64
+    match run_stack_only(wb2, c3, "run", [arg_v]) {
+        Ok((vs, _)) => {
+            assert vs[0].lo == expected_lo
+            assert vs[0].hi == expected_hi
+        }
+        Err(e) => panic(f"stack p0_04 gc struct failed: {e.display()}")
+    }
+    match run_stack_only(wb2, c3, "run_reg", [Value.i32(0i32)]) {
+        Ok((vs, _)) => { assert (vs[0].lo as UInt32) == (expected_xor as UInt32) }
+        Err(e) => panic(f"stack p0_04 run_reg failed: {e.display()}")
+    }
+    // STRICT `require_reg = true`: MUST actually lower & execute inside the Register Interpreter!
+    match run_reg_interp(wb2, c3, "run_reg", [Value.i32(0i32)], true) {
+        Ok((vs, inst)) => {
+            assert inst.reg_funcs[0].supported
+            assert inst.reg_funcs[2].supported
+            assert (vs[0].lo as UInt32) == (expected_xor as UInt32)
+        }
+        Err(e) => panic(f"reg p0_04 gc struct failed: {e.display()}")
+    }
+}
+
+// --- P1-01: Fused 7-inst increment/compare/`br_if` MUST preserve block branch stack semantics ---
+@test
+fn test_diff_p1_01_fused_br_if_block_arity() {
+    let c3 = FeatureSet.core3()
+    // (func "run" (param i32 i32) (result i32)
+    //   (block (result i32)
+    //     i32.const 11
+    //     i32.const 42
+    //     local.get 0; i32.const 1; i32.add; local.tee 0; local.get 1; i32.lt_u; br_if 0
+    //     drop)
+    //   ;; Stack MUST have ONLY 42 (11 discarded by br_if 0 with arity=1, keep_height=0)!
+    // )
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8])
+    diff_push_section(m, 3u8, [1u8, 0u8])
+    diff_push_section(m, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 0u8])
+    let body List[UInt8] = [
+        0u8,
+        0x02u8, 0x7Fu8, // block (result i32)
+        0x41u8, 11u8,
+        0x41u8, 42u8,
+        0x20u8, 0u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 0u8, 0x20u8, 1u8, 0x49u8, 0x0Du8, 0u8, // fused 7-inst pattern!
+        0x1Au8, // drop (only if not taken)
+        0x0Bu8, // end block
+        0x0Bu8, // end func
+    ]
+    var cs List[UInt8] = [1u8]
+    diff_push_uleb(cs, body.len())
+    var k = 0; while k < body.len() {
+        cs.push(body[k])
+        k += 1
+    }
+    diff_push_section(m, 10u8, cs)
+    let wb = diff_bytes(m)
+
+    // With (0, 5): 0+1=1 < 5 -> br_if 0 taken -> result MUST be 42 (NOT 11!)
+    match run_stack_only(wb, c3, "run", [Value.i32(0i32), Value.i32(5i32)]) {
+        Ok((vs, _)) => { assert (vs[0].lo as UInt32) == 42u32 }
+        Err(e) => panic(f"stack p1_01 failed: {e.display()}")
+    }
+    match run_reg_interp(wb, c3, "run", [Value.i32(0i32), Value.i32(5i32)], false) {
+        Ok((vs, _)) => { assert (vs[0].lo as UInt32) == 42u32 }
+        Err(e) => panic(f"reg p1_01 failed: {e.display()}")
+    }
+    if host_arch() == 1 {
+        match run_native_tier_u64(wb, c3, "run", 0u64, 5u64, 1) {
+            Ok((v, _)) => { assert (v as UInt32) == 42u32 }
+            Err(e) => panic(f"native tier1 p1_01 failed: {e.display()}")
+        }
+    }
+}
+
+// --- P1-02: `try_table` exception handlers MUST NOT survive their lexical scope ---
+@test
+fn test_diff_p1_02_try_table_handler_expires_on_end() {
+    let c3 = FeatureSet.core3()
+    // tag 0: () -> ()
+    // func 0 (thrower): throw 0
+    // func 1 ("run"):
+    //   block $catch
+    //     try_table (catch 0 0)
+    //       nop
+    //     end
+    //     call 0   ;; MUST throw uncaught GuestException, NOT jump to $catch end and return 777!
+    //     i32.const 42
+    //     return
+    //   end
+    //   i32.const 777
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [2u8, 0x60u8, 0u8, 0u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    diff_push_section(m, 3u8, [2u8, 0u8, 1u8])
+    diff_push_section(m, 13u8, [1u8, 0u8, 0u8]) // tag section (id=13): 1 tag, attr=0, type=0
+    diff_push_section(m, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 1u8])
+    let b0 List[UInt8] = [0u8, 0x08u8, 0u8, 0x0Bu8] // throw 0
+    var b1 List[UInt8] = [
+        0u8,
+        0x02u8, 0x40u8,                     // block $catch
+        0x1Fu8, 0x40u8, 1u8, 0u8, 0u8, 0u8, // try_table () (catch tag=0 label=0 -> $catch)
+        0x01u8,                             // nop
+        0x0Bu8,                             // end try_table (handler MUST be popped here!)
+        0x10u8, 0u8,                        // call thrower() AFTER try_table exited!
+        0x41u8, 42u8,                       // i32.const 42
+        0x0Fu8,                             // return
+        0x0Bu8,                             // end $catch
+        0x41u8,
+    ]
+    diff_push_sleb(b1, 777i64)
+    b1.push(0x0Bu8)
+    var cs List[UInt8] = [2u8]
+    diff_push_uleb(cs, b0.len()); var k = 0; while k < b0.len() {
+        cs.push(b0[k])
+        k += 1
+    }
+    diff_push_uleb(cs, b1.len()); k = 0; while k < b1.len() {
+        cs.push(b1[k])
+        k += 1
+    }
+    diff_push_section(m, 10u8, cs)
+    let wb = diff_bytes(m)
+
+    match run_stack_only(wb, c3, "run", []) {
+        Ok((vs, _)) => panic(f"p1_02 stale try_table handler caught later throw! got {vs[0].lo}")
+        Err(e) => { assert (e.kind as Int) == (ErrorKind.GuestException as Int) }
+    }
+}
+
+// --- P1-04: Native table `TableDecl.init_expr` MUST populate all initial slots before elem segments ---
+@test
+fn test_diff_p1_04_native_table_init_expr() {
+    let c3 = FeatureSet.core3()
+    // type 0: (i32) -> (i32)
+    // func 0 ($f): local.get 0 + 77
+    // func 1 ("run"): local.get 0; i32.const 0; call_indirect 0 0
+    // table 0: 2 elems of funcref initialized with `(ref.func 0)` (NO elem section!)
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8])
+    diff_push_section(m, 3u8, [2u8, 0u8, 0u8])
+    // Table section with Core 3 init_expr prefix `0x40 0x00`:
+    diff_push_section(m, 4u8, [1u8, 0x40u8, 0x00u8, 0x70u8, 0x00u8, 2u8, 0xD2u8, 0u8, 0x0Bu8])
+    diff_push_section(m, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 1u8])
+    // Declarative elem segment declaring func 0 for `ref.func 0` validation!
+    diff_push_section(m, 9u8, [1u8, 3u8, 0u8, 1u8, 0u8])
+    var b0 List[UInt8] = [0u8, 0x20u8, 0u8, 0x41u8]
+    diff_push_sleb(b0, 77i64)
+    b0.push(0x6Au8); b0.push(0x0Bu8)
+    let b1 List[UInt8] = [0u8, 0x20u8, 0u8, 0x41u8, 1u8, 0x11u8, 0u8, 0u8, 0x0Bu8] // call slot 1!
+    var cs List[UInt8] = [2u8]
+    diff_push_uleb(cs, b0.len()); var k = 0; while k < b0.len() {
+        cs.push(b0[k])
+        k += 1
+    }
+    diff_push_uleb(cs, b1.len()); k = 0; while k < b1.len() {
+        cs.push(b1[k])
+        k += 1
+    }
+    diff_push_section(m, 10u8, cs)
+    let wb = diff_bytes(m)
+
+    match run_stack_only(wb, c3, "run", [Value.i32(23i32)]) {
+        Ok((vs, _)) => { assert (vs[0].lo as UInt32) == 100u32 }
+        Err(e) => panic(f"stack p1_04 failed: {e.display()}")
+    }
+    if host_arch() == 1 {
+        match run_native_tier_u64(wb, c3, "run", 23u64, 0u64, 1) {
+            Ok((v, _)) => { assert (v as UInt32) == 100u32 }
+            Err(e) => panic(f"native tier1 p1_04 failed: {e.display()}")
+        }
+        if kova_tier2_available() {
+            match run_native_tier_u64(wb, c3, "run", 23u64, 0u64, 2) {
+                Ok((v, _)) => { assert (v as UInt32) == 100u32 }
+                Err(e) => panic(f"kova tier2 p1_04 failed: {e.display()}")
+            }
+        }
+    }
+}
+
+// --- P1-05: Deterministic Fuel Accounting Invariant to Interpreter Fusion and ARM64 Leaf Inlining ---
+@test
+fn test_diff_p1_05_fuel_invariance_fusion_and_inlining() {
+    let c3 = FeatureSet.core3()
+    // 1. Interpreter fusion invariance:
+    //   func 0 ("fused"):   local.get 0; i32.const 5; i32.add  (3 logical ops + end = 4)
+    //   func 1 ("unfused"): i32.const 5; local.get 0; i32.add  (3 logical ops + end = 4)
+    var m1 = diff_wasm_header()
+    diff_push_section(m1, 1u8, [1u8, 0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8])
+    diff_push_section(m1, 3u8, [2u8, 0u8, 0u8])
+    diff_push_section(m1, 7u8, [
+            2u8,
+            5u8, 0x66u8, 0x75u8, 0x73u8, 0x65u8, 0x64u8, 0u8, 0u8,
+            7u8, 0x75u8, 0x6Eu8, 0x66u8, 0x75u8, 0x73u8, 0x65u8, 0x64u8, 0u8, 1u8,
+    ])
+    diff_push_section(m1, 10u8, [
+            2u8,
+            7u8, 0u8, 0x20u8, 0u8, 0x41u8, 5u8, 0x6Au8, 0x0Bu8,
+            7u8, 0u8, 0x41u8, 5u8, 0x20u8, 0u8, 0x6Au8, 0x0Bu8,
+    ])
+    let wb1 = diff_bytes(m1)
+    let u1 = match decode_module(wb1, c3, DecodeLimits.standard()) { Ok(u) => u, Err(e) => { panic(e.display()); return } }
+    let vm1 = match validate_module(u1, c3) { Ok(v) => v, Err(e) => { panic(e.display()); return } }
+    var inst1 = match instantiate(vm1, StoreConfig.standard()) { Ok(i) => i, Err(e) => { panic(e.display()); return } }
+    inst1.fuel_enabled = true
+    inst1.fuel_remaining = 100
+    assert call_func(inst1, FuncIdx.from(0), [Value.i32(7i32)]).is_ok()
+    let fuel_fused = 100 - inst1.fuel_remaining
+    inst1.fuel_remaining = 100
+    assert call_func(inst1, FuncIdx.from(1), [Value.i32(7i32)]).is_ok()
+    let fuel_unfused = 100 - inst1.fuel_remaining
+    assert fuel_fused == fuel_unfused
+
+    // 2. ARM64 metered leaf-inlining invariance:
+    //   func 0 (inlinable leaf): local.get 0 + 1
+    //   func 1 (caller of leaf): call 0 (should charge BOTH caller entry AND callee entry = 2 fuel!)
+    if host_arch() == 1 {
+        var m2 = diff_wasm_header()
+        diff_push_section(m2, 1u8, [1u8, 0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8])
+        diff_push_section(m2, 3u8, [2u8, 0u8, 0u8])
+        diff_push_section(m2, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 1u8])
+        diff_push_section(m2, 10u8, [
+                2u8,
+                7u8, 0u8, 0x20u8, 0u8, 0x41u8, 1u8, 0x6Au8, 0x0Bu8,
+                6u8, 0u8, 0x20u8, 0u8, 0x10u8, 0u8, 0x0Bu8,
+        ])
+        let wb2 = diff_bytes(m2)
+        let u2 = match decode_module(wb2, c3, DecodeLimits.standard()) { Ok(u) => u, Err(e) => { panic(e.display()); return } }
+        let vm2 = match validate_module(u2, c3) { Ok(v) => v, Err(e) => { panic(e.display()); return } }
+        // With fuel = 1, calling caller -> leaf MUST exhaust fuel (needs 2: caller + callee)!
+        var ni = match NativeInstance.instantiate_metered(vm2, 1) { Ok(n) => n, Err(e) => { panic(e.display()); return } }
+        match ni.call2_u64(FuncIdx.from(1), 10u64, 0u64) {
+            Ok(_) => {
+                ni.close()
+                panic("ARM64 metered inlined leaf call did not charge callee entry fuel!")
+            }
+            Err(e) => {
+                assert (e.trap as Int) == (TrapCode.FuelExhausted as Int)
+                ni.close()
+            }
+        }
+    }
+}
+
+// --- P1-06: `memory.atomic.wait32` MUST honor positive timeout when expected == actual across ALL tiers ---
+@test
+fn test_diff_p1_06_atomic_wait_honors_timeout() {
+    let thr = FeatureSet.core3().with(FEAT_THREADS)
+    // shared memory min=1 max=1; export "w"(expected i32, timeout_ns i64) -> i32:
+    //   i32.const 0; local.get 0; local.get 1; memory.atomic.wait32 align=2 off=0
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 2u8, 0x7Fu8, 0x7Eu8, 1u8, 0x7Fu8])
+    diff_push_section(m, 3u8, [1u8, 0u8])
+    diff_push_section(m, 5u8, [1u8, 0x03u8, 1u8, 1u8]) // shared memory 1..1
+    diff_push_section(m, 7u8, [1u8, 1u8, 0x77u8, 0u8, 0u8])
+    diff_push_section(
+        m,
+        10u8,
+        [1u8, 12u8, 0u8, 0x41u8, 0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0xFEu8, 0x01u8, 2u8, 0u8, 0x0Bu8]
+    )
+    let wb = diff_bytes(m)
+    let timeout_ns = 15000000i64 // 15 ms
+
+    // 1. Stack interpreter: MUST actually wait >= 10 ms before returning 2 (timed out)!
+    let t0 = time.monotonic_ns()
+    match run_stack_only(wb, thr, "w", [Value.i32(0i32), Value.i64(timeout_ns)]) {
+        Ok((vs, _)) => {
+            let elapsed = time.monotonic_ns() - t0
+            assert (vs[0].lo as UInt32) == 2u32
+            assert elapsed >= 10000000 // MUST NOT return immediately!
+        }
+        Err(e) => panic(f"stack p1_06 failed: {e.display()}")
+    }
+
+    // 2. Register interpreter (`call_func`): MUST also actually wait >= 10 ms!
+    let t1 = time.monotonic_ns()
+    match run_reg_interp(wb, thr, "w", [Value.i32(0i32), Value.i64(timeout_ns)], false) {
+        Ok((vs, _)) => {
+            let elapsed = time.monotonic_ns() - t1
+            assert (vs[0].lo as UInt32) == 2u32
+            assert elapsed >= 10000000
+        }
+        Err(e) => panic(f"reg p1_06 failed: {e.display()}")
+    }
+
+    // 3. Native ARM64 JIT: either waits >= 10 ms OR rejects wait32 cleanly (never instant fake timeout!)
+    if host_arch() == 1 {
+        let t2 = time.monotonic_ns()
+        match run_native_tier_u64(wb, thr, "w", 0u64, timeout_ns as UInt64, 1) {
+            Ok((v, _)) => {
+                let elapsed = time.monotonic_ns() - t2
+                assert (v as UInt32) == 2u32
+                assert elapsed >= 10000000
+            }
+            Err(e) => {
+                assert (e.kind as Int) == (ErrorKind.NativeUnavailable as Int)
+            }
+        }
+    }
+}
+
+// --- P2-01: GC subtype depth 64 edges (65 struct types) MUST match between validator and runtime ---
+@test
+fn test_diff_p2_01_gc_subtype_64_edge_chain() {
+    let c3 = FeatureSet.core3()
+    // 65 struct types: t0 (open empty struct), t1 <: t0, ..., t64 <: t63 (64 edges!)
+    // type 65: () -> i32
+    // export "run"(): struct.new_default 64; ref.test (ref 0) -> MUST return 1!
+    var m = diff_wasm_header()
+    var tsec List[UInt8] = []
+    diff_push_uleb(tsec, 66)
+    // t0: sub (0 supers) struct ()
+    tsec.push(0x50u8); tsec.push(0u8); tsec.push(0x5Fu8); tsec.push(0u8)
+    var ti = 1
+    while ti <= 64 {
+        tsec.push(0x50u8); tsec.push(1u8)
+        diff_push_uleb(tsec, ti - 1)
+        tsec.push(0x5Fu8); tsec.push(0u8)
+        ti += 1
+    }
+    // t65: func () -> i32
+    tsec.push(0x60u8); tsec.push(0u8); tsec.push(1u8); tsec.push(0x7Fu8)
+    diff_push_section(m, 1u8, tsec)
+    diff_push_section(m, 3u8, [1u8, 65u8])
+    diff_push_section(m, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 0u8])
+    var body List[UInt8] = [0u8, 0xFBu8, 0x01u8]
+    diff_push_uleb(body, 64)
+    body.push(0xFBu8); body.push(0x14u8); body.push(0u8) // ref.test (ref 0)
+    body.push(0x0Bu8)
+    var cs List[UInt8] = [1u8]
+    diff_push_uleb(cs, body.len())
+    var k = 0; while k < body.len() {
+        cs.push(body[k])
+        k += 1
+    }
+    diff_push_section(m, 10u8, cs)
+    let wb = diff_bytes(m)
+
+    match run_stack_only(wb, c3, "run", []) {
+        Ok((vs, _)) => { assert (vs[0].lo as UInt32) == 1u32 }
+        Err(e) => panic(f"stack p2_01 failed: {e.display()}")
+    }
+}

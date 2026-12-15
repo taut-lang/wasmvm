@@ -4,6 +4,7 @@
 import std.collections
 import std.os.fs
 import wasmvm.wasm.{WasmError, Value, HostFd}
+import wasmvm.platform.native.{host_fsync_fd, host_fdatasync_fd}
 import wasmvm.engine.state.{Instance}
 
 // WASI P2 filesystem error-code enum values
@@ -490,7 +491,18 @@ fn dispatch_fs_metadata(
 
     if fn_name == "[method]descriptor.sync" || fn_name == "[method]descriptor.sync-data" {
         let retptr = args[1].lo as UInt32
-        let ec = if !valid_d || !rt.fs_descs[didx].open { FS_ERR_BAD_DESC as Int } else { -1 }
+        // P1-09: Invoke real host `fsync`/`fdatasync` and map OS errors accurately!
+        var ec = -1
+        if !valid_d || !rt.fs_descs[didx].open {
+            ec = FS_ERR_BAD_DESC as Int
+        } else {
+            let sr = if fn_name == "[method]descriptor.sync-data" {
+                host_fdatasync_fd(rt.fs_descs[didx].host_fd.raw())
+            } else {
+                host_fsync_fd(rt.fs_descs[didx].host_fd.raw())
+            }
+            if let Err(e) = sr { ec = cm_posix_err_to_fs(e) as Int }
+        }
         discard cm_write_fs_unit_result(inst, retptr, ec, is_p3)?
         return Ok(Some(cm_fs_ret_vals(is_async)))
     }
@@ -639,11 +651,9 @@ fn dispatch_fs_open_and_dir(
     if fn_name == "[method]descriptor.read-directory" {
         let retptr = args[1].lo as UInt32
         if is_p3 {
-            let spack = rt.new_stream_pair()?
-            let s_rh = (spack & 0xFFFFFFFFu64) as Int
+            let s_rh = rt.new_host_readable_stream(Bytes.new(0), true)?
             let st_idx = rt.h_idx[s_rh]
-            let fpack = rt.new_future_pair()?
-            let f_rh = (fpack & 0xFFFFFFFFu64) as Int
+            let f_rh = rt.new_host_readable_future()?
             let fidx = rt.h_idx[f_rh]
             if !valid_d || !rt.fs_descs[didx].open || !rt.fs_descs[didx].is_dir {
                 rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], write_open = false }
@@ -840,11 +850,9 @@ fn dispatch_fs_rw(
             if !is_write {
                 let off = args[1].lo as Int
                 let retptr = args[2].lo as UInt32
-                let spack = rt.new_stream_pair()?
-                let s_rh = (spack & 0xFFFFFFFFu64) as Int
+                let s_rh = rt.new_host_readable_stream(Bytes.new(0), true)?
                 let st_idx = rt.h_idx[s_rh]
-                let fpack = rt.new_future_pair()?
-                let f_rh = (fpack & 0xFFFFFFFFu64) as Int
+                let f_rh = rt.new_host_readable_future()?
                 let fidx = rt.h_idx[f_rh]
                 if !valid_d || !rt.fs_descs[didx].open {
                     rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], write_open = false }
@@ -861,38 +869,46 @@ fn dispatch_fs_rw(
             }
             let s_rh = (args[1].lo as UInt32) as Int
             let off = if is_append { 0 } else { args[2].lo as Int }
-            let fpack = rt.new_future_pair()?
-            let f_rh = (fpack & 0xFFFFFFFFu64) as Int
+            let f_rh = rt.new_host_readable_future()?
             let fidx = rt.h_idx[f_rh]
             var perm_err = -1
             if !valid_d || !rt.fs_descs[didx].open { perm_err = FS_ERR_BAD_DESC as Int }
             else if rt.fs_descs[didx].is_dir { perm_err = FS_ERR_IS_DIR as Int }
             else if rt.fs_descs[didx].read_only { perm_err = FS_ERR_NOT_PERMITTED as Int }
             if perm_err >= 0 {
-                if s_rh > 0 && s_rh < rt.h_kind.len() && rt.h_kind[s_rh] == 1 {
+                if s_rh > 0 && s_rh < rt.h_kind.len() && rt.h_alive[s_rh] && rt.h_kind[s_rh] == 1 {
                     let st_idx = rt.h_idx[s_rh]
-                    rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], read_open = false }
+                    rt.retire_transferred_stream_read_handle(s_rh)
+                    discard cm_abort_host_stream_source(rt, st_idx, inst)?
                 }
                 discard rt.resolve_future_bytes(fidx, cm_make_p3_fs_err_bytes(perm_err as UInt8), inst)?
                 return Ok(Some([Value.i32(f_rh as Int32)]))
             }
-            if s_rh > 0 && s_rh < rt.h_kind.len() && rt.h_kind[s_rh] == 1 {
+            if s_rh > 0 && s_rh < rt.h_kind.len() && rt.h_alive[s_rh] && rt.h_kind[s_rh] == 1 {
                 let st_idx = rt.h_idx[s_rh]
                 let st = rt.streams[st_idx]
                 var cur_off = off
                 var err_b = Bytes.zeroed(16)
-                if len(st.buf) > 0 {
+                let pending = cm_stream_unread(st)
+                if len(pending) > 0 {
                     let hfd = rt.fs_descs[didx].host_fd.raw()
                     if is_append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) }
                     else { discard fs.lseek_fd(hfd, cur_off, fs.SEEK_START) }
-                    match fs.write_fd(hfd, st.buf) {
+                    match write_all_host_fd(hfd, pending) {
                         Ok(wn) => { cur_off += wn }
-                        Err(e) => { err_b = cm_make_p3_fs_err_bytes(cm_posix_err_to_fs(e)) }
+                        Err(ec) => { err_b = cm_make_p3_fs_err_bytes(ec as UInt8) }
                     }
                 }
-                rt.streams[st_idx] = CmStream { ..st, sink = 3, buf = Bytes.new(0), fs_desc_idx = didx, fs_offset = cur_off, fs_append = is_append, linked_future_idx = fidx }
-                if !st.write_open || err_b[0] != 0u8 {
+                rt.retire_transferred_stream_read_handle(s_rh)
+                if err_b[0] != 0u8 {
+                    discard cm_abort_host_stream_source(rt, st_idx, inst)?
+                    rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], sink = 0, read_open = false, buf = Bytes.new(0), read_pos = 0, linked_future_idx = -1 }
                     discard rt.resolve_future_bytes(fidx, err_b, inst)?
+                } else if !cm_start_host_stream_pump(rt, st_idx, 3, didx, cur_off, is_append, -1, fidx, inst)? {
+                    rt.streams[st_idx] = CmStream { ..rt.streams[st_idx], sink = 3, buf = Bytes.new(0), read_pos = 0, fs_desc_idx = didx, fs_offset = cur_off, fs_append = is_append, linked_future_idx = fidx }
+                    if !st.write_open {
+                        discard rt.resolve_future_bytes(fidx, err_b, inst)?
+                    }
                 }
             } else {
                 discard rt.resolve_future_bytes(fidx, Bytes.zeroed(16), inst)?
