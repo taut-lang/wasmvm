@@ -460,18 +460,31 @@ fn test_wasi_p23_p1_12_cli_async_wait_and_timeout_error() {
     assert elapsed_ms >= 35 // Proves runner waited past old 10ms cliff up to configured 40ms deadline!
 }
 
-// --- R2 Item 14: Buffered `tcp-socket.send` MUST propagate write failure, terminate sink & release ref ---
+// --- R2/R3 Item 14: Buffered `tcp-socket.send` MUST propagate REAL `write_all_tcp_fd` failure, terminate sink & release ref ---
 @test
 fn test_wasi_p23_r2_item14_buffered_tcp_send_error_propagation() {
     var inst = match make_p23_test_instance() { Ok(i) => i, Err(e) => { panic(e.display()); return } }
     var rt = ComponentRuntime.new(ComponentRunConfig.sandboxed(["test"]), NO_FUNC)
 
-    // Register a connected TCP socket with a broken host FD (-1) and `active_refs = 1`
+    // Create a REAL OS loopback TCP connection, then close the underlying FD while leaving `s_cur.fd >= 0`
+    // so `tcp-socket.send` ACTUALLY invokes `write_all_tcp_fd(s_cur.fd, pending, 50)` and hits the real error branch!
+    let lfd = net.raw_tcp_listen("127.0.0.1:0")
+    assert lfd >= 0
+    let port = net.raw_tcp_local_port(lfd)
+    assert port > 0
+    let cfd = net.raw_tcp_connect(f"127.0.0.1:{port}")
+    assert cfd >= 0
+    let sfd = net.raw_tcp_accept(lfd)
+    assert sfd >= 0
+    net.raw_close(lfd)
+    net.raw_close(sfd)
+    net.raw_close(cfd) // OS FD closed; `cfd >= 0` forces `write_all_tcp_fd` to run and return `Err(-1)`!
+
     let sidx = rt.sockets_tcp.len()
     rt.sockets_tcp.push(CmTcpSocket {
             family = 0,
             state = TCP_ST_CONNECTED,
-            fd = -1,
+            fd = cfd,
             local_addr = cm_zero_sock_addr(false),
             remote_addr = cm_zero_sock_addr(false),
             pending_err = -1,
@@ -534,10 +547,11 @@ fn test_wasi_p23_r2_item14_buffered_tcp_send_error_propagation() {
     assert rt.streams[st_idx].sink == 0
     assert !rt.streams[st_idx].read_open
     assert rt.sockets_tcp[sidx].active_refs == 1
+    rt.sockets_tcp[sidx] = CmTcpSocket { ..rt.sockets_tcp[sidx], fd = -1 }
     rt.close_all_host_fds()
 }
 
-// --- R2 Item 15: Rejoining a waitable migrates queued events & cancel purges across ALL waitsets ---
+// --- R2/R3 Item 15: Detach-to-0 preserves events, rejoin migrates, cancel purges ALL waitsets & pending HTTP subtasks ---
 @test
 fn test_wasi_p23_r2_item15_waitset_rejoin_migrate_and_cancel() {
     var inst = match make_p23_test_instance() { Ok(i) => i, Err(e) => { panic(e.display()); return } }
@@ -556,17 +570,41 @@ fn test_wasi_p23_r2_item15_waitset_rejoin_migrate_and_cancel() {
     assert rt.dispatch("$root", "[future-write-u8]", [Value.i32(f_wh as Int32), Value.i32(128i32)], inst).is_ok()
     assert rt.wait_sets[ws_a].events.len() == 1
 
-    // Rejoin to set B -> queued event MUST migrate out of A into B!
+    // R3 Item 6a: Detach to set 0 -> event MUST NOT be lost (parked in detached_events), then rejoin to set B recovers it!
+    assert rt.dispatch("$root", "[waitable-join]", [Value.i32(f_rh as Int32), Value.i32(0i32)], inst).is_ok()
+    assert rt.wait_sets[ws_a].events.len() == 0
+    assert rt.detached_events.len() == 1
     assert rt.dispatch("$root", "[waitable-join]", [Value.i32(f_rh as Int32), Value.i32(ws_b as Int32)], inst).is_ok()
+    assert rt.detached_events.len() == 0
     assert rt.wait_sets[ws_a].events.len() == 0
     assert rt.wait_sets[ws_b].events.len() == 1
 
-    // Cancel future -> NEITHER set A nor set B may deliver a post-cancel completion event!
+    // Cancel future -> NEITHER set A nor set B nor detached_events may deliver a post-cancel completion event!
     assert rt.dispatch("$root", "[future-cancel-read-u8]", [Value.i32(f_rh as Int32)], inst).is_ok()
     let pa = match rt.dispatch("$root", "[waitable-set-poll]", [Value.i32(ws_a as Int32), Value.i32(256i32)], inst) { Ok(v) => v[0].lo as UInt32, Err(_) => 99u32 }
     let pb = match rt.dispatch("$root", "[waitable-set-poll]", [Value.i32(ws_b as Int32), Value.i32(256i32)], inst) { Ok(v) => v[0].lo as UInt32, Err(_) => 99u32 }
     assert pa == CM_EVENT_NONE
     assert pb == CM_EVENT_NONE
+    assert rt.detached_events.len() == 0
+
+    // R3 Item 6b: Cancelling a pending HTTP subtask MUST detach it from the body stream so closing the writer does NOT fire!
+    let sp = match rt.new_stream_pair() { Ok(v) => v, Err(e) => { panic(e.display()); return } }
+    let s_wh = ((sp >> 32) & 0xFFFFFFFFu64) as Int
+    let st_idx = rt.h_idx[s_wh]
+    let sh = match rt.alloc_handle(HK_SUBTASK, st_idx) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    rt.streams[st_idx] = CmStream {
+        ..rt.streams[st_idx],
+        pending_http_subtask = sh,
+        pending_http_req_idx = 0,
+        pending_http_retptr = 512u32,
+        pending_http_ws = ws_a,
+        pending_http_done = false,
+    }
+    assert rt.dispatch("$root", "[subtask-cancel]", [Value.i32(sh as Int32)], inst).is_ok()
+    assert rt.streams[st_idx].pending_http_subtask == 0
+    assert rt.dispatch("$root", "[stream-drop-writable-u8]", [Value.i32(s_wh as Int32)], inst).is_ok()
+    let pa2 = match rt.dispatch("$root", "[waitable-set-poll]", [Value.i32(ws_a as Int32), Value.i32(256i32)], inst) { Ok(v) => v[0].lo as UInt32, Err(_) => 99u32 }
+    assert pa2 == CM_EVENT_NONE
     rt.close_all_host_fds()
 }
 
@@ -768,9 +806,37 @@ fn test_wasi_p23_r2_item16_async_timer_completion_and_yield_deadline() {
             assert (time.monotonic_ns() - tb0) / 1000000 >= 20
         }
     }
+
+    // Part C (R3 Item 7): Timer longer than CLI deadline MUST time out (never accept late timer),
+    // AND `build_served_http_response(rt, true)` MUST preserve HTTP 504 even if guest already returned 200!
+    var cfg_short = ComponentRunConfig.sandboxed(["test"])
+    cfg_short.cli_timeout_ms = 5 // 5ms deadline vs 25ms timer in `comp_a`!
+    match run_wasi_component_ex(comp_a, cfg_short, 1) {
+        Ok(_) => panic("25ms timer unexpectedly succeeded past 5ms CLI deadline!")
+        Err(e) => { assert (e.kind as Int) == (ErrorKind.Component as Int) }
+    }
+    var rt_http = ComponentRuntime.new(ComponentRunConfig.sandboxed(["test"]), NO_FUNC)
+    let ridx = rt_http.http_resps.len()
+    rt_http.http_resps.push(CmHttpResp {
+            fields_h = -1,
+            status = 200u16,
+            body_taken = false,
+            body_h = -1,
+            p3_body_stream_h = -1,
+            p3_trailers_fut_h = -1,
+    })
+    let rh_ok = match rt_http.alloc_handle(HK_HTTP_RESP, ridx) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    rt_http.http_task_returned = true
+    rt_http.http_resp_is_err = false
+    rt_http.http_resp_handle = rh_ok
+    let r_timeout = build_served_http_response(rt_http, true)
+    assert r_timeout.cancelled && r_timeout.status == 504
+    let r_ok = build_served_http_response(rt_http, false)
+    assert !r_ok.cancelled && r_ok.status == 200
+    rt_http.close_all_host_fds()
 }
 
-// --- R2 Item 17: Interpreter wrapper MUST close FDs opened in `start` when entrypoint traps ---
+// --- R2/R3 Item 17: Preview 3 async interpreter wrapper MUST close FDs opened in `start` when async poll fails ---
 @test
 fn test_wasi_p23_r2_item17_interp_fd_cleanup_on_start_then_trap() {
     let dir = "/tmp/wasmvm_p23_r2_item17_fd_test"
@@ -778,26 +844,25 @@ fn test_wasi_p23_r2_item17_interp_fd_cleanup_on_start_then_trap() {
     assert fs.mkdir_all(dir)
     assert fs.write(dir ++ "/a.txt", "hi").is_ok()
 
-    // Core module inside component:
-    //   imports: 0 = "wasi:filesystem/preopens@0.2.0" / "get-directories" (i32) -> ()
-    //            1 = "wasi:filesystem/types@0.2.0" / "[method]descriptor.open-at" (i32,i32,i32,i32,i32,i32,i32) -> ()
-    //   func 2 (cabi_realloc): returns 1024
-    //   func 3 (start): gets preopen handle, opens "a.txt" (leaving host FD open in `rt.fs_descs`!)
-    //   func 4 (export "wasi:cli/run@0.2.0#run"): unreachable (traps!)
+    // Preview 3 async CLI component whose core `start` opens "a.txt" (leaving host FD open in `rt.fs_descs`)
+    // and whose `[async-lift]wasi:cli/run@0.3.0#run` suspends with WAIT on an empty waitset (poll deadlock error)!
     let im0 = Bytes.from_text("wasi:filesystem/preopens@0.2.0"); let if0 = Bytes.from_text("get-directories")
     let im1 = Bytes.from_text("wasi:filesystem/types@0.2.0"); let if1 = Bytes.from_text("[method]descriptor.open-at")
+    let im2 = Bytes.from_text("$root"); let if2 = Bytes.from_text("[waitable-set-new]")
     let ex_re = Bytes.from_text("cabi_realloc")
-    let ex_run = Bytes.from_text("wasi:cli/run@0.2.0#run")
+    let ex_run = Bytes.from_text("[async-lift]wasi:cli/run@0.3.0#run")
+    let ex_cb = Bytes.from_text("[callback][async-lift]wasi:cli/run@0.3.0#run")
 
     var core List[UInt8] = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
-    // types: t0=(i32)->(), t1=(7 x i32)->(), t2=(4 x i32)->i32, t3=()->(), t4=()->i32
-    core.push(1u8); core.push(30u8); core.push(5u8)
+    // types: t0=(i32)->(), t1=(7 x i32)->(), t2=(4 x i32)->i32, t3=()->(), t4=()->i32, t5=(3 x i32)->i32
+    core.push(1u8); core.push(37u8); core.push(6u8)
     core.push(0x60u8); core.push(1u8); core.push(0x7Fu8); core.push(0u8)
     core.push(0x60u8); core.push(7u8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0u8)
     core.push(0x60u8); core.push(4u8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(1u8); core.push(0x7Fu8)
     core.push(0x60u8); core.push(0u8); core.push(0u8)
     core.push(0x60u8); core.push(0u8); core.push(1u8); core.push(0x7Fu8)
-    var imp List[UInt8] = [2u8]
+    core.push(0x60u8); core.push(3u8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(1u8); core.push(0x7Fu8)
+    var imp List[UInt8] = [3u8]
     var i = 0
     imp.push(len(im0) as UInt8); i = 0; while i < len(im0) {
         imp.push(im0[i])
@@ -817,61 +882,86 @@ fn test_wasi_p23_r2_item17_interp_fd_cleanup_on_start_then_trap() {
         i += 1
     }
     imp.push(0u8); imp.push(1u8)
-    core.push(2u8); core.push(imp.len() as UInt8)
+    imp.push(len(im2) as UInt8); i = 0; while i < len(im2) {
+        imp.push(im2[i])
+        i += 1
+    }
+    imp.push(len(if2) as UInt8); i = 0; while i < len(if2) {
+        imp.push(if2[i])
+        i += 1
+    }
+    imp.push(0u8); imp.push(4u8)
+    core.push(2u8)
+    var imp_len = imp.len()
+    while true {
+        let b = (imp_len & 0x7F) as UInt8
+        imp_len = imp_len >> 7
+        if imp_len != 0 { core.push(b | 0x80u8) } else { core.push(b); break }
+    }
     i = 0; while i < imp.len() {
         core.push(imp[i])
         i += 1
     }
-    // funcs: f2=t2(realloc), f3=t3(start), f4=t4(run)
-    core.push(3u8); core.push(4u8); core.push(3u8); core.push(2u8); core.push(3u8); core.push(4u8)
+    // funcs: f3=t2(realloc), f4=t3(start), f5=t4(p3 run), f6=t5(p3 cb)
+    core.push(3u8); core.push(5u8); core.push(4u8); core.push(2u8); core.push(3u8); core.push(4u8); core.push(5u8)
     core.push(5u8); core.push(3u8); core.push(1u8); core.push(0u8); core.push(1u8)
-    var exp List[UInt8] = [3u8, 6u8, 0x6Du8, 0x65u8, 0x6Du8, 0x6Fu8, 0x72u8, 0x79u8, 2u8, 0u8]
+    var exp List[UInt8] = [4u8, 6u8, 0x6Du8, 0x65u8, 0x6Du8, 0x6Fu8, 0x72u8, 0x79u8, 2u8, 0u8]
     exp.push(len(ex_re) as UInt8); i = 0; while i < len(ex_re) {
         exp.push(ex_re[i])
         i += 1
     }
-    exp.push(0u8); exp.push(2u8)
+    exp.push(0u8); exp.push(3u8)
     exp.push(len(ex_run) as UInt8); i = 0; while i < len(ex_run) {
         exp.push(ex_run[i])
         i += 1
     }
-    exp.push(0u8); exp.push(4u8)
-    core.push(7u8); core.push(exp.len() as UInt8)
+    exp.push(0u8); exp.push(5u8)
+    exp.push(len(ex_cb) as UInt8); i = 0; while i < len(ex_cb) {
+        exp.push(ex_cb[i])
+        i += 1
+    }
+    exp.push(0u8); exp.push(6u8)
+    core.push(7u8)
+    var exp_len = exp.len()
+    while true {
+        let b = (exp_len & 0x7F) as UInt8
+        exp_len = exp_len >> 7
+        if exp_len != 0 { core.push(b | 0x80u8) } else { core.push(b); break }
+    }
     i = 0; while i < exp.len() {
         core.push(exp[i])
         i += 1
     }
-    core.push(8u8); core.push(1u8); core.push(3u8) // start = func 3
-    // f2 (realloc): return 1024 (SLEB128 0x80 0x08)
-    let bf2 List[UInt8] = [0u8, 0x41u8, 0x80u8, 0x08u8, 0x0Bu8]
-    // f3 (start): get-directories(64); dir_h = i32.load(i32.load(64)); open-at(dir_h, 0, 0, 5, 0, 1, 128)
-    let bf3 List[UInt8] = [
+    core.push(8u8); core.push(1u8); core.push(4u8) // start = func 4
+    let bf3 List[UInt8] = [0u8, 0x41u8, 0x80u8, 0x08u8, 0x0Bu8]
+    let bf4 List[UInt8] = [
         0u8,
         0x41u8, 0xC0u8, 0x00u8, 0x10u8, 0u8, // call get-directories(64)
         0x41u8, 0xC0u8, 0x00u8, 0x28u8, 2u8, 0u8, 0x28u8, 2u8, 0u8, // dir_h = load(load(64))
-        0x41u8, 0u8, // path_flags
-        0x41u8, 0u8, // path_ptr = 0 ("a.txt")
-        0x41u8, 5u8, // path_len = 5
-        0x41u8, 0u8, // open_flags
-        0x41u8, 1u8, // desc_flags (READ)
-        0x41u8, 0x80u8, 0x01u8, // retptr = 128
-        0x10u8, 1u8, // call open-at
+        0x41u8, 0u8, 0x41u8, 0u8, 0x41u8, 5u8, 0x41u8, 0u8, 0x41u8, 1u8, 0x41u8, 0x80u8, 0x01u8,
+        0x10u8, 1u8, // call open-at("a.txt")
         0x0Bu8,
     ]
-    // f4 (run): unreachable
-    let bf4 List[UInt8] = [0u8, 0x00u8, 0x0Bu8]
-    let csec_len = 1 + 1 + bf2.len() + 1 + bf3.len() + 1 + bf4.len()
-    core.push(10u8); core.push(csec_len as UInt8); core.push(3u8)
-    core.push(bf2.len() as UInt8); i = 0; while i < bf2.len() {
-        core.push(bf2[i])
-        i += 1
-    }
+    // f5 (p3 run): ws = [waitable-set-new](); return (ws << 4) | 2 (WAIT on empty waitset -> async poll deadlock error!)
+    let bf5 List[UInt8] = [0u8, 0x10u8, 2u8, 0x41u8, 4u8, 0x74u8, 0x41u8, 2u8, 0x72u8, 0x0Bu8]
+    // f6 (p3 cb): unreachable
+    let bf6 List[UInt8] = [0u8, 0x00u8, 0x0Bu8]
+    let csec_len = 1 + 1 + bf3.len() + 1 + bf4.len() + 1 + bf5.len() + 1 + bf6.len()
+    core.push(10u8); core.push(csec_len as UInt8); core.push(4u8)
     core.push(bf3.len() as UInt8); i = 0; while i < bf3.len() {
         core.push(bf3[i])
         i += 1
     }
     core.push(bf4.len() as UInt8); i = 0; while i < bf4.len() {
         core.push(bf4[i])
+        i += 1
+    }
+    core.push(bf5.len() as UInt8); i = 0; while i < bf5.len() {
+        core.push(bf5[i])
+        i += 1
+    }
+    core.push(bf6.len() as UInt8); i = 0; while i < bf6.len() {
+        core.push(bf6[i])
         i += 1
     }
     // Active data at offset 0: "a.txt"
@@ -896,7 +986,6 @@ fn test_wasi_p23_r2_item17_interp_fd_cleanup_on_start_then_trap() {
     var cfg = ComponentRunConfig.sandboxed(["test"])
     cfg.preopens = [(".", dir, false)]
 
-    // Record baseline OS FD slot, run 16 trapping executions in interpreter mode, then verify FD slot did NOT drift!
     let base_fd = match fs.openat(fs.AT_FDCWD, dir ++ "/a.txt", fs.O_RDONLY, 0) { Ok(f) => f, Err(_) => -1 }
     assert base_fd >= 0
     discard fs.close_fd(base_fd)
@@ -904,19 +993,19 @@ fn test_wasi_p23_r2_item17_interp_fd_cleanup_on_start_then_trap() {
     var iter = 0
     while iter < 16 {
         match run_wasi_component_ex(comp, cfg, 1) {
-            Ok(_) => panic("item17 trapping run unexpectedly succeeded")
-            Err(e) => { assert (e.trap as Int) == (TrapCode.Unreachable as Int) }
+            Ok(_) => panic("item17 Preview 3 async deadlock unexpectedly succeeded")
+            Err(e) => { assert (e.kind as Int) == (ErrorKind.Component as Int) }
         }
         iter += 1
     }
     let after_fd = match fs.openat(fs.AT_FDCWD, dir ++ "/a.txt", fs.O_RDONLY, 0) { Ok(f) => f, Err(_) => -1 }
     assert after_fd >= 0
     discard fs.close_fd(after_fd)
-    assert after_fd <= base_fd + 2 // Zero leaked host FDs across 16 start-then-trap runs!
+    assert after_fd <= base_fd + 2 // Zero leaked host FDs across 16 Preview 3 async start-then-poll-error runs!
     discard fs.remove_dir_all(dir)
 }
 
-// --- R2 Item 20: Transferred readable stream handles MUST be retired on ownership transfer to host sinks ---
+// --- R2/R3 Item 20: Transferred guest AND host-produced readable streams retire handles, pump data, resolve BOTH futures & drop refs to 0 ---
 @test
 fn test_wasi_p23_r2_item20_transferred_stream_handles_retired() {
     let dir = "/tmp/wasmvm_p23_r2_item20_handle_test"
@@ -925,6 +1014,7 @@ fn test_wasi_p23_r2_item20_transferred_stream_handles_retired() {
 
     var cfg = ComponentRunConfig.sandboxed(["test"])
     cfg.max_handles = 16
+    cfg.capture_stdio = true
     cfg.preopens = [(".", dir, false)]
     var inst = match make_p23_test_instance() { Ok(i) => i, Err(e) => { panic(e.display()); return } }
     var rt = ComponentRuntime.new(cfg, NO_FUNC)
@@ -937,10 +1027,9 @@ fn test_wasi_p23_r2_item20_transferred_stream_handles_retired() {
     let dh = match rt.alloc_handle(HK_FS_DESC, didx) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
     let base_live = rt.live_handles
 
-    // Run 32 cycles (> max_handles = 16!) transferring readable streams into BOTH stdout and filesystem sinks!
+    // Part A: Run 32 cycles (> max_handles = 16!) transferring guest-created readable streams into stdout and filesystem sinks!
     var c = 0
     while c < 32 {
-        // 1. stdout.write-via-stream
         let sp1 = match rt.new_stream_pair() { Ok(v) => v, Err(e) => { panic(f"cycle {c} stdout stream alloc failed: {e.display()}"); return } }
         let rh1 = (sp1 & 0xFFFFFFFFu64) as Int
         let wh1 = ((sp1 >> 32) & 0xFFFFFFFFu64) as Int
@@ -956,7 +1045,6 @@ fn test_wasi_p23_r2_item20_transferred_stream_handles_retired() {
         assert rt.dispatch("$root", "[stream-drop-writable-u8]", [Value.i32(wh1 as Int32)], inst).is_ok()
         assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(f1_h as Int32)], inst).is_ok()
 
-        // 2. descriptor.write-via-stream
         let sp2 = match rt.new_stream_pair() { Ok(v) => v, Err(e) => { panic(f"cycle {c} fs stream alloc failed: {e.display()}"); return } }
         let rh2 = (sp2 & 0xFFFFFFFFu64) as Int
         let wh2 = ((sp2 >> 32) & 0xFFFFFFFFu64) as Int
@@ -979,6 +1067,196 @@ fn test_wasi_p23_r2_item20_transferred_stream_handles_retired() {
         c += 1
     }
     assert rt.live_handles == base_live
+
+    // Part B (R3 Item 8): Host-produced `tcp-socket.receive` transferred into `stdout`, `fs`, AND `tcp-socket.send`!
+    // 1) `tcp-socket.receive` -> `stdout.write-via-stream`
+    let l1 = net.raw_tcp_listen("127.0.0.1:0"); assert l1 >= 0
+    let p1 = net.raw_tcp_local_port(l1); assert p1 > 0
+    let peer1 = net.raw_tcp_connect(f"127.0.0.1:{p1}"); assert peer1 >= 0
+    let srv1 = net.raw_tcp_accept(l1); assert srv1 >= 0
+    net.raw_close(l1)
+    discard net.raw_set_nonblocking(srv1, true)
+    assert net.raw_write(peer1, Bytes.from_text("tcp-to-stdout")) == 13
+    net.raw_close(peer1)
+
+    let sidx1 = rt.sockets_tcp.len()
+    rt.sockets_tcp.push(CmTcpSocket {
+            family = 0, state = TCP_ST_CONNECTED, fd = srv1,
+            local_addr = cm_zero_sock_addr(false), remote_addr = cm_zero_sock_addr(false),
+            pending_err = -1, backlog = 0u64, keep_alive_enabled = false, keep_alive_idle_ns = 0u64,
+            keep_alive_interval_ns = 0u64, keep_alive_count = 0u32, hop_limit = 64u8,
+            rcv_buf_size = 65536u64, snd_buf_size = 65536u64, rx_shutdown = false, local_rx_shutdown = false,
+            tx_shutdown = false, peer_idx = -1, active_refs = 1, send_started = false, receive_started = false,
+            bytes_sent = 0i64, bytes_recvd = 0i64,
+    })
+    let sh1 = match rt.alloc_handle(HK_TCP_SOCK, sidx1) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    assert rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.receive",
+        [Value.i32(sh1 as Int32), Value.i32(256i32)],
+        inst
+    ).is_ok()
+    let recv_sh1 = match inst.memories[0].load_u32(256u64, 0u64, -1) { Ok(v) => v as Int, Err(_) => 0 }
+    let recv_fh1 = match inst.memories[0].load_u32(260u64, 0u64, -1) { Ok(v) => v as Int, Err(_) => 0 }
+    assert rt.sockets_tcp[sidx1].active_refs == 2
+    let out_f1_res = match rt.dispatch(
+        "wasi:cli/stdout@0.3.0",
+        "write-via-stream",
+        [Value.i32(recv_sh1 as Int32)],
+        inst
+    ) {
+        Ok(v) => v, Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    let out_fh1 = (out_f1_res[0].lo as UInt32) as Int
+    assert !rt.h_alive[recv_sh1]
+    var polls = 0
+    while polls < 100 && (!rt.futures[rt.h_idx[recv_fh1]].ready || !rt.futures[rt.h_idx[out_fh1]].ready) {
+        discard rt.poll_pending_io(inst)
+        sync.sleep_ms(1)
+        polls += 1
+    }
+    assert rt.futures[rt.h_idx[recv_fh1]].ready && rt.futures[rt.h_idx[recv_fh1]].val_bytes[0] == 0u8
+    assert rt.futures[rt.h_idx[out_fh1]].ready && rt.futures[rt.h_idx[out_fh1]].val_byte == 0u8
+    assert rt.stdout_captured.to_text() == "tcp-to-stdout"
+    assert rt.sockets_tcp[sidx1].active_refs == 1
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(recv_fh1 as Int32)], inst).is_ok()
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(out_fh1 as Int32)], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sh1 as Int32)], inst).is_ok()
+    assert rt.sockets_tcp[sidx1].active_refs == 0 && rt.sockets_tcp[sidx1].fd == -1
+
+    // 2) `tcp-socket.receive` -> `descriptor.write-via-stream`
+    let l2 = net.raw_tcp_listen("127.0.0.1:0"); assert l2 >= 0
+    let p2 = net.raw_tcp_local_port(l2); assert p2 > 0
+    let peer2 = net.raw_tcp_connect(f"127.0.0.1:{p2}"); assert peer2 >= 0
+    let srv2 = net.raw_tcp_accept(l2); assert srv2 >= 0
+    net.raw_close(l2)
+    discard net.raw_set_nonblocking(srv2, true)
+    assert net.raw_write(peer2, Bytes.from_text("tcp-to-file")) == 11
+    net.raw_close(peer2)
+
+    let sidx2 = rt.sockets_tcp.len()
+    rt.sockets_tcp.push(CmTcpSocket {
+            family = 0, state = TCP_ST_CONNECTED, fd = srv2,
+            local_addr = cm_zero_sock_addr(false), remote_addr = cm_zero_sock_addr(false),
+            pending_err = -1, backlog = 0u64, keep_alive_enabled = false, keep_alive_idle_ns = 0u64,
+            keep_alive_interval_ns = 0u64, keep_alive_count = 0u32, hop_limit = 64u8,
+            rcv_buf_size = 65536u64, snd_buf_size = 65536u64, rx_shutdown = false, local_rx_shutdown = false,
+            tx_shutdown = false, peer_idx = -1, active_refs = 1, send_started = false, receive_started = false,
+            bytes_sent = 0i64, bytes_recvd = 0i64,
+    })
+    let sh2 = match rt.alloc_handle(HK_TCP_SOCK, sidx2) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    assert rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.receive",
+        [Value.i32(sh2 as Int32), Value.i32(256i32)],
+        inst
+    ).is_ok()
+    let recv_sh2 = match inst.memories[0].load_u32(256u64, 0u64, -1) { Ok(v) => v as Int, Err(_) => 0 }
+    let recv_fh2 = match inst.memories[0].load_u32(260u64, 0u64, -1) { Ok(v) => v as Int, Err(_) => 0 }
+    let fs_f2_res = match rt.dispatch(
+        "wasi:filesystem/types@0.3.0",
+        "[method]descriptor.write-via-stream",
+        [Value.i32(dh as Int32), Value.i32(recv_sh2 as Int32), Value.i64(0i64)],
+        inst
+    ) {
+        Ok(v) => v, Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    let fs_fh2 = (fs_f2_res[0].lo as UInt32) as Int
+    assert !rt.h_alive[recv_sh2]
+    polls = 0
+    while polls < 100 && (!rt.futures[rt.h_idx[recv_fh2]].ready || !rt.futures[rt.h_idx[fs_fh2]].ready) {
+        discard rt.poll_pending_io(inst)
+        sync.sleep_ms(1)
+        polls += 1
+    }
+    assert rt.futures[rt.h_idx[recv_fh2]].ready && rt.futures[rt.h_idx[recv_fh2]].val_bytes[0] == 0u8
+    assert rt.futures[rt.h_idx[fs_fh2]].ready && rt.futures[rt.h_idx[fs_fh2]].val_bytes[0] == 0u8
+    assert rt.sockets_tcp[sidx2].active_refs == 1
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(recv_fh2 as Int32)], inst).is_ok()
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(fs_fh2 as Int32)], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sh2 as Int32)], inst).is_ok()
+    assert rt.sockets_tcp[sidx2].active_refs == 0 && rt.sockets_tcp[sidx2].fd == -1
+    let fcontent = match fs.read_bytes(dir ++ "/out.bin") { Ok(b) => b.to_text(), Err(_) => "" }
+    assert fcontent == "tcp-to-file"
+
+    // 3) `tcp-socket.receive` -> `tcp-socket.send` (full TCP-to-TCP host pump splice!)
+    let l3a = net.raw_tcp_listen("127.0.0.1:0"); let p3a = net.raw_tcp_local_port(l3a)
+    let peer_in = net.raw_tcp_connect(f"127.0.0.1:{p3a}"); let sock_in_fd = net.raw_tcp_accept(l3a); net.raw_close(l3a)
+    let l3b = net.raw_tcp_listen("127.0.0.1:0"); let p3b = net.raw_tcp_local_port(l3b)
+    let sock_out_fd = net.raw_tcp_connect(f"127.0.0.1:{p3b}"); let peer_out = net.raw_tcp_accept(l3b); net.raw_close(l3b)
+    discard net.raw_set_nonblocking(sock_in_fd, true)
+    discard net.raw_set_nonblocking(sock_out_fd, true)
+    assert net.raw_write(peer_in, Bytes.from_text("tcp-proxy-ok")) == 12
+    net.raw_close(peer_in)
+
+    let sin_idx = rt.sockets_tcp.len()
+    rt.sockets_tcp.push(CmTcpSocket {
+            family = 0, state = TCP_ST_CONNECTED, fd = sock_in_fd,
+            local_addr = cm_zero_sock_addr(false), remote_addr = cm_zero_sock_addr(false),
+            pending_err = -1, backlog = 0u64, keep_alive_enabled = false, keep_alive_idle_ns = 0u64,
+            keep_alive_interval_ns = 0u64, keep_alive_count = 0u32, hop_limit = 64u8,
+            rcv_buf_size = 65536u64, snd_buf_size = 65536u64, rx_shutdown = false, local_rx_shutdown = false,
+            tx_shutdown = false, peer_idx = -1, active_refs = 1, send_started = false, receive_started = false,
+            bytes_sent = 0i64, bytes_recvd = 0i64,
+    })
+    let sout_idx = rt.sockets_tcp.len()
+    rt.sockets_tcp.push(CmTcpSocket {
+            family = 0, state = TCP_ST_CONNECTED, fd = sock_out_fd,
+            local_addr = cm_zero_sock_addr(false), remote_addr = cm_zero_sock_addr(false),
+            pending_err = -1, backlog = 0u64, keep_alive_enabled = false, keep_alive_idle_ns = 0u64,
+            keep_alive_interval_ns = 0u64, keep_alive_count = 0u32, hop_limit = 64u8,
+            rcv_buf_size = 65536u64, snd_buf_size = 65536u64, rx_shutdown = false, local_rx_shutdown = false,
+            tx_shutdown = false, peer_idx = -1, active_refs = 1, send_started = false, receive_started = false,
+            bytes_sent = 0i64, bytes_recvd = 0i64,
+    })
+    let sin_h = match rt.alloc_handle(HK_TCP_SOCK, sin_idx) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    let sout_h = match rt.alloc_handle(HK_TCP_SOCK, sout_idx) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    assert rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.receive",
+        [Value.i32(sin_h as Int32), Value.i32(256i32)],
+        inst
+    ).is_ok()
+    let recv_sh3 = match inst.memories[0].load_u32(256u64, 0u64, -1) { Ok(v) => v as Int, Err(_) => 0 }
+    let recv_fh3 = match inst.memories[0].load_u32(260u64, 0u64, -1) { Ok(v) => v as Int, Err(_) => 0 }
+    let send_f3_res = match rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.send",
+        [Value.i32(sout_h as Int32), Value.i32(recv_sh3 as Int32)],
+        inst
+    ) {
+        Ok(v) => v, Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    let send_fh3 = (send_f3_res[0].lo as UInt32) as Int
+    assert !rt.h_alive[recv_sh3]
+    polls = 0
+    while polls < 100 && (!rt.futures[rt.h_idx[recv_fh3]].ready || !rt.futures[rt.h_idx[send_fh3]].ready) {
+        discard rt.poll_pending_io(inst)
+        sync.sleep_ms(1)
+        polls += 1
+    }
+    assert rt.futures[rt.h_idx[recv_fh3]].ready && rt.futures[rt.h_idx[recv_fh3]].val_bytes[0] == 0u8
+    assert rt.futures[rt.h_idx[send_fh3]].ready && rt.futures[rt.h_idx[send_fh3]].val_bytes[0] == 0u8
+    assert rt.sockets_tcp[sin_idx].active_refs == 1 && rt.sockets_tcp[sout_idx].active_refs == 1
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(recv_fh3 as Int32)], inst).is_ok()
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(send_fh3 as Int32)], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sin_h as Int32)], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sout_h as Int32)], inst).is_ok()
+    assert rt.sockets_tcp[sin_idx].active_refs == 0 && rt.sockets_tcp[sout_idx].active_refs == 0
+    let got_proxy = net.raw_read(peer_out, 64)
+    net.raw_close(peer_out)
+    assert got_proxy.to_text() == "tcp-proxy-ok"
+    assert rt.live_handles == base_live
+
     rt.close_all_host_fds()
     discard fs.remove_dir_all(dir)
 }

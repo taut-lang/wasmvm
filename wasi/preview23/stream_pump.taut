@@ -1,0 +1,303 @@
+// Host-produced readable stream -> host sink ownership transfer & async pump (Item 20).
+// Preserves original source futures and TCP socket refcounts whenever a host-produced readable
+// stream (`tcp-socket.receive` sink=7 or `descriptor.read-via-stream` sink=8) is transferred
+// into a host sink (`stdout`, `stderr`, `descriptor.write/append-via-stream`, or `tcp-socket.send`).
+
+import std.os.fs
+import std.os.net
+import wasmvm.wasm.{WasmError}
+import wasmvm.engine.state.{Instance}
+
+record CmStreamPump {
+    active Bool
+    src_kind Int         // 7=p3_tcp_recv, 8=p3_fs_read
+    src_tcp_idx Int
+    src_fs_desc_idx Int
+    src_fs_offset Int
+    src_future_idx Int
+    dst_sink Int         // 1=stdout, 2=stderr, 3=p3_fs_write, 6=p3_tcp_send
+    dst_fs_desc_idx Int
+    dst_fs_offset Int
+    dst_fs_append Bool
+    dst_tcp_idx Int
+    dst_future_idx Int
+}
+
+// Cleanly abort/close a host-produced readable stream source on drop or transfer rejection.
+fn cm_abort_host_stream_source(inout rt ComponentRuntime, sidx Int, inout inst Instance) Result[Int, WasmError] {
+    if sidx < 0 || sidx >= rt.streams.len() { return Ok(0) }
+    let st = rt.streams[sidx]
+    if st.sink == 7 && st.tcp_sock_idx >= 0 {
+        let src_tcp = st.tcp_sock_idx
+        let src_fut = st.linked_future_idx
+        rt.streams[sidx] = CmStream {
+            ..st,
+            sink = 0,
+            read_open = false,
+            write_open = false,
+            buf = Bytes.new(0),
+            read_pos = 0,
+            tcp_sock_idx = -1,
+            linked_future_idx = -1,
+        }
+        if src_fut >= 0 {
+            discard rt.resolve_future_bytes(src_fut, Bytes.zeroed(16), inst)?
+        }
+        rt.release_tcp_ref(src_tcp)
+        return Ok(1)
+    }
+    if st.sink == 8 {
+        let src_fut = st.linked_future_idx
+        rt.streams[sidx] = CmStream {
+            ..st,
+            sink = 0,
+            read_open = false,
+            write_open = false,
+            buf = Bytes.new(0),
+            read_pos = 0,
+            fs_desc_idx = -1,
+            linked_future_idx = -1,
+        }
+        if src_fut >= 0 {
+            discard rt.resolve_future_bytes(src_fut, Bytes.zeroed(16), inst)?
+        }
+        return Ok(1)
+    }
+    rt.streams[sidx] = CmStream { ..st, read_open = false }
+    Ok(0)
+}
+
+fn cm_finish_stream_pump(
+    inout rt ComponentRuntime,
+    pidx Int,
+    src_err Bytes,
+    dst_failed Bool,
+    dst_err Bytes,
+    inout inst Instance
+) Result[Int, WasmError] {
+    let p = rt.stream_pumps[pidx]
+    rt.stream_pumps[pidx] = CmStreamPump { ..p, active = false }
+    if p.src_future_idx >= 0 {
+        let sf_b = if len(src_err) > 0 { src_err } else { Bytes.zeroed(16) }
+        discard rt.resolve_future_bytes(p.src_future_idx, sf_b, inst)?
+    }
+    if p.src_kind == 7 && p.src_tcp_idx >= 0 {
+        rt.release_tcp_ref(p.src_tcp_idx)
+    }
+    if dst_failed {
+        if p.dst_sink == 1 || p.dst_sink == 2 {
+            discard rt.resolve_future(p.dst_future_idx, 1u8, inst)?
+        } else {
+            discard rt.resolve_future_bytes(p.dst_future_idx, dst_err, inst)?
+        }
+        if p.dst_sink == 6 && p.dst_tcp_idx >= 0 {
+            rt.release_tcp_ref(p.dst_tcp_idx)
+        }
+    } else {
+        if p.dst_sink == 1 || p.dst_sink == 2 {
+            discard rt.resolve_future(p.dst_future_idx, 0u8, inst)?
+        } else if p.dst_sink == 3 {
+            discard rt.resolve_future_bytes(p.dst_future_idx, Bytes.zeroed(16), inst)?
+        } else if p.dst_sink == 6 {
+            if p.dst_tcp_idx >= 0 && p.dst_tcp_idx < rt.sockets_tcp.len() {
+                let ds = rt.sockets_tcp[p.dst_tcp_idx]
+                rt.sockets_tcp[p.dst_tcp_idx] = CmTcpSocket { ..ds, tx_shutdown = true }
+                if ds.peer_idx >= 0 && ds.peer_idx < rt.sockets_tcp.len() {
+                    rt.sockets_tcp[ds.peer_idx] = CmTcpSocket { ..rt.sockets_tcp[ds.peer_idx], rx_shutdown = true }
+                }
+            }
+            discard rt.resolve_future_bytes(p.dst_future_idx, Bytes.zeroed(16), inst)?
+            if p.dst_tcp_idx >= 0 {
+                rt.release_tcp_ref(p.dst_tcp_idx)
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn cm_step_stream_pump(inout rt ComponentRuntime, pidx Int, inout inst Instance) Result[Bool, WasmError] {
+    if pidx < 0 || pidx >= rt.stream_pumps.len() || !rt.stream_pumps[pidx].active {
+        return Ok(false)
+    }
+    var progressed = false
+    var iters = 0
+    while iters < 64 && rt.stream_pumps[pidx].active {
+        iters += 1
+        let p = rt.stream_pumps[pidx]
+        var chunk = Bytes.new(0)
+        var src_eof = false
+        var src_err = Bytes.new(0)
+        if p.src_kind == 7 {
+            if p.src_tcp_idx < 0 || p.src_tcp_idx >= rt.sockets_tcp.len() {
+                src_eof = true
+            } else {
+                let ts = rt.sockets_tcp[p.src_tcp_idx]
+                if ts.fd < 0 {
+                    src_eof = true
+                } else {
+                    chunk = net.raw_read(ts.fd, 65536)
+                    if len(chunk) > 0 {
+                        rt.sockets_tcp[p.src_tcp_idx] = CmTcpSocket {
+                            ..ts,
+                            bytes_recvd = ts.bytes_recvd + (len(chunk) as Int64),
+                        }
+                    } else {
+                        let peer_pending = ts.peer_idx >= 0 && ts.peer_idx < rt.sockets_tcp.len()
+                            && ts.bytes_recvd < rt.sockets_tcp[ts.peer_idx].bytes_sent
+                        if (ts.rx_shutdown && !peer_pending) || !net.last_would_block() {
+                            src_eof = true
+                        } else {
+                            return Ok(progressed)
+                        }
+                    }
+                }
+            }
+        } else if p.src_kind == 8 {
+            if p.src_fs_desc_idx < 0 || p.src_fs_desc_idx >= rt.fs_descs.len() {
+                src_eof = true
+                src_err = cm_make_p3_fs_err_bytes(FS_ERR_BAD_DESC)
+            } else {
+                let fd_rec = rt.fs_descs[p.src_fs_desc_idx]
+                if !fd_rec.open || !fd_rec.host_fd.is_valid() {
+                    src_eof = true
+                    src_err = cm_make_p3_fs_err_bytes(FS_ERR_BAD_DESC)
+                } else {
+                    discard fs.lseek_fd(fd_rec.host_fd.raw(), p.src_fs_offset, fs.SEEK_START)
+                    match fs.read_fd(fd_rec.host_fd.raw(), 65536) {
+                        Ok(b) => {
+                            if len(b) == 0 { src_eof = true }
+                            else {
+                                chunk = b
+                                rt.stream_pumps[pidx] = CmStreamPump { ..p, src_fs_offset = p.src_fs_offset + len(b) }
+                            }
+                        }
+                        Err(e) => {
+                            src_eof = true
+                            src_err = cm_make_p3_fs_err_bytes(cm_posix_err_to_fs(e))
+                        }
+                    }
+                }
+            }
+        } else {
+            src_eof = true
+        }
+
+        if len(chunk) > 0 {
+            progressed = true
+            let p_cur = rt.stream_pumps[pidx]
+            var dst_failed = false
+            var dst_err = Bytes.zeroed(16)
+            if p_cur.dst_sink == 1 {
+                if !rt.emit_stdout(chunk) { dst_failed = true }
+            } else if p_cur.dst_sink == 2 {
+                if !rt.emit_stderr(chunk) { dst_failed = true }
+            } else if p_cur.dst_sink == 3 {
+                if p_cur.dst_fs_desc_idx < 0 || p_cur.dst_fs_desc_idx >= rt.fs_descs.len()
+                    || !rt.fs_descs[p_cur.dst_fs_desc_idx].open
+                    || !rt.fs_descs[p_cur.dst_fs_desc_idx].host_fd.is_valid() {
+                    dst_failed = true
+                    dst_err = cm_make_p3_fs_err_bytes(FS_ERR_BAD_DESC)
+                } else {
+                    let hfd = rt.fs_descs[p_cur.dst_fs_desc_idx].host_fd.raw()
+                    if p_cur.dst_fs_append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) }
+                    else { discard fs.lseek_fd(hfd, p_cur.dst_fs_offset, fs.SEEK_START) }
+                    match write_all_host_fd(hfd, chunk) {
+                        Ok(wn) => {
+                            rt.stream_pumps[pidx] = CmStreamPump { ..p_cur, dst_fs_offset = p_cur.dst_fs_offset + wn }
+                        }
+                        Err(ec) => {
+                            dst_failed = true
+                            dst_err = cm_make_p3_fs_err_bytes(ec as UInt8)
+                        }
+                    }
+                }
+            } else if p_cur.dst_sink == 6 {
+                if p_cur.dst_tcp_idx < 0 || p_cur.dst_tcp_idx >= rt.sockets_tcp.len() {
+                    dst_failed = true
+                    dst_err = cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET)
+                } else {
+                    let ds = rt.sockets_tcp[p_cur.dst_tcp_idx]
+                    let peer_dead = ds.peer_idx >= 0 && ds.peer_idx < rt.sockets_tcp.len()
+                        && rt.sockets_tcp[ds.peer_idx].fd < 0
+                    if ds.fd < 0 || ds.tx_shutdown || peer_dead {
+                        dst_failed = true
+                        dst_err = cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET)
+                    } else {
+                        match write_all_tcp_fd(ds.fd, chunk, 50) {
+                            Ok(wn) => {
+                                rt.sockets_tcp[p_cur.dst_tcp_idx] = CmTcpSocket {
+                                    ..ds,
+                                    bytes_sent = ds.bytes_sent + (wn as Int64),
+                                }
+                            }
+                            Err(_) => {
+                                dst_failed = true
+                                dst_err = cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET)
+                            }
+                        }
+                    }
+                }
+            }
+            if dst_failed {
+                discard cm_finish_stream_pump(rt, pidx, Bytes.new(0), true, dst_err, inst)?
+                return Ok(true)
+            }
+        }
+        if src_eof {
+            discard cm_finish_stream_pump(rt, pidx, src_err, false, Bytes.new(0), inst)?
+            return Ok(true)
+        }
+    }
+    Ok(progressed)
+}
+
+// Start a host-to-host pump if `streams[sidx]` is a host-produced readable stream (sink 7 or 8).
+// Returns `Ok(true)` if handled by a pump; `Ok(false)` if `streams[sidx]` is a normal guest pipe.
+fn cm_start_host_stream_pump(
+    inout rt ComponentRuntime,
+    sidx Int,
+    dst_sink Int,
+    dst_fs_desc_idx Int,
+    dst_fs_offset Int,
+    dst_fs_append Bool,
+    dst_tcp_idx Int,
+    dst_future_idx Int,
+    inout inst Instance
+) Result[Bool, WasmError] {
+    if sidx < 0 || sidx >= rt.streams.len() { return Ok(false) }
+    let st = rt.streams[sidx]
+    if st.sink != 7 && st.sink != 8 { return Ok(false) }
+    let src_kind = st.sink
+    let src_tcp = st.tcp_sock_idx
+    let src_fs = st.fs_desc_idx
+    let src_off = st.fs_offset
+    let src_fut = st.linked_future_idx
+    rt.streams[sidx] = CmStream {
+        ..st,
+        sink = 0,
+        read_open = false,
+        write_open = false,
+        buf = Bytes.new(0),
+        read_pos = 0,
+        tcp_sock_idx = -1,
+        fs_desc_idx = -1,
+        linked_future_idx = -1,
+    }
+    let pidx = rt.stream_pumps.len()
+    rt.stream_pumps.push(CmStreamPump {
+            active = true,
+            src_kind = src_kind,
+            src_tcp_idx = src_tcp,
+            src_fs_desc_idx = src_fs,
+            src_fs_offset = src_off,
+            src_future_idx = src_fut,
+            dst_sink = dst_sink,
+            dst_fs_desc_idx = dst_fs_desc_idx,
+            dst_fs_offset = dst_fs_offset,
+            dst_fs_append = dst_fs_append,
+            dst_tcp_idx = dst_tcp_idx,
+            dst_future_idx = dst_future_idx,
+    })
+    discard cm_step_stream_pump(rt, pidx, inst)?
+    Ok(true)
+}
