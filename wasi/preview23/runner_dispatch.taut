@@ -330,8 +330,9 @@ impl ComponentRuntime {
                 return Ok(Some([Value.i32(ev_pay as Int32)]))
             }
             if cnt > 0 && !is_unit {
-                if st.http_has_cl && ((len(st.buf) + cnt) as Int64) > st.http_expected_len {
-                    let over = (len(st.buf) + cnt) as UInt64
+                let cur_len = len(st.buf) - st.read_pos
+                if st.http_has_cl && ((cur_len + cnt) as Int64) > st.http_expected_len {
+                    let over = (cur_len + cnt) as UInt64
                     if st.linked_future_idx >= 0 {
                         discard self.resolve_future_bytes(
                             st.linked_future_idx,
@@ -483,11 +484,20 @@ impl ComponentRuntime {
                     }
                 }
             }
-            if len(st.buf) > 0 {
-                let take = if cap < len(st.buf) { cap } else { len(st.buf) }
+            // P2-03: O(N) read cursor with periodic compaction (no O(N^2) suffix copy!).
+            let avail = len(st.buf) - st.read_pos
+            if avail > 0 {
+                let take = if cap < avail { cap } else { avail }
                 if take > 0 {
-                    discard inst.memories[0].write_bytes_at(ptr as UInt64, st.buf, 0, take, -1)?
-                    self.streams[sidx] = CmStream { ..st, buf = cm_bytes_slice(st.buf, take, len(st.buf)) }
+                    discard inst.memories[0].write_bytes_at(ptr as UInt64, st.buf, st.read_pos, take, -1)?
+                    let next_pos = st.read_pos + take
+                    if next_pos >= len(st.buf) {
+                        self.streams[sidx] = CmStream { ..st, buf = Bytes.new(0), read_pos = 0 }
+                    } else if next_pos >= 65536 && next_pos * 2 >= len(st.buf) {
+                        self.streams[sidx] = CmStream { ..st, buf = cm_bytes_slice(st.buf, next_pos, len(st.buf)), read_pos = 0 }
+                    } else {
+                        self.streams[sidx] = CmStream { ..st, read_pos = next_pos }
+                    }
                 }
                 return Ok(Some([Value.i32((((take as UInt32) << 4) | CM_STATUS_COMPLETED) as Int32)]))
             }
@@ -500,10 +510,14 @@ impl ComponentRuntime {
             if h > 0 && h < self.h_kind.len() {
                 let sidx = self.h_idx[h]
                 if self.h_kind[h] == 1 {
-                    self.streams[sidx] = CmStream { ..self.streams[sidx], has_pending_read = false }
+                    let st = self.streams[sidx]
+                    self.streams[sidx] = CmStream { ..st, has_pending_read = false }
+                    self.purge_waitset_events(st.read_ws, h)
                 }
                 else if self.h_kind[h] == 2 {
-                    self.streams[sidx] = CmStream { ..self.streams[sidx], has_pending_write = false }
+                    let st = self.streams[sidx]
+                    self.streams[sidx] = CmStream { ..st, has_pending_write = false }
+                    self.purge_waitset_events(st.write_ws, h)
                 }
             }
             return Ok(Some([Value.i32(CM_STATUS_CANCELLED as Int32)]))
@@ -529,7 +543,7 @@ impl ComponentRuntime {
                     }
                     self.release_tcp_ref(st.tcp_sock_idx)
                 } else if st.http_has_cl && st.linked_future_idx >= 0 {
-                    let got_n = len(st.buf) as Int64
+                    let got_n = (len(st.buf) - st.read_pos) as Int64
                     let rb = if got_n != st.http_expected_len { cm_make_http_body_size_err_bytes(got_n as UInt64) } else { Bytes.zeroed(40) }
                     discard self.resolve_future_bytes(st.linked_future_idx, rb, inst)?
                 } else if st.linked_future_idx >= 0 {
@@ -629,14 +643,16 @@ impl ComponentRuntime {
                 else if k == 2 { self.streams[idx] = CmStream { ..self.streams[idx], write_ws = ws } }
                 else if k == 3 { self.futures[idx] = CmFuture { ..self.futures[idx], read_ws = ws } }
                 else if k == 4 { self.futures[idx] = CmFuture { ..self.futures[idx], write_ws = ws } }
-                else if k == HK_SUBTASK && idx >= 0 && idx < self.streams.len()
-                    && self.streams[idx].pending_http_subtask == wh {
-                    let st = self.streams[idx]
-                    if st.pending_http_done && ws > 0 {
-                        self.streams[idx] = CmStream { ..st, pending_http_ws = ws, pending_http_subtask = 0, pending_http_done = false }
-                        self.push_event(ws, CM_EVENT_SUBTASK, wh, 2u32)
-                    } else {
-                        self.streams[idx] = CmStream { ..st, pending_http_ws = ws }
+                else if k == HK_SUBTASK {
+                    self.h_extra[wh] = ws as Int64
+                    if idx >= 0 && idx < self.streams.len() && self.streams[idx].pending_http_subtask == wh {
+                        let st = self.streams[idx]
+                        if st.pending_http_done && ws > 0 {
+                            self.streams[idx] = CmStream { ..st, pending_http_ws = ws, pending_http_subtask = 0, pending_http_done = false }
+                            self.push_event(ws, CM_EVENT_SUBTASK, wh, 2u32)
+                        } else {
+                            self.streams[idx] = CmStream { ..st, pending_http_ws = ws }
+                        }
                     }
                 }
             }
@@ -679,7 +695,7 @@ impl ComponentRuntime {
                 return Ok(Some([Value.i32(CM_STATUS_COMPLETED as Int32)]))
             }
             if !f.write_open { return Ok(Some([Value.i32(CM_STATUS_DROPPED as Int32)])) }
-            self.futures[fidx] = CmFuture { ..f, has_pending_read = true, pending_read_ptr = ptr }
+            self.futures[fidx] = CmFuture { ..f, has_pending_read = true, pending_read_ptr = ptr, read_cancelled = false }
             return Ok(Some([Value.i32(CM_BLOCKED as Int32)]))
         }
         if str_contains(fn_name, "[future-write-") {
@@ -691,10 +707,40 @@ impl ComponentRuntime {
             discard self.resolve_future(self.h_idx[h], v, inst)?
             return Ok(Some([Value.i32(CM_STATUS_COMPLETED as Int32)]))
         }
-        if str_contains(fn_name, "[future-cancel-") { return Ok(Some([Value.i32(CM_STATUS_CANCELLED as Int32)])) }
+        // P1-11: Terminal state transition on future cancellation (clears pending read & purges queued events!).
+        if str_contains(fn_name, "[future-cancel-") {
+            let h = if args.len() > 0 { (args[0].lo as UInt32) as Int } else { 0 }
+            if h > 0 && h < self.h_kind.len() {
+                let k = self.h_kind[h]
+                let fidx = self.h_idx[h]
+                if k == 3 && fidx >= 0 && fidx < self.futures.len() {
+                    let f = self.futures[fidx]
+                    self.futures[fidx] = CmFuture { ..f, has_pending_read = false, read_cancelled = true }
+                    self.purge_waitset_events(f.read_ws, h)
+                } else if k == 4 && fidx >= 0 && fidx < self.futures.len() {
+                    let f = self.futures[fidx]
+                    self.futures[fidx] = CmFuture { ..f, write_open = false }
+                    self.purge_waitset_events(f.write_ws, h)
+                }
+            }
+            return Ok(Some([Value.i32(CM_STATUS_CANCELLED as Int32)]))
+        }
         if str_contains(fn_name, "[future-drop-") {
             let h = if args.len() > 0 { (args[0].lo as UInt32) as Int } else { 0 }
             if h > 0 && h < self.h_alive.len() && self.h_alive[h] {
+                let k = self.h_kind[h]
+                let fidx = self.h_idx[h]
+                if k == 3 && fidx >= 0 && fidx < self.futures.len() {
+                    let f = self.futures[fidx]
+                    self.futures[fidx] = CmFuture { ..f, read_open = false, has_pending_read = false }
+                    self.purge_waitset_events(f.read_ws, h)
+                } else if k == 4 && fidx >= 0 && fidx < self.futures.len() {
+                    let f = self.futures[fidx]
+                    self.futures[fidx] = CmFuture { ..f, write_open = false, has_pending_read = false }
+                    if f.has_pending_read && !f.ready && !f.read_cancelled && f.read_open {
+                        self.push_event(f.read_ws, CM_EVENT_FUTURE_READ, f.read_handle, CM_STATUS_DROPPED)
+                    }
+                }
                 self.h_alive[h] = false
                 self.live_handles -= 1
             }
@@ -762,12 +808,10 @@ impl ComponentRuntime {
     ) Result[Option[List[Value]], WasmError] {
         if base_mod == "wasi:cli/stdin" && fn_name == "read-via-stream" {
             let retptr = args[0].lo as UInt32
-            let spack = self.new_stream_pair()?
-            let s_rh = (spack & 0xFFFFFFFFu64) as Int
-            let st_idx = self.h_idx[s_rh]
-            self.streams[st_idx] = CmStream { ..self.streams[st_idx], buf = self.config.stdin_buf, write_open = false }
-            let fpack = self.new_future_pair()?
-            let f_rh = (fpack & 0xFFFFFFFFu64) as Int
+            // P2-02: Single-ended host stream & future (zero leaked internal writable handles!).
+            let in_buf = self.config.stdin_buf
+            let s_rh = self.new_host_readable_stream(in_buf, false)?
+            let f_rh = self.new_host_readable_future()?
             discard self.resolve_future_bytes(self.h_idx[f_rh], Bytes.zeroed(16), inst)?
             discard inst.memories[0].store_u32(retptr as UInt64, 0u64, s_rh as UInt32, -1)?
             discard inst.memories[0].store_u32((retptr as UInt64) + 4u64, 0u64, f_rh as UInt32, -1)?
@@ -776,16 +820,16 @@ impl ComponentRuntime {
         if (base_mod == "wasi:cli/stdout" || base_mod == "wasi:cli/stderr") && fn_name == "write-via-stream" {
             let is_err = base_mod == "wasi:cli/stderr"
             let rh = (args[0].lo as UInt32) as Int
-            let fpack = self.new_future_pair()?
-            let f_rh = (fpack & 0xFFFFFFFFu64) as Int
+            let f_rh = self.new_host_readable_future()?
             let fidx = self.h_idx[f_rh]
             if rh > 0 && rh < self.h_kind.len() && self.h_kind[rh] == 1 {
                 let sidx = self.h_idx[rh]
                 let st = self.streams[sidx]
-                if len(st.buf) > 0 {
-                    if is_err { discard self.emit_stderr(st.buf) } else { discard self.emit_stdout(st.buf) }
+                let rem = cm_stream_unread(st)
+                if len(rem) > 0 {
+                    if is_err { discard self.emit_stderr(rem) } else { discard self.emit_stdout(rem) }
                 }
-                self.streams[sidx] = CmStream { ..st, sink = if is_err { 2 } else { 1 }, buf = Bytes.new(0), linked_future_idx = fidx }
+                self.streams[sidx] = CmStream { ..st, sink = if is_err { 2 } else { 1 }, buf = Bytes.new(0), read_pos = 0, linked_future_idx = fidx }
                 if !st.write_open { discard self.resolve_future(fidx, 0u8, inst)? }
             } else {
                 discard self.resolve_future(fidx, 0u8, inst)?

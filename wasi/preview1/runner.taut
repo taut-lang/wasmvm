@@ -4,16 +4,16 @@
 import std.collections
 import std.sync
 import wasmvm.wasm.{WasmError, ErrorKind, TrapCode, FeatureSet, FEAT_THREADS, Limits, Value, FuncIdx, GlobalIdx, MemAddr, CodePtr, NO_FUNC}
-import wasmvm.core.module.{
-    ValidatedModule, ExternalKind, SegmentMode, Instr,
-    OP_END, OP_I32_CONST, OP_I64_CONST, OP_F32_CONST, OP_F64_CONST, OP_GLOBAL_GET, OP_REF_FUNC,
-}
+import wasmvm.core.module.{ValidatedModule, ExternalKind}
 import wasmvm.core.decode.{decode_module, decode_module_native, DecodeLimits}
 import wasmvm.core.validate.{validate_module, validate_module_native}
-import wasmvm.platform.native.{NativeCtx, PublishedCode, host_arch, native_mem_write_slice}
+import wasmvm.platform.native.{NativeCtx, PublishedCode, host_arch}
 import wasmvm.compiler.codegen.{
     CompiledWasiModule, compile_module_arm64_wasi, compile_module_arm64_wasi_ex,
     compile_module_kova_tier2_wasi, should_auto_tier2,
+}
+import wasmvm.engine.nativeexec.{
+    check_native_module_eligibility, init_native_globals, init_native_table0_wasi, init_native_active_data,
 }
 import wasmvm.engine.memory.{
     LinearMemory, shm_create, shm_free, shm_try_spawn, shm_thread_done,
@@ -114,40 +114,37 @@ fn wasi_thread_worker_entry(
     0
 }
 
-fn run_wasi_export_shared(
+fn run_wasi_func_shared(
     inout proc WasiP1Process,
     inout inst Instance,
-    export_name Text,
+    func_idx FuncIdx,
     args List[Value],
     shm_handle Int,
     mem_min Int,
     mem_max Int,
     mem_has_max Int,
     mem_page_log2 Int,
-) Result[Int, WasmError] {
-    let entry_idx = find_func_export_idx(inst, export_name)
-    if !entry_idx.is_valid() {
-        return Err(WasmError.link(f"WASI export `{export_name}` not found"))
-    }
-    var session = ExecSession.start(inst, entry_idx, args)?
+    close_on_done Bool,
+) Result[(Bool, Int), WasmError] {
+    var session = ExecSession.start(inst, func_idx, args)?
     var host_res List[Value] = []
     while true {
         if shm_handle != 0 && shm_is_cancelled(shm_handle) {
             proc.close_all_fds()
-            return Ok(shm_exit_code(shm_handle))
+            return Ok((true, shm_exit_code(shm_handle)))
         }
         let step_r = resume_session(inst, session, host_res)
         match step_r {
             Err(e) => {
                 proc.close_all_fds()
                 if (e.kind as Int) == (ErrorKind.Exit as Int) {
-                    return Ok(e.exit_code)
+                    return Ok((true, e.exit_code))
                 }
                 return Err(e)
             }
             Ok(StepOutcome.Done(_)) => {
-                proc.close_all_fds()
-                return Ok(if proc.exited { proc.exit_code } else { 0 })
+                if close_on_done { proc.close_all_fds() }
+                return Ok((proc.exited, if proc.exited { proc.exit_code } else { 0 }))
             }
             Ok(StepOutcome.HostCall(_, mod_name, fn_name, call_args)) => {
                 if mod_name == "wasi" && fn_name == "thread-spawn" {
@@ -201,16 +198,19 @@ fn run_wasi_export_shared(
                             let wait_ns = if dur > 0 && dur < 5000000000 { dur } else { 5000000000 }
                             if shm_wait_cancel(shm_handle, wait_ns) {
                                 proc.close_all_fds()
-                                return Ok(shm_exit_code(shm_handle))
+                                return Ok((true, shm_exit_code(shm_handle)))
                             }
                         }
                     }
                 }
-                if shm_handle != 0 && fn_name == "fd_read" && u64_args.len() >= 4 && (u64_args[0] as UInt32) == 0u32
-                    && len(proc.fds[0].data) == 0 {
-                    if shm_wait_cancel(shm_handle, 5000000000) {
-                        proc.close_all_fds()
-                        return Ok(shm_exit_code(shm_handle))
+                if shm_handle != 0 && fn_name == "fd_read" && u64_args.len() >= 4 {
+                    let rfd = (u64_args[0] as UInt32) as Int
+                    if rfd >= 0 && rfd < proc.fds.len() && proc.fds[rfd].open
+                        && (proc.fds[rfd].kind as Int) == (FdBackingKind.StdIn as Int) && len(proc.fds[rfd].data) == 0 {
+                        if shm_wait_cancel(shm_handle, 5000000000) {
+                            proc.close_all_fds()
+                            return Ok((true, shm_exit_code(shm_handle)))
+                        }
                     }
                 }
                 let call_out = proc.dispatch(fn_name, u64_args, inst.memories[0])
@@ -219,7 +219,7 @@ fn run_wasi_export_shared(
                         if fn_name == "proc_exit" {
                             if shm_handle != 0 { shm_request_exit(shm_handle, proc.exit_code) }
                             proc.close_all_fds()
-                            return Ok(proc.exit_code)
+                            return Ok((true, proc.exit_code))
                         }
                         host_res = [Value.i32(errno as Int32)]
                     }
@@ -227,7 +227,7 @@ fn run_wasi_export_shared(
                         if (e.kind as Int) == (ErrorKind.Exit as Int) {
                             if shm_handle != 0 { shm_request_exit(shm_handle, e.exit_code) }
                             proc.close_all_fds()
-                            return Ok(e.exit_code)
+                            return Ok((true, e.exit_code))
                         }
                         proc.close_all_fds()
                         return Err(e)
@@ -236,7 +236,57 @@ fn run_wasi_export_shared(
             }
         }
     }
-    Ok(0)
+    Ok((false, 0))
+}
+
+fn run_wasi_export_shared(
+    inout proc WasiP1Process,
+    inout inst Instance,
+    export_name Text,
+    args List[Value],
+    shm_handle Int,
+    mem_min Int,
+    mem_max Int,
+    mem_has_max Int,
+    mem_page_log2 Int,
+) Result[Int, WasmError] {
+    let entry_idx = find_func_export_idx(inst, export_name)
+    if !entry_idx.is_valid() {
+        return Err(WasmError.link(f"WASI export `{export_name}` not found"))
+    }
+    // P0-01: Execute core `start` section function exactly once before the WASI entrypoint!
+    if export_name != "wasi_thread_start" && inst.module.raw.has_start && !inst.start_executed {
+        inst.start_executed = true
+        let (start_exited, start_ec) = run_wasi_func_shared(
+            proc,
+            inst,
+            inst.module.raw.start_func,
+            [],
+            shm_handle,
+            mem_min,
+            mem_max,
+            mem_has_max,
+            mem_page_log2,
+            false
+        )?
+        if start_exited {
+            proc.close_all_fds()
+            return Ok(start_ec)
+        }
+    }
+    let (_, ec) = run_wasi_func_shared(
+        proc,
+        inst,
+        entry_idx,
+        args,
+        shm_handle,
+        mem_min,
+        mem_max,
+        mem_has_max,
+        mem_page_log2,
+        true
+    )?
+    Ok(ec)
 }
 
 pub fn run_wasi_export(
@@ -250,25 +300,6 @@ pub fn run_wasi_export(
 
 pub fn run_wasi_start(inout proc WasiP1Process, inout inst Instance) Result[Int, WasmError] {
     run_wasi_export(proc, inst, "_start", [])
-}
-
-fn eval_wasi_const_u64(code List[Instr], inout ctx NativeCtx) UInt64 {
-    var val = 0u64
-    var i = 0
-    while i < code.len() {
-        let ins = code[i]
-        let op = ins.op
-        if op == OP_END { break }
-        else if op == OP_I32_CONST || op == OP_F32_CONST { val = (ins.imm_a as UInt64) & 0xFFFFFFFFu64 }
-        else if op == OP_I64_CONST || op == OP_F64_CONST { val = ins.imm_a as UInt64 }
-        else if op == OP_GLOBAL_GET {
-            let g_i = ins.imm_a as Int
-            if g_i >= 0 { val = ctx.get_global_lo(GlobalIdx.from(g_i)) }
-        }
-        else if op == OP_REF_FUNC { val = ins.imm_a as UInt64 }
-        i += 1
-    }
-    val
 }
 
 fn run_wasi_native_fiber_call(
@@ -366,6 +397,7 @@ fn prepare_wasi_native_arm64_from_vm(
     if vm.raw.num_imported_mems > 0 || vm.raw.num_imported_tables > 0 || vm.raw.num_imported_globals > 0 {
         return Err(WasmError.native_unavailable("WASI native JIT requires only function imports"))
     }
+    discard check_native_module_eligibility(vm)?
 
     let want_bytes = save_cache && len(wasm_bytes) > 0
     let try_t2 = tier_mode == 2 || (tier_mode == 0 && should_auto_tier2(vm, host_arch()))
@@ -406,105 +438,65 @@ fn prepare_wasi_native_arm64_from_vm(
         ii += 1
     }
 
-    var global_inits List[UInt64] = []
-    var gi = 0
-    while gi < vm.raw.globals.len() {
-        let gv = eval_wasi_const_u64(vm.raw.globals[gi].init_expr, ctx)
-        ctx.set_global(GlobalIdx.from(gi), gv, 0u64)
-        if want_bytes { global_inits.push(gv) }
-        gi += 1
+    let global_inits = match init_native_globals(vm, ctx) {
+        Ok(gs) => gs
+        Err(e) => {
+            ctx.close()
+            pcode.unpublish()
+            return Err(e)
+        }
+    }
+
+    var tab_slots List[Int] = []
+    var tab_code_offs List[Int] = []
+    var tab_cids List[Int] = []
+    let table0_len = match init_native_table0_wasi(
+        vm,
+        meta.func_code_offs,
+        meta.canon_type_ids,
+        pcode.base_addr(),
+        ctx,
+        want_bytes,
+        tab_slots,
+        tab_code_offs,
+        tab_cids
+    ) {
+        Ok(tl) => tl
+        Err(e) => {
+            ctx.close()
+            pcode.unpublish()
+            return Err(e)
+        }
     }
 
     var data_mem_offs List[Int] = []
     var data_file_offs List[Int] = []
     var data_lens List[Int] = []
-    let raw_ctx = ctx.raw_addr()
-    var di = 0
-    while di < vm.raw.datas.len() {
-        let seg = vm.raw.datas[di]
-        if (seg.mode as Int) == (SegmentMode.Active as Int) && seg.mem_idx.raw() == 0 {
-            let off = (eval_wasi_const_u64(seg.offset_expr, ctx) as UInt32) as Int
-            let seg_len = if len(seg.bytes) > 0 { len(seg.bytes) } else { seg.data_len }
-            if off < 0 || off + seg_len > mem_bytes {
-                ctx.close()
-                pcode.unpublish()
-                return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "data segment out of bounds"))
-            }
-            if len(seg.bytes) > 0 {
-                ctx.write_mem(MemAddr.from(off), seg.bytes)
-            } else if seg_len > 0 && seg.file_off >= 0 && seg.file_off + seg_len <= len(wasm_bytes) {
-                native_mem_write_slice(raw_ctx, off, wasm_bytes, seg.file_off, seg_len)
-            }
-            if want_bytes {
-                data_mem_offs.push(off)
-                data_file_offs.push(seg.file_off)
-                data_lens.push(seg_len)
-            }
-        }
-        di += 1
-    }
-
-    var table0_len = 0
-    var tab_slots List[Int] = []
-    var tab_code_offs List[Int] = []
-    var tab_cids List[Int] = []
-    if vm.raw.tables.len() > 0 {
-        let tlen = vm.raw.tables[0].ty.limits.min
-        table0_len = tlen
-        if tlen > 0 {
-            ctx.table0_init(tlen)
-        }
-        let base_addr = pcode.base_addr()
-        var eli = 0
-        while eli < vm.raw.elems.len() {
-            let es = vm.raw.elems[eli]
-            if (es.mode as Int) == (SegmentMode.Active as Int) && es.table_idx.raw() == 0 {
-                let toff = (eval_wasi_const_u64(es.offset_expr, ctx) as UInt32) as Int
-                if es.uses_exprs {
-                    var k = 0
-                    while k < es.init_exprs.len() {
-                        let fidx = eval_wasi_const_u64(es.init_exprs[k], ctx) as Int
-                        if toff + k >= 0 && toff + k < tlen && fidx >= 0 && fidx < meta.func_code_offs.len() {
-                            let tidx = vm.func_type_index(FuncIdx.from(fidx)).raw()
-                            let cid = if tidx >= 0
-                                && tidx < meta.canon_type_ids.len() { meta.canon_type_ids[tidx] } else { 0 }
-                            let coff = meta.func_code_offs[fidx]
-                            ctx.table0_set(toff + k, base_addr.offset_by(coff), cid)
-                            if want_bytes {
-                                tab_slots.push(toff + k)
-                                tab_code_offs.push(coff)
-                                tab_cids.push(cid)
-                            }
-                        }
-                        k += 1
-                    }
-                } else {
-                    var k = 0
-                    while k < es.func_indices.len() {
-                        let fidx = es.func_indices[k]
-                        let fidx_i = fidx.raw()
-                        if toff + k >= 0 && toff + k < tlen && fidx_i >= 0 && fidx_i < meta.func_code_offs.len() {
-                            let tidx = vm.func_type_index(fidx).raw()
-                            let cid = if tidx >= 0
-                                && tidx < meta.canon_type_ids.len() { meta.canon_type_ids[tidx] } else { 0 }
-                            let coff = meta.func_code_offs[fidx_i]
-                            ctx.table0_set(toff + k, base_addr.offset_by(coff), cid)
-                            if want_bytes {
-                                tab_slots.push(toff + k)
-                                tab_code_offs.push(coff)
-                                tab_cids.push(cid)
-                            }
-                        }
-                        k += 1
-                    }
-                }
-            }
-            eli += 1
+    match init_native_active_data(
+        vm,
+        wasm_bytes,
+        mem_bytes,
+        ctx,
+        want_bytes,
+        data_mem_offs,
+        data_file_offs,
+        data_lens
+    ) {
+        Ok(_) => {}
+        Err(e) => {
+            ctx.close()
+            pcode.unpublish()
+            return Err(e)
         }
     }
 
     let sf_i = vm.raw.start_func.raw()
-    let has_valid_start = vm.raw.has_start && sf_i >= 0 && sf_i < meta.func_code_offs.len()
+    if vm.raw.has_start && (sf_i < 0 || sf_i >= meta.func_code_offs.len()) {
+        ctx.close()
+        pcode.unpublish()
+        return Err(WasmError.native_unavailable("WASI start function offset out of range"))
+    }
+    let has_valid_start = vm.raw.has_start
     let start_coff = if has_valid_start { meta.func_code_offs[sf_i] } else { 0 }
     if entry_idx >= meta.func_code_offs.len() {
         ctx.close()

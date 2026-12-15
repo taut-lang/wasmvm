@@ -405,6 +405,54 @@ pure fn find_target_inst(registry List[NamedInst], mod_opt Option[Text]) Int {
     }
 }
 
+fn compile_and_instantiate_spec_phased(
+    mbytes Bytes,
+    feats FeatureSet,
+    limits DecodeLimits,
+    store_cfg StoreConfig,
+    inout registry List[NamedInst]
+) Result[Int, (Int, WasmError)] {
+    let unval = match decode_module(mbytes, feats, limits) {
+        Ok(u) => u
+        Err(e) => return Err((SPEC_PHASE_DECODE, e))
+    }
+    let vm = match validate_module(unval, feats) {
+        Ok(v) => v
+        Err(e) => return Err((SPEC_PHASE_VALIDATE, e))
+    }
+    let (imps_raw, bindings) = match resolve_spec_imports(vm, registry) {
+        Ok(x) => x
+        Err(e) => return Err((SPEC_PHASE_LINK, e))
+    }
+    let imps = LinkImports { ..imps_raw, skip_active_data = true }
+    var ins = match instantiate_with_imports_no_start(vm, store_cfg, imps) {
+        Ok(i) => i
+        Err(e) => {
+            let ph = if (e.kind as Int) == (ErrorKind.Link as Int) { SPEC_PHASE_LINK } else { SPEC_PHASE_INSTANTIATE }
+            return Err((ph, e))
+        }
+    }
+    let my_idx = registry.len()
+    registry.push(NamedInst { name = "", reg_as = "", inst = ins, bindings = bindings, active = false })
+    let seg_res = apply_active_segments(ins)
+    // Always sync partial active elem/data writes to imported owners & preserve instance slot even on trap!
+    sync_out(ins, bindings, registry)
+    registry[my_idx] = NamedInst { name = "", reg_as = "", inst = ins, bindings = bindings, active = false }
+    if let Err(e) = seg_res {
+        return Err((SPEC_PHASE_INSTANTIATE, e))
+    }
+    if ins.module.raw.has_start {
+        let sf = ins.module.raw.start_func
+        let st_res = run_spec_call(ins, bindings, sf, [], registry)
+        sync_out(ins, bindings, registry)
+        registry[my_idx] = NamedInst { name = "", reg_as = "", inst = ins, bindings = bindings, active = false }
+        if let Err(e) = st_res {
+            return Err((SPEC_PHASE_INSTANTIATE, e))
+        }
+    }
+    Ok(my_idx)
+}
+
 fn compile_and_instantiate_spec(
     mbytes Bytes,
     feats FeatureSet,
@@ -412,26 +460,10 @@ fn compile_and_instantiate_spec(
     store_cfg StoreConfig,
     inout registry List[NamedInst]
 ) Result[Int, WasmError] {
-    let unval = decode_module(mbytes, feats, limits)?
-    let vm = validate_module(unval, feats)?
-    let (imps_raw, bindings) = resolve_spec_imports(vm, registry)?
-    let imps = LinkImports { ..imps_raw, skip_active_data = true }
-    var ins = instantiate_with_imports_no_start(vm, store_cfg, imps)?
-    let my_idx = registry.len()
-    registry.push(NamedInst { name = "", reg_as = "", inst = ins, bindings = bindings, active = false })
-    let seg_res = apply_active_segments(ins)
-    // Always sync partial active elem/data writes to imported owners & preserve instance slot even on trap!
-    sync_out(ins, bindings, registry)
-    registry[my_idx] = NamedInst { name = "", reg_as = "", inst = ins, bindings = bindings, active = false }
-    discard seg_res?
-    if ins.module.raw.has_start {
-        let sf = ins.module.raw.start_func
-        let st_res = run_spec_call(ins, bindings, sf, [], registry)
-        sync_out(ins, bindings, registry)
-        registry[my_idx] = NamedInst { name = "", reg_as = "", inst = ins, bindings = bindings, active = false }
-        discard st_res?
+    match compile_and_instantiate_spec_phased(mbytes, feats, limits, store_cfg, registry) {
+        Ok(idx) => Ok(idx)
+        Err((_, e)) => Err(e)
     }
-    Ok(my_idx)
 }
 
 pure fn text_to_bytes_spec(s Text) Bytes {
@@ -575,9 +607,10 @@ fn spectest_thread_worker(res_shm Int, cmd_idx Int, shared_shm Int, feats_bits I
                                         }
                                     } else if ttype == "assert_unlinkable" || ttype == "assert_uninstantiable" {
                                         let fname = match resolve_spec_wasm_file(tc) { Some(t) => t, None => "" }
+                                        let exp_txt = match tc.get_str("text") { Some(t) => t, None => "" }
                                         if !fname.is_empty() {
                                             if let Ok(mbytes) = fs.read_bytes(dir ++ "/" ++ fname) {
-                                                match compile_and_instantiate_spec(
+                                                match compile_and_instantiate_spec_phased(
                                                     mbytes,
                                                     feats,
                                                     limits,
@@ -585,7 +618,13 @@ fn spectest_thread_worker(res_shm Int, cmd_idx Int, shared_shm Int, feats_bits I
                                                     reg
                                                 ) {
                                                     Ok(_) => { t_failed += 1 }
-                                                    Err(_) => { t_passed += 1 }
+                                                    Err((phase, e)) => {
+                                                        if check_spec_inst_assertion(ttype, phase, e, exp_txt) {
+                                                            t_passed += 1
+                                                        } else {
+                                                            t_failed += 1
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -851,19 +890,37 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
                     continue
                 }
             }
-            let ok_compiled = match decode_module(mbytes, feats, limits) {
+            var fail_phase = 0
+            var fail_err_opt Option[WasmError] = None
+            match decode_module(mbytes, feats, limits) {
                 Ok(unval) => match validate_module(unval, feats) {
-                    Ok(_) => true
-                    Err(_) => false
+                    Ok(_) => {}
+                    Err(e) => {
+                        fail_phase = SPEC_PHASE_VALIDATE
+                        fail_err_opt = Some(e)
+                    }
                 }
-                Err(_) => false
+                Err(e) => {
+                    fail_phase = SPEC_PHASE_DECODE
+                    fail_err_opt = Some(e)
+                }
             }
-            if !ok_compiled {
-                passed += 1
-            } else {
-                failed += 1
-                if fail_msgs.len() < max_fail_log {
-                    fail_msgs.push(f"L{line_no} {ctype} unexpectedly succeeded: {fname}")
+            match fail_err_opt {
+                Some(e) => {
+                    if check_spec_compile_assertion(ctype, fail_phase, e) {
+                        passed += 1
+                    } else {
+                        failed += 1
+                        if fail_msgs.len() < max_fail_log {
+                            fail_msgs.push(f"L{line_no} {ctype} wrong phase/kind (phase={fail_phase}): {fname} -> {e.display()}")
+                        }
+                    }
+                }
+                None => {
+                    failed += 1
+                    if fail_msgs.len() < max_fail_log {
+                        fail_msgs.push(f"L{line_no} {ctype} unexpectedly succeeded: {fname}")
+                    }
                 }
             }
         } else if ctype == "assert_unlinkable" || ctype == "assert_uninstantiable" {
@@ -883,16 +940,23 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
                     continue
                 }
             }
-            let inst_ok = match compile_and_instantiate_spec(mbytes, feats, limits, store_cfg, registry) {
-                Ok(_) => true
-                Err(_) => false
-            }
-            if !inst_ok {
-                passed += 1
-            } else {
-                failed += 1
-                if fail_msgs.len() < max_fail_log {
-                    fail_msgs.push(f"L{line_no} {ctype} unexpectedly succeeded: {fname}")
+            let exp_txt = match cmd_v.get_str("text") { Some(t) => t, None => "" }
+            match compile_and_instantiate_spec_phased(mbytes, feats, limits, store_cfg, registry) {
+                Ok(_) => {
+                    failed += 1
+                    if fail_msgs.len() < max_fail_log {
+                        fail_msgs.push(f"L{line_no} {ctype} unexpectedly succeeded: {fname}")
+                    }
+                }
+                Err((fail_phase, e)) => {
+                    if check_spec_inst_assertion(ctype, fail_phase, e, exp_txt) {
+                        passed += 1
+                    } else {
+                        failed += 1
+                        if fail_msgs.len() < max_fail_log {
+                            fail_msgs.push(f"L{line_no} {ctype} wrong phase/kind (phase={fail_phase}, exp='{exp_txt}'): {fname} -> {e.display()}")
+                        }
+                    }
                 }
             }
         } else if ctype == "assert_return" || ctype == "assert_trap" || ctype == "assert_exhaustion"
@@ -946,6 +1010,7 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
                     }
                 }
             } else if ctype == "assert_trap" || ctype == "assert_exhaustion" || ctype == "assert_exception" {
+                let exp_txt = match cmd_v.get_str("text") { Some(t) => t, None => "" }
                 match eval_res {
                     Ok(_) => {
                         failed += 1
@@ -953,7 +1018,16 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
                             fail_msgs.push(f"L{line_no} {ctype} `{field}` did not trap")
                         }
                     }
-                    Err(_) => { passed += 1 }
+                    Err(e) => {
+                        if check_spec_action_assertion(ctype, e, exp_txt) {
+                            passed += 1
+                        } else {
+                            failed += 1
+                            if fail_msgs.len() < max_fail_log {
+                                fail_msgs.push(f"L{line_no} {ctype} `{field}` wrong error (exp='{exp_txt}', got={e.display()}, trap={e.trap.name()})")
+                            }
+                        }
+                    }
                 }
             } else {
                 // assert_return

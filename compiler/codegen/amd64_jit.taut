@@ -33,8 +33,9 @@ import wasmvm.core.module.{
     OP_I64_AND, OP_I64_OR, OP_I64_XOR, OP_I64_SHL, OP_I64_SHR_S, OP_I64_SHR_U, OP_I64_ROTL, OP_I64_ROTR,
     OP_F32_SQRT, OP_F32_ADD, OP_F32_SUB, OP_F32_MUL, OP_F32_DIV,
     OP_F64_SQRT, OP_F64_ADD, OP_F64_SUB, OP_F64_MUL, OP_F64_DIV,
-    OP_I32_WRAP_I64, OP_I32_TRUNC_F32_S, OP_I32_TRUNC_F64_S,
+    OP_I32_WRAP_I64, OP_I32_TRUNC_F32_S, OP_I32_TRUNC_F32_U, OP_I32_TRUNC_F64_S, OP_I32_TRUNC_F64_U,
     OP_I64_EXTEND_I32_S, OP_I64_EXTEND_I32_U,
+    OP_I64_TRUNC_F32_S, OP_I64_TRUNC_F32_U, OP_I64_TRUNC_F64_S, OP_I64_TRUNC_F64_U,
     OP_F32_CONVERT_I32_S, OP_F64_CONVERT_I32_S, OP_F64_CONVERT_I64_S,
     OP_I32_EXTEND8_S, OP_I32_EXTEND16_S, OP_I64_EXTEND8_S, OP_I64_EXTEND16_S, OP_I64_EXTEND32_S,
     OP_REF_NULL, OP_REF_IS_NULL, OP_REF_EQ,
@@ -158,6 +159,17 @@ pub pure fn compile_module_amd64_bytes(vm ValidatedModule) CompiledAmd64Result {
     var offs List[Int] = []
     var supported List[Bool] = []
     var call_patches List[X64CallPatch] = []
+    // P0-03: Reject multi-memory modules fail-closed (single mem0 context only)!
+    if vm.raw.memories.len() + vm.raw.num_imported_mems > 1 {
+        var mi = 0
+        while mi < vm.funcs.len() {
+            offs.push(0)
+            supported.push(false)
+            mi += 1
+        }
+        buf.discard_buf()
+        return CompiledAmd64Result { func_offsets = offs, supported = supported, code_bytes = Bytes.new(0) }
+    }
     var fi = 0
     while fi < vm.funcs.len() {
         emit_x64_align16(buf)
@@ -187,6 +199,9 @@ pub pure fn compile_module_amd64_bytes(vm ValidatedModule) CompiledAmd64Result {
 
 // Compile and W^X-seal a validated module on x86-64 hosts (`PublishedCode`).
 pub fn compile_module_amd64(vm ValidatedModule) Result[(CompiledNativeModule, PublishedCode), WasmError] {
+    if vm.raw.memories.len() + vm.raw.num_imported_mems > 1 {
+        return Err(WasmError.native_unavailable("AMD64 JIT requires <= 1 linear memory"))
+    }
     let raw = compile_module_amd64_bytes(vm)
     var buf = WritableCodeBuf.with_capacity(len(raw.code_bytes) + 16)
     var i = 0
@@ -546,11 +561,30 @@ pure fn compile_func_amd64(
                 emit_x64_cvtsi2fp(buf, is_f64, is64_i, 0, RAX)
                 emit_x64_movq_gpr_xmm(buf, is_f64, RAX, 0)
                 emit_x64_push(buf, RAX)
-            } else if op == OP_I32_TRUNC_F32_S || op == OP_I32_TRUNC_F64_S {
-                let is_f64 = op == OP_I32_TRUNC_F64_S
-                emit_x64_pop(buf, RAX)
-                emit_x64_movq_xmm_gpr(buf, is_f64, 0, RAX)
-                emit_x64_cvttfp2si(buf, is_f64, false, RAX, 0)
+            } else if op == OP_I32_TRUNC_F32_S || op == OP_I32_TRUNC_F32_U || op == OP_I32_TRUNC_F64_S
+                || op == OP_I32_TRUNC_F64_U || op == OP_I64_TRUNC_F32_S || op == OP_I64_TRUNC_F32_U
+                || op == OP_I64_TRUNC_F64_S || op == OP_I64_TRUNC_F64_U {
+                // P1-03: Exact Wasm trapping float-to-int conversion via `ctx->trunc_sat_fn(ctx, 8+k, bits)`
+                // distinguishing NaN (`InvalidConversionToInteger`) vs out-of-range (`IntegerOverflow`)!
+                let tk UInt32 = if op == OP_I32_TRUNC_F32_S { 8u32 }
+                else if op == OP_I32_TRUNC_F32_U { 9u32 }
+                else if op == OP_I32_TRUNC_F64_S { 10u32 }
+                else if op == OP_I32_TRUNC_F64_U { 11u32 }
+                else if op == OP_I64_TRUNC_F32_S { 12u32 }
+                else if op == OP_I64_TRUNC_F32_U { 13u32 }
+                else if op == OP_I64_TRUNC_F64_S { 14u32 }
+                else { 15u32 }
+                emit_x64_pop(buf, RDX)                         // bits
+                emit_x64_mov_rr(buf, true, RDI, R13)           // ctx
+                emit_x64_mov_ri32(buf, RSI, tk)                // kind (8..15 => trapping!)
+                emit_x64_load_disp32(buf, true, RAX, R13, 208u32) // ctx->trunc_sat_fn
+                let need_pad = ((vdepth - 1) & 1) != 0
+                if need_pad { emit_x64_sub_rsp_imm32(buf, 8u32) }
+                emit_x64_call_reg(buf, RAX)
+                if need_pad { emit_x64_add_rsp_imm32(buf, 8u32) }
+                emit_x64_load_disp32(buf, true, RCX, R13, 80u32) // ctx->trap_code
+                emit_x64_test_rr(buf, true, RCX, RCX)
+                trap_patches.push(emit_x64_jcc_rel32(buf, 0x85u8, 0i32)) // JNE trap_epilogue
                 emit_x64_push(buf, RAX)
             } else if op == OP_F32_EQ || op == OP_F32_NE || op == OP_F32_LT || op == OP_F32_GT || op == OP_F32_LE
                 || op == OP_F32_GE ||
@@ -586,6 +620,7 @@ pure fn compile_func_amd64(
                 }
                 emit_x64_push(buf, RAX)
             } else if op >= OP_I32_LOAD && op <= OP_I64_LOAD32_U {
+                if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return false }
                 // 1-instruction 8 GiB guarded Wasm32 load `[R12 + RAX + disp32]`!
                 let is64_dst = op == OP_I64_LOAD || op == OP_F64_LOAD || op >= OP_I64_LOAD8_S
                 let width = if op == OP_I32_LOAD8_S || op == OP_I32_LOAD8_U || op == OP_I64_LOAD8_S
@@ -603,6 +638,7 @@ pure fn compile_func_amd64(
                 emit_x64_load_sib(buf, width, is64_dst, signed_ext, RAX, R12, RAX, ins.imm_a as UInt32)
                 emit_x64_push(buf, RAX)
             } else if op >= OP_I32_STORE && op <= OP_I64_STORE32 {
+                if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return false }
                 let width = if op == OP_I32_STORE8 || op == OP_I64_STORE8 { 1 }
                 else if op == OP_I32_STORE16 || op == OP_I64_STORE16 { 2 }
                 else if op == OP_I64_STORE || op == OP_F64_STORE { 8 }
@@ -613,17 +649,20 @@ pure fn compile_func_amd64(
                 emit_x64_mov_rr(buf, false, RAX, RAX)
                 emit_x64_store_sib(buf, width, R12, RAX, ins.imm_a as UInt32, RCX)
             } else if op == OP_MEMORY_SIZE {
+                if ins.imm_a != 0i64 { return false }
                 emit_x64_load_disp32(buf, true, RAX, R13, 8u32) // ctx->mem0_len
                 emit_x64_shift_imm8(buf, true, 5, RAX, 16u8) // >> 16
                 emit_x64_push(buf, RAX)
                 vdepth += 1
             } else if op == OP_MEMORY_GROW {
+                if ins.imm_a != 0i64 { return false }
                 emit_x64_pop(buf, RSI) // delta_pages
                 emit_x64_mov_rr(buf, true, RDI, R13) // ctx
                 emit_x64_load_disp32(buf, true, RAX, R13, 56u32) // ctx->mem_grow_fn
                 emit_x64_call_reg(buf, RAX)
                 emit_x64_push(buf, RAX)
             } else if op == OP_MEMORY_FILL {
+                if ins.imm_a != 0i64 { return false }
                 emit_x64_pop(buf, RCX) // len
                 emit_x64_pop(buf, RDX) // val
                 emit_x64_pop(buf, RSI) // dst
@@ -767,12 +806,14 @@ pure fn compile_func_amd64(
                     // 128-bit SSE2 `v128` SIMD codegen!
                     let sub = (op as Int) - (OP_BASE_FD as Int)
                     if sub == 0 { // v128.load
+                        if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return false }
                         emit_x64_pop(buf, RAX)
                         emit_x64_mov_rr(buf, false, RAX, RAX)
                         emit_x64_movdqu_sib(buf, true, 0, R12, RAX, ins.imm_a as UInt32)
                         emit_x64_sub_rsp_imm32(buf, 16u32)
                         emit_x64_movdqu_disp32(buf, false, 0, RSP, 0u32)
                     } else if sub == 11 { // v128.store
+                        if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return false }
                         emit_x64_movdqu_disp32(buf, true, 0, RSP, 0u32)
                         emit_x64_add_rsp_imm32(buf, 16u32)
                         emit_x64_pop(buf, RAX)

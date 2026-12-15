@@ -51,6 +51,7 @@ pub record ComponentRunConfig {
     pub max_handles Int = 16384
     pub stdin_is_dir Bool = false
     pub http_remaps List[(Text, Text)] = []
+    pub cli_timeout_ms Int = 30000
 }
 
 impl ComponentRunConfig {
@@ -85,6 +86,7 @@ record CmStream {
     write_open Bool
     sink Int // 0=pipe, 1=stdout, 2=stderr, 3=p3_fs_write, 4=p3_dir_entries, 5=p3_tcp_listen, 6=p3_tcp_send, 7=p3_tcp_recv, 8=p3_fs_read
     buf Bytes
+    read_pos Int = 0
     linked_future_idx Int // >= 0 when host stream owns completion future
     fs_desc_idx Int = -1
     fs_offset Int = 0
@@ -120,6 +122,7 @@ record CmFuture {
     write_ws Int
     has_pending_read Bool
     pending_read_ptr UInt32
+    read_cancelled Bool = false
 }
 
 record CmWaitSet {
@@ -189,6 +192,53 @@ pure fn str_contains(s Text, sub Text) Bool {
         Some(_) => true
         None => false
     }
+}
+
+// P2-03: Return the unread tail of a cursor-indexed `CmStream` buffer without copying when `read_pos == 0`.
+pure fn cm_stream_unread(st CmStream) Bytes {
+    let n = len(st.buf)
+    if st.read_pos <= 0 { st.buf }
+    else if st.read_pos >= n { Bytes.new(0) }
+    else { cm_bytes_slice(st.buf, st.read_pos, n) }
+}
+
+// P1-10: Write all bytes to a host file descriptor, handling partial writes and propagating POSIX errors.
+fn write_all_host_fd(hfd Int, data Bytes) Result[Int, Int] {
+    let total = len(data)
+    var written = 0
+    while written < total {
+        let part = if written == 0 { data } else { cm_bytes_slice(data, written, total) }
+        match fs.write_fd(hfd, part) {
+            Ok(wn) => {
+                if wn <= 0 { return Err(FS_ERR_IO as Int) }
+                written += wn
+            }
+            Err(e) => return Err(cm_posix_err_to_fs(e) as Int)
+        }
+    }
+    Ok(written)
+}
+
+// P1-10: Write all bytes to a non-blocking TCP socket with bounded backpressure retries (never silently drops bytes!).
+fn write_all_tcp_fd(fd Int, data Bytes, max_retries Int) Result[Int, Int] {
+    let total = len(data)
+    var written = 0
+    var tries = 0
+    while written < total {
+        let part = if written == 0 { data } else { cm_bytes_slice(data, written, total) }
+        let wn = net.raw_write(fd, part)
+        if wn > 0 {
+            written += wn
+            tries = 0
+        } else if wn < 0 && net.last_would_block() {
+            if tries >= max_retries { return Err(FS_ERR_IO as Int) }
+            sync.sleep_ms(1)
+            tries += 1
+        } else {
+            return Err(FS_ERR_IO as Int)
+        }
+    }
+    Ok(written)
 }
 
 impl ComponentRuntime {
@@ -302,6 +352,48 @@ impl ComponentRuntime {
             evs.push(CmEvent { code = code, waitable = waitable as UInt32, payload = payload })
             self.wait_sets[ws] = CmWaitSet { active = true, events = evs }
         }
+    }
+
+    // P1-11: Remove any already-queued completion events for a cancelled waitable handle.
+    fn purge_waitset_events(inout self, ws Int, waitable Int) {
+        if ws <= 0 || ws >= self.wait_sets.len() || !self.wait_sets[ws].active { return }
+        let evs = self.wait_sets[ws].events
+        var kept List[CmEvent] = []
+        var i = 0
+        while i < evs.len() {
+            if evs[i].waitable != (waitable as UInt32) { kept.push(evs[i]) }
+            i += 1
+        }
+        self.wait_sets[ws] = CmWaitSet { active = true, events = kept }
+    }
+
+    // P1-12: Return true iff waitable set `ws` has any active pending stream/future/subtask that can still fire.
+    pure fn has_pending_async_work(self, ws Int) Bool {
+        if ws <= 0 || ws >= self.wait_sets.len() || !self.wait_sets[ws].active { return false }
+        var si = 0
+        while si < self.streams.len() {
+            let st = self.streams[si]
+            if (st.has_pending_read && st.read_ws == ws)
+                || (st.has_pending_write && st.write_ws == ws)
+                || (st.pending_http_subtask > 0 && st.pending_http_ws == ws) {
+                return true
+            }
+            si += 1
+        }
+        var fi = 0
+        while fi < self.futures.len() {
+            let f = self.futures[fi]
+            if f.has_pending_read && !f.read_cancelled && f.read_ws == ws { return true }
+            fi += 1
+        }
+        var hi = 1
+        while hi < self.h_kind.len() {
+            if self.h_alive[hi] && self.h_kind[hi] == HK_SUBTASK && (self.h_extra[hi] as Int) == ws {
+                return true
+            }
+            hi += 1
+        }
+        false
     }
 
     fn release_tcp_ref(inout self, tidx Int) {
@@ -574,6 +666,7 @@ impl ComponentRuntime {
                 write_open = true,
                 sink = 0,
                 buf = Bytes.new(0),
+                read_pos = 0,
                 linked_future_idx = -1,
                 fs_desc_idx = -1,
                 fs_offset = 0,
@@ -592,6 +685,36 @@ impl ComponentRuntime {
         Ok((((wh as UInt64) & 0xFFFFFFFFu64) << 32) | ((rh as UInt64) & 0xFFFFFFFFu64))
     }
 
+    // P2-02: Single-ended host-produced readable stream (allocates ONLY `rh` — zero leaked internal `wh` handle!).
+    fn new_host_readable_stream(inout self, init_buf Bytes, write_open Bool) Result[Int, WasmError] {
+        let sidx = self.streams.len()
+        let rh = self.alloc_handle(1, sidx)?
+        self.streams.push(CmStream {
+                read_handle = rh,
+                write_handle = 0,
+                read_open = true,
+                write_open = write_open,
+                sink = 0,
+                buf = init_buf,
+                read_pos = 0,
+                linked_future_idx = -1,
+                fs_desc_idx = -1,
+                fs_offset = 0,
+                fs_append = false,
+                dir_stream_idx = -1,
+                tcp_sock_idx = -1,
+                read_ws = 0,
+                write_ws = 0,
+                has_pending_read = false,
+                pending_read_ptr = 0u32,
+                pending_read_cap = 0,
+                has_pending_write = false,
+                pending_write_ptr = 0u32,
+                pending_write_len = 0,
+        })
+        Ok(rh)
+    }
+
     fn new_future_pair(inout self) Result[UInt64, WasmError] {
         let fidx = self.futures.len()
         let rh = self.alloc_handle(3, fidx)?
@@ -608,8 +731,30 @@ impl ComponentRuntime {
                 write_ws = 0,
                 has_pending_read = false,
                 pending_read_ptr = 0u32,
+                read_cancelled = false,
         })
         Ok((((wh as UInt64) & 0xFFFFFFFFu64) << 32) | ((rh as UInt64) & 0xFFFFFFFFu64))
+    }
+
+    // P2-02: Single-ended host-produced readable future (allocates ONLY `rh` — zero leaked internal `wh` handle!).
+    fn new_host_readable_future(inout self) Result[Int, WasmError] {
+        let fidx = self.futures.len()
+        let rh = self.alloc_handle(3, fidx)?
+        self.futures.push(CmFuture {
+                read_handle = rh,
+                write_handle = 0,
+                read_open = true,
+                write_open = true,
+                ready = false,
+                val_byte = 0u8,
+                val_bytes = Bytes.new(0),
+                read_ws = 0,
+                write_ws = 0,
+                has_pending_read = false,
+                pending_read_ptr = 0u32,
+                read_cancelled = false,
+        })
+        Ok(rh)
     }
 
     fn resolve_future_bytes(inout self, fidx Int, data Bytes, inout inst Instance) Result[Int, WasmError] {
@@ -618,7 +763,8 @@ impl ComponentRuntime {
         if f.ready { return Ok(0) } // Never overwrite an already-resolved future (e.g., error before drop)!
         let vb = if len(data) > 0 { data[0] } else { 0u8 }
         f = CmFuture { ..f, ready = true, val_byte = vb, val_bytes = data }
-        if f.has_pending_read {
+        // P1-11: Never deliver a completion event or write guest memory after cancellation or drop!
+        if f.has_pending_read && !f.read_cancelled && f.read_open {
             if len(data) > 0 {
                 discard inst.memories[0].write_bytes_at(f.pending_read_ptr as UInt64, data, 0, len(data), -1)?
             } else {
@@ -682,12 +828,14 @@ impl ComponentRuntime {
                 }
                 let hfd = fdesc.host_fd.raw()
                 var wr_err = -1
-                if len(chunk) > 0 {
+                if !fdesc.open {
+                    wr_err = FS_ERR_BAD_DESC as Int
+                } else if len(chunk) > 0 {
                     if fst.append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) }
                     else { discard fs.lseek_fd(hfd, fst.offset, fs.SEEK_START) }
-                    match fs.write_fd(hfd, chunk) {
+                    match write_all_host_fd(hfd, chunk) {
                         Ok(wn) => { self.file_streams[fsi] = CmFileStream { ..fst, offset = fst.offset + wn } }
-                        Err(e) => { wr_err = cm_posix_err_to_fs(e) as Int }
+                        Err(ec) => { wr_err = ec }
                     }
                 }
                 if wr_err >= 0 {
@@ -705,18 +853,11 @@ impl ComponentRuntime {
                     return Ok(Some([]))
                 }
                 if len(chunk) > 0 {
-                    var off_w = 0
-                    var w_tries = 0
-                    while off_w < len(chunk) && w_tries < 50 {
-                        let part = if off_w == 0 { chunk } else { cm_bytes_slice(chunk, off_w, len(chunk)) }
-                        let wn = net.raw_write(ts.fd, part)
-                        if wn > 0 { off_w += wn }
-                        else if wn < 0 && net.last_would_block() {
-                            sync.sleep_ms(1)
-                            w_tries += 1
-                        }
-                        else {
-                            let eh = self.alloc_handle(HK_IO_ERR, FS_ERR_IO as Int)?
+                    let max_tries = if fn_name == "[method]output-stream.blocking-write-and-flush" { 500 } else { 50 }
+                    match write_all_tcp_fd(ts.fd, chunk, max_tries) {
+                        Ok(_) => {}
+                        Err(ec) => {
+                            let eh = self.alloc_handle(HK_IO_ERR, ec)?
                             discard cm_write_stream_op_failed(inst, retptr, eh)?
                             return Ok(Some([]))
                         }
@@ -761,23 +902,38 @@ impl ComponentRuntime {
             var rem = args[1].lo as Int
             let retptr = args[2].lo as UInt32
             var closed = false
+            var op_err = -1
             if rem > 4194304 { rem = 4194304 }
             while rem > 0 {
                 let n = if rem > 65536 { 65536 } else { rem }
                 let zb = Bytes.zeroed(n)
                 if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_TCP_OUT_STREAM {
                     let ts = self.sockets_tcp[self.h_idx[h]]
-                    if ts.fd < 0 || ts.tx_shutdown || net.raw_write(ts.fd, zb) < 0 {
+                    if ts.fd < 0 || ts.tx_shutdown {
                         closed = true
+                        break
+                    }
+                    let max_tries = if fn_name == "[method]output-stream.blocking-write-zeroes-and-flush" { 500 } else { 50 }
+                    if let Err(ec) = write_all_tcp_fd(ts.fd, zb, max_tries) {
+                        op_err = ec
                         break
                     }
                 } else if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_FS_OUT_STREAM {
                     let fsi = self.h_idx[h]
                     let fst = self.file_streams[fsi]
-                    let hfd = self.fs_descs[fst.desc_idx].host_fd.raw()
+                    let fdesc = self.fs_descs[fst.desc_idx]
+                    if !fdesc.open {
+                        op_err = FS_ERR_BAD_DESC as Int
+                        break
+                    }
+                    let hfd = fdesc.host_fd.raw()
                     if fst.append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) } else { discard fs.lseek_fd(hfd, fst.offset, fs.SEEK_START) }
-                    if let Ok(wn) = fs.write_fd(hfd, zb) {
-                        self.file_streams[fsi] = CmFileStream { ..fst, offset = fst.offset + wn }
+                    match write_all_host_fd(hfd, zb) {
+                        Ok(wn) => { self.file_streams[fsi] = CmFileStream { ..fst, offset = fst.offset + wn } }
+                        Err(ec) => {
+                            op_err = ec
+                            break
+                        }
                     }
                 } else if h == 3 {
                     if !self.emit_stderr(zb) {
@@ -792,7 +948,10 @@ impl ComponentRuntime {
                 }
                 rem -= n
             }
-            if closed { discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)? }
+            if op_err >= 0 {
+                let eh = self.alloc_handle(HK_IO_ERR, op_err)?
+                discard cm_write_stream_op_failed(inst, retptr, eh)?
+            } else if closed { discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)? }
             else { discard inst.memories[0].fill(retptr as UInt64, 0u8, 12u64, -1)? }
             return Ok(Some([]))
         }
@@ -844,37 +1003,67 @@ impl ComponentRuntime {
                 discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
                 return Ok(Some([]))
             }
+            var actual_written = 0
             if len(data) > 0 {
                 if out_h == 3 {
                     if !self.emit_stderr(data) {
                         discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
                         return Ok(Some([]))
                     }
+                    actual_written = len(data)
                 } else if out_h == 2 {
                     if !self.emit_stdout(data) {
                         discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
                         return Ok(Some([]))
                     }
+                    actual_written = len(data)
                 } else if out_h > 0 && out_h < self.h_kind.len() && self.h_kind[out_h] == HK_FS_OUT_STREAM {
                     let fsi = self.h_idx[out_h]
                     let fst = self.file_streams[fsi]
-                    let hfd = self.fs_descs[fst.desc_idx].host_fd.raw()
+                    let fdesc = self.fs_descs[fst.desc_idx]
+                    if !fdesc.open || fdesc.is_dir {
+                        let eh = self.alloc_handle(HK_IO_ERR, if fdesc.is_dir { FS_ERR_IS_DIR as Int } else { FS_ERR_BAD_DESC as Int })?
+                        discard cm_write_stream_op_failed_at(inst, retptr, 16u64, 8u64, eh)?
+                        return Ok(Some([]))
+                    }
+                    let hfd = fdesc.host_fd.raw()
                     if fst.append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) } else { discard fs.lseek_fd(hfd, fst.offset, fs.SEEK_START) }
-                    if let Ok(wn) = fs.write_fd(hfd, data) {
-                        self.file_streams[fsi] = CmFileStream { ..fst, offset = fst.offset + wn }
+                    match write_all_host_fd(hfd, data) {
+                        Ok(wn) => {
+                            self.file_streams[fsi] = CmFileStream { ..fst, offset = fst.offset + wn }
+                            actual_written = wn
+                        }
+                        Err(ec) => {
+                            let eh = self.alloc_handle(HK_IO_ERR, ec)?
+                            discard cm_write_stream_op_failed_at(inst, retptr, 16u64, 8u64, eh)?
+                            return Ok(Some([]))
+                        }
                     }
                 } else if out_h > 0 && out_h < self.h_kind.len() && self.h_kind[out_h] == HK_TCP_OUT_STREAM {
                     let ts = self.sockets_tcp[self.h_idx[out_h]]
-                    if ts.fd >= 0 { discard net.raw_write(ts.fd, data) }
+                    if ts.fd < 0 || ts.tx_shutdown {
+                        discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
+                        return Ok(Some([]))
+                    }
+                    let max_tries = if fn_name == "[method]output-stream.blocking-splice" { 500 } else { 50 }
+                    match write_all_tcp_fd(ts.fd, data, max_tries) {
+                        Ok(wn) => { actual_written = wn }
+                        Err(ec) => {
+                            let eh = self.alloc_handle(HK_IO_ERR, ec)?
+                            discard cm_write_stream_op_failed_at(inst, retptr, 16u64, 8u64, eh)?
+                            return Ok(Some([]))
+                        }
+                    }
                 } else {
                     if !self.emit_stdout(data) {
                         discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
                         return Ok(Some([]))
                     }
+                    actual_written = len(data)
                 }
             }
             discard inst.memories[0].fill(retptr as UInt64, 0u8, 16u64, -1)?
-            discard inst.memories[0].store_u64((retptr as UInt64) + 8u64, 0u64, len(data) as UInt64, -1)?
+            discard inst.memories[0].store_u64((retptr as UInt64) + 8u64, 0u64, actual_written as UInt64, -1)?
             return Ok(Some([]))
         }
         if fn_name == "[method]output-stream.flush" || fn_name == "[method]output-stream.blocking-flush" {

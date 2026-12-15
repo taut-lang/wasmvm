@@ -1,0 +1,272 @@
+// Hardening Regression Tests for WASI Preview 1 (`P0-01`, `P0-02`, `P1-07`, `P1-08`, `P1-09`).
+
+import std.collections
+import std.os.fs
+import std.testing
+import wasmvm.wasm.{Limits, FeatureSet, ErrorKind, INVALID_FD}
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.engine.memory.{LinearMemory}
+import wasmvm.engine.state.{StoreConfig}
+import wasmvm.engine.execute.{instantiate_no_start}
+import wasmvm.platform.native.{host_arch}
+
+pure fn p1_bytes(xs List[UInt8]) Bytes {
+    var b = Bytes.with_capacity(xs.len())
+    var i = 0
+    while i < xs.len() {
+        b.push(xs[i])
+        i += 1
+    }
+    b
+}
+
+pure fn p1_push_uleb(inout out List[UInt8], v Int) {
+    var cur = v
+    while true {
+        var byte = (cur & 0x7F) as UInt8
+        cur = cur >> 7
+        if cur != 0 { out.push(byte | 0x80u8) } else { out.push(byte); break }
+    }
+}
+
+pure fn p1_push_sec(inout out List[UInt8], id UInt8, payload List[UInt8]) {
+    out.push(id)
+    p1_push_uleb(out, payload.len())
+    var i = 0
+    while i < payload.len() {
+        out.push(payload[i])
+        i += 1
+    }
+}
+
+fn p1_write_str(inout mem LinearMemory, addr UInt64, s Text) {
+    let b = Bytes.from_text(s)
+    assert mem.write_bytes_at(addr, b, 0, len(b), -1).is_ok()
+}
+
+// --- P0-01 & P0-02: WASI P1 Interpreter & Native MUST BOTH run core `start` fn once + eval extended const-expr ---
+@test
+fn test_wasi_p1_p0_01_and_p0_02_start_fn_and_const_expr_parity() {
+    let c3 = FeatureSet.core3()
+    // Imports: wasi_snapshot_preview1.proc_exit (i32)->()  (func 0)
+    // global 0 (immut i32): i32.const 10; i32.const 5; i32.add  (= 15)
+    // global 1 (mut i32):   i32.const 0
+    // func 1 (core start):  global.set 1 (global.get 1 + global.get 0 + 1) -> sets g1 = 16 (and catches double-run!)
+    // func 2 (_start):      call proc_exit(global.get 1) -> exit code MUST be 16 on BOTH interp and native!
+    var m List[UInt8] = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    p1_push_sec(m, 1u8, [2u8, 0x60u8, 1u8, 0x7Fu8, 0u8, 0x60u8, 0u8, 0u8])
+    // Import wasi_snapshot_preview1.proc_exit (type 0)
+    var imp List[UInt8] = [1u8]
+    let mname = Bytes.from_text("wasi_snapshot_preview1")
+    let fname = Bytes.from_text("proc_exit")
+    p1_push_uleb(imp, len(mname))
+    var i = 0; while i < len(mname) {
+        imp.push(mname[i])
+        i += 1
+    }
+    p1_push_uleb(imp, len(fname))
+    i = 0; while i < len(fname) {
+        imp.push(fname[i])
+        i += 1
+    }
+    imp.push(0u8); imp.push(0u8)
+    p1_push_sec(m, 2u8, imp)
+    p1_push_sec(m, 3u8, [2u8, 1u8, 1u8]) // func 1 & 2 have type 1
+    p1_push_sec(m, 5u8, [1u8, 0u8, 1u8]) // memory 0: 1 page
+    p1_push_sec(m, 6u8, [
+            2u8,
+            0x7Fu8, 0u8, 0x41u8, 10u8, 0x41u8, 5u8, 0x6Au8, 0x0Bu8, // g0 = 10 + 5 = 15
+            0x7Fu8, 1u8, 0x41u8, 0u8, 0x0Bu8,                       // g1 = 0
+    ])
+    // Export memory + _start (func 2)
+    var exp List[UInt8] = [2u8]
+    let em = Bytes.from_text("memory"); p1_push_uleb(exp, len(em)); i = 0; while i < len(em) { exp.push(em[i]); i += 1 }; exp.push(2u8); exp.push(0u8)
+    let es = Bytes.from_text("_start"); p1_push_uleb(exp, len(es)); i = 0; while i < len(es) { exp.push(es[i]); i += 1 }; exp.push(0u8); exp.push(2u8)
+    p1_push_sec(m, 7u8, exp)
+    p1_push_sec(m, 8u8, [1u8]) // core start = func 1!
+    p1_push_sec(m, 10u8, [
+            2u8,
+            12u8, 0u8, 0x23u8, 1u8, 0x23u8, 0u8, 0x6Au8, 0x41u8, 1u8, 0x6Au8, 0x24u8, 1u8, 0x0Bu8, // g1 = g1 + g0 + 1
+            6u8, 0u8, 0x23u8, 1u8, 0x10u8, 0u8, 0x0Bu8,                                            // proc_exit(g1)
+    ])
+    let wb = p1_bytes(m)
+    let unval = match decode_module(wb, c3, DecodeLimits.standard()) { Ok(u) => u, Err(e) => { panic(e.display()); return } }
+    let vm = match validate_module(unval, c3) { Ok(v) => v, Err(e) => { panic(e.display()); return } }
+
+    // 1. WASI P1 Interpreter path (`instantiate_no_start` + `run_wasi_start`)
+    var proc_i = WasiP1Process.new(WasiP1Config.sandboxed())
+    var inst_i = match instantiate_no_start(vm, StoreConfig.standard()) { Ok(x) => x, Err(e) => { panic(e.display()); return } }
+    match run_wasi_start(proc_i, inst_i) {
+        Ok(rc) => { assert rc == 16 }
+        Err(e) => panic(f"wasi interp p0_01/02 failed: {e.display()}")
+    }
+
+    // 2. WASI P1 Native ARM64 path
+    if host_arch() == 1 {
+        var proc_n = WasiP1Process.new(WasiP1Config.sandboxed())
+        match run_wasi_native_arm64(vm, proc_n) {
+            Ok(rc) => { assert rc == 16 }
+            Err(e) => panic(f"wasi native p0_01/02 failed: {e.display()}")
+        }
+    }
+}
+
+// --- P1-07: `fd_renumber` onto slot 1 MUST route writes to the host file AND close host FD on teardown ---
+@test
+fn test_wasi_p1_p1_07_fd_renumber_identity_and_cleanup() {
+    let dir = "/tmp/wasmvm_p1_07_test"
+    discard fs.remove_dir_all(dir)
+    assert fs.mkdir_all(dir)
+
+    var cfg = WasiP1Config.sandboxed()
+    cfg.capture_stdio = true
+    cfg.preopens = [PreopenDir { guest_path = ".", host_path = dir, read_only = false }]
+    var proc = WasiP1Process.new(cfg)
+
+    let lim = Limits { min = 1, has_max = true, max = 2, is_memory64 = false, is_shared = false, page_size_log2 = 16 }
+    var mem = match LinearMemory.new(lim, 1024 * 1024) { Ok(m) => m, Err(e) => { panic(e.display()); return } }
+
+    // path_open(dirfd=3, "out.txt", O_CREAT|O_TRUNC, RIGHTS_ALL, 0, 0, out_fd_ptr=100)
+    p1_write_str(mem, 0u64, "out.txt")
+    let rc_open = match proc.dispatch(
+        "path_open",
+        [3u64, 0u64, 0u64, 7u64, (OFLAGS_CREAT | OFLAGS_TRUNC) as UInt64, RIGHTS_ALL, RIGHTS_ALL, 0u64, 100u64],
+        mem
+    ) {
+        Ok(v) => v
+        Err(e) => {
+            panic(e.display())
+            99u32
+        }
+    }
+    assert rc_open == 0u32
+    let opened_fd = match mem.load_u32(100u64, 0u64, -1) { Ok(v) => v as Int, Err(_) => -1 }
+    assert opened_fd >= 4
+    let raw_hfd = proc.fds[opened_fd].host_fd.raw()
+    assert raw_hfd >= 0
+
+    // fd_renumber(opened_fd -> 1) (overwrite stdout slot!)
+    let rc_ren = match proc.dispatch("fd_renumber", [opened_fd as UInt64, 1u64], mem) { Ok(v) => v, Err(e) => { panic(e.display()); 99u32 } }
+    assert rc_ren == 0u32
+
+    // fd_write(1, "RENUMBERED") MUST write into `out.txt`, NOT `stdout_captured`!
+    p1_write_str(mem, 200u64, "RENUMBERED")
+    assert mem.store_u32(300u64, 0u64, 200u32, -1).is_ok()
+    assert mem.store_u32(304u64, 0u64, 10u32, -1).is_ok()
+    let rc_wr = match proc.dispatch("fd_write", [1u64, 300u64, 1u64, 320u64], mem) { Ok(v) => v, Err(e) => { panic(e.display()); 99u32 } }
+    assert rc_wr == 0u32
+    assert len(proc.stdout_captured) == 0
+
+    // fd_fdstat_get(1) MUST report FILETYPE_REGULAR_FILE (not character device!)
+    let rc_st = match proc.dispatch("fd_fdstat_get", [1u64, 400u64], mem) { Ok(v) => v, Err(e) => { panic(e.display()); 99u32 } }
+    assert rc_st == 0u32
+    assert match mem.load_u8(400u64, 0u64, -1) { Ok(ft) => ft == FILETYPE_REGULAR_FILE, Err(_) => false }
+
+    // fd_seek(1, 0, SEEK_SET) MUST succeed (not SPIPE!)
+    let rc_sk = match proc.dispatch("fd_seek", [1u64, 0u64, 0u64, 450u64], mem) { Ok(v) => v, Err(e) => { panic(e.display()); 99u32 } }
+    assert rc_sk == 0u32
+
+    // Close all FDs MUST close the renumbered host FD on slot 1!
+    proc.close_all_fds()
+    assert fs.fstat(raw_hfd).is_err()
+
+    // Verify file content persisted on disk!
+    match fs.read(dir ++ "/out.txt") {
+        Ok(txt) => { assert txt == "RENUMBERED" }
+        Err(_) => panic("renumbered fd_write did not write to host file")
+    }
+    discard fs.remove_dir_all(dir)
+}
+
+// --- P1-08: `fd_filestat_set_times` MUST work via open descriptor (`futimens`) even after file is renamed! ---
+@test
+fn test_wasi_p1_p1_08_fd_filestat_set_times_survives_rename() {
+    let dir = "/tmp/wasmvm_p1_08_test"
+    discard fs.remove_dir_all(dir)
+    assert fs.mkdir_all(dir)
+
+    var cfg = WasiP1Config.sandboxed()
+    cfg.preopens = [PreopenDir { guest_path = ".", host_path = dir, read_only = false }]
+    var proc = WasiP1Process.new(cfg)
+
+    let lim = Limits { min = 1, has_max = true, max = 2, is_memory64 = false, is_shared = false, page_size_log2 = 16 }
+    var mem = match LinearMemory.new(lim, 1024 * 1024) { Ok(m) => m, Err(e) => { panic(e.display()); return } }
+
+    // Open "a.txt"
+    p1_write_str(mem, 0u64, "a.txt")
+    p1_write_str(mem, 16u64, "b.txt")
+    let rc_open = match proc.dispatch(
+        "path_open",
+        [3u64, 0u64, 0u64, 5u64, (OFLAGS_CREAT | OFLAGS_TRUNC) as UInt64, RIGHTS_ALL, RIGHTS_ALL, 0u64, 100u64],
+        mem
+    ) {
+        Ok(v) => v
+        Err(e) => {
+            panic(e.display())
+            99u32
+        }
+    }
+    assert rc_open == 0u32
+    let fd = match mem.load_u32(100u64, 0u64, -1) { Ok(v) => v as UInt64, Err(_) => 0u64 }
+
+    // Rename "a.txt" -> "b.txt" while `fd` remains open!
+    let rc_mv = match proc.dispatch("path_rename", [3u64, 0u64, 5u64, 3u64, 16u64, 5u64], mem) { Ok(v) => v, Err(e) => { panic(e.display()); 99u32 } }
+    assert rc_mv == 0u32
+
+    // Set mtime via the ORIGINAL open fd -> MUST succeed via `futimens`!
+    let target_ns = 1700000000000000000u64
+    let rc_ts = match proc.dispatch("fd_filestat_set_times", [fd, target_ns, target_ns, 5u64], mem) { Ok(v) => v, Err(e) => { panic(e.display()); 99u32 } }
+    assert rc_ts == 0u32
+
+    // Verify "b.txt" actually has the updated timestamp!
+    let rc_st = match proc.dispatch("path_filestat_get", [3u64, 0u64, 16u64, 5u64, 200u64], mem) { Ok(v) => v, Err(e) => { panic(e.display()); 99u32 } }
+    assert rc_st == 0u32
+    let got_mtim = match mem.load_u64(248u64, 0u64, -1) { Ok(v) => v, Err(_) => 0u64 }
+    assert got_mtim == target_ns
+
+    proc.close_all_fds()
+    discard fs.remove_dir_all(dir)
+}
+
+// --- P1-09: `fd_sync` / `fd_datasync` MUST perform real host sync and surface host errors (not stub Ok!) ---
+@test
+fn test_wasi_p1_p1_09_fd_sync_real_host_syscall() {
+    let dir = "/tmp/wasmvm_p1_09_test"
+    discard fs.remove_dir_all(dir)
+    assert fs.mkdir_all(dir)
+
+    var cfg = WasiP1Config.sandboxed()
+    cfg.preopens = [PreopenDir { guest_path = ".", host_path = dir, read_only = false }]
+    var proc = WasiP1Process.new(cfg)
+
+    let lim = Limits { min = 1, has_max = true, max = 2, is_memory64 = false, is_shared = false, page_size_log2 = 16 }
+    var mem = match LinearMemory.new(lim, 1024 * 1024) { Ok(m) => m, Err(e) => { panic(e.display()); return } }
+
+    p1_write_str(mem, 0u64, "sync.txt")
+    assert match proc.dispatch(
+        "path_open",
+        [3u64, 0u64, 0u64, 8u64, (OFLAGS_CREAT | OFLAGS_TRUNC) as UInt64, RIGHTS_ALL, RIGHTS_ALL, 0u64, 100u64],
+        mem
+    ) {
+        Ok(v) => v == 0u32
+        Err(_) => false
+    }
+    let fd = match mem.load_u32(100u64, 0u64, -1) { Ok(v) => v as Int, Err(_) => -1 }
+    assert fd >= 4
+    // Valid open file sync & datasync succeed
+    assert match proc.dispatch("fd_sync", [fd as UInt64], mem) { Ok(v) => v == 0u32, Err(_) => false }
+    assert match proc.dispatch("fd_datasync", [fd as UInt64], mem) { Ok(v) => v == 0u32, Err(_) => false }
+
+    // Close the underlying raw host FD behind the scenes: a real `fsync` syscall MUST return ERRNO_BADF (NOT stub 0)!
+    let raw_hfd = proc.fds[fd].host_fd.raw()
+    discard fs.close_fd(raw_hfd)
+    let rc_sync_bad = match proc.dispatch("fd_sync", [fd as UInt64], mem) { Ok(v) => v, Err(_) => 0u32 }
+    assert rc_sync_bad == (ERRNO_BADF as UInt32)
+    let rc_dsync_bad = match proc.dispatch("fd_datasync", [fd as UInt64], mem) { Ok(v) => v, Err(_) => 0u32 }
+    assert rc_dsync_bad == (ERRNO_BADF as UInt32)
+
+    proc.fds[fd] = FdEntry { ..proc.fds[fd], host_fd = INVALID_FD }
+    proc.close_all_fds()
+    discard fs.remove_dir_all(dir)
+}

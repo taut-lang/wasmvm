@@ -1,0 +1,432 @@
+// Shared Fail-Closed Native Eligibility Gate, Constant-Expression Evaluator & Segment/Table Initializer.
+// Single source of truth used by standalone NativeInstance, WASI Preview 1 Native JIT, and WASI Preview 2/3 Native JIT!
+
+import wasmvm.wasm.{WasmError, TrapCode, ValKind, CompKind, FuncIdx, GlobalIdx, MemAddr, CodePtr, NO_FUNC}
+import wasmvm.core.module.{
+    ValidatedModule, SegmentMode, Instr,
+    OP_END, OP_GLOBAL_GET,
+    OP_I32_CONST, OP_I64_CONST, OP_F32_CONST, OP_F64_CONST,
+    OP_I32_ADD, OP_I32_SUB, OP_I32_MUL, OP_I64_ADD, OP_I64_SUB, OP_I64_MUL,
+    OP_REF_NULL, OP_REF_FUNC, OP_REF_I31, OP_STRUCT_NEW, OP_STRUCT_NEW_DEFAULT, OP_ARRAY_NEW_FIXED,
+    OP_I32_LOAD, OP_I64_STORE32, OP_MEMORY_SIZE, OP_MEMORY_GROW,
+    OP_MEMORY_INIT, OP_MEMORY_COPY, OP_MEMORY_FILL,
+    OP_BASE_FD, OP_BASE_FE,
+}
+import wasmvm.platform.native.{NativeCtx, native_mem_write_slice}
+import wasmvm.compiler.codegen.{CompiledNativeModule, compute_canon_type_ids}
+
+// Fail-closed check ensuring a module only targets linear memory 0 across all scalar, bulk, SIMD, and atomic ops!
+pub pure fn check_native_module_eligibility(vm ValidatedModule) Result[Int, WasmError] {
+    let total_mems = vm.raw.memories.len() + vm.raw.num_imported_mems
+    if total_mems > 1 {
+        return Err(WasmError.native_unavailable("native backend does not support multi-memory modules"))
+    }
+    var di = 0
+    while di < vm.raw.datas.len() {
+        let seg = vm.raw.datas[di]
+        if (seg.mode as Int) == (SegmentMode.Active as Int) && seg.mem_idx.raw() != 0 {
+            return Err(WasmError.native_unavailable("native backend requires active data segments on memory 0"))
+        }
+        di += 1
+    }
+    var fi = 0
+    while fi < vm.funcs.len() {
+        let code = vm.funcs[fi].body.code
+        var pc = 0
+        while pc < code.len() {
+            let ins = code[pc]
+            let op = ins.op
+            if (op >= OP_I32_LOAD && op <= OP_I64_STORE32) {
+                if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 {
+                    return Err(WasmError.native_unavailable("native backend does not support non-zero memidx load/store"))
+                }
+            } else if op == OP_MEMORY_SIZE || op == OP_MEMORY_GROW || op == OP_MEMORY_FILL {
+                if ins.imm_a != 0i64 {
+                    return Err(WasmError.native_unavailable("native backend does not support non-zero memidx memory op"))
+                }
+            } else if op == OP_MEMORY_COPY {
+                if ins.imm_a != 0i64 || ins.imm_b != 0i64 {
+                    return Err(WasmError.native_unavailable("native backend does not support non-zero memidx memory.copy"))
+                }
+            } else if op == OP_MEMORY_INIT {
+                if ins.imm_b != 0i64 {
+                    return Err(WasmError.native_unavailable("native backend does not support non-zero memidx memory.init"))
+                }
+            } else if (op as Int) >= (OP_BASE_FD as Int) && (op as Int) < (OP_BASE_FE as Int) {
+                let sub = (op as Int) - (OP_BASE_FD as Int)
+                if (sub <= 11 || (sub >= 84 && sub <= 93)) && ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 {
+                    return Err(WasmError.native_unavailable("native backend does not support non-zero memidx SIMD load/store"))
+                }
+            } else if (op as Int) >= (OP_BASE_FE as Int) && (op as Int) < (OP_BASE_FE as Int) + 128 {
+                let sub = (op as Int) - (OP_BASE_FE as Int)
+                if sub != 3 && ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 {
+                    return Err(WasmError.native_unavailable("native backend does not support non-zero memidx atomic op"))
+                }
+            }
+            pc += 1
+        }
+        fi += 1
+    }
+    Ok(0)
+}
+
+// Fallible Core 3.0 constant-expression evaluator for native instantiation.
+// Fails closed with `NativeUnavailable` on any unsupported opcode (NEVER silently ignores instructions!).
+pub fn eval_native_const_expr(
+    code List[Instr],
+    vm ValidatedModule,
+    inout ctx NativeCtx
+) Result[(UInt64, UInt64), WasmError] {
+    var stk List[UInt64] = []
+    var stk_hi List[UInt64] = []
+    let num_globals = vm.raw.globals.len()
+    var i = 0
+    while i < code.len() {
+        let ins = code[i]
+        let op = ins.op
+        if op == OP_END { break }
+        else if op == OP_I32_CONST || op == OP_F32_CONST {
+            stk.push((ins.imm_a as UInt64) & 0xFFFFFFFFu64)
+            stk_hi.push(0u64)
+        } else if op == OP_I64_CONST || op == OP_F64_CONST {
+            stk.push(ins.imm_a as UInt64)
+            stk_hi.push(0u64)
+        } else if (op as Int) == (OP_BASE_FD as Int) + 12 {
+            stk.push(ins.imm_a as UInt64)
+            stk_hi.push(ins.imm_b as UInt64)
+        } else if op == OP_REF_NULL {
+            stk.push(0u64)
+            stk_hi.push(0u64)
+        } else if op == OP_REF_FUNC {
+            stk.push(ins.imm_a as UInt64)
+            stk_hi.push(0u64)
+        } else if op == OP_GLOBAL_GET {
+            let gi = ins.imm_a as Int
+            if gi < 0 || gi >= num_globals || vm.raw.num_imported_globals > 0 {
+                return Err(WasmError.native_unavailable("global.get index out of range in native const expr"))
+            }
+            stk.push(ctx.get_global_lo(GlobalIdx.from(gi)))
+            stk_hi.push(ctx.get_global_hi(GlobalIdx.from(gi)))
+        } else if op == OP_I32_ADD || op == OP_I32_SUB || op == OP_I32_MUL {
+            if stk.len() < 2 {
+                return Err(WasmError.native_unavailable("stack underflow in i32 const expr"))
+            }
+            let n = stk.len()
+            let b = stk[n - 1] as UInt32
+            let a = stk[n - 2] as UInt32
+            discard stk.pop(); discard stk_hi.pop()
+            let r = if op == OP_I32_ADD { a.wrapping_add(b) }
+            else if op == OP_I32_SUB { a.wrapping_sub(b) }
+            else { a.wrapping_mul(b) }
+            stk[n - 2] = r as UInt64
+            stk_hi[n - 2] = 0u64
+        } else if op == OP_I64_ADD || op == OP_I64_SUB || op == OP_I64_MUL {
+            if stk.len() < 2 {
+                return Err(WasmError.native_unavailable("stack underflow in i64 const expr"))
+            }
+            let n = stk.len()
+            let b = stk[n - 1]
+            let a = stk[n - 2]
+            discard stk.pop(); discard stk_hi.pop()
+            let r = if op == OP_I64_ADD { a.wrapping_add(b) }
+            else if op == OP_I64_SUB { a.wrapping_sub(b) }
+            else { a.wrapping_mul(b) }
+            stk[n - 2] = r
+            stk_hi[n - 2] = 0u64
+        } else if op == OP_REF_I31 {
+            if stk.len() < 1 {
+                return Err(WasmError.native_unavailable("stack underflow in ref.i31 const expr"))
+            }
+            let n = stk.len()
+            let v = stk[n - 1] as UInt32
+            stk[n - 1] = (((v << 1u32) | 1u32) as UInt64)
+            stk_hi[n - 1] = 0u64
+        } else if op == OP_STRUCT_NEW || op == OP_STRUCT_NEW_DEFAULT {
+            let tidx = ins.imm_a as Int
+            if tidx < 0 || tidx >= vm.raw.types.len() {
+                return Err(WasmError.native_unavailable("invalid struct type in native const expr"))
+            }
+            let st = vm.raw.types[tidx]
+            let fcnt = st.fields.len()
+            var fk = 0
+            while fk < fcnt {
+                if (st.fields[fk].val_ty.kind as Int) == (ValKind.V128 as Int) {
+                    return Err(WasmError.native_unavailable("v128 GC struct const expr unsupported in native"))
+                }
+                fk += 1
+            }
+            var fields List[UInt64] = []
+            if op == OP_STRUCT_NEW {
+                if stk.len() < fcnt {
+                    return Err(WasmError.native_unavailable("stack underflow in struct.new const expr"))
+                }
+                let base = stk.len() - fcnt
+                var k = 0
+                while k < fcnt {
+                    fields.push(stk[base + k])
+                    k += 1
+                }
+                while stk.len() > base {
+                    discard stk.pop()
+                    discard stk_hi.pop()
+                }
+            } else {
+                var k = 0
+                while k < fcnt {
+                    fields.push(0u64)
+                    k += 1
+                }
+            }
+            let h = ctx.gc_alloc(3u32, tidx as UInt32, fields)
+            if h == 0u64 {
+                return Err(WasmError.native_unavailable("native GC slab unavailable for struct const expr"))
+            }
+            stk.push(h)
+            stk_hi.push(0u64)
+        } else if op == OP_ARRAY_NEW_FIXED {
+            let tidx = ins.imm_a as Int
+            let cnt = ins.imm_b as Int
+            if tidx < 0 || tidx >= vm.raw.types.len() || cnt < 0 || stk.len() < cnt {
+                return Err(WasmError.native_unavailable("invalid array.new_fixed in native const expr"))
+            }
+            if (vm.raw.types[tidx].elem_field.val_ty.kind as Int) == (ValKind.V128 as Int) {
+                return Err(WasmError.native_unavailable("v128 GC array const expr unsupported in native"))
+            }
+            let base = stk.len() - cnt
+            var elems List[UInt64] = []
+            var k = 0
+            while k < cnt {
+                elems.push(stk[base + k])
+                k += 1
+            }
+            while stk.len() > base {
+                discard stk.pop()
+                discard stk_hi.pop()
+            }
+            let h = ctx.gc_alloc(4u32, tidx as UInt32, elems)
+            if h == 0u64 {
+                return Err(WasmError.native_unavailable("native GC slab unavailable for array const expr"))
+            }
+            stk.push(h)
+            stk_hi.push(0u64)
+        } else {
+            return Err(WasmError.native_unavailable(f"unsupported native const expr opcode 0x{op:x}"))
+        }
+        i += 1
+    }
+    if stk.len() == 0 {
+        return Err(WasmError.native_unavailable("empty constant expression in native instantiation"))
+    }
+    Ok((stk[stk.len() - 1], stk_hi[stk.len() - 1]))
+}
+
+// Fallible funcref constant evaluator for `TableDecl.init_expr` and active element expressions.
+// Returns `Ok(None)` for `ref.null`, `Ok(Some(FuncIdx))` for `ref.func`, or `Err(NativeUnavailable)` on unsupported.
+pub fn eval_native_funcref_const(
+    code List[Instr],
+    vm ValidatedModule,
+    inout ctx NativeCtx
+) Result[Option[FuncIdx], WasmError] {
+    var has_val = false
+    var is_null = true
+    var fidx = NO_FUNC
+    var i = 0
+    while i < code.len() {
+        let ins = code[i]
+        let op = ins.op
+        if op == OP_END { break }
+        else if op == OP_REF_NULL {
+            has_val = true
+            is_null = true
+            fidx = NO_FUNC
+        } else if op == OP_REF_FUNC {
+            has_val = true
+            is_null = false
+            fidx = FuncIdx.from(ins.imm_a as Int)
+        } else if op == OP_GLOBAL_GET {
+            let gi = ins.imm_a as Int
+            if gi < 0 || gi >= vm.raw.globals.len() || vm.raw.num_imported_globals > 0 {
+                return Err(WasmError.native_unavailable("unsupported global.get in native funcref const expr"))
+            }
+            let raw = ctx.get_global_lo(GlobalIdx.from(gi))
+            // Distinguish null from ref.func stored in global by re-checking the global's init_expr
+            return eval_native_funcref_const(vm.raw.globals[gi].init_expr, vm, ctx)
+        } else {
+            return Err(WasmError.native_unavailable(f"unsupported native funcref const expr opcode 0x{op:x}"))
+        }
+        i += 1
+    }
+    if !has_val {
+        return Err(WasmError.native_unavailable("empty funcref const expr in native instantiation"))
+    }
+    if is_null { Ok(None) } else { Ok(Some(fidx)) }
+}
+
+// Initialize all defined globals in order using the shared fallible const-expr evaluator.
+pub fn init_native_globals(vm ValidatedModule, inout ctx NativeCtx) Result[List[UInt64], WasmError] {
+    var lo_list List[UInt64] = []
+    var gi = 0
+    while gi < vm.raw.globals.len() {
+        let (glo, ghi) = eval_native_const_expr(vm.raw.globals[gi].init_expr, vm, ctx)?
+        ctx.set_global(GlobalIdx.from(gi), glo, ghi)
+        lo_list.push(glo)
+        gi += 1
+    }
+    Ok(lo_list)
+}
+
+// Initialize table 0 (`TableDecl.init_expr` first, then active element segments) for WASI/Component native JIT.
+pub fn init_native_table0_wasi(
+    vm ValidatedModule,
+    func_code_offs List[Int],
+    canon_type_ids List[Int],
+    base_addr CodePtr,
+    inout ctx NativeCtx,
+    want_record Bool,
+    inout tab_slots List[Int],
+    inout tab_code_offs List[Int],
+    inout tab_cids List[Int],
+) Result[Int, WasmError] {
+    if vm.raw.tables.len() == 0 {
+        return Ok(0)
+    }
+    let td = vm.raw.tables[0]
+    let tlen = td.ty.limits.min
+    if tlen > 0 {
+        ctx.table0_init(tlen)
+    }
+    // P1-04: Evaluate & populate EVERY initial slot from `TableDecl.init_expr` before applying active elems!
+    if td.has_init {
+        match eval_native_funcref_const(td.init_expr, vm, ctx)? {
+            Some(init_fidx) => {
+                let fi_i = init_fidx.raw()
+                if fi_i < 0 || fi_i >= func_code_offs.len() {
+                    return Err(WasmError.native_unavailable("table init_expr func unavailable in native backend"))
+                }
+                let tidx = vm.func_type_index(init_fidx).raw()
+                let cid = if tidx >= 0 && tidx < canon_type_ids.len() { canon_type_ids[tidx] } else { 0 }
+                let coff = func_code_offs[fi_i]
+                let ptr = base_addr.offset_by(coff)
+                var slot = 0
+                while slot < tlen {
+                    ctx.table0_set(slot, ptr, cid)
+                    if want_record {
+                        tab_slots.push(slot)
+                        tab_code_offs.push(coff)
+                        tab_cids.push(cid)
+                    }
+                    slot += 1
+                }
+            }
+            None => {}
+        }
+    }
+    var eli = 0
+    while eli < vm.raw.elems.len() {
+        let es = vm.raw.elems[eli]
+        if (es.mode as Int) == (SegmentMode.Active as Int) {
+            if es.table_idx.raw() != 0 {
+                return Err(WasmError.native_unavailable("native backend supports active elem segments only on table 0"))
+            }
+            let (toff_lo, _) = eval_native_const_expr(es.offset_expr, vm, ctx)?
+            let toff = (toff_lo as UInt32) as Int
+            let seg_len = if es.uses_exprs { es.init_exprs.len() } else { es.func_indices.len() }
+            if toff < 0 || toff > tlen || seg_len > tlen - toff {
+                return Err(WasmError.trap_err(TrapCode.OutOfBoundsTableAccess, -1, "out of bounds table access"))
+            }
+            if es.uses_exprs {
+                var k = 0
+                while k < seg_len {
+                    match eval_native_funcref_const(es.init_exprs[k], vm, ctx)? {
+                        Some(fidx) => {
+                            let fi_i = fidx.raw()
+                            if fi_i < 0 || fi_i >= func_code_offs.len() {
+                                return Err(WasmError.native_unavailable("elem func unavailable in native backend"))
+                            }
+                            let tidx = vm.func_type_index(fidx).raw()
+                            let cid = if tidx >= 0 && tidx < canon_type_ids.len() { canon_type_ids[tidx] } else { 0 }
+                            let coff = func_code_offs[fi_i]
+                            ctx.table0_set(toff + k, base_addr.offset_by(coff), cid)
+                            if want_record {
+                                tab_slots.push(toff + k)
+                                tab_code_offs.push(coff)
+                                tab_cids.push(cid)
+                            }
+                        }
+                        None => {
+                            ctx.table0_set(toff + k, CodePtr.from(0), -1)
+                            if want_record {
+                                tab_slots.push(toff + k)
+                                tab_code_offs.push(0)
+                                tab_cids.push(-1)
+                            }
+                        }
+                    }
+                    k += 1
+                }
+            } else {
+                var k = 0
+                while k < seg_len {
+                    let fidx = es.func_indices[k]
+                    let fi_i = fidx.raw()
+                    if fi_i < 0 || fi_i >= func_code_offs.len() {
+                        return Err(WasmError.native_unavailable("elem func unavailable in native backend"))
+                    }
+                    let tidx = vm.func_type_index(fidx).raw()
+                    let cid = if tidx >= 0 && tidx < canon_type_ids.len() { canon_type_ids[tidx] } else { 0 }
+                    let coff = func_code_offs[fi_i]
+                    ctx.table0_set(toff + k, base_addr.offset_by(coff), cid)
+                    if want_record {
+                        tab_slots.push(toff + k)
+                        tab_code_offs.push(coff)
+                        tab_cids.push(cid)
+                    }
+                    k += 1
+                }
+            }
+        }
+        eli += 1
+    }
+    Ok(tlen)
+}
+
+// Initialize active data segments on memory 0 (runs AFTER globals are initialized!).
+pub fn init_native_active_data(
+    vm ValidatedModule,
+    wasm_bytes Bytes,
+    mem_bytes Int,
+    inout ctx NativeCtx,
+    want_record Bool,
+    inout data_mem_offs List[Int],
+    inout data_file_offs List[Int],
+    inout data_lens List[Int],
+) Result[Int, WasmError] {
+    let raw_ctx = ctx.raw_addr()
+    var di = 0
+    while di < vm.raw.datas.len() {
+        let seg = vm.raw.datas[di]
+        if (seg.mode as Int) == (SegmentMode.Active as Int) {
+            if seg.mem_idx.raw() != 0 {
+                return Err(WasmError.native_unavailable("native backend requires active data on memory 0"))
+            }
+            let (off_lo, _) = eval_native_const_expr(seg.offset_expr, vm, ctx)?
+            let off = (off_lo as UInt32) as Int
+            let seg_len = if len(seg.bytes) > 0 { len(seg.bytes) } else { seg.data_len }
+            if off < 0 || off > mem_bytes || seg_len > mem_bytes - off {
+                return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "out of bounds memory access"))
+            }
+            if len(seg.bytes) > 0 {
+                ctx.write_mem(MemAddr.from(off), seg.bytes)
+            } else if seg_len > 0 && seg.file_off >= 0 && seg.file_off + seg_len <= len(wasm_bytes) {
+                native_mem_write_slice(raw_ctx, off, wasm_bytes, seg.file_off, seg_len)
+            }
+            if want_record {
+                data_mem_offs.push(off)
+                data_file_offs.push(seg.file_off)
+                data_lens.push(seg_len)
+            }
+        }
+        di += 1
+    }
+    Ok(0)
+}
