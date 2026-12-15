@@ -807,14 +807,44 @@ fn test_wasi_p23_r2_item16_async_timer_completion_and_yield_deadline() {
         }
     }
 
-    // Part C (R3 Item 7): Timer longer than CLI deadline MUST time out (never accept late timer),
-    // AND `build_served_http_response(rt, true)` MUST preserve HTTP 504 even if guest already returned 200!
-    var cfg_short = ComponentRunConfig.sandboxed(["test"])
-    cfg_short.cli_timeout_ms = 5 // 5ms deadline vs 25ms timer in `comp_a`!
-    match run_wasi_component_ex(comp_a, cfg_short, 1) {
-        Ok(_) => panic("25ms timer unexpectedly succeeded past 5ms CLI deadline!")
-        Err(e) => { assert (e.kind as Int) == (ErrorKind.Component as Int) }
+    // Part C (R3/R4 Item 7):
+    // 1) 1ms timer vs 1ms CLI deadline isolates the post-sleep/post-poll deadline recheck:
+    //    `sched_start_ns <= timer.start_ns`, so the pre-sleep check passes (<1ms), `sleep_ms(1)` crosses BOTH
+    //    the timer and the deadline simultaneously, and the post-sleep recheck MUST reject the late timer!
+    var comp_1ms = Bytes.with_capacity(len(comp_a))
+    i = 0; while i < len(comp_a) {
+        comp_1ms.push(comp_a[i])
+        i += 1
     }
+    // Patch the 4-byte SLEB128 25_000_000 (`C0 F0 F5 0B`) -> 1_000_000 (`C0 84 BD 00`) in-place!
+    var patched_1ms = false
+    i = 0
+    while i + 3 < len(comp_1ms) {
+        if comp_1ms[i] == 0xC0u8 && comp_1ms[i + 1] == 0xF0u8 && comp_1ms[i + 2] == 0xF5u8
+            && comp_1ms[i + 3] == 0x0Bu8 {
+            comp_1ms[i + 1] = 0x84u8
+            comp_1ms[i + 2] = 0xBDu8
+            comp_1ms[i + 3] = 0x00u8
+            patched_1ms = true
+            break
+        }
+        i += 1
+    }
+    assert patched_1ms
+    var cfg_race = ComponentRunConfig.sandboxed(["test"])
+    cfg_race.cli_timeout_ms = 1
+    var race_iter = 0
+    while race_iter < 3 {
+        match run_wasi_component_ex(comp_1ms, cfg_race, 1) {
+            Ok(_) => panic("1ms timer accepted late past 1ms CLI deadline after sleep!")
+            Err(e) => {
+                assert (e.kind as Int) == (ErrorKind.Component as Int)
+                assert str_contains(e.message, "timed out")
+            }
+        }
+        race_iter += 1
+    }
+    // 2) `build_served_http_response(rt, true)` MUST preserve HTTP 504 even if guest already returned 200!
     var rt_http = ComponentRuntime.new(ComponentRunConfig.sandboxed(["test"]), NO_FUNC)
     let ridx = rt_http.http_resps.len()
     rt_http.http_resps.push(CmHttpResp {
@@ -1255,6 +1285,212 @@ fn test_wasi_p23_r2_item20_transferred_stream_handles_retired() {
     let got_proxy = net.raw_read(peer_out, 64)
     net.raw_close(peer_out)
     assert got_proxy.to_text() == "tcp-proxy-ok"
+
+    // 4) R4 Item 2: Idle TCP source (`peer_in` stays open sending nothing -> `EAGAIN`) + destination peer closes!
+    // Pump MUST detect destination closure even while source is idle, resolve BOTH futures, and drop BOTH refs to 0!
+    let l4a = net.raw_tcp_listen("127.0.0.1:0"); let p4a = net.raw_tcp_local_port(l4a)
+    let peer_in4 = net.raw_tcp_connect(f"127.0.0.1:{p4a}"); let sock_in4 = net.raw_tcp_accept(l4a); net.raw_close(l4a)
+    let l4b = net.raw_tcp_listen("127.0.0.1:0"); let p4b = net.raw_tcp_local_port(l4b)
+    let sock_out4 = net.raw_tcp_connect(f"127.0.0.1:{p4b}"); let peer_out4 = net.raw_tcp_accept(l4b); net.raw_close(l4b)
+    discard net.raw_set_nonblocking(sock_in4, true)
+    discard net.raw_set_nonblocking(sock_out4, true)
+
+    let sin4 = rt.sockets_tcp.len()
+    rt.sockets_tcp.push(CmTcpSocket {
+            family = 0, state = TCP_ST_CONNECTED, fd = sock_in4,
+            local_addr = cm_zero_sock_addr(false), remote_addr = cm_zero_sock_addr(false),
+            pending_err = -1, backlog = 0u64, keep_alive_enabled = false, keep_alive_idle_ns = 0u64,
+            keep_alive_interval_ns = 0u64, keep_alive_count = 0u32, hop_limit = 64u8,
+            rcv_buf_size = 65536u64, snd_buf_size = 65536u64, rx_shutdown = false, local_rx_shutdown = false,
+            tx_shutdown = false, peer_idx = -1, active_refs = 1, send_started = false, receive_started = false,
+            bytes_sent = 0i64, bytes_recvd = 0i64,
+    })
+    let sout4 = rt.sockets_tcp.len()
+    rt.sockets_tcp.push(CmTcpSocket {
+            family = 0, state = TCP_ST_CONNECTED, fd = sock_out4,
+            local_addr = cm_zero_sock_addr(false), remote_addr = cm_zero_sock_addr(false),
+            pending_err = -1, backlog = 0u64, keep_alive_enabled = false, keep_alive_idle_ns = 0u64,
+            keep_alive_interval_ns = 0u64, keep_alive_count = 0u32, hop_limit = 64u8,
+            rcv_buf_size = 65536u64, snd_buf_size = 65536u64, rx_shutdown = false, local_rx_shutdown = false,
+            tx_shutdown = false, peer_idx = -1, active_refs = 1, send_started = false, receive_started = false,
+            bytes_sent = 0i64, bytes_recvd = 0i64,
+    })
+    let sin4_h = match rt.alloc_handle(HK_TCP_SOCK, sin4) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    let sout4_h = match rt.alloc_handle(HK_TCP_SOCK, sout4) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    assert rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.receive",
+        [Value.i32(sin4_h as Int32), Value.i32(256i32)],
+        inst
+    ).is_ok()
+    let rsh4 = match inst.memories[0].load_u32(256u64, 0u64, -1) { Ok(v) => v as Int, Err(_) => 0 }
+    let rfh4 = match inst.memories[0].load_u32(260u64, 0u64, -1) { Ok(v) => v as Int, Err(_) => 0 }
+    let sfh4 = match rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.send",
+        [Value.i32(sout4_h as Int32), Value.i32(rsh4 as Int32)],
+        inst
+    ) {
+        Ok(v) => (v[0].lo as UInt32) as Int, Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    // While both ends are open & source is idle, pump stays active and neither future is ready.
+    discard rt.poll_pending_io(inst)
+    assert !rt.futures[rt.h_idx[rfh4]].ready && !rt.futures[rt.h_idx[sfh4]].ready
+    // Now close destination peer while source `peer_in4` remains open & idle!
+    net.raw_close(peer_out4)
+    polls = 0
+    while polls < 100 && (!rt.futures[rt.h_idx[rfh4]].ready || !rt.futures[rt.h_idx[sfh4]].ready) {
+        discard rt.poll_pending_io(inst)
+        sync.sleep_ms(1)
+        polls += 1
+    }
+    assert rt.futures[rt.h_idx[rfh4]].ready && rt.futures[rt.h_idx[rfh4]].val_bytes[0] == 0u8
+    assert rt.futures[rt.h_idx[sfh4]].ready && rt.futures[rt.h_idx[sfh4]].val_bytes[0] == 1u8
+        && rt.futures[rt.h_idx[sfh4]].val_bytes[4] == P3_SOCK_ERR_CONN_RESET
+    assert rt.sockets_tcp[sin4].active_refs == 1 && rt.sockets_tcp[sout4].active_refs == 1
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(rfh4 as Int32)], inst).is_ok()
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(sfh4 as Int32)], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sin4_h as Int32)], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sout4_h as Int32)], inst).is_ok()
+    assert rt.sockets_tcp[sin4].active_refs == 0 && rt.sockets_tcp[sout4].active_refs == 0
+    net.raw_close(peer_in4)
+
+    // 5) R4 Item 3: Sustained OS `EAGAIN` backpressure retention on TCP pump (MUST NOT fail with CONN_RESET!).
+    let l5a = net.raw_tcp_listen("127.0.0.1:0"); let p5a = net.raw_tcp_local_port(l5a)
+    let peer_in5 = net.raw_tcp_connect(f"127.0.0.1:{p5a}"); let sock_in5 = net.raw_tcp_accept(l5a); net.raw_close(l5a)
+    let l5b = net.raw_tcp_listen("127.0.0.1:0"); let p5b = net.raw_tcp_local_port(l5b)
+    let sock_out5 = net.raw_tcp_connect(f"127.0.0.1:{p5b}"); let peer_out5 = net.raw_tcp_accept(l5b); net.raw_close(l5b)
+    discard net.raw_set_nonblocking(sock_in5, true)
+    discard net.raw_set_nonblocking(sock_out5, true)
+    discard net.raw_set_nonblocking(peer_out5, true)
+
+    // Pre-fill `sock_out5` across kernel TCP window auto-tuning rounds until OS genuinely advertises 0-window EAGAIN!
+    let pad_chunk = Bytes.zeroed(16384)
+    var pad_bytes = 0
+    var settle = 0
+    while settle < 8 {
+        var wrote_round = 0
+        var fill_iters = 0
+        while fill_iters < 512 {
+            let wn = net.raw_write(sock_out5, pad_chunk)
+            if wn > 0 {
+                pad_bytes += wn
+                wrote_round += wn
+            }
+            else { break }
+            fill_iters += 1
+        }
+        if wrote_round == 0 && settle > 0 { break }
+        sync.sleep_ms(2)
+        settle += 1
+    }
+    assert pad_bytes > 0 && net.last_would_block()
+
+    // Send 32,792-byte payload (32 KiB + 24B trailer) on `peer_in5` and close it so `sock_out5` MUST hit real OS EAGAIN!
+    let bp_msg = "backpressure-payload-ok!"
+    var bp_payload = Bytes.zeroed(32768)
+    let bp_tail = Bytes.from_text(bp_msg)
+    var bpi = 0
+    while bpi < len(bp_tail) {
+        bp_payload.push(bp_tail[bpi])
+        bpi += 1
+    }
+    let bp_total_len = len(bp_payload)
+    assert net.raw_write(peer_in5, bp_payload) == bp_total_len
+    net.raw_close(peer_in5)
+
+    let sin5 = rt.sockets_tcp.len()
+    rt.sockets_tcp.push(CmTcpSocket {
+            family = 0, state = TCP_ST_CONNECTED, fd = sock_in5,
+            local_addr = cm_zero_sock_addr(false), remote_addr = cm_zero_sock_addr(false),
+            pending_err = -1, backlog = 0u64, keep_alive_enabled = false, keep_alive_idle_ns = 0u64,
+            keep_alive_interval_ns = 0u64, keep_alive_count = 0u32, hop_limit = 64u8,
+            rcv_buf_size = 65536u64, snd_buf_size = 65536u64, rx_shutdown = false, local_rx_shutdown = false,
+            tx_shutdown = false, peer_idx = -1, active_refs = 1, send_started = false, receive_started = false,
+            bytes_sent = 0i64, bytes_recvd = 0i64,
+    })
+    let sout5 = rt.sockets_tcp.len()
+    rt.sockets_tcp.push(CmTcpSocket {
+            family = 0, state = TCP_ST_CONNECTED, fd = sock_out5,
+            local_addr = cm_zero_sock_addr(false), remote_addr = cm_zero_sock_addr(false),
+            pending_err = -1, backlog = 0u64, keep_alive_enabled = false, keep_alive_idle_ns = 0u64,
+            keep_alive_interval_ns = 0u64, keep_alive_count = 0u32, hop_limit = 64u8,
+            rcv_buf_size = 65536u64, snd_buf_size = 65536u64, rx_shutdown = false, local_rx_shutdown = false,
+            tx_shutdown = false, peer_idx = -1, active_refs = 1, send_started = false, receive_started = false,
+            bytes_sent = 0i64, bytes_recvd = 0i64,
+    })
+    let sin5_h = match rt.alloc_handle(HK_TCP_SOCK, sin5) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    let sout5_h = match rt.alloc_handle(HK_TCP_SOCK, sout5) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    assert rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.receive",
+        [Value.i32(sin5_h as Int32), Value.i32(256i32)],
+        inst
+    ).is_ok()
+    let rsh5 = match inst.memories[0].load_u32(256u64, 0u64, -1) { Ok(v) => v as Int, Err(_) => 0 }
+    let rfh5 = match inst.memories[0].load_u32(260u64, 0u64, -1) { Ok(v) => v as Int, Err(_) => 0 }
+    let sfh5 = match rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.send",
+        [Value.i32(sout5_h as Int32), Value.i32(rsh5 as Int32)],
+        inst
+    ) {
+        Ok(v) => (v[0].lo as UInt32) as Int, Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    // Poll 5 times while `peer_out5` is NOT draining -> sustained EAGAIN MUST retain bytes without failing!
+    let bp_pidx = rt.stream_pumps.len() - 1
+    var bp_wait = 0
+    while bp_wait < 5 {
+        discard rt.poll_pending_io(inst)
+        sync.sleep_ms(1)
+        bp_wait += 1
+    }
+    assert rt.stream_pumps[bp_pidx].active
+    assert rt.stream_pumps[bp_pidx].pending_pos < len(rt.stream_pumps[bp_pidx].pending_buf)
+    assert !rt.futures[rt.h_idx[sfh5]].ready
+
+    // Now drain `peer_out5` while stepping `poll_pending_io`: pump MUST resume and deliver ALL bytes intact!
+    var got_total = 0
+    var tail_bytes = Bytes.new(0)
+    let tail_start = pad_bytes + bp_total_len - 24
+    polls = 0
+    while polls < 800
+        && (got_total < pad_bytes + bp_total_len || !rt.futures[rt.h_idx[rfh5]].ready || !rt.futures[rt.h_idx[sfh5]].ready) {
+        discard rt.poll_pending_io(inst)
+        let dr = net.raw_read(peer_out5, 65536)
+        if len(dr) > 0 {
+            let prev = got_total
+            got_total += len(dr)
+            if got_total > tail_start {
+                let start_k = if prev < tail_start { tail_start - prev } else { 0 }
+                var tk = start_k
+                while tk < len(dr) {
+                    tail_bytes.push(dr[tk])
+                    tk += 1
+                }
+            }
+        } else {
+            sync.sleep_ms(1)
+        }
+        polls += 1
+    }
+    net.raw_close(peer_out5)
+    assert got_total == pad_bytes + bp_total_len
+    assert tail_bytes.to_text() == bp_msg
+    assert rt.futures[rt.h_idx[rfh5]].ready && rt.futures[rt.h_idx[rfh5]].val_bytes[0] == 0u8
+    assert rt.futures[rt.h_idx[sfh5]].ready && rt.futures[rt.h_idx[sfh5]].val_bytes[0] == 0u8
+    assert rt.sockets_tcp[sin5].active_refs == 1 && rt.sockets_tcp[sout5].active_refs == 1
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(rfh5 as Int32)], inst).is_ok()
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(sfh5 as Int32)], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sin5_h as Int32)], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sout5_h as Int32)], inst).is_ok()
+    assert rt.sockets_tcp[sin5].active_refs == 0 && rt.sockets_tcp[sout5].active_refs == 0
     assert rt.live_handles == base_live
 
     rt.close_all_host_fds()

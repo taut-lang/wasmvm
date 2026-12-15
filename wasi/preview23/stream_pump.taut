@@ -2,10 +2,13 @@
 // Preserves original source futures and TCP socket refcounts whenever a host-produced readable
 // stream (`tcp-socket.receive` sink=7 or `descriptor.read-via-stream` sink=8) is transferred
 // into a host sink (`stdout`, `stderr`, `descriptor.write/append-via-stream`, or `tcp-socket.send`).
+// Handles destination shutdown/peer closure even when the source is idle, AND retains unwritten
+// bytes across non-blocking TCP partial writes / `EAGAIN` backpressure without dropping or failing.
 
 import std.os.fs
 import std.os.net
 import wasmvm.wasm.{WasmError}
+import wasmvm.platform.native.{host_tcp_peer_closed}
 import wasmvm.engine.state.{Instance}
 
 record CmStreamPump {
@@ -21,6 +24,10 @@ record CmStreamPump {
     dst_fs_append Bool
     dst_tcp_idx Int
     dst_future_idx Int
+    pending_buf Bytes
+    pending_pos Int
+    src_eof_pending Bool
+    src_err_pending Bytes
 }
 
 // Cleanly abort/close a host-produced readable stream source on drop or transfer rejection.
@@ -76,7 +83,14 @@ fn cm_finish_stream_pump(
     inout inst Instance
 ) Result[Int, WasmError] {
     let p = rt.stream_pumps[pidx]
-    rt.stream_pumps[pidx] = CmStreamPump { ..p, active = false }
+    rt.stream_pumps[pidx] = CmStreamPump {
+        ..p,
+        active = false,
+        pending_buf = Bytes.new(0),
+        pending_pos = 0,
+        src_eof_pending = false,
+        src_err_pending = Bytes.new(0),
+    }
     if p.src_future_idx >= 0 {
         let sf_b = if len(src_err) > 0 { src_err } else { Bytes.zeroed(16) }
         discard rt.resolve_future_bytes(p.src_future_idx, sf_b, inst)?
@@ -115,6 +129,38 @@ fn cm_finish_stream_pump(
     Ok(0)
 }
 
+// Check whether the pump destination is already closed/broken BEFORE touching or blocking on the source.
+// Returns `(is_dead, dst_err_bytes)`.
+fn cm_pump_check_dst_dead(rt ComponentRuntime, p CmStreamPump) (Bool, Bytes) {
+    if p.dst_sink == 1 {
+        return (rt.stdout_closed, Bytes.new(0))
+    }
+    if p.dst_sink == 2 {
+        return (rt.stderr_closed, Bytes.new(0))
+    }
+    if p.dst_sink == 3 {
+        if p.dst_fs_desc_idx < 0 || p.dst_fs_desc_idx >= rt.fs_descs.len()
+            || !rt.fs_descs[p.dst_fs_desc_idx].open
+            || !rt.fs_descs[p.dst_fs_desc_idx].host_fd.is_valid() {
+            return (true, cm_make_p3_fs_err_bytes(FS_ERR_BAD_DESC))
+        }
+        return (false, Bytes.new(0))
+    }
+    if p.dst_sink == 6 {
+        if p.dst_tcp_idx < 0 || p.dst_tcp_idx >= rt.sockets_tcp.len() {
+            return (true, cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET))
+        }
+        let ds = rt.sockets_tcp[p.dst_tcp_idx]
+        let peer_dead = ds.peer_idx >= 0 && ds.peer_idx < rt.sockets_tcp.len()
+            && rt.sockets_tcp[ds.peer_idx].fd < 0
+        if ds.fd < 0 || ds.tx_shutdown || peer_dead || host_tcp_peer_closed(ds.fd) {
+            return (true, cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET))
+        }
+        return (false, Bytes.new(0))
+    }
+    (false, Bytes.new(0))
+}
+
 fn cm_step_stream_pump(inout rt ComponentRuntime, pidx Int, inout inst Instance) Result[Bool, WasmError] {
     if pidx < 0 || pidx >= rt.stream_pumps.len() || !rt.stream_pumps[pidx].active {
         return Ok(false)
@@ -124,6 +170,101 @@ fn cm_step_stream_pump(inout rt ComponentRuntime, pidx Int, inout inst Instance)
     while iters < 64 && rt.stream_pumps[pidx].active {
         iters += 1
         let p = rt.stream_pumps[pidx]
+
+        // 1. Always verify destination liveness BEFORE reading or returning on idle source would-block!
+        let (dst_dead, dead_err) = cm_pump_check_dst_dead(rt, p)
+        if dst_dead {
+            discard cm_finish_stream_pump(rt, pidx, Bytes.new(0), true, dead_err, inst)?
+            return Ok(true)
+        }
+
+        // 2. Drain retained pending bytes non-blockingly (preserving unwritten suffix on partial write / EAGAIN).
+        if p.pending_pos < len(p.pending_buf) {
+            let total = len(p.pending_buf)
+            let part = if p.pending_pos == 0 { p.pending_buf } else { cm_bytes_slice(p.pending_buf, p.pending_pos, total) }
+            if p.dst_sink == 1 {
+                if !rt.emit_stdout(part) {
+                    discard cm_finish_stream_pump(rt, pidx, Bytes.new(0), true, Bytes.new(0), inst)?
+                    return Ok(true)
+                }
+                rt.stream_pumps[pidx] = CmStreamPump { ..p, pending_buf = Bytes.new(0), pending_pos = 0 }
+                progressed = true
+                continue
+            } else if p.dst_sink == 2 {
+                if !rt.emit_stderr(part) {
+                    discard cm_finish_stream_pump(rt, pidx, Bytes.new(0), true, Bytes.new(0), inst)?
+                    return Ok(true)
+                }
+                rt.stream_pumps[pidx] = CmStreamPump { ..p, pending_buf = Bytes.new(0), pending_pos = 0 }
+                progressed = true
+                continue
+            } else if p.dst_sink == 3 {
+                let hfd = rt.fs_descs[p.dst_fs_desc_idx].host_fd.raw()
+                if p.dst_fs_append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) }
+                else { discard fs.lseek_fd(hfd, p.dst_fs_offset, fs.SEEK_START) }
+                match write_all_host_fd(hfd, part) {
+                    Ok(wn) => {
+                        rt.stream_pumps[pidx] = CmStreamPump {
+                            ..p,
+                            dst_fs_offset = p.dst_fs_offset + wn,
+                            pending_buf = Bytes.new(0),
+                            pending_pos = 0,
+                        }
+                        progressed = true
+                        continue
+                    }
+                    Err(ec) => {
+                        discard cm_finish_stream_pump(
+                            rt,
+                            pidx,
+                            Bytes.new(0),
+                            true,
+                            cm_make_p3_fs_err_bytes(ec as UInt8),
+                            inst
+                        )?
+                        return Ok(true)
+                    }
+                }
+            } else if p.dst_sink == 6 {
+                let ds = rt.sockets_tcp[p.dst_tcp_idx]
+                let wn = net.raw_write(ds.fd, part)
+                if wn > 0 {
+                    rt.sockets_tcp[p.dst_tcp_idx] = CmTcpSocket {
+                        ..ds,
+                        bytes_sent = ds.bytes_sent + (wn as Int64),
+                    }
+                    let next_pos = p.pending_pos + wn
+                    if next_pos >= total {
+                        rt.stream_pumps[pidx] = CmStreamPump { ..p, pending_buf = Bytes.new(0), pending_pos = 0 }
+                    } else {
+                        rt.stream_pumps[pidx] = CmStreamPump { ..p, pending_pos = next_pos }
+                    }
+                    progressed = true
+                    continue
+                } else if wn < 0 && net.last_would_block() {
+                    // Genuine async backpressure: retain unwritten bytes and resume on subsequent poll!
+                    return Ok(progressed)
+                } else {
+                    discard cm_finish_stream_pump(
+                        rt,
+                        pidx,
+                        Bytes.new(0),
+                        true,
+                        cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET),
+                        inst
+                    )?
+                    return Ok(true)
+                }
+            }
+        }
+
+        // 3. If source already hit EOF and all pending bytes are drained, finish pump cleanly!
+        if p.src_eof_pending {
+            discard cm_finish_stream_pump(rt, pidx, p.src_err_pending, false, Bytes.new(0), inst)?
+            return Ok(true)
+        }
+
+        // 4. Read next chunk from host source (only when `pending_buf` is empty -> bounded memory!).
         var chunk = Bytes.new(0)
         var src_eof = false
         var src_err = Bytes.new(0)
@@ -183,67 +324,16 @@ fn cm_step_stream_pump(inout rt ComponentRuntime, pidx Int, inout inst Instance)
         }
 
         if len(chunk) > 0 {
-            progressed = true
             let p_cur = rt.stream_pumps[pidx]
-            var dst_failed = false
-            var dst_err = Bytes.zeroed(16)
-            if p_cur.dst_sink == 1 {
-                if !rt.emit_stdout(chunk) { dst_failed = true }
-            } else if p_cur.dst_sink == 2 {
-                if !rt.emit_stderr(chunk) { dst_failed = true }
-            } else if p_cur.dst_sink == 3 {
-                if p_cur.dst_fs_desc_idx < 0 || p_cur.dst_fs_desc_idx >= rt.fs_descs.len()
-                    || !rt.fs_descs[p_cur.dst_fs_desc_idx].open
-                    || !rt.fs_descs[p_cur.dst_fs_desc_idx].host_fd.is_valid() {
-                    dst_failed = true
-                    dst_err = cm_make_p3_fs_err_bytes(FS_ERR_BAD_DESC)
-                } else {
-                    let hfd = rt.fs_descs[p_cur.dst_fs_desc_idx].host_fd.raw()
-                    if p_cur.dst_fs_append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) }
-                    else { discard fs.lseek_fd(hfd, p_cur.dst_fs_offset, fs.SEEK_START) }
-                    match write_all_host_fd(hfd, chunk) {
-                        Ok(wn) => {
-                            rt.stream_pumps[pidx] = CmStreamPump { ..p_cur, dst_fs_offset = p_cur.dst_fs_offset + wn }
-                        }
-                        Err(ec) => {
-                            dst_failed = true
-                            dst_err = cm_make_p3_fs_err_bytes(ec as UInt8)
-                        }
-                    }
-                }
-            } else if p_cur.dst_sink == 6 {
-                if p_cur.dst_tcp_idx < 0 || p_cur.dst_tcp_idx >= rt.sockets_tcp.len() {
-                    dst_failed = true
-                    dst_err = cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET)
-                } else {
-                    let ds = rt.sockets_tcp[p_cur.dst_tcp_idx]
-                    let peer_dead = ds.peer_idx >= 0 && ds.peer_idx < rt.sockets_tcp.len()
-                        && rt.sockets_tcp[ds.peer_idx].fd < 0
-                    if ds.fd < 0 || ds.tx_shutdown || peer_dead {
-                        dst_failed = true
-                        dst_err = cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET)
-                    } else {
-                        match write_all_tcp_fd(ds.fd, chunk, 50) {
-                            Ok(wn) => {
-                                rt.sockets_tcp[p_cur.dst_tcp_idx] = CmTcpSocket {
-                                    ..ds,
-                                    bytes_sent = ds.bytes_sent + (wn as Int64),
-                                }
-                            }
-                            Err(_) => {
-                                dst_failed = true
-                                dst_err = cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET)
-                            }
-                        }
-                    }
-                }
+            rt.stream_pumps[pidx] = CmStreamPump {
+                ..p_cur,
+                pending_buf = chunk,
+                pending_pos = 0,
+                src_eof_pending = src_eof,
+                src_err_pending = src_err,
             }
-            if dst_failed {
-                discard cm_finish_stream_pump(rt, pidx, Bytes.new(0), true, dst_err, inst)?
-                return Ok(true)
-            }
-        }
-        if src_eof {
+            progressed = true
+        } else if src_eof {
             discard cm_finish_stream_pump(rt, pidx, src_err, false, Bytes.new(0), inst)?
             return Ok(true)
         }
@@ -297,6 +387,10 @@ fn cm_start_host_stream_pump(
             dst_fs_append = dst_fs_append,
             dst_tcp_idx = dst_tcp_idx,
             dst_future_idx = dst_future_idx,
+            pending_buf = Bytes.new(0),
+            pending_pos = 0,
+            src_eof_pending = false,
+            src_err_pending = Bytes.new(0),
     })
     discard cm_step_stream_pump(rt, pidx, inst)?
     Ok(true)
