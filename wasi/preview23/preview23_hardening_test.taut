@@ -6,7 +6,7 @@ import std.os.net
 import std.sync
 import std.testing
 import std.time
-import wasmvm.wasm.{Limits, Value, FeatureSet, ErrorKind, WasmError, HostFd, NO_FUNC, INVALID_FD}
+import wasmvm.wasm.{Limits, Value, FeatureSet, ErrorKind, TrapCode, WasmError, HostFd, NO_FUNC, INVALID_FD}
 import wasmvm.core.decode.{decode_module, DecodeLimits}
 import wasmvm.core.validate.{validate_module}
 import wasmvm.engine.memory.{LinearMemory}
@@ -458,4 +458,527 @@ fn test_wasi_p23_p1_12_cli_async_wait_and_timeout_error() {
     }
     let elapsed_ms = (time.monotonic_ns() - t0) / 1000000
     assert elapsed_ms >= 35 // Proves runner waited past old 10ms cliff up to configured 40ms deadline!
+}
+
+// --- R2 Item 14: Buffered `tcp-socket.send` MUST propagate write failure, terminate sink & release ref ---
+@test
+fn test_wasi_p23_r2_item14_buffered_tcp_send_error_propagation() {
+    var inst = match make_p23_test_instance() { Ok(i) => i, Err(e) => { panic(e.display()); return } }
+    var rt = ComponentRuntime.new(ComponentRunConfig.sandboxed(["test"]), NO_FUNC)
+
+    // Register a connected TCP socket with a broken host FD (-1) and `active_refs = 1`
+    let sidx = rt.sockets_tcp.len()
+    rt.sockets_tcp.push(CmTcpSocket {
+            family = 0,
+            state = TCP_ST_CONNECTED,
+            fd = -1,
+            local_addr = cm_zero_sock_addr(false),
+            remote_addr = cm_zero_sock_addr(false),
+            pending_err = -1,
+            backlog = 0u64,
+            keep_alive_enabled = false,
+            keep_alive_idle_ns = 0u64,
+            keep_alive_interval_ns = 0u64,
+            keep_alive_count = 0u32,
+            hop_limit = 64u8,
+            rcv_buf_size = 65536u64,
+            snd_buf_size = 65536u64,
+            rx_shutdown = false,
+            local_rx_shutdown = false,
+            tx_shutdown = false,
+            peer_idx = -1,
+            active_refs = 1,
+            send_started = false,
+            receive_started = false,
+            bytes_sent = 0i64,
+            bytes_recvd = 0i64,
+    })
+    let sock_h = match rt.alloc_handle(HK_TCP_SOCK, sidx) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+
+    // Create a stream pair, buffer "payload" into writable end, then transfer readable end to `tcp-socket.send`
+    let sp = match rt.new_stream_pair() { Ok(v) => v, Err(e) => { panic(e.display()); return } }
+    let s_rh = (sp & 0xFFFFFFFFu64) as Int
+    let s_wh = ((sp >> 32) & 0xFFFFFFFFu64) as Int
+    let st_idx = rt.h_idx[s_rh]
+    discard inst.memories[0].write_bytes_at(0u64, Bytes.from_text("payload"), 0, 7, -1)
+    assert rt.dispatch(
+        "$root",
+        "[stream-write-u8]",
+        [Value.i32(s_wh as Int32), Value.i32(0i32), Value.i32(7i32)],
+        inst
+    ).is_ok()
+    assert rt.dispatch("$root", "[stream-drop-writable-u8]", [Value.i32(s_wh as Int32)], inst).is_ok()
+
+    let send_res = match rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.send",
+        [Value.i32(sock_h as Int32), Value.i32(s_rh as Int32)],
+        inst
+    ) {
+        Ok(v) => v
+        Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    let f_rh = (send_res[0].lo as UInt32) as Int
+    let fidx = rt.h_idx[f_rh]
+    // Transferred readable stream handle MUST be retired!
+    assert !rt.h_alive[s_rh]
+    // Future MUST resolve as socket error (tag=1 at +0, code=P3_SOCK_ERR_CONN_RESET at +4), NOT success!
+    assert rt.futures[fidx].ready
+    assert len(rt.futures[fidx].val_bytes) >= 8
+    assert rt.futures[fidx].val_bytes[0] == 1u8
+    assert rt.futures[fidx].val_bytes[4] == P3_SOCK_ERR_CONN_RESET
+    // Failed sink MUST be terminated and socket reference released back to 1!
+    assert rt.streams[st_idx].sink == 0
+    assert !rt.streams[st_idx].read_open
+    assert rt.sockets_tcp[sidx].active_refs == 1
+    rt.close_all_host_fds()
+}
+
+// --- R2 Item 15: Rejoining a waitable migrates queued events & cancel purges across ALL waitsets ---
+@test
+fn test_wasi_p23_r2_item15_waitset_rejoin_migrate_and_cancel() {
+    var inst = match make_p23_test_instance() { Ok(i) => i, Err(e) => { panic(e.display()); return } }
+    var rt = ComponentRuntime.new(ComponentRunConfig.sandboxed(["test"]), NO_FUNC)
+
+    let ws_a = match rt.dispatch("$root", "[waitable-set-new]", [], inst) { Ok(v) => (v[0].lo as UInt32) as Int, Err(e) => { panic(e.display()); return } }
+    let ws_b = match rt.dispatch("$root", "[waitable-set-new]", [], inst) { Ok(v) => (v[0].lo as UInt32) as Int, Err(e) => { panic(e.display()); return } }
+    let fp = match rt.new_future_pair() { Ok(v) => v, Err(e) => { panic(e.display()); return } }
+    let f_rh = (fp & 0xFFFFFFFFu64) as Int
+    let f_wh = ((fp >> 32) & 0xFFFFFFFFu64) as Int
+
+    // Join to set A, start pending read, then resolve so completion event is queued in set A
+    assert rt.dispatch("$root", "[waitable-join]", [Value.i32(f_rh as Int32), Value.i32(ws_a as Int32)], inst).is_ok()
+    assert rt.dispatch("$root", "[future-read-u8]", [Value.i32(f_rh as Int32), Value.i32(64i32)], inst).is_ok()
+    discard inst.memories[0].store_u8(128u64, 0u64, 42u8, -1)
+    assert rt.dispatch("$root", "[future-write-u8]", [Value.i32(f_wh as Int32), Value.i32(128i32)], inst).is_ok()
+    assert rt.wait_sets[ws_a].events.len() == 1
+
+    // Rejoin to set B -> queued event MUST migrate out of A into B!
+    assert rt.dispatch("$root", "[waitable-join]", [Value.i32(f_rh as Int32), Value.i32(ws_b as Int32)], inst).is_ok()
+    assert rt.wait_sets[ws_a].events.len() == 0
+    assert rt.wait_sets[ws_b].events.len() == 1
+
+    // Cancel future -> NEITHER set A nor set B may deliver a post-cancel completion event!
+    assert rt.dispatch("$root", "[future-cancel-read-u8]", [Value.i32(f_rh as Int32)], inst).is_ok()
+    let pa = match rt.dispatch("$root", "[waitable-set-poll]", [Value.i32(ws_a as Int32), Value.i32(256i32)], inst) { Ok(v) => v[0].lo as UInt32, Err(_) => 99u32 }
+    let pb = match rt.dispatch("$root", "[waitable-set-poll]", [Value.i32(ws_b as Int32), Value.i32(256i32)], inst) { Ok(v) => v[0].lo as UInt32, Err(_) => 99u32 }
+    assert pa == CM_EVENT_NONE
+    assert pb == CM_EVENT_NONE
+    rt.close_all_host_fds()
+}
+
+// --- R2 Item 16: Async timers MUST complete with CM_EVENT_SUBTASK & yield loops MUST honor CLI deadline ---
+@test
+fn test_wasi_p23_r2_item16_async_timer_completion_and_yield_deadline() {
+    // Part A: Component calling `[async-lower]wait-for(25ms)`, joining to `ws`, waiting, and exiting 0 when CM_EVENT_SUBTASK arrives!
+    let ex1 = Bytes.from_text("[async-lift]wasi:cli/run@0.3.0#run")
+    let ex2 = Bytes.from_text("[callback][async-lift]wasi:cli/run@0.3.0#run")
+    let im0 = Bytes.from_text("$root"); let if0 = Bytes.from_text("[waitable-set-new]")
+    let im1 = Bytes.from_text("wasi:clocks/monotonic-clock@0.3.0"); let if1 = Bytes.from_text("[async-lower]wait-for")
+    let im2 = Bytes.from_text("$root"); let if2 = Bytes.from_text("[waitable-join]")
+    let im3 = Bytes.from_text("$root"); let if3 = Bytes.from_text("[task-return]")
+
+    var core_a List[UInt8] = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    // types: t0=() -> i32, t1=(i32,i32,i32) -> i32, t2=(i64) -> i32, t3=(i32,i32) -> (), t4=(i32) -> ()
+    core_a.push(1u8); core_a.push(26u8); core_a.push(5u8)
+    core_a.push(0x60u8); core_a.push(0u8); core_a.push(1u8); core_a.push(0x7Fu8)
+    core_a.push(0x60u8); core_a.push(3u8); core_a.push(0x7Fu8); core_a.push(0x7Fu8); core_a.push(0x7Fu8); core_a.push(1u8); core_a.push(0x7Fu8)
+    core_a.push(0x60u8); core_a.push(1u8); core_a.push(0x7Eu8); core_a.push(1u8); core_a.push(0x7Fu8)
+    core_a.push(0x60u8); core_a.push(2u8); core_a.push(0x7Fu8); core_a.push(0x7Fu8); core_a.push(0u8)
+    core_a.push(0x60u8); core_a.push(1u8); core_a.push(0x7Fu8); core_a.push(0u8)
+    var imp_a List[UInt8] = [4u8]
+    var i = 0
+    imp_a.push(len(im0) as UInt8); i = 0; while i < len(im0) {
+        imp_a.push(im0[i])
+        i += 1
+    }
+    imp_a.push(len(if0) as UInt8); i = 0; while i < len(if0) {
+        imp_a.push(if0[i])
+        i += 1
+    }
+    imp_a.push(0u8); imp_a.push(0u8)
+    imp_a.push(len(im1) as UInt8); i = 0; while i < len(im1) {
+        imp_a.push(im1[i])
+        i += 1
+    }
+    imp_a.push(len(if1) as UInt8); i = 0; while i < len(if1) {
+        imp_a.push(if1[i])
+        i += 1
+    }
+    imp_a.push(0u8); imp_a.push(2u8)
+    imp_a.push(len(im2) as UInt8); i = 0; while i < len(im2) {
+        imp_a.push(im2[i])
+        i += 1
+    }
+    imp_a.push(len(if2) as UInt8); i = 0; while i < len(if2) {
+        imp_a.push(if2[i])
+        i += 1
+    }
+    imp_a.push(0u8); imp_a.push(3u8)
+    imp_a.push(len(im3) as UInt8); i = 0; while i < len(im3) {
+        imp_a.push(im3[i])
+        i += 1
+    }
+    imp_a.push(len(if3) as UInt8); i = 0; while i < len(if3) {
+        imp_a.push(if3[i])
+        i += 1
+    }
+    imp_a.push(0u8); imp_a.push(4u8)
+    core_a.push(2u8)
+    var imp_len = imp_a.len()
+    while true {
+        let b = (imp_len & 0x7F) as UInt8
+        imp_len = imp_len >> 7
+        if imp_len != 0 { core_a.push(b | 0x80u8) } else { core_a.push(b); break }
+    }
+    i = 0; while i < imp_a.len() {
+        core_a.push(imp_a[i])
+        i += 1
+    }
+    // funcs: f4 (t0), f5 (t1)
+    core_a.push(3u8); core_a.push(3u8); core_a.push(2u8); core_a.push(0u8); core_a.push(1u8)
+    core_a.push(5u8); core_a.push(3u8); core_a.push(1u8); core_a.push(0u8); core_a.push(1u8)
+    var exp_a List[UInt8] = [2u8, len(ex1) as UInt8]
+    i = 0; while i < len(ex1) {
+        exp_a.push(ex1[i])
+        i += 1
+    }
+    exp_a.push(0u8); exp_a.push(4u8)
+    exp_a.push(len(ex2) as UInt8)
+    i = 0; while i < len(ex2) {
+        exp_a.push(ex2[i])
+        i += 1
+    }
+    exp_a.push(0u8); exp_a.push(5u8)
+    core_a.push(7u8); core_a.push(exp_a.len() as UInt8)
+    i = 0; while i < exp_a.len() {
+        core_a.push(exp_a[i])
+        i += 1
+    }
+    // f4: ws = call 0; sh = (call 1 (25_000_000i64)) >> 4; call 2 (sh, ws); return (ws << 4) | 2
+    // 25_000_000 = 0x17D7840 -> SLEB128: 0xC0, 0xF0, 0xF5, 0x0B
+    let ba4 List[UInt8] = [
+        1u8, 1u8, 0x7Fu8,
+        0x10u8, 0u8, 0x21u8, 0u8,
+        0x42u8, 0xC0u8, 0xF0u8, 0xF5u8, 0x0Bu8, 0x10u8, 1u8,
+        0x41u8, 4u8, 0x76u8,
+        0x20u8, 0u8, 0x10u8, 2u8,
+        0x20u8, 0u8, 0x41u8, 4u8, 0x74u8, 0x41u8, 2u8, 0x72u8, 0x0Bu8,
+    ]
+    // f5 (cb: ev_code, waitable, payload): if ev_code == 1 && payload == 2 -> task-return(0) else task-return(1); return 0
+    let ba5 List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x41u8, 1u8, 0x46u8, // ev_code == CM_EVENT_SUBTASK (1)
+        0x20u8, 2u8, 0x41u8, 2u8, 0x46u8, // payload == 2
+        0x71u8, // and
+        0x45u8, // eqz -> 0 if ok else 1
+        0x10u8, 3u8, // call task-return
+        0x41u8, 0u8, 0x0Bu8,
+    ]
+    let ca_len = 1 + 1 + ba4.len() + 1 + ba5.len()
+    core_a.push(10u8); core_a.push(ca_len as UInt8); core_a.push(2u8)
+    core_a.push(ba4.len() as UInt8); i = 0; while i < ba4.len() {
+        core_a.push(ba4[i])
+        i += 1
+    }
+    core_a.push(ba5.len() as UInt8); i = 0; while i < ba5.len() {
+        core_a.push(ba5[i])
+        i += 1
+    }
+    var comp_a = Bytes.with_capacity(core_a.len() + 16)
+    comp_a.push(0x00u8); comp_a.push(0x61u8); comp_a.push(0x73u8); comp_a.push(0x6Du8)
+    comp_a.push(0x0Du8); comp_a.push(0x00u8); comp_a.push(0x01u8); comp_a.push(0x00u8)
+    comp_a.push(0x01u8)
+    var clen = core_a.len()
+    while true {
+        let b = (clen & 0x7F) as UInt8
+        clen = clen >> 7
+        if clen != 0 { comp_a.push(b | 0x80u8) } else { comp_a.push(b); break }
+    }
+    i = 0; while i < core_a.len() {
+        comp_a.push(core_a[i])
+        i += 1
+    }
+
+    var cfg_a = ComponentRunConfig.sandboxed(["test"])
+    cfg_a.cli_timeout_ms = 2000
+    let ta0 = time.monotonic_ns()
+    match run_wasi_component_ex(comp_a, cfg_a, 1) {
+        Ok((rc, _, _)) => {
+            assert rc == 0
+            assert (time.monotonic_ns() - ta0) / 1000000 >= 20
+        }
+        Err(e) => panic(f"item16a async timer failed: {e.display()}")
+    }
+
+    // Part B: Infinite YIELD loop (`status = 1`) MUST hit CLI deadline (`cli_timeout_ms = 35`) and error!
+    var core_b List[UInt8] = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    core_b.push(1u8); core_b.push(12u8); core_b.push(2u8)
+    core_b.push(0x60u8); core_b.push(0u8); core_b.push(1u8); core_b.push(0x7Fu8)
+    core_b.push(0x60u8); core_b.push(3u8); core_b.push(0x7Fu8); core_b.push(0x7Fu8); core_b.push(0x7Fu8); core_b.push(1u8); core_b.push(0x7Fu8)
+    core_b.push(3u8); core_b.push(3u8); core_b.push(2u8); core_b.push(0u8); core_b.push(1u8)
+    core_b.push(5u8); core_b.push(3u8); core_b.push(1u8); core_b.push(0u8); core_b.push(1u8)
+    var exp_b List[UInt8] = [2u8, len(ex1) as UInt8]
+    i = 0; while i < len(ex1) {
+        exp_b.push(ex1[i])
+        i += 1
+    }
+    exp_b.push(0u8); exp_b.push(0u8)
+    exp_b.push(len(ex2) as UInt8)
+    i = 0; while i < len(ex2) {
+        exp_b.push(ex2[i])
+        i += 1
+    }
+    exp_b.push(0u8); exp_b.push(1u8)
+    core_b.push(7u8); core_b.push(exp_b.len() as UInt8)
+    i = 0; while i < exp_b.len() {
+        core_b.push(exp_b[i])
+        i += 1
+    }
+    // Both `run` and `callback` always return 1 (`YIELD`!)
+    core_b.push(10u8); core_b.push(11u8); core_b.push(2u8)
+    core_b.push(4u8); core_b.push(0u8); core_b.push(0x41u8); core_b.push(1u8); core_b.push(0x0Bu8)
+    core_b.push(4u8); core_b.push(0u8); core_b.push(0x41u8); core_b.push(1u8); core_b.push(0x0Bu8)
+    var comp_b = Bytes.with_capacity(core_b.len() + 16)
+    comp_b.push(0x00u8); comp_b.push(0x61u8); comp_b.push(0x73u8); comp_b.push(0x6Du8)
+    comp_b.push(0x0Du8); comp_b.push(0x00u8); comp_b.push(0x01u8); comp_b.push(0x00u8)
+    comp_b.push(0x01u8)
+    var cb_len = core_b.len()
+    while true {
+        let b = (cb_len & 0x7F) as UInt8
+        cb_len = cb_len >> 7
+        if cb_len != 0 { comp_b.push(b | 0x80u8) } else { comp_b.push(b); break }
+    }
+    i = 0; while i < core_b.len() {
+        comp_b.push(core_b[i])
+        i += 1
+    }
+
+    var cfg_b = ComponentRunConfig.sandboxed(["test"])
+    cfg_b.cli_timeout_ms = 25
+    let tb0 = time.monotonic_ns()
+    match run_wasi_component_ex(comp_b, cfg_b, 1) {
+        Ok((rc, _, _)) => panic(f"item16b infinite yield bypassed CLI deadline with rc={rc}!")
+        Err(e) => {
+            assert (e.kind as Int) == (ErrorKind.Component as Int)
+            assert str_contains(e.message, "timed out")
+            assert (time.monotonic_ns() - tb0) / 1000000 >= 20
+        }
+    }
+}
+
+// --- R2 Item 17: Interpreter wrapper MUST close FDs opened in `start` when entrypoint traps ---
+@test
+fn test_wasi_p23_r2_item17_interp_fd_cleanup_on_start_then_trap() {
+    let dir = "/tmp/wasmvm_p23_r2_item17_fd_test"
+    discard fs.remove_dir_all(dir)
+    assert fs.mkdir_all(dir)
+    assert fs.write(dir ++ "/a.txt", "hi").is_ok()
+
+    // Core module inside component:
+    //   imports: 0 = "wasi:filesystem/preopens@0.2.0" / "get-directories" (i32) -> ()
+    //            1 = "wasi:filesystem/types@0.2.0" / "[method]descriptor.open-at" (i32,i32,i32,i32,i32,i32,i32) -> ()
+    //   func 2 (cabi_realloc): returns 1024
+    //   func 3 (start): gets preopen handle, opens "a.txt" (leaving host FD open in `rt.fs_descs`!)
+    //   func 4 (export "wasi:cli/run@0.2.0#run"): unreachable (traps!)
+    let im0 = Bytes.from_text("wasi:filesystem/preopens@0.2.0"); let if0 = Bytes.from_text("get-directories")
+    let im1 = Bytes.from_text("wasi:filesystem/types@0.2.0"); let if1 = Bytes.from_text("[method]descriptor.open-at")
+    let ex_re = Bytes.from_text("cabi_realloc")
+    let ex_run = Bytes.from_text("wasi:cli/run@0.2.0#run")
+
+    var core List[UInt8] = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    // types: t0=(i32)->(), t1=(7 x i32)->(), t2=(4 x i32)->i32, t3=()->(), t4=()->i32
+    core.push(1u8); core.push(30u8); core.push(5u8)
+    core.push(0x60u8); core.push(1u8); core.push(0x7Fu8); core.push(0u8)
+    core.push(0x60u8); core.push(7u8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0u8)
+    core.push(0x60u8); core.push(4u8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(0x7Fu8); core.push(1u8); core.push(0x7Fu8)
+    core.push(0x60u8); core.push(0u8); core.push(0u8)
+    core.push(0x60u8); core.push(0u8); core.push(1u8); core.push(0x7Fu8)
+    var imp List[UInt8] = [2u8]
+    var i = 0
+    imp.push(len(im0) as UInt8); i = 0; while i < len(im0) {
+        imp.push(im0[i])
+        i += 1
+    }
+    imp.push(len(if0) as UInt8); i = 0; while i < len(if0) {
+        imp.push(if0[i])
+        i += 1
+    }
+    imp.push(0u8); imp.push(0u8)
+    imp.push(len(im1) as UInt8); i = 0; while i < len(im1) {
+        imp.push(im1[i])
+        i += 1
+    }
+    imp.push(len(if1) as UInt8); i = 0; while i < len(if1) {
+        imp.push(if1[i])
+        i += 1
+    }
+    imp.push(0u8); imp.push(1u8)
+    core.push(2u8); core.push(imp.len() as UInt8)
+    i = 0; while i < imp.len() {
+        core.push(imp[i])
+        i += 1
+    }
+    // funcs: f2=t2(realloc), f3=t3(start), f4=t4(run)
+    core.push(3u8); core.push(4u8); core.push(3u8); core.push(2u8); core.push(3u8); core.push(4u8)
+    core.push(5u8); core.push(3u8); core.push(1u8); core.push(0u8); core.push(1u8)
+    var exp List[UInt8] = [3u8, 6u8, 0x6Du8, 0x65u8, 0x6Du8, 0x6Fu8, 0x72u8, 0x79u8, 2u8, 0u8]
+    exp.push(len(ex_re) as UInt8); i = 0; while i < len(ex_re) {
+        exp.push(ex_re[i])
+        i += 1
+    }
+    exp.push(0u8); exp.push(2u8)
+    exp.push(len(ex_run) as UInt8); i = 0; while i < len(ex_run) {
+        exp.push(ex_run[i])
+        i += 1
+    }
+    exp.push(0u8); exp.push(4u8)
+    core.push(7u8); core.push(exp.len() as UInt8)
+    i = 0; while i < exp.len() {
+        core.push(exp[i])
+        i += 1
+    }
+    core.push(8u8); core.push(1u8); core.push(3u8) // start = func 3
+    // f2 (realloc): return 1024 (SLEB128 0x80 0x08)
+    let bf2 List[UInt8] = [0u8, 0x41u8, 0x80u8, 0x08u8, 0x0Bu8]
+    // f3 (start): get-directories(64); dir_h = i32.load(i32.load(64)); open-at(dir_h, 0, 0, 5, 0, 1, 128)
+    let bf3 List[UInt8] = [
+        0u8,
+        0x41u8, 0xC0u8, 0x00u8, 0x10u8, 0u8, // call get-directories(64)
+        0x41u8, 0xC0u8, 0x00u8, 0x28u8, 2u8, 0u8, 0x28u8, 2u8, 0u8, // dir_h = load(load(64))
+        0x41u8, 0u8, // path_flags
+        0x41u8, 0u8, // path_ptr = 0 ("a.txt")
+        0x41u8, 5u8, // path_len = 5
+        0x41u8, 0u8, // open_flags
+        0x41u8, 1u8, // desc_flags (READ)
+        0x41u8, 0x80u8, 0x01u8, // retptr = 128
+        0x10u8, 1u8, // call open-at
+        0x0Bu8,
+    ]
+    // f4 (run): unreachable
+    let bf4 List[UInt8] = [0u8, 0x00u8, 0x0Bu8]
+    let csec_len = 1 + 1 + bf2.len() + 1 + bf3.len() + 1 + bf4.len()
+    core.push(10u8); core.push(csec_len as UInt8); core.push(3u8)
+    core.push(bf2.len() as UInt8); i = 0; while i < bf2.len() {
+        core.push(bf2[i])
+        i += 1
+    }
+    core.push(bf3.len() as UInt8); i = 0; while i < bf3.len() {
+        core.push(bf3[i])
+        i += 1
+    }
+    core.push(bf4.len() as UInt8); i = 0; while i < bf4.len() {
+        core.push(bf4[i])
+        i += 1
+    }
+    // Active data at offset 0: "a.txt"
+    core.push(11u8); core.push(11u8); core.push(1u8); core.push(0u8); core.push(0x41u8); core.push(0u8); core.push(0x0Bu8)
+    core.push(5u8); core.push(0x61u8); core.push(0x2Eu8); core.push(0x74u8); core.push(0x78u8); core.push(0x74u8)
+
+    var comp = Bytes.with_capacity(core.len() + 16)
+    comp.push(0x00u8); comp.push(0x61u8); comp.push(0x73u8); comp.push(0x6Du8)
+    comp.push(0x0Du8); comp.push(0x00u8); comp.push(0x01u8); comp.push(0x00u8)
+    comp.push(0x01u8)
+    var cl = core.len()
+    while true {
+        let b = (cl & 0x7F) as UInt8
+        cl = cl >> 7
+        if cl != 0 { comp.push(b | 0x80u8) } else { comp.push(b); break }
+    }
+    i = 0; while i < core.len() {
+        comp.push(core[i])
+        i += 1
+    }
+
+    var cfg = ComponentRunConfig.sandboxed(["test"])
+    cfg.preopens = [(".", dir, false)]
+
+    // Record baseline OS FD slot, run 16 trapping executions in interpreter mode, then verify FD slot did NOT drift!
+    let base_fd = match fs.openat(fs.AT_FDCWD, dir ++ "/a.txt", fs.O_RDONLY, 0) { Ok(f) => f, Err(_) => -1 }
+    assert base_fd >= 0
+    discard fs.close_fd(base_fd)
+
+    var iter = 0
+    while iter < 16 {
+        match run_wasi_component_ex(comp, cfg, 1) {
+            Ok(_) => panic("item17 trapping run unexpectedly succeeded")
+            Err(e) => { assert (e.trap as Int) == (TrapCode.Unreachable as Int) }
+        }
+        iter += 1
+    }
+    let after_fd = match fs.openat(fs.AT_FDCWD, dir ++ "/a.txt", fs.O_RDONLY, 0) { Ok(f) => f, Err(_) => -1 }
+    assert after_fd >= 0
+    discard fs.close_fd(after_fd)
+    assert after_fd <= base_fd + 2 // Zero leaked host FDs across 16 start-then-trap runs!
+    discard fs.remove_dir_all(dir)
+}
+
+// --- R2 Item 20: Transferred readable stream handles MUST be retired on ownership transfer to host sinks ---
+@test
+fn test_wasi_p23_r2_item20_transferred_stream_handles_retired() {
+    let dir = "/tmp/wasmvm_p23_r2_item20_handle_test"
+    discard fs.remove_dir_all(dir)
+    assert fs.mkdir_all(dir)
+
+    var cfg = ComponentRunConfig.sandboxed(["test"])
+    cfg.max_handles = 16
+    cfg.preopens = [(".", dir, false)]
+    var inst = match make_p23_test_instance() { Ok(i) => i, Err(e) => { panic(e.display()); return } }
+    var rt = ComponentRuntime.new(cfg, NO_FUNC)
+
+    // Open a writable file descriptor for descriptor.write-via-stream cycles
+    let fh = match fs.openat(fs.AT_FDCWD, dir ++ "/out.bin", fs.O_RDWR | fs.O_CREAT | fs.O_TRUNC, 420) { Ok(f) => f, Err(_) => -1 }
+    assert fh >= 0
+    let didx = rt.fs_descs.len()
+    rt.fs_descs.push(CmFsDesc { open = true, is_dir = false, read_only = false, host_fd = HostFd.from(fh), host_path = dir ++ "/out.bin", guest_path = "out.bin" })
+    let dh = match rt.alloc_handle(HK_FS_DESC, didx) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    let base_live = rt.live_handles
+
+    // Run 32 cycles (> max_handles = 16!) transferring readable streams into BOTH stdout and filesystem sinks!
+    var c = 0
+    while c < 32 {
+        // 1. stdout.write-via-stream
+        let sp1 = match rt.new_stream_pair() { Ok(v) => v, Err(e) => { panic(f"cycle {c} stdout stream alloc failed: {e.display()}"); return } }
+        let rh1 = (sp1 & 0xFFFFFFFFu64) as Int
+        let wh1 = ((sp1 >> 32) & 0xFFFFFFFFu64) as Int
+        let f1_res = match rt.dispatch("wasi:cli/stdout@0.3.0", "write-via-stream", [Value.i32(rh1 as Int32)], inst) {
+            Ok(v) => v
+            Err(e) => {
+                panic(f"cycle {c} stdout write-via-stream failed: {e.display()}")
+                return
+            }
+        }
+        assert !rt.h_alive[rh1]
+        let f1_h = (f1_res[0].lo as UInt32) as Int
+        assert rt.dispatch("$root", "[stream-drop-writable-u8]", [Value.i32(wh1 as Int32)], inst).is_ok()
+        assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(f1_h as Int32)], inst).is_ok()
+
+        // 2. descriptor.write-via-stream
+        let sp2 = match rt.new_stream_pair() { Ok(v) => v, Err(e) => { panic(f"cycle {c} fs stream alloc failed: {e.display()}"); return } }
+        let rh2 = (sp2 & 0xFFFFFFFFu64) as Int
+        let wh2 = ((sp2 >> 32) & 0xFFFFFFFFu64) as Int
+        let f2_res = match rt.dispatch(
+            "wasi:filesystem/types@0.3.0",
+            "[method]descriptor.write-via-stream",
+            [Value.i32(dh as Int32), Value.i32(rh2 as Int32), Value.i64(0i64)],
+            inst
+        ) {
+            Ok(v) => v
+            Err(e) => {
+                panic(f"cycle {c} fs write-via-stream failed: {e.display()}")
+                return
+            }
+        }
+        assert !rt.h_alive[rh2]
+        let f2_h = (f2_res[0].lo as UInt32) as Int
+        assert rt.dispatch("$root", "[stream-drop-writable-u8]", [Value.i32(wh2 as Int32)], inst).is_ok()
+        assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(f2_h as Int32)], inst).is_ok()
+        c += 1
+    }
+    assert rt.live_handles == base_live
+    rt.close_all_host_fds()
+    discard fs.remove_dir_all(dir)
 }

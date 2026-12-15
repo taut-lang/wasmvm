@@ -105,19 +105,104 @@ pub fn host_fdatasync_fd(fd Int) Result[Int, fs.PosixError] {
     if rc == 0 { Ok(0) } else { Err(_os_read_errno()) }
 }
 
-// --- Windows ---
-@target(os = "windows")
-extern "C" fn _commit(fd Int32) Int32
+// --- Windows (Descriptor-Based Win32 `SetFileTime` & `FlushFileBuffers`, Nonfatal CRT Handle Guard) ---
+// Shared pure conversion/error-mapping helpers (testable on all host platforms!).
+@ffi.repr(C)
+pub record WinFileTime {
+    pub dw_low UInt32
+    pub dw_high UInt32
+}
+
+pub pure fn win_filetime_from_unix_ns(unix_ns Int) WinFileTime {
+    // 100-nanosecond ticks from 1601-01-01 to 1970-01-01: 11644473600 * 10_000_000
+    let epoch_ticks UInt64 = 116444736000000000u64
+    let ticks UInt64 = if unix_ns >= 0 {
+        epoch_ticks + ((unix_ns as UInt64) / 100u64)
+    } else {
+        let neg_ticks = ((0 - unix_ns) as UInt64) / 100u64
+        if neg_ticks >= epoch_ticks { 0u64 } else { epoch_ticks - neg_ticks }
+    }
+    WinFileTime {
+        dw_low = (ticks & 0xFFFFFFFFu64) as UInt32,
+        dw_high = (ticks >> 32) as UInt32,
+    }
+}
+
+pub pure fn win32_error_to_posix(werr UInt32) fs.PosixError {
+    if werr == 6u32 { // ERROR_INVALID_HANDLE
+        fs.PosixError { errno = 9, kind = fs.ERR_EBADF }
+    } else if werr == 5u32 { // ERROR_ACCESS_DENIED
+        fs.PosixError { errno = 13, kind = fs.ERR_EACCES }
+    } else if werr == 2u32 || werr == 3u32 { // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+        fs.PosixError { errno = 2, kind = fs.ERR_ENOENT }
+    } else if werr == 19u32 { // ERROR_WRITE_PROTECT
+        fs.PosixError { errno = 30, kind = fs.ERR_EROFS }
+    } else if werr == 1u32 || werr == 87u32 || werr == 109u32 { // INVALID_FUNCTION / INVALID_PARAMETER / BROKEN_PIPE
+        fs.PosixError { errno = 22, kind = fs.ERR_EINVAL }
+    } else {
+        fs.PosixError { errno = 5, kind = fs.ERR_EIO }
+    }
+}
 
 @target(os = "windows")
-pub fn host_futimens_fd(_fd Int, _atime_ns Int, _mtime_ns Int) Result[Int, fs.PosixError] {
-    Err(fs.PosixError { errno = 38, kind = fs.ERR_ENOSYS })
+extern "C" fn _set_thread_local_invalid_parameter_handler(handler Ptr[CVoid]) Ptr[CVoid]
+@target(os = "windows")
+extern "C" fn _get_osfhandle(fd Int32) Int
+@target(os = "windows")
+extern "C" fn FlushFileBuffers(h_file Int) Int32
+@target(os = "windows")
+extern "C" fn SetFileTime(
+    h_file Int,
+    lp_creation Ptr[WinFileTime],
+    lp_access Ptr[WinFileTime],
+    lp_write Ptr[WinFileTime]
+) Int32
+@target(os = "windows")
+extern "C" fn GetSystemTimeAsFileTime(lp_ft MutPtr[WinFileTime])
+@target(os = "windows")
+extern "C" fn GetLastError() UInt32
+
+@target(os = "windows")
+fn _win_noop_inv_param(_expr Ptr[UInt8], _func Ptr[UInt8], _file Ptr[UInt8], _line UInt32, _reserved USize) {}
+
+@target(os = "windows")
+fn _win_get_osfhandle_safe(fd Int) Int {
+    if fd < 0 { return -1 }
+    let prev = unsafe { _set_thread_local_invalid_parameter_handler(c_fn_ptr(_win_noop_inv_param)) }
+    let h = unsafe { _get_osfhandle(fd as Int32) }
+    discard unsafe { _set_thread_local_invalid_parameter_handler(prev) }
+    h
+}
+
+@target(os = "windows")
+pub fn host_futimens_fd(fd Int, atime_ns Int, mtime_ns Int) Result[Int, fs.PosixError] {
+    let h = _win_get_osfhandle_safe(fd)
+    if h == -1 || h == 0 {
+        return Err(fs.PosixError { errno = 9, kind = fs.ERR_EBADF })
+    }
+    if atime_ns == fs.UTIME_OMIT && mtime_ns == fs.UTIME_OMIT {
+        return Ok(0)
+    }
+    var now_ft = WinFileTime { dw_low = 0u32, dw_high = 0u32 }
+    if atime_ns == fs.UTIME_NOW || mtime_ns == fs.UTIME_NOW {
+        unsafe { GetSystemTimeAsFileTime(MutPtr.of(now_ft)) }
+    }
+    var at_ft = if atime_ns == fs.UTIME_NOW { now_ft } else { win_filetime_from_unix_ns(atime_ns) }
+    var mt_ft = if mtime_ns == fs.UTIME_NOW { now_ft } else { win_filetime_from_unix_ns(mtime_ns) }
+    let at_ptr = if atime_ns == fs.UTIME_OMIT { 0 as Ptr[WinFileTime] } else { Ptr.of(at_ft) }
+    let mt_ptr = if mtime_ns == fs.UTIME_OMIT { 0 as Ptr[WinFileTime] } else { Ptr.of(mt_ft) }
+    let ok = unsafe { SetFileTime(h, 0 as Ptr[WinFileTime], at_ptr, mt_ptr) }
+    if ok != 0i32 { Ok(0) } else { Err(win32_error_to_posix(unsafe { GetLastError() })) }
 }
 
 @target(os = "windows")
 pub fn host_fsync_fd(fd Int) Result[Int, fs.PosixError] {
-    let rc = unsafe { _commit(fd as Int32) as Int }
-    if rc == 0 { Ok(0) } else { Err(fs.PosixError { errno = 9, kind = fs.ERR_EBADF }) }
+    let h = _win_get_osfhandle_safe(fd)
+    if h == -1 || h == 0 {
+        return Err(fs.PosixError { errno = 9, kind = fs.ERR_EBADF })
+    }
+    let ok = unsafe { FlushFileBuffers(h) }
+    if ok != 0i32 { Ok(0) } else { Err(win32_error_to_posix(unsafe { GetLastError() })) }
 }
 
 @target(os = "windows")

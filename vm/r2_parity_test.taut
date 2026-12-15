@@ -1,0 +1,540 @@
+// R2 Hardening Regression Suite covering Codex R1 Part-A Findings (Items 4..10, 12, 13):
+//   - Item 4:  Native `ref.func 0` global non-null encoding (`ref.is_null == 0`)
+//   - Item 5:  Memory64/Table64 active offset `0x100000000` must trap OOB / reject in native (never truncate to 0)
+//   - Item 6:  `decode_module_native` + standalone native instantiation fails closed without original bytes, succeeds with bytes
+//   - Item 7:  ARM64 JIT transitive unsupported-callee propagation (`start -> helper -> wait32`)
+//   - Item 8:  Fused `i32.ne; br_if` and `i32.lt_u; br_if` preserve `v128` upper 64 bits, handler pruning, and exact metered fuel
+//   - Item 9:  Zero-result host tail call completion & cross-instance tail call handler pruning
+//   - Item 10: Tail call (`return_call` & `return_call_indirect`) grows both `slo` and `stack_hi` to callee max_stack
+//   - Item 12: `atomic.wait` negative timeout waits indefinitely (cancellable) & `i64::MAX` positive timeout is overflow-safe
+//   - Item 13: Register interpreter rejects multi-memory atomic load/store/RMW targeting memory >= 1
+
+import std.collections
+import std.sync
+import std.testing
+import std.time
+import wasmvm.wasm.{
+    WasmError, ErrorKind, TrapCode, FeatureSet, FEAT_THREADS, Value, ValKind, FuncIdx, MemAddr,
+}
+import wasmvm.core.decode.{decode_module, decode_module_native, DecodeLimits}
+import wasmvm.core.validate.{validate_module, validate_module_native}
+import wasmvm.engine.state.{StoreConfig}
+import wasmvm.engine.execute.{
+    ExecSession, StepOutcome, instantiate, resume_session, call_func,
+}
+import wasmvm.engine.nativeexec.{NativeInstance}
+import wasmvm.platform.native.{host_arch}
+
+// --- R2 Item 4: `ref.func 0` global MUST NOT collide with null (`ref.is_null` == 0 across all tiers!) ---
+@test
+fn test_r2_item4_native_ref_func_zero_global_not_null() {
+    let c3 = FeatureSet.core3()
+    // type 0: () -> i32
+    // func 0 (target): i32.const 99
+    // func 1 ("check"): global.get 0 (ref.func 0); ref.is_null; global.get 1 (ref.null func); ref.is_null; i32.const 10; i32.mul; i32.add
+    //   Expected: 0 + 1 * 10 = 10! (Old bug returned 1 + 10 = 11!)
+    // global 0: (immut funcref) (ref.func 0)
+    // global 1: (immut funcref) (ref.null func)
+    // elem 0: declarative (flags=3, elemkind=0, [0]) so func 0 is declared for ref.func
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    diff_push_section(m, 3u8, [2u8, 0u8, 0u8])
+    diff_push_section(m, 6u8, [
+            2u8,
+            0x70u8, 0u8, 0xD2u8, 0u8, 0x0Bu8, // funcref immut = ref.func 0
+            0x70u8, 0u8, 0xD0u8, 0x70u8, 0x0Bu8, // funcref immut = ref.null func
+    ])
+    diff_push_section(m, 7u8, [1u8, 5u8, 0x63u8, 0x68u8, 0x65u8, 0x63u8, 0x6Bu8, 0u8, 1u8])
+    diff_push_section(m, 9u8, [1u8, 3u8, 0u8, 1u8, 0u8]) // declarative elem declaring func 0
+    diff_push_section(m, 10u8, [
+            2u8,
+            5u8, 0u8, 0x41u8, 0xE3u8, 0x00u8, 0x0Bu8, // func 0: i32.const 99
+            12u8, 0u8,
+            0x23u8, 0u8, 0xD1u8, // global.get 0; ref.is_null -> 0
+            0x23u8, 1u8, 0xD1u8, // global.get 1; ref.is_null -> 1
+            0x41u8, 10u8, 0x6Cu8, // * 10
+            0x6Au8, // +
+            0x0Bu8,
+    ])
+    let wb = diff_bytes(m)
+    match run_stack_only(wb, c3, "check", []) {
+        Ok((vs, _)) => { assert (vs[0].lo as UInt32) == 10u32 }
+        Err(e) => panic(f"stack item4 failed: {e.display()}")
+    }
+    if host_arch() == 1 {
+        match run_native_tier_u64(wb, c3, "check", 0u64, 0u64, 1) {
+            Ok((v, _)) => { assert (v as UInt32) == 10u32 }
+            Err(e) => panic(f"native item4 failed: {e.display()}")
+        }
+    }
+}
+
+// --- R2 Item 5: Memory64 active data offset `0x100000000` MUST NOT truncate to 0 ---
+@test
+fn test_r2_item5_memory64_active_offset_no_truncation() {
+    let c3 = FeatureSet.core3()
+    // memory64 (flags=0x04, min=1)
+    // active data segment 0 at offset i64.const 0x100000000 (4 GiB -> OOB for 1-page memory!): "AB"
+    var m = diff_wasm_header()
+    diff_push_section(m, 5u8, [1u8, 0x04u8, 1u8]) // memory64, min=1
+    var dsec List[UInt8] = [1u8, 0u8, 0x42u8]
+    diff_push_sleb(dsec, 4294967296i64) // 0x100000000
+    dsec.push(0x0Bu8); dsec.push(2u8); dsec.push(0x41u8); dsec.push(0x42u8)
+    diff_push_section(m, 11u8, dsec)
+    let wb = diff_bytes(m)
+    let u = match decode_module(wb, c3, DecodeLimits.standard()) { Ok(unval) => unval, Err(e) => { panic(e.display()); return } }
+    let vm = match validate_module(u, c3) { Ok(vmod) => vmod, Err(e) => { panic(e.display()); return } }
+
+    // Interpreter MUST trap with OutOfBoundsMemoryAccess (NOT truncate 0x100000000 to 0!)
+    match instantiate(vm, StoreConfig.standard()) {
+        Ok(_) => panic("memory64 offset 0x100000000 must trap OOB in interpreter")
+        Err(e) => { assert (e.trap as Int) == (TrapCode.OutOfBoundsMemoryAccess as Int) }
+    }
+    // Native backend MUST reject memory64 cleanly with NativeUnavailable (fail-closed!)
+    match NativeInstance.instantiate_with_tier(vm, false, 0, 1) {
+        Ok(ni) => {
+            ni.close()
+            panic("native backend must reject memory64 fail-closed")
+        }
+        Err(e) => {
+            assert (e.kind as Int) == (ErrorKind.NativeUnavailable as Int)
+        }
+    }
+}
+
+// --- R2 Item 6: `decode_module_native` standalone instantiation MUST fail closed without bytes & succeed with bytes ---
+@test
+fn test_r2_item6_decode_module_native_data_bytes_contract() {
+    if host_arch() != 1 { return }
+    let c3 = FeatureSet.core3()
+    // Active data at mem[0] = 0x5A5A5A5A; start copies mem[0] -> global 0; export "get" returns global 0
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [2u8, 0x60u8, 0u8, 0u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    diff_push_section(m, 3u8, [2u8, 0u8, 1u8])
+    diff_push_section(m, 5u8, [1u8, 0u8, 1u8])
+    diff_push_section(m, 6u8, [1u8, 0x7Fu8, 1u8, 0x41u8, 0u8, 0x0Bu8])
+    diff_push_section(m, 7u8, [1u8, 3u8, 0x67u8, 0x65u8, 0x74u8, 0u8, 1u8])
+    diff_push_section(m, 8u8, [0u8])
+    diff_push_section(m, 10u8, [
+            2u8,
+            9u8, 0u8, 0x41u8, 0u8, 0x28u8, 2u8, 0u8, 0x24u8, 0u8, 0x0Bu8,
+            4u8, 0u8, 0x23u8, 0u8, 0x0Bu8,
+    ])
+    diff_push_section(m, 11u8, [1u8, 0u8, 0x41u8, 0u8, 0x0Bu8, 4u8, 0x5Au8, 0x5Au8, 0x5Au8, 0x5Au8])
+    let wb = diff_bytes(m)
+
+    let unval = match decode_module_native(wb, c3, DecodeLimits.standard()) { Ok(u) => u, Err(e) => { panic(e.display()); return } }
+    let vm = match validate_module_native(unval, c3) { Ok(v) => v, Err(e) => { panic(e.display()); return } }
+
+    // Without original bytes: MUST fail closed with NativeUnavailable (NEVER silently skip active data before start!)
+    match NativeInstance.instantiate_with_tier(vm, false, 0, 1) {
+        Ok(ni) => {
+            ni.close()
+            panic("instantiate_with_tier without original bytes must fail closed for decode_module_native")
+        }
+        Err(e) => { assert (e.kind as Int) == (ErrorKind.NativeUnavailable as Int) }
+    }
+
+    // With original bytes: MUST populate active data BEFORE start so start observes 0x5A5A5A5A!
+    var ni = match NativeInstance.instantiate_with_bytes(vm, wb, false, 0, 1) {
+        Ok(n) => n
+        Err(e) => {
+            panic(f"instantiate_with_bytes failed: {e.display()}")
+            return
+        }
+    }
+    let fidx = match ni.find_export_func("get") { Some(f) => f, None => { ni.close(); panic("no get"); return } }
+    let got = match ni.call2_u64(fidx, 0u64, 0u64) { Ok(v) => v, Err(e) => { ni.close(); panic(e.display()); return } }
+    ni.close()
+    assert (got as UInt32) == 0x5A5A5A5Au32
+}
+
+// --- R2 Item 7: Transitive unsupported callee MUST mark caller unsupported in ARM64 JIT (no unpatched BL!) ---
+@test
+fn test_r2_item7_arm64_transitive_unsupported_callee() {
+    if host_arch() != 1 { return }
+    let c3 = FeatureSet.core3().with(FEAT_THREADS)
+    // func 0 (export "run" + start): calls func 1
+    // func 1 (helper): calls func 2
+    // func 2 (unsupported on ARM64 JIT): memory.atomic.wait32(0, 99, 0) -> returns 1 (not-equal)
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [2u8, 0x60u8, 0u8, 0u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    diff_push_section(m, 3u8, [3u8, 0u8, 1u8, 1u8])
+    diff_push_section(m, 5u8, [1u8, 0x03u8, 1u8, 1u8]) // shared memory 1..1
+    diff_push_section(m, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 1u8])
+    diff_push_section(m, 8u8, [0u8]) // start = func 0 -> calls func 1 -> calls func 2!
+    diff_push_section(m, 10u8, [
+            3u8,
+            5u8, 0u8, 0x10u8, 1u8, 0x1Au8, 0x0Bu8, // func 0 (start): call 1; drop
+            4u8, 0u8, 0x10u8, 2u8, 0x0Bu8, // func 1 ("run"): call 2
+            13u8, 0u8, 0x41u8, 0u8, 0x41u8, 0xE3u8, 0x00u8, 0x42u8, 0u8, 0xFEu8, 0x01u8, 2u8, 0u8, 0x0Bu8, // func 2: wait32(0, 99, 0)
+    ])
+    let wb = diff_bytes(m)
+    let u = match decode_module(wb, c3, DecodeLimits.standard()) { Ok(unval) => unval, Err(e) => { panic(e.display()); return } }
+    let vm = match validate_module(u, c3) { Ok(vmod) => vmod, Err(e) => { panic(e.display()); return } }
+
+    // Native instantiation MUST fail cleanly with NativeUnavailable (NOT execute unpatched BL self-loop in start!)
+    match NativeInstance.instantiate_with_tier(vm, false, 0, 1) {
+        Ok(ni) => {
+            ni.close()
+            panic("native instantiation with transitive unsupported start callee must return NativeUnavailable")
+        }
+        Err(e) => { assert (e.kind as Int) == (ErrorKind.NativeUnavailable as Int) }
+    }
+    // Stack interpreter executes cleanly and returns 1 (not-equal)
+    match run_stack_only(wb, c3, "run", []) {
+        Ok((vs, _)) => { assert (vs[0].lo as UInt32) == 1u32 }
+        Err(e) => panic(f"stack item7 failed: {e.display()}")
+    }
+}
+
+// --- R2 Item 8: `i32.ne; br_if` / `i32.lt_u; br_if` MUST preserve v128 hi bits, handler pruning & metered fuel ---
+@test
+fn test_r2_item8_cmp_br_if_v128_handlers_and_fuel() {
+    let c3 = FeatureSet.core3()
+
+    // 8a: `i32.ne; br_if` carrying a `v128` result out of a block MUST preserve upper 64 bits!
+    var m1 = diff_wasm_header()
+    diff_push_section(m1, 1u8, [1u8, 0x60u8, 0u8, 1u8, 0x7Bu8])
+    diff_push_section(m1, 3u8, [1u8, 0u8])
+    diff_push_section(m1, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 0u8])
+    let b1 List[UInt8] = [
+        0u8,
+        0x02u8, 0x7Bu8, // block (result v128)
+        0x41u8, 99u8, // extra value below branch result (forces src != keep copy!)
+        0xFDu8, 0x0Cu8, // v128.const (lo=0x1122334455667788, hi=0xAABBCCDDEEFF0011)
+        0x88u8, 0x77u8, 0x66u8, 0x55u8, 0x44u8, 0x33u8, 0x22u8, 0x11u8,
+        0x11u8, 0x00u8, 0xFFu8, 0xEEu8, 0xDDu8, 0xCCu8, 0xBBu8, 0xAAu8,
+        0x41u8, 1u8, 0x41u8, 2u8, 0x47u8, // i32.const 1; i32.const 2; i32.ne (= 1)
+        0x0Du8, 0u8, // br_if 0 (taken! carries v128 over the 99!)
+        0x1Au8, 0x1Au8, // unreachable cleanup
+        0xFDu8, 0x0Cu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x0Bu8, // end block
+        0x0Bu8, // end func
+    ]
+    var c1 List[UInt8] = [1u8]
+    diff_push_uleb(c1, b1.len())
+    var k = 0; while k < b1.len() {
+        c1.push(b1[k])
+        k += 1
+    }
+    diff_push_section(m1, 10u8, c1)
+    let wb1 = diff_bytes(m1)
+    match run_stack_only(wb1, c3, "run", []) {
+        Ok((vs, _)) => {
+            assert vs[0].lo == 0x1122334455667788u64
+            assert vs[0].hi == 0xAABBCCDDEEFF0011u64
+        }
+        Err(e) => panic(f"item8a v128 br_if failed: {e.display()}")
+    }
+
+    // 8b: `i32.ne; br_if` exiting a `try_table` block MUST prune the handler so subsequent `throw` is uncaught!
+    var m2 = diff_wasm_header()
+    diff_push_section(m2, 1u8, [2u8, 0x60u8, 0u8, 0u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    diff_push_section(m2, 3u8, [1u8, 1u8])
+    diff_push_section(m2, 13u8, [1u8, 0u8, 0u8]) // tag 0: () -> ()
+    diff_push_section(m2, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 0u8])
+    let b2 List[UInt8] = [
+        0u8,
+        0x02u8, 0x40u8, // block $catch
+        0x02u8, 0x40u8, // block $done
+        0x1Fu8, 0x40u8, 1u8, 2u8, 1u8, // try_table (catch_all $catch=1)
+        0x41u8, 1u8, 0x41u8, 2u8, 0x47u8, 0x0Du8, 1u8, // i32.ne; br_if 1 ($done -> exits try_table!)
+        0x0Bu8, // end try_table
+        0x0Bu8, // end $done
+        0x08u8, 0u8, // throw 0 -> MUST NOT be caught by exited try_table!
+        0x0Bu8, // end $catch
+        0x41u8, 77u8,
+        0x0Bu8, // end func
+    ]
+    var c2 List[UInt8] = [1u8]
+    diff_push_uleb(c2, b2.len())
+    k = 0; while k < b2.len() {
+        c2.push(b2[k])
+        k += 1
+    }
+    diff_push_section(m2, 10u8, c2)
+    let wb2 = diff_bytes(m2)
+    match run_stack_only(wb2, c3, "run", []) {
+        Ok((vs, _)) => panic(f"item8b leaked try_table handler on fused i32.ne;br_if, returned {vs[0].lo}")
+        Err(e) => { assert (e.kind as Int) == (ErrorKind.GuestException as Int) }
+    }
+
+    // 8c: `i32.lt_u; br_if` under fuel metering MUST charge BOTH `i32.lt_u` AND `br_if`!
+    // Body: block; i32.const 1; i32.const 2; i32.lt_u; br_if 0; end; i32.const 7; end
+    // Logical instructions executed: block(1) + const 1(1) + const 2(1) + lt_u(1) + br_if 0(1) + const 7(1) + end(1) = 7!
+    // With `nop` between `i32.lt_u` and `br_if 0`, logical instructions = 8 (exact delta of 1, NOT 2!).
+    var m3a = diff_wasm_header()
+    diff_push_section(m3a, 1u8, [1u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    diff_push_section(m3a, 3u8, [1u8, 0u8])
+    diff_push_section(m3a, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 0u8])
+    diff_push_section(m3a, 10u8, [
+            1u8, 14u8, 0u8,
+            0x02u8, 0x40u8, 0x41u8, 1u8, 0x41u8, 2u8, 0x49u8, 0x0Du8, 0u8, 0x0Bu8, 0x41u8, 7u8, 0x0Bu8,
+    ])
+    var m3b = diff_wasm_header()
+    diff_push_section(m3b, 1u8, [1u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    diff_push_section(m3b, 3u8, [1u8, 0u8])
+    diff_push_section(m3b, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 0u8])
+    diff_push_section(m3b, 10u8, [
+            1u8, 15u8, 0u8,
+            0x02u8, 0x40u8, 0x41u8, 1u8, 0x41u8, 2u8, 0x49u8, 0x01u8, 0x0Du8, 0u8, 0x0Bu8, 0x41u8, 7u8, 0x0Bu8,
+    ])
+    let u3a = match decode_module(diff_bytes(m3a), c3, DecodeLimits.standard()) { Ok(u) => u, Err(e) => { panic(e.display()); return } }
+    let v3a = match validate_module(u3a, c3) { Ok(v) => v, Err(e) => { panic(e.display()); return } }
+    var i3a = match instantiate(v3a, StoreConfig.standard()) { Ok(i) => i, Err(e) => { panic(e.display()); return } }
+    i3a.fuel_enabled = true; i3a.fuel_remaining = 100
+    assert call_func(i3a, FuncIdx.from(0), []).is_ok()
+    let used_a = 100 - i3a.fuel_remaining
+
+    let u3b = match decode_module(diff_bytes(m3b), c3, DecodeLimits.standard()) { Ok(u) => u, Err(e) => { panic(e.display()); return } }
+    let v3b = match validate_module(u3b, c3) { Ok(v) => v, Err(e) => { panic(e.display()); return } }
+    var i3b = match instantiate(v3b, StoreConfig.standard()) { Ok(i) => i, Err(e) => { panic(e.display()); return } }
+    i3b.fuel_enabled = true; i3b.fuel_remaining = 100
+    assert call_func(i3b, FuncIdx.from(0), []).is_ok()
+    let used_b = 100 - i3b.fuel_remaining
+    assert used_b - used_a == 1
+}
+
+// --- R2 Item 9: Zero-result host tail call completion & cross-instance tail call handler pruning ---
+@test
+fn test_r2_item9_host_zero_result_tail_call_and_cross_inst_handlers() {
+    let c3 = FeatureSet.core3()
+
+    // 9a: `return_call $host_void` followed by `unreachable` MUST finish cleanly when host returns `[]`!
+    var m1 = diff_wasm_header()
+    diff_push_section(m1, 1u8, [1u8, 0x60u8, 0u8, 0u8])
+    diff_push_section(m1, 2u8, [1u8, 1u8, 0x65u8, 1u8, 0x66u8, 0u8, 0u8]) // import "e"."f" () -> ()
+    diff_push_section(m1, 3u8, [1u8, 0u8])
+    diff_push_section(m1, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 1u8])
+    diff_push_section(m1, 10u8, [
+            1u8, 5u8, 0u8,
+            0x12u8, 0u8, // return_call 0 ($host_void)
+            0x00u8, // unreachable (MUST NOT execute after host returns!)
+            0x0Bu8,
+    ])
+    let u1 = match decode_module(diff_bytes(m1), c3, DecodeLimits.standard()) { Ok(u) => u, Err(e) => { panic(e.display()); return } }
+    let v1 = match validate_module(u1, c3) { Ok(v) => v, Err(e) => { panic(e.display()); return } }
+    var inst1 = match instantiate(v1, StoreConfig.standard()) { Ok(i) => i, Err(e) => { panic(e.display()); return } }
+    var sess1 = match ExecSession.start(inst1, FuncIdx.from(1), []) { Ok(s) => s, Err(e) => { panic(e.display()); return } }
+    match resume_session(inst1, sess1, []) {
+        Ok(StepOutcome.HostCall(hf, _, _, _)) => {
+            assert hf.raw() == 0
+            // Resume with zero host results `[]` -> MUST return Done([]) instead of executing `unreachable`!
+            match resume_session(inst1, sess1, []) {
+                Ok(StepOutcome.Done(vs)) => { assert vs.len() == 0 }
+                Ok(StepOutcome.HostCall(_, _, _, _)) => panic("unexpected second host call")
+                Err(e) => panic(f"zero-result host tail call failed: {e.display()}")
+            }
+        }
+        Ok(StepOutcome.Done(_)) => panic("expected HostCall")
+        Err(e) => panic(f"item9a start failed: {e.display()}")
+    }
+
+    // 9b: Cross-instance `return_call_indirect` inside `try_table (catch_all)` MUST prune handler before suspension!
+    var m2 = diff_wasm_header()
+    diff_push_section(m2, 1u8, [1u8, 0x60u8, 0u8, 0u8])
+    diff_push_section(m2, 3u8, [1u8, 0u8])
+    diff_push_section(m2, 4u8, [1u8, 0x70u8, 0u8, 1u8]) // table 0: 1 funcref
+    diff_push_section(m2, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 0u8])
+    let b2 List[UInt8] = [
+        0u8,
+        0x02u8, 0x40u8, // block $catch
+        0x1Fu8, 0x40u8, 1u8, 2u8, 0u8, // try_table (catch_all $catch=0)
+        0x41u8, 0u8, // table index 0
+        0x13u8, 0u8, 0u8, // return_call_indirect (type 0) (table 0)
+        0x0Bu8, // end try_table
+        0x0Bu8, // end $catch
+        0x0Bu8, // end func
+    ]
+    var c2 List[UInt8] = [1u8]
+    diff_push_uleb(c2, b2.len())
+    var k = 0; while k < b2.len() {
+        c2.push(b2[k])
+        k += 1
+    }
+    diff_push_section(m2, 10u8, c2)
+    let u2 = match decode_module(diff_bytes(m2), c3, DecodeLimits.standard()) { Ok(u) => u, Err(e) => { panic(e.display()); return } }
+    let v2 = match validate_module(u2, c3) { Ok(v) => v, Err(e) => { panic(e.display()); return } }
+    var inst2 = match instantiate(v2, StoreConfig.standard()) { Ok(i) => i, Err(e) => { panic(e.display()); return } }
+    inst2.instance_id = 1
+    // Install a cross-instance funcref handle belonging to instance_id = 2, func 0!
+    let cross_slot = (2 << 20) | 0
+    let cross_ref = (1u64 << 60) | (cross_slot as UInt64)
+    assert inst2.tables[0].set(0u64, cross_ref, -1).is_ok()
+    var sess2 = match ExecSession.start(inst2, FuncIdx.from(0), []) { Ok(s) => s, Err(e) => { panic(e.display()); return } }
+    match resume_session(inst2, sess2, []) {
+        Ok(StepOutcome.HostCall(_, mname, _, _)) => {
+            assert mname == "__cross_inst__"
+            // Handler MUST already be pruned before suspension -> throwing exception MUST propagate uncaught!
+            sess2.pending_exn_tag = 99
+            sess2.pending_exn_vals = []
+            match resume_session(inst2, sess2, []) {
+                Ok(_) => panic("cross-instance tail call wrongly caught guest exception in exited frame!")
+                Err(e) => { assert (e.kind as Int) == (ErrorKind.GuestException as Int) }
+            }
+        }
+        Ok(StepOutcome.Done(_)) => panic("expected cross-instance HostCall")
+        Err(e) => panic(f"item9b failed: {e.display()}")
+    }
+}
+
+// --- R2 Item 10: Tail call (`return_call` & `return_call_indirect`) MUST grow operand stack buffers ---
+@test
+fn test_r2_item10_tail_call_grows_operand_stack_buffers() {
+    let c3 = FeatureSet.core3()
+    // func 0 (deep callee): pushes 80 `v128.const` values on operand stack, reduces them with `i32x4.add` -> returns v128!
+    // func 1 (tiny caller, max_stack=1): `return_call 0`
+    // func 2 (tiny indirect caller, max_stack=1): `i32.const 0; return_call_indirect (type 0) (table 0)`
+    var deep List[UInt8] = [0u8]
+    var n = 0
+    while n < 80 {
+        deep.push(0xFDu8); deep.push(0x0Cu8)
+        deep.push(1u8); deep.push(0u8); deep.push(0u8); deep.push(0u8)
+        deep.push(0u8); deep.push(0u8); deep.push(0u8); deep.push(0u8)
+        deep.push(2u8); deep.push(0u8); deep.push(0u8); deep.push(0u8)
+        deep.push(0u8); deep.push(0u8); deep.push(0u8); deep.push(0u8)
+        n += 1
+    }
+    n = 0
+    while n < 79 {
+        deep.push(0xFDu8); deep.push(0xAEu8); deep.push(0x01u8) // i32x4.add (sub 174 = 0xAE 0x01)
+        n += 1
+    }
+    deep.push(0x0Bu8)
+
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 0u8, 1u8, 0x7Bu8])
+    diff_push_section(m, 3u8, [3u8, 0u8, 0u8, 0u8])
+    diff_push_section(m, 4u8, [1u8, 0x70u8, 0u8, 1u8])
+    diff_push_section(m, 7u8, [
+            2u8,
+            6u8, 0x64u8, 0x69u8, 0x72u8, 0x65u8, 0x63u8, 0x74u8, 0u8, 1u8,
+            8u8, 0x69u8, 0x6Eu8, 0x64u8, 0x69u8, 0x72u8, 0x65u8, 0x63u8, 0x74u8, 0u8, 2u8,
+    ])
+    diff_push_section(m, 9u8, [1u8, 0u8, 0x41u8, 0u8, 0x0Bu8, 1u8, 0u8]) // table[0] = func 0
+    var csec List[UInt8] = [3u8]
+    diff_push_uleb(csec, deep.len())
+    var k = 0; while k < deep.len() {
+        csec.push(deep[k])
+        k += 1
+    }
+    // func 1: return_call 0
+    csec.push(4u8); csec.push(0u8); csec.push(0x12u8); csec.push(0u8); csec.push(0x0Bu8)
+    // func 2: i32.const 0; return_call_indirect 0 0
+    csec.push(7u8); csec.push(0u8); csec.push(0x41u8); csec.push(0u8); csec.push(0x13u8); csec.push(0u8); csec.push(0u8); csec.push(0x0Bu8)
+    diff_push_section(m, 10u8, csec)
+    let wb = diff_bytes(m)
+
+    match run_stack_only(wb, c3, "direct", []) {
+        Ok((vs, _)) => {
+            assert vs[0].lo == 80u64
+            assert vs[0].hi == 160u64
+        }
+        Err(e) => panic(f"item10 direct return_call failed: {e.display()}")
+    }
+    match run_stack_only(wb, c3, "indirect", []) {
+        Ok((vs, _)) => {
+            assert vs[0].lo == 80u64
+            assert vs[0].hi == 160u64
+        }
+        Err(e) => panic(f"item10 indirect return_call failed: {e.display()}")
+    }
+}
+
+// --- R2 Item 12: `atomic.wait` negative timeout waits indefinitely (cancellable) & `i64::MAX` overflow-safe ---
+@test
+fn test_r2_item12_atomic_wait_negative_and_max_timeout() {
+    let c3 = FeatureSet.core3().with(FEAT_THREADS)
+    // export "wait"(timeout: i64) -> i32: memory.atomic.wait32(addr=0, expected=0, timeout=local 0)
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 1u8, 0x7Eu8, 1u8, 0x7Fu8])
+    diff_push_section(m, 3u8, [1u8, 0u8])
+    diff_push_section(m, 5u8, [1u8, 0x03u8, 1u8, 1u8]) // shared memory 1..1
+    diff_push_section(m, 7u8, [1u8, 4u8, 0x77u8, 0x61u8, 0x69u8, 0x74u8, 0u8, 0u8])
+    diff_push_section(m, 10u8, [
+            1u8, 12u8, 0u8,
+            0x41u8, 0u8, 0x41u8, 0u8, 0x20u8, 0u8, 0xFEu8, 0x01u8, 2u8, 0u8, 0x0Bu8,
+    ])
+    let wb = diff_bytes(m)
+    let u = match decode_module(wb, c3, DecodeLimits.standard()) { Ok(unval) => unval, Err(e) => { panic(e.display()); return } }
+    let vm = match validate_module(u, c3) { Ok(vmod) => vmod, Err(e) => { panic(e.display()); return } }
+
+    // 1. Negative timeout (-1i64) MUST wait indefinitely until cancelled (NOT return immediate timeout 2!)
+    var inst1 = match instantiate(vm, StoreConfig.standard()) { Ok(i) => i, Err(e) => { panic(e.display()); return } }
+    let cf1 = inst1.cancel_handle()
+    let th1 = sync.thread_start(|| {
+            sync.sleep_ms(25)
+            cf1.store(1, sync.ORDER_RELEASE)
+            0
+    })
+    let t0 = time.monotonic_ns()
+    let r1 = call_func(inst1, FuncIdx.from(0), [Value.i64(-1i64)])
+    let el1 = (time.monotonic_ns() - t0) / 1000000
+    discard th1.join()
+    match r1 {
+        Ok(vs) => panic(f"negative timeout wait returned Ok({vs[0].lo}) instead of waiting indefinitely!")
+        Err(e) => {
+            assert (e.kind as Int) == (ErrorKind.Canceled as Int)
+            assert el1 >= 18
+        }
+    }
+
+    // 2. Positive overflow-boundary timeout (i64::MAX) MUST NOT overflow to immediate timeout!
+    var inst2 = match instantiate(vm, StoreConfig.standard()) { Ok(i) => i, Err(e) => { panic(e.display()); return } }
+    let cf2 = inst2.cancel_handle()
+    let th2 = sync.thread_start(|| {
+            sync.sleep_ms(25)
+            cf2.store(1, sync.ORDER_RELEASE)
+            0
+    })
+    let t1 = time.monotonic_ns()
+    let r2 = call_func(inst2, FuncIdx.from(0), [Value.i64(9223372036854775807i64)])
+    let el2 = (time.monotonic_ns() - t1) / 1000000
+    discard th2.join()
+    match r2 {
+        Ok(vs) => panic(f"i64::MAX timeout wait overflowed and returned Ok({vs[0].lo})!")
+        Err(e) => {
+            assert (e.kind as Int) == (ErrorKind.Canceled as Int)
+            assert el2 >= 18
+        }
+    }
+}
+
+// --- R2 Item 13: Register interpreter MUST reject multi-memory atomics targeting memory >= 1 ---
+@test
+fn test_r2_item13_reg_interp_rejects_multimem_atomics() {
+    let c3 = FeatureSet.core3().with(FEAT_THREADS)
+    // 2 shared memories: mem 0 initialized to 0, mem 1 initialized to 100!
+    // func 0 ("run") -> i32: i32.atomic.rmw.add (mem 1, offset 0) 0, 23; drop; i32.atomic.load (mem 1, offset 0)
+    //   Expected: 123 (mem 0 stays 0!)
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    diff_push_section(m, 3u8, [1u8, 0u8])
+    diff_push_section(m, 5u8, [2u8, 0x03u8, 1u8, 1u8, 0x03u8, 1u8, 1u8]) // 2 shared memories
+    diff_push_section(m, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 0u8])
+    // memarg with memidx=1: align_flags = 0x42 (bit 6 set + align=2), memidx=1, offset=0
+    diff_push_section(m, 10u8, [
+            1u8, 19u8, 0u8,
+            0x41u8, 0u8, 0x41u8, 23u8, 0xFEu8, 0x1Eu8, 0x42u8, 1u8, 0u8, // i32.atomic.rmw.add mem=1
+            0x1Au8, // drop old value
+            0x41u8, 0u8, 0xFEu8, 0x10u8, 0x42u8, 1u8, 0u8, // i32.atomic.load mem=1
+            0x0Bu8,
+    ])
+    // Active data on mem 1 at offset 0: 100u32 LE (0x64, 0, 0, 0)
+    diff_push_section(m, 11u8, [1u8, 2u8, 1u8, 0x41u8, 0u8, 0x0Bu8, 4u8, 100u8, 0u8, 0u8, 0u8])
+    let wb = diff_bytes(m)
+    let u = match decode_module(wb, c3, DecodeLimits.standard()) { Ok(unval) => unval, Err(e) => { panic(e.display()); return } }
+    let vm = match validate_module(u, c3) { Ok(vmod) => vmod, Err(e) => { panic(e.display()); return } }
+    var inst = match instantiate(vm, StoreConfig.standard()) { Ok(i) => i, Err(e) => { panic(e.display()); return } }
+    // Register lowering MUST reject memidx=1 atomics (`supported == false`) and fall back cleanly to stack interpreter!
+    assert !inst.reg_funcs[0].supported
+    match call_func(inst, FuncIdx.from(0), []) {
+        Ok(vs) => {
+            assert (vs[0].lo as UInt32) == 123u32
+            assert match inst.memories[0].load_u32(0u64, 0u64, -1) { Ok(v) => v == 0u32, Err(_) => false }
+            assert match inst.memories[1].load_u32(0u64, 0u64, -1) { Ok(v) => v == 123u32, Err(_) => false }
+        }
+        Err(e) => panic(f"item13 multimem atomic failed: {e.display()}")
+    }
+}

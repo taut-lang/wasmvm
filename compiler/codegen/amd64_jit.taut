@@ -53,11 +53,43 @@ record X64Block {
     start_byte Int
     else_patch Int
     end_patches List[Int]
+    entry_pwords Int
+    entry_pstack_len Int
 }
 
 record X64CallPatch {
     patch_off Int
     callee_local_idx Int
+    caller_local_idx Int = -1
+}
+
+pure fn x64_push_w(inout pstack List[Int], inout pwords Int, w Int) {
+    pstack.push(w)
+    pwords += w
+}
+
+pure fn x64_pop_w(inout pstack List[Int], inout pwords Int) Int {
+    if pstack.len() == 0 {
+        if pwords > 0 { pwords -= 1 }
+        return 1
+    }
+    let w = pstack[pstack.len() - 1]
+    discard pstack.pop()
+    pwords -= w
+    w
+}
+
+pure fn emit_x64_aligned_call_reg(inout buf WritableCodeBuf, reg X64Reg, pwords Int) {
+    let need_pad = (pwords & 1) != 0
+    if need_pad { emit_x64_sub_rsp_imm32(buf, 8u32) }
+    emit_x64_call_reg(buf, reg)
+    if need_pad { emit_x64_add_rsp_imm32(buf, 8u32) }
+}
+
+pure fn emit_x64_check_trap(inout buf WritableCodeBuf, inout trap_patches List[Int]) {
+    emit_x64_load_disp32(buf, true, RCX, R13, 80u32) // ctx->trap_code
+    emit_x64_test_rr(buf, true, RCX, RCX)
+    trap_patches.push(emit_x64_jcc_rel32(buf, 0x85u8, 0i32)) // JNE trap_epilogue
 }
 
 pub record CompiledAmd64Result {
@@ -175,15 +207,41 @@ pub pure fn compile_module_amd64_bytes(vm ValidatedModule) CompiledAmd64Result {
         emit_x64_align16(buf)
         let start = buf.len()
         offs.push(start)
+        let patch_start = call_patches.len()
         let ok = compile_func_amd64(vm, fi, buf, call_patches)
+        var pi_c = patch_start
+        while pi_c < call_patches.len() {
+            let p_c = call_patches[pi_c]
+            call_patches[pi_c] = X64CallPatch { ..p_c, caller_local_idx = fi }
+            pi_c += 1
+        }
         supported.push(ok)
         fi += 1
     }
-    // Patch multi-function direct `CALL rel32` sites
+    // Transitively mark callers unsupported if any direct callee is unsupported!
+    var changed = true
+    while changed {
+        changed = false
+        var cpi_v = 0
+        while cpi_v < call_patches.len() {
+            let cp = call_patches[cpi_v]
+            let caller_l = cp.caller_local_idx
+            if caller_l >= 0 && caller_l < supported.len() && supported[caller_l] {
+                if cp.callee_local_idx < 0 || cp.callee_local_idx >= offs.len() || !supported[cp.callee_local_idx] {
+                    supported[caller_l] = false
+                    changed = true
+                }
+            }
+            cpi_v += 1
+        }
+    }
+    // Patch multi-function direct `CALL rel32` / `JMP rel32` sites for supported callers/callees
     var cpi = 0
     while cpi < call_patches.len() {
         let cp = call_patches[cpi]
-        if cp.callee_local_idx >= 0 && cp.callee_local_idx < offs.len() && supported[cp.callee_local_idx] {
+        let caller_l = cp.caller_local_idx
+        if caller_l >= 0 && caller_l < supported.len() && supported[caller_l]
+            && cp.callee_local_idx >= 0 && cp.callee_local_idx < offs.len() && supported[cp.callee_local_idx] {
             patch_x64_rel32(buf, cp.patch_off, offs[cp.callee_local_idx])
         }
         cpi += 1
@@ -232,6 +290,14 @@ pure fn compile_func_amd64(
     let nparams = ft.params.len()
     let nlocals = nparams + vf.body.local_types.len()
     if nparams > 6 || ft.results.len() > 1 || nlocals > 128 {
+        return false
+    }
+    var pi_chk = 0
+    while pi_chk < nparams {
+        if (ft.params[pi_chk].kind as Int) == (ValKind.V128 as Int) { return false }
+        pi_chk += 1
+    }
+    if ft.results.len() == 1 && (ft.results[0].kind as Int) == (ValKind.V128 as Int) {
         return false
     }
 
@@ -317,11 +383,12 @@ pure fn compile_func_amd64(
     }
 
     var blocks List[X64Block] = [
-        X64Block { opcode = OP_BLOCK, start_byte = buf.len(), else_patch = -1, end_patches = [] }
+        X64Block { opcode = OP_BLOCK, start_byte = buf.len(), else_patch = -1, end_patches = [], entry_pwords = 0, entry_pstack_len = 0 }
     ]
     var ret_patches List[Int] = []
     var trap_patches List[Int] = []
-    var vdepth = 0
+    var pstack List[Int] = []
+    var pwords = 0
     var pc = 0
     while pc < code.len() {
         let ins = code[pc]
@@ -333,15 +400,15 @@ pure fn compile_func_amd64(
         } else if op == OP_I32_CONST || op == OP_F32_CONST {
             emit_x64_mov_ri32(buf, RAX, ins.imm_a as UInt32)
             emit_x64_push(buf, RAX)
-            vdepth += 1
+            x64_push_w(pstack, pwords, 1)
         } else if op == OP_I64_CONST || op == OP_F64_CONST {
             emit_x64_mov_ri64(buf, RAX, ins.imm_a as UInt64)
             emit_x64_push(buf, RAX)
-            vdepth += 1
+            x64_push_w(pstack, pwords, 1)
         } else if op == OP_REF_NULL {
             emit_x64_xor_rr(buf, false, RAX, RAX)
             emit_x64_push(buf, RAX)
-            vdepth += 1
+            x64_push_w(pstack, pwords, 1)
         } else if op == OP_REF_IS_NULL {
             emit_x64_pop(buf, RAX)
             emit_x64_test_rr(buf, true, RAX, RAX)
@@ -350,7 +417,7 @@ pure fn compile_func_amd64(
         } else if op == OP_REF_EQ {
             emit_x64_pop(buf, RCX)
             emit_x64_pop(buf, RAX)
-            vdepth -= 1
+            discard x64_pop_w(pstack, pwords)
             emit_x64_cmp_rr(buf, true, RAX, RCX)
             emit_x64_setcc_eax(buf, 0x94u8)
             emit_x64_push(buf, RAX)
@@ -358,36 +425,44 @@ pure fn compile_func_amd64(
             let idx = ins.imm_a as Int
             if idx < 0 || idx >= nlocals { return false }
             emit_x64_load_local(buf, LocalIdx.from(idx), hw_regs, is_v128_local[idx])
-            vdepth += 1
+            x64_push_w(pstack, pwords, if is_v128_local[idx] { 2 } else { 1 })
         } else if op == OP_LOCAL_SET || op == OP_LOCAL_TEE {
             let idx = ins.imm_a as Int
             if idx < 0 || idx >= nlocals { return false }
             let keep = op == OP_LOCAL_TEE
             emit_x64_store_local(buf, LocalIdx.from(idx), hw_regs, is_v128_local[idx], keep)
-            if !keep { vdepth -= 1 }
+            if !keep { discard x64_pop_w(pstack, pwords) }
         } else if op == OP_GLOBAL_GET {
             let gidx = ins.imm_a as Int
             emit_x64_load_disp32(buf, true, R8, R13, 16u32) // ctx->globals_ptr
             emit_x64_load_disp32(buf, true, RAX, R8, (gidx * 16) as UInt32)
             emit_x64_push(buf, RAX)
-            vdepth += 1
+            x64_push_w(pstack, pwords, 1)
         } else if op == OP_GLOBAL_SET {
             let gidx = ins.imm_a as Int
             emit_x64_pop(buf, RAX)
-            vdepth -= 1
+            discard x64_pop_w(pstack, pwords)
             emit_x64_load_disp32(buf, true, R8, R13, 16u32)
             emit_x64_store_disp32(buf, true, R8, (gidx * 16) as UInt32, RAX)
         } else if op == OP_DROP {
-            emit_x64_pop(buf, RAX)
-            vdepth -= 1
+            let dw = x64_pop_w(pstack, pwords)
+            if dw == 2 {
+                emit_x64_add_rsp_imm32(buf, 16u32)
+            } else {
+                emit_x64_pop(buf, RAX)
+            }
         } else if op == OP_SELECT || op == OP_SELECT_T {
+            discard x64_pop_w(pstack, pwords)
+            let w2 = x64_pop_w(pstack, pwords)
+            let w1 = x64_pop_w(pstack, pwords)
+            if w1 == 2 || w2 == 2 { return false }
             emit_x64_pop(buf, RDX) // cond
             emit_x64_pop(buf, RCX) // v2
             emit_x64_pop(buf, RAX) // v1
-            vdepth -= 2
             emit_x64_test_rr(buf, false, RDX, RDX)
             emit_x64_cmovcc(buf, true, 0x44u8, RAX, RCX) // CMOVE rax, rcx
             emit_x64_push(buf, RAX)
+            x64_push_w(pstack, pwords, 1)
         } else if op == OP_I32_ADD || op == OP_I32_SUB || op == OP_I32_MUL || op == OP_I32_AND || op == OP_I32_OR
             || op == OP_I32_XOR ||
         op == OP_I64_ADD || op == OP_I64_SUB || op == OP_I64_MUL || op == OP_I64_AND || op == OP_I64_OR
@@ -395,7 +470,7 @@ pure fn compile_func_amd64(
             let is64 = op >= OP_I64_ADD
             emit_x64_pop(buf, RCX)
             emit_x64_pop(buf, RAX)
-            vdepth -= 1
+            discard x64_pop_w(pstack, pwords)
             if op == OP_I32_ADD || op == OP_I64_ADD { emit_x64_add_rr(buf, is64, RAX, RCX) }
             else if op == OP_I32_SUB || op == OP_I64_SUB { emit_x64_sub_rr(buf, is64, RAX, RCX) }
             else if op == OP_I32_MUL || op == OP_I64_MUL { emit_x64_imul_rr(buf, is64, RAX, RCX) }
@@ -409,7 +484,7 @@ pure fn compile_func_amd64(
             let is64 = op >= OP_I64_SHL
             emit_x64_pop(buf, RCX)
             emit_x64_pop(buf, RAX)
-            vdepth -= 1
+            discard x64_pop_w(pstack, pwords)
             let subop = if op == OP_I32_SHL || op == OP_I64_SHL { 4 }
             else if op == OP_I32_SHR_U || op == OP_I64_SHR_U { 5 }
             else if op == OP_I32_SHR_S || op == OP_I64_SHR_S { 7 }
@@ -424,7 +499,7 @@ pure fn compile_func_amd64(
             let is_rem = op == OP_I32_REM_S || op == OP_I32_REM_U || op == OP_I64_REM_S || op == OP_I64_REM_U
             emit_x64_pop(buf, RCX)
             emit_x64_pop(buf, RAX)
-            vdepth -= 1
+            discard x64_pop_w(pstack, pwords)
             emit_x64_test_rr(buf, is64, RCX, RCX)
             let ok_nz = emit_x64_jcc_rel32(buf, 0x85u8, 0i32) // JNE ok
             emit_x64_trap(buf, TrapCode.IntegerDivideByZero, trap_patches)
@@ -455,7 +530,7 @@ pure fn compile_func_amd64(
             if pc + 1 < code.len() && code[pc + 1].op == OP_BR_IF {
                 let depth = code[pc + 1].imm_a as Int
                 if depth >= 0 && depth < blocks.len() {
-                    vdepth -= 1
+                    discard x64_pop_w(pstack, pwords)
                     let ti = blocks.len() - 1 - depth
                     let tb = blocks[ti]
                     if tb.opcode == OP_LOOP {
@@ -471,9 +546,9 @@ pure fn compile_func_amd64(
                     continue
                 }
             } else if pc + 1 < code.len() && code[pc + 1].op == OP_IF {
-                vdepth -= 1
+                discard x64_pop_w(pstack, pwords)
                 let ep = emit_x64_jcc_rel32(buf, 0x85u8, 0i32)
-                blocks.push(X64Block { opcode = OP_IF, start_byte = buf.len(), else_patch = ep, end_patches = [] })
+                blocks.push(X64Block { opcode = OP_IF, start_byte = buf.len(), else_patch = ep, end_patches = [], entry_pwords = pwords, entry_pstack_len = pstack.len() })
                 pc += 2
                 continue
             }
@@ -483,13 +558,13 @@ pure fn compile_func_amd64(
             let is64 = op >= OP_I64_EQ
             emit_x64_pop(buf, RCX)
             emit_x64_pop(buf, RAX)
-            vdepth -= 1
+            discard x64_pop_w(pstack, pwords)
             emit_x64_cmp_rr(buf, is64, RAX, RCX)
             let jcc = x64_cmp_jcc(op)
             if pc + 1 < code.len() && code[pc + 1].op == OP_BR_IF {
                 let depth = code[pc + 1].imm_a as Int
                 if depth >= 0 && depth < blocks.len() {
-                    vdepth -= 1
+                    discard x64_pop_w(pstack, pwords)
                     let ti = blocks.len() - 1 - depth
                     let tb = blocks[ti]
                     if tb.opcode == OP_LOOP {
@@ -505,9 +580,9 @@ pure fn compile_func_amd64(
                     continue
                 }
             } else if pc + 1 < code.len() && code[pc + 1].op == OP_IF {
-                vdepth -= 1
+                discard x64_pop_w(pstack, pwords)
                 let ep = emit_x64_jcc_rel32(buf, jcc ^ 1u8, 0i32)
-                blocks.push(X64Block { opcode = OP_IF, start_byte = buf.len(), else_patch = ep, end_patches = [] })
+                blocks.push(X64Block { opcode = OP_IF, start_byte = buf.len(), else_patch = ep, end_patches = [], entry_pwords = pwords, entry_pstack_len = pstack.len() })
                 pc += 2
                 continue
             }
@@ -541,7 +616,7 @@ pure fn compile_func_amd64(
                 else { 0x5Eu8 }
                 emit_x64_pop(buf, RCX)
                 emit_x64_pop(buf, RAX)
-                vdepth -= 1
+                discard x64_pop_w(pstack, pwords)
                 emit_x64_movq_xmm_gpr(buf, is_f64, 0, RAX)
                 emit_x64_movq_xmm_gpr(buf, is_f64, 1, RCX)
                 emit_x64_sse_scalar(buf, is_f64, sop, 0, 1)
@@ -575,17 +650,14 @@ pure fn compile_func_amd64(
                 else if op == OP_I64_TRUNC_F64_S { 14u32 }
                 else { 15u32 }
                 emit_x64_pop(buf, RDX)                         // bits
+                discard x64_pop_w(pstack, pwords)
                 emit_x64_mov_rr(buf, true, RDI, R13)           // ctx
                 emit_x64_mov_ri32(buf, RSI, tk)                // kind (8..15 => trapping!)
                 emit_x64_load_disp32(buf, true, RAX, R13, 208u32) // ctx->trunc_sat_fn
-                let need_pad = ((vdepth - 1) & 1) != 0
-                if need_pad { emit_x64_sub_rsp_imm32(buf, 8u32) }
-                emit_x64_call_reg(buf, RAX)
-                if need_pad { emit_x64_add_rsp_imm32(buf, 8u32) }
-                emit_x64_load_disp32(buf, true, RCX, R13, 80u32) // ctx->trap_code
-                emit_x64_test_rr(buf, true, RCX, RCX)
-                trap_patches.push(emit_x64_jcc_rel32(buf, 0x85u8, 0i32)) // JNE trap_epilogue
+                emit_x64_aligned_call_reg(buf, RAX, pwords)
+                emit_x64_check_trap(buf, trap_patches)
                 emit_x64_push(buf, RAX)
+                x64_push_w(pstack, pwords, 1)
             } else if op == OP_F32_EQ || op == OP_F32_NE || op == OP_F32_LT || op == OP_F32_GT || op == OP_F32_LE
                 || op == OP_F32_GE ||
             op == OP_F64_EQ || op == OP_F64_NE || op == OP_F64_LT || op == OP_F64_GT || op == OP_F64_LE
@@ -593,7 +665,7 @@ pure fn compile_func_amd64(
                 let is_f64 = op >= OP_F64_EQ
                 emit_x64_pop(buf, RCX)
                 emit_x64_pop(buf, RAX)
-                vdepth -= 1
+                discard x64_pop_w(pstack, pwords)
                 emit_x64_movq_xmm_gpr(buf, is_f64, 0, RAX)
                 emit_x64_movq_xmm_gpr(buf, is_f64, 1, RCX)
                 emit_x64_ucomi(buf, is_f64, 0, 1)
@@ -645,7 +717,8 @@ pure fn compile_func_amd64(
                 else { 4 }
                 emit_x64_pop(buf, RCX) // val
                 emit_x64_pop(buf, RAX) // addr
-                vdepth -= 2
+                discard x64_pop_w(pstack, pwords)
+                discard x64_pop_w(pstack, pwords)
                 emit_x64_mov_rr(buf, false, RAX, RAX)
                 emit_x64_store_sib(buf, width, R12, RAX, ins.imm_a as UInt32, RCX)
             } else if op == OP_MEMORY_SIZE {
@@ -653,23 +726,28 @@ pure fn compile_func_amd64(
                 emit_x64_load_disp32(buf, true, RAX, R13, 8u32) // ctx->mem0_len
                 emit_x64_shift_imm8(buf, true, 5, RAX, 16u8) // >> 16
                 emit_x64_push(buf, RAX)
-                vdepth += 1
+                x64_push_w(pstack, pwords, 1)
             } else if op == OP_MEMORY_GROW {
                 if ins.imm_a != 0i64 { return false }
                 emit_x64_pop(buf, RSI) // delta_pages
+                discard x64_pop_w(pstack, pwords)
                 emit_x64_mov_rr(buf, true, RDI, R13) // ctx
                 emit_x64_load_disp32(buf, true, RAX, R13, 56u32) // ctx->mem_grow_fn
-                emit_x64_call_reg(buf, RAX)
+                emit_x64_aligned_call_reg(buf, RAX, pwords)
                 emit_x64_push(buf, RAX)
+                x64_push_w(pstack, pwords, 1)
             } else if op == OP_MEMORY_FILL {
                 if ins.imm_a != 0i64 { return false }
                 emit_x64_pop(buf, RCX) // len
                 emit_x64_pop(buf, RDX) // val
                 emit_x64_pop(buf, RSI) // dst
-                vdepth -= 3
+                discard x64_pop_w(pstack, pwords)
+                discard x64_pop_w(pstack, pwords)
+                discard x64_pop_w(pstack, pwords)
                 emit_x64_mov_rr(buf, true, RDI, R13)
                 emit_x64_load_disp32(buf, true, RAX, R13, 128u32) // ctx->mem_fill_fn
-                emit_x64_call_reg(buf, RAX)
+                emit_x64_aligned_call_reg(buf, RAX, pwords)
+                emit_x64_check_trap(buf, trap_patches)
             } else { ok2 = false }
             if !ok2 {
                 var ok3 = true
@@ -684,7 +762,15 @@ pure fn compile_func_amd64(
                     emit_x64_push(buf, RAX)
                 } else if op == OP_STRUCT_NEW || op == OP_STRUCT_NEW_DEFAULT {
                     let tidx = ins.imm_a as Int
-                    let fcnt = if tidx >= 0 && tidx < vm.raw.types.len() { vm.raw.types[tidx].fields.len() } else { 0 }
+                    if tidx < 0 || tidx >= vm.raw.types.len() { return false }
+                    let fcnt = vm.raw.types[tidx].fields.len()
+                    var fk_s = 0
+                    while fk_s < fcnt {
+                        if (vm.raw.types[tidx].fields[fk_s].val_ty.kind as Int) == (ValKind.V128 as Int) {
+                            return false
+                        }
+                        fk_s += 1
+                    }
                     let bytes = ((fcnt + 1) * 8) as UInt32
                     let hdr = (((fcnt as UInt64) << 32) | ((tidx as UInt64) & 0xFFFFFFFFu64))
                     // Allocate via `ctx->gc_slow_fn(ctx, bytes, hdr)` (safe bump slab refill!)
@@ -692,12 +778,12 @@ pure fn compile_func_amd64(
                     emit_x64_mov_ri32(buf, RSI, bytes)
                     emit_x64_mov_ri64(buf, RDX, hdr)
                     emit_x64_load_disp32(buf, true, RAX, R13, 48u32) // ctx->gc_slow_fn
-                    emit_x64_call_reg(buf, RAX)
+                    emit_x64_aligned_call_reg(buf, RAX, pwords)
                     if op == OP_STRUCT_NEW {
                         var fi_s = fcnt - 1
                         while fi_s >= 0 {
                             emit_x64_pop(buf, RCX)
-                            vdepth -= 1
+                            discard x64_pop_w(pstack, pwords)
                             emit_x64_store_disp32(buf, true, RAX, ((fi_s + 1) * 8) as UInt32, RCX)
                             fi_s -= 1
                         }
@@ -710,9 +796,14 @@ pure fn compile_func_amd64(
                         }
                     }
                     emit_x64_push(buf, RAX)
-                    vdepth += 1
+                    x64_push_w(pstack, pwords, 1)
                 } else if op == OP_STRUCT_GET {
+                    let tidx = ins.imm_a as Int
                     let fidx = ins.imm_b as Int
+                    if tidx >= 0 && tidx < vm.raw.types.len() && fidx >= 0 && fidx < vm.raw.types[tidx].fields.len()
+                        && (vm.raw.types[tidx].fields[fidx].val_ty.kind as Int) == (ValKind.V128 as Int) {
+                        return false
+                    }
                     emit_x64_pop(buf, RAX)
                     emit_x64_test_rr(buf, true, RAX, RAX)
                     let ok_nn = emit_x64_jcc_rel32(buf, 0x85u8, 0i32)
@@ -721,10 +812,16 @@ pure fn compile_func_amd64(
                     emit_x64_load_disp32(buf, true, RAX, RAX, ((fidx + 1) * 8) as UInt32)
                     emit_x64_push(buf, RAX)
                 } else if op == OP_STRUCT_SET {
+                    let tidx = ins.imm_a as Int
                     let fidx = ins.imm_b as Int
+                    if tidx >= 0 && tidx < vm.raw.types.len() && fidx >= 0 && fidx < vm.raw.types[tidx].fields.len()
+                        && (vm.raw.types[tidx].fields[fidx].val_ty.kind as Int) == (ValKind.V128 as Int) {
+                        return false
+                    }
                     emit_x64_pop(buf, RCX) // val
                     emit_x64_pop(buf, RAX) // obj
-                    vdepth -= 2
+                    discard x64_pop_w(pstack, pwords)
+                    discard x64_pop_w(pstack, pwords)
                     emit_x64_test_rr(buf, true, RAX, RAX)
                     let ok_nn = emit_x64_jcc_rel32(buf, 0x85u8, 0i32)
                     emit_x64_trap(buf, TrapCode.NullStructRef, trap_patches)
@@ -739,9 +836,14 @@ pure fn compile_func_amd64(
                     emit_x64_load_disp32(buf, false, RAX, RAX, 4u32) // header hi32 = len
                     emit_x64_push(buf, RAX)
                 } else if op == OP_ARRAY_GET {
+                    let tidx = ins.imm_a as Int
+                    if tidx >= 0 && tidx < vm.raw.types.len()
+                        && (vm.raw.types[tidx].elem_field.val_ty.kind as Int) == (ValKind.V128 as Int) {
+                        return false
+                    }
                     emit_x64_pop(buf, RCX) // idx
                     emit_x64_pop(buf, RAX) // arr
-                    vdepth -= 1
+                    discard x64_pop_w(pstack, pwords)
                     emit_x64_test_rr(buf, true, RAX, RAX)
                     let ok_nn = emit_x64_jcc_rel32(buf, 0x85u8, 0i32)
                     emit_x64_trap(buf, TrapCode.NullArrayRef, trap_patches)
@@ -751,10 +853,17 @@ pure fn compile_func_amd64(
                     emit_x64_load_sib(buf, 8, true, false, RAX, RAX, RCX, 8u32)
                     emit_x64_push(buf, RAX)
                 } else if op == OP_ARRAY_SET {
+                    let tidx = ins.imm_a as Int
+                    if tidx >= 0 && tidx < vm.raw.types.len()
+                        && (vm.raw.types[tidx].elem_field.val_ty.kind as Int) == (ValKind.V128 as Int) {
+                        return false
+                    }
                     emit_x64_pop(buf, RDX) // val
                     emit_x64_pop(buf, RCX) // idx
                     emit_x64_pop(buf, RAX) // arr
-                    vdepth -= 3
+                    discard x64_pop_w(pstack, pwords)
+                    discard x64_pop_w(pstack, pwords)
+                    discard x64_pop_w(pstack, pwords)
                     emit_x64_test_rr(buf, true, RAX, RAX)
                     let ok_nn = emit_x64_jcc_rel32(buf, 0x85u8, 0i32)
                     emit_x64_trap(buf, TrapCode.NullArrayRef, trap_patches)
@@ -765,59 +874,69 @@ pure fn compile_func_amd64(
                 } else if op == OP_ATOMIC_FENCE {
                     emit_x64_mfence(buf)
                 } else if op == OP_I32_ATOMIC_LOAD || op == OP_I64_ATOMIC_LOAD {
+                    if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return false }
                     let is64 = op == OP_I64_ATOMIC_LOAD
                     emit_x64_pop(buf, RAX)
                     emit_x64_mov_rr(buf, false, RAX, RAX)
                     emit_x64_load_sib(buf, if is64 { 8 } else { 4 }, is64, false, RAX, R12, RAX, ins.imm_a as UInt32)
                     emit_x64_push(buf, RAX)
                 } else if op == OP_I32_ATOMIC_STORE || op == OP_I64_ATOMIC_STORE {
+                    if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return false }
                     let is64 = op == OP_I64_ATOMIC_STORE
                     emit_x64_pop(buf, RCX)
                     emit_x64_pop(buf, RAX)
-                    vdepth -= 2
+                    discard x64_pop_w(pstack, pwords)
+                    discard x64_pop_w(pstack, pwords)
                     emit_x64_mov_rr(buf, false, RAX, RAX)
                     emit_x64_xchg_sib(buf, is64, R12, RAX, ins.imm_a as UInt32, RCX) // seq_cst store on x86-64!
                 } else if op == OP_I32_ATOMIC_RMW_ADD || op == OP_I64_ATOMIC_RMW_ADD {
+                    if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return false }
                     let is64 = op == OP_I64_ATOMIC_RMW_ADD
                     emit_x64_pop(buf, RCX) // rhs
                     emit_x64_pop(buf, RAX) // addr
-                    vdepth -= 1
+                    discard x64_pop_w(pstack, pwords)
                     emit_x64_mov_rr(buf, false, RAX, RAX)
                     emit_x64_lock_xadd_sib(buf, is64, R12, RAX, ins.imm_a as UInt32, RCX)
                     emit_x64_push(buf, RCX)
                 } else if op == OP_I32_ATOMIC_RMW_XCHG || op == OP_I64_ATOMIC_RMW_XCHG {
+                    if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return false }
                     let is64 = op == OP_I64_ATOMIC_RMW_XCHG
                     emit_x64_pop(buf, RCX)
                     emit_x64_pop(buf, RAX)
-                    vdepth -= 1
+                    discard x64_pop_w(pstack, pwords)
                     emit_x64_mov_rr(buf, false, RAX, RAX)
                     emit_x64_xchg_sib(buf, is64, R12, RAX, ins.imm_a as UInt32, RCX)
                     emit_x64_push(buf, RCX)
                 } else if op == OP_I32_ATOMIC_RMW_CMPXCHG || op == OP_I64_ATOMIC_RMW_CMPXCHG {
+                    if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return false }
                     let is64 = op == OP_I64_ATOMIC_RMW_CMPXCHG
                     emit_x64_pop(buf, RCX) // repl
                     emit_x64_pop(buf, RAX) // expected
                     emit_x64_pop(buf, RDX) // addr
-                    vdepth -= 2
+                    discard x64_pop_w(pstack, pwords)
+                    discard x64_pop_w(pstack, pwords)
                     emit_x64_mov_rr(buf, false, RDX, RDX)
                     emit_x64_lock_cmpxchg_sib(buf, is64, R12, RDX, ins.imm_a as UInt32, RCX)
                     emit_x64_push(buf, RAX)
                 } else if (op as Int) >= (OP_BASE_FD as Int) && (op as Int) < (OP_BASE_FE as Int) {
-                    // 128-bit SSE2 `v128` SIMD codegen!
+                    // 128-bit SSE2 `v128` SIMD codegen! (Tracks physical 2-word `v128` stack occupancy!)
                     let sub = (op as Int) - (OP_BASE_FD as Int)
                     if sub == 0 { // v128.load
                         if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return false }
                         emit_x64_pop(buf, RAX)
+                        discard x64_pop_w(pstack, pwords)
                         emit_x64_mov_rr(buf, false, RAX, RAX)
                         emit_x64_movdqu_sib(buf, true, 0, R12, RAX, ins.imm_a as UInt32)
                         emit_x64_sub_rsp_imm32(buf, 16u32)
                         emit_x64_movdqu_disp32(buf, false, 0, RSP, 0u32)
+                        x64_push_w(pstack, pwords, 2)
                     } else if sub == 11 { // v128.store
                         if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return false }
                         emit_x64_movdqu_disp32(buf, true, 0, RSP, 0u32)
                         emit_x64_add_rsp_imm32(buf, 16u32)
                         emit_x64_pop(buf, RAX)
-                        vdepth -= 2
+                        discard x64_pop_w(pstack, pwords) // v128 (2 words)
+                        discard x64_pop_w(pstack, pwords) // addr (1 word)
                         emit_x64_mov_rr(buf, false, RAX, RAX)
                         emit_x64_movdqu_sib(buf, false, 0, R12, RAX, ins.imm_a as UInt32)
                     } else if sub == 12 { // v128.const
@@ -826,13 +945,15 @@ pure fn compile_func_amd64(
                         emit_x64_push(buf, RAX)
                         emit_x64_mov_ri64(buf, RAX, vf.body.v128_lo[idx])
                         emit_x64_push(buf, RAX)
-                        vdepth += 1
+                        x64_push_w(pstack, pwords, 2)
                     } else if sub == 17 { // i32x4.splat
                         emit_x64_pop(buf, RAX)
+                        discard x64_pop_w(pstack, pwords)
                         emit_x64_movq_xmm_gpr(buf, false, 0, RAX)
                         emit_x64_pshufd(buf, 0, 0, 0x00u8)
                         emit_x64_sub_rsp_imm32(buf, 16u32)
                         emit_x64_movdqu_disp32(buf, false, 0, RSP, 0u32)
+                        x64_push_w(pstack, pwords, 2)
                     } else if sub == 78 || sub == 80 || sub == 81 || sub == 110 || sub == 142 || sub == 174
                         || sub == 177 || sub == 206 {
                         // v128.and(78)/or(80)/xor(81), i8x16.add(110), i16x8.add(142), i32x4.add(174)/sub(177), i64x2.add(206)
@@ -849,7 +970,7 @@ pure fn compile_func_amd64(
                         emit_x64_movdqu_disp32(buf, true, 0, RSP, 0u32)
                         emit_x64_simd_packed(buf, sop, 0, 1)
                         emit_x64_movdqu_disp32(buf, false, 0, RSP, 0u32)
-                        vdepth -= 1
+                        discard x64_pop_w(pstack, pwords) // rhs v128 (2 words)
                     } else {
                         return false
                     }
@@ -862,12 +983,18 @@ pure fn compile_func_amd64(
                     let cp = cft.params.len()
                     let cr = cft.results.len()
                     if cp > 6 || cr > 1 { return false }
+                    var cpk = 0
+                    while cpk < cp {
+                        if (cft.params[cpk].kind as Int) == (ValKind.V128 as Int) { return false }
+                        cpk += 1
+                    }
+                    if cr == 1 && (cft.results[0].kind as Int) == (ValKind.V128 as Int) { return false }
                     var ak = cp - 1
                     while ak >= 0 {
                         emit_x64_pop(buf, x64_param_reg(ak))
+                        discard x64_pop_w(pstack, pwords)
                         ak -= 1
                     }
-                    vdepth -= cp
                     if cp <= 2 {
                         emit_x64_mov_rr(buf, true, RDX, R13) // ctx
                     }
@@ -883,24 +1010,28 @@ pure fn compile_func_amd64(
                         let tpatch = emit_x64_jmp_rel32(buf, 0i32)
                         call_patches.push(X64CallPatch { patch_off = tpatch, callee_local_idx = c_local })
                     } else {
+                        let need_pad = (pwords & 1) != 0
+                        if need_pad { emit_x64_sub_rsp_imm32(buf, 8u32) }
                         let cpatch = emit_x64_call_rel32(buf, 0i32)
                         call_patches.push(X64CallPatch { patch_off = cpatch, callee_local_idx = c_local })
+                        if need_pad { emit_x64_add_rsp_imm32(buf, 8u32) }
+                        emit_x64_check_trap(buf, trap_patches)
                         if is_tail {
                             ret_patches.push(emit_x64_jmp_rel32(buf, 0i32))
                         } else if cr == 1 {
                             emit_x64_push(buf, RAX)
-                            vdepth += 1
+                            x64_push_w(pstack, pwords, 1)
                         }
                     }
                 } else if op == OP_BLOCK || op == OP_LOOP {
                     if op == OP_LOOP { emit_x64_align16(buf) }
-                    blocks.push(X64Block { opcode = op, start_byte = buf.len(), else_patch = -1, end_patches = [] })
+                    blocks.push(X64Block { opcode = op, start_byte = buf.len(), else_patch = -1, end_patches = [], entry_pwords = pwords, entry_pstack_len = pstack.len() })
                 } else if op == OP_IF {
                     emit_x64_pop(buf, RAX)
-                    vdepth -= 1
+                    discard x64_pop_w(pstack, pwords)
                     emit_x64_test_rr(buf, false, RAX, RAX)
                     let ep = emit_x64_jcc_rel32(buf, 0x84u8, 0i32)
-                    blocks.push(X64Block { opcode = OP_IF, start_byte = buf.len(), else_patch = ep, end_patches = [] })
+                    blocks.push(X64Block { opcode = OP_IF, start_byte = buf.len(), else_patch = ep, end_patches = [], entry_pwords = pwords, entry_pstack_len = pstack.len() })
                 } else if op == OP_ELSE {
                     let bi = blocks.len() - 1
                     let ep = emit_x64_jmp_rel32(buf, 0i32)
@@ -909,6 +1040,8 @@ pure fn compile_func_amd64(
                     if b.else_patch >= 0 {
                         patch_x64_rel32(buf, b.else_patch, buf.len())
                     }
+                    while pstack.len() > b.entry_pstack_len { discard pstack.pop() }
+                    pwords = b.entry_pwords
                     blocks[bi] = X64Block { ..b, else_patch = -1 }
                 } else if op == OP_BR || op == OP_BR_IF {
                     let depth = ins.imm_a as Int
@@ -917,7 +1050,7 @@ pure fn compile_func_amd64(
                     let tb = blocks[ti]
                     if op == OP_BR_IF {
                         emit_x64_pop(buf, RAX)
-                        vdepth -= 1
+                        discard x64_pop_w(pstack, pwords)
                         emit_x64_test_rr(buf, false, RAX, RAX)
                         if tb.opcode == OP_LOOP {
                             let rel = (tb.start_byte - (buf.len() + 6)) as Int32
@@ -941,7 +1074,7 @@ pure fn compile_func_amd64(
                     }
                 } else if op == OP_BR_TABLE {
                     emit_x64_pop(buf, RAX)
-                    vdepth -= 1
+                    discard x64_pop_w(pstack, pwords)
                     let start_t = ins.imm_a as Int
                     let count_t = ins.imm_b as Int
                     var ti_k = 0
@@ -976,7 +1109,7 @@ pure fn compile_func_amd64(
                         blocks[bti_def] = tb2
                     }
                 } else if op == OP_RETURN {
-                    if ft.results.len() == 1 && vdepth > 0 {
+                    if ft.results.len() == 1 && pwords > 0 {
                         emit_x64_pop(buf, RAX)
                     }
                     ret_patches.push(emit_x64_jmp_rel32(buf, 0i32))
@@ -1001,7 +1134,7 @@ pure fn compile_func_amd64(
         pc += 1
     }
 
-    if ft.results.len() == 1 && vdepth > 0 {
+    if ft.results.len() == 1 && pwords > 0 {
         emit_x64_pop(buf, RAX)
     } else if ft.results.len() == 0 {
         emit_x64_xor_rr(buf, false, RAX, RAX)

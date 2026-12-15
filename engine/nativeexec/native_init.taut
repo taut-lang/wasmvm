@@ -3,7 +3,7 @@
 
 import wasmvm.wasm.{WasmError, TrapCode, ValKind, CompKind, FuncIdx, GlobalIdx, MemAddr, CodePtr, NO_FUNC}
 import wasmvm.core.module.{
-    ValidatedModule, SegmentMode, Instr,
+    ValidatedModule, SegmentMode, Instr, ExternalKind,
     OP_END, OP_GLOBAL_GET,
     OP_I32_CONST, OP_I64_CONST, OP_F32_CONST, OP_F64_CONST,
     OP_I32_ADD, OP_I32_SUB, OP_I32_MUL, OP_I64_ADD, OP_I64_SUB, OP_I64_MUL,
@@ -12,14 +12,47 @@ import wasmvm.core.module.{
     OP_MEMORY_INIT, OP_MEMORY_COPY, OP_MEMORY_FILL,
     OP_BASE_FD, OP_BASE_FE,
 }
+import wasmvm.engine.heap.{TAG_FUNC}
 import wasmvm.platform.native.{NativeCtx, native_mem_write_slice}
 import wasmvm.compiler.codegen.{CompiledNativeModule, compute_canon_type_ids}
 
-// Fail-closed check ensuring a module only targets linear memory 0 across all scalar, bulk, SIMD, and atomic ops!
+// Fail-closed check ensuring a module only uses Wasm32 memory 0 / table 0 across all scalar, bulk, SIMD, and atomic ops!
 pub pure fn check_native_module_eligibility(vm ValidatedModule) Result[Int, WasmError] {
     let total_mems = vm.raw.memories.len() + vm.raw.num_imported_mems
     if total_mems > 1 {
         return Err(WasmError.native_unavailable("native backend does not support multi-memory modules"))
+    }
+    var imi = 0
+    while imi < vm.raw.imports.len() {
+        let imp = vm.raw.imports[imi]
+        match imp.kind {
+            ExternalKind.Memory => {
+                if imp.mem_ty.limits.is_memory64 {
+                    return Err(WasmError.native_unavailable("native backend does not support memory64"))
+                }
+            }
+            ExternalKind.Table => {
+                if imp.table_ty.limits.is_memory64 {
+                    return Err(WasmError.native_unavailable("native backend does not support table64"))
+                }
+            }
+            _ => {}
+        }
+        imi += 1
+    }
+    var mi = 0
+    while mi < vm.raw.memories.len() {
+        if vm.raw.memories[mi].limits.is_memory64 {
+            return Err(WasmError.native_unavailable("native backend does not support memory64"))
+        }
+        mi += 1
+    }
+    var ti = 0
+    while ti < vm.raw.tables.len() {
+        if vm.raw.tables[ti].ty.limits.is_memory64 {
+            return Err(WasmError.native_unavailable("native backend does not support table64"))
+        }
+        ti += 1
     }
     var di = 0
     while di < vm.raw.datas.len() {
@@ -98,7 +131,12 @@ pub fn eval_native_const_expr(
             stk.push(0u64)
             stk_hi.push(0u64)
         } else if op == OP_REF_FUNC {
-            stk.push(ins.imm_a as UInt64)
+            // Non-zero tagged funcref encoding matching `interp_init.taut` so `ref.func 0` never collides with null (`0u64`)!
+            let fidx = ins.imm_a as Int
+            let tidx = vm.func_type_index(FuncIdx.from(fidx)).raw()
+            let canon = if tidx >= 0 && tidx < vm.canonical_type_ids.len() { vm.canonical_type_ids[tidx] } else { tidx }
+            let fhandle = ((TAG_FUNC & 0xFu64) << 60) | (((canon as UInt64) & 0x0FFFFFFFu64) << 32)
+            stk.push(fhandle | ((fidx as UInt64) & 0xFFFFFFFFu64))
             stk_hi.push(0u64)
         } else if op == OP_GLOBAL_GET {
             let gi = ins.imm_a as Int
@@ -249,8 +287,17 @@ pub fn eval_native_funcref_const(
                 return Err(WasmError.native_unavailable("unsupported global.get in native funcref const expr"))
             }
             let raw = ctx.get_global_lo(GlobalIdx.from(gi))
-            // Distinguish null from ref.func stored in global by re-checking the global's init_expr
-            return eval_native_funcref_const(vm.raw.globals[gi].init_expr, vm, ctx)
+            if raw == 0u64 {
+                has_val = true
+                is_null = true
+                fidx = NO_FUNC
+            } else if ((raw >> 60) & 0xFu64) == TAG_FUNC {
+                has_val = true
+                is_null = false
+                fidx = FuncIdx.from((raw & 0xFFFFFFFFu64) as Int)
+            } else {
+                return Err(WasmError.native_unavailable("global.get in native funcref const expr is not a funcref"))
+            }
         } else {
             return Err(WasmError.native_unavailable(f"unsupported native funcref const expr opcode 0x{op:x}"))
         }
@@ -329,11 +376,14 @@ pub fn init_native_table0_wasi(
                 return Err(WasmError.native_unavailable("native backend supports active elem segments only on table 0"))
             }
             let (toff_lo, _) = eval_native_const_expr(es.offset_expr, vm, ctx)?
-            let toff = (toff_lo as UInt32) as Int
+            let toff_u64 = if td.ty.limits.is_memory64 { toff_lo } else { (toff_lo as UInt32) as UInt64 }
             let seg_len = if es.uses_exprs { es.init_exprs.len() } else { es.func_indices.len() }
-            if toff < 0 || toff > tlen || seg_len > tlen - toff {
+            let tlen_u64 = tlen as UInt64
+            let seg_u64 = seg_len as UInt64
+            if toff_u64 > tlen_u64 || seg_u64 > tlen_u64 - toff_u64 {
                 return Err(WasmError.trap_err(TrapCode.OutOfBoundsTableAccess, -1, "out of bounds table access"))
             }
+            let toff = toff_u64 as Int
             if es.uses_exprs {
                 var k = 0
                 while k < seg_len {
@@ -410,15 +460,23 @@ pub fn init_native_active_data(
                 return Err(WasmError.native_unavailable("native backend requires active data on memory 0"))
             }
             let (off_lo, _) = eval_native_const_expr(seg.offset_expr, vm, ctx)?
-            let off = (off_lo as UInt32) as Int
+            let is_m64 = vm.raw.memories.len() > 0 && vm.raw.memories[0].limits.is_memory64
+            let off_u64 = if is_m64 { off_lo } else { (off_lo as UInt32) as UInt64 }
             let seg_len = if len(seg.bytes) > 0 { len(seg.bytes) } else { seg.data_len }
-            if off < 0 || off > mem_bytes || seg_len > mem_bytes - off {
+            let mem_u64 = mem_bytes as UInt64
+            let seg_u64 = seg_len as UInt64
+            if off_u64 > mem_u64 || seg_u64 > mem_u64 - off_u64 {
                 return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, -1, "out of bounds memory access"))
             }
+            let off = off_u64 as Int
             if len(seg.bytes) > 0 {
                 ctx.write_mem(MemAddr.from(off), seg.bytes)
-            } else if seg_len > 0 && seg.file_off >= 0 && seg.file_off + seg_len <= len(wasm_bytes) {
-                native_mem_write_slice(raw_ctx, off, wasm_bytes, seg.file_off, seg_len)
+            } else if seg_len > 0 {
+                if seg.file_off >= 0 && seg.file_off + seg_len <= len(wasm_bytes) {
+                    native_mem_write_slice(raw_ctx, off, wasm_bytes, seg.file_off, seg_len)
+                } else {
+                    return Err(WasmError.native_unavailable("active data segment requires original module bytes"))
+                }
             }
             if want_record {
                 data_mem_offs.push(off)

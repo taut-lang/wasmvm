@@ -269,11 +269,101 @@ fn test_p1_03_amd64_jit_trapping_float_trunc_emits_checks() {
             slice.push(res.code_bytes[k])
             k += 1
         }
-        // Must call `ctx->trunc_sat_fn` (offset 208 = 0xD0), check `ctx->trap_code` (offset 80 = 0x50),
-        // and branch on non-zero trap (`0F 85` JNE) — NEVER emit a bare unchecked CVTT*2SI!
-        assert has_byte_seq(slice, [0xD0u8, 0x00u8, 0x00u8, 0x00u8])
-        assert has_byte_seq(slice, [0x50u8, 0x00u8, 0x00u8, 0x00u8])
-        assert has_byte_seq(slice, [0x0Fu8, 0x85u8])
+        // Must load exact kind (8+i -> `BE (8+i) 00 00 00`), call `ctx->trunc_sat_fn` (`49 8B 85 D0 00 00 00` + `FF D0`),
+        // then check `ctx->trap_code` (`49 8B 8D 50 00 00 00` + `48 85 C9` + `0F 85`)!
+        assert has_byte_seq(slice, [0xBEu8, (8 + i) as UInt8, 0x00u8, 0x00u8, 0x00u8])
+        assert has_byte_seq(slice, [0x49u8, 0x8Bu8, 0x85u8, 0xD0u8, 0x00u8, 0x00u8, 0x00u8])
+        assert has_byte_seq(slice, [0xFFu8, 0xD0u8])
+        assert has_byte_seq(slice, [0x49u8, 0x8Bu8, 0x8Du8, 0x50u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x85u8, 0xC9u8, 0x0Fu8, 0x85u8])
         i += 1
     }
+}
+
+@test
+fn test_r2_amd64_v128_physical_stack_alignment_and_internal_call_traps() {
+    // func 0 (callee): (param f64) (result i32) -> local.get 0; i32.trunc_f64_s
+    // func 1 (live v128 even stack): (param f64) (result i32) ->
+    //   v128.const 0; local.get 0; call 0; local.set 1; drop (v128); local.get 1
+    //   At `call 0`: live v128 = 2 physical words (EVEN!) -> NO `sub rsp, 8` pad, AND post-call trap check!
+    // func 2 (live v128 + i32 odd stack): (param f64) (result i32) ->
+    //   v128.const 0; i32.const 1; local.get 0; call 0; i32.add; local.set 1; drop (v128); local.get 1
+    //   At `call 0`: live v128 (2 words) + i32 (1 word) = 3 physical words (ODD!) -> MUST emit `sub rsp, 8` + `call` + `add rsp, 8` + post-call trap check!
+    let wasm_mod = bytes_from_u8s([
+            0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+            0x01u8, 0x06u8, 0x01u8, 0x60u8, 0x01u8, 0x7Cu8, 0x01u8, 0x7Fu8,
+            0x03u8, 0x04u8, 0x03u8, 0u8, 0u8, 0u8,
+            0x0Au8, 0x4Au8, 0x03u8,
+            // func 0: 5 bytes
+            0x05u8, 0x00u8, 0x20u8, 0x00u8, 0xAAu8, 0x0Bu8,
+            // func 1: 1 local i32 (idx 1) -> 31 bytes
+            0x1Fu8, 0x01u8, 0x01u8, 0x7Fu8,
+            0xFDu8, 0x0Cu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0x20u8, 0x00u8, 0x10u8, 0x00u8, 0x21u8, 0x01u8, 0x1Au8, 0x20u8, 0x01u8, 0x0Bu8,
+            // func 2: 1 local i32 (idx 1) -> 34 bytes
+            0x22u8, 0x01u8, 0x01u8, 0x7Fu8,
+            0xFDu8, 0x0Cu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0x41u8, 0x01u8, 0x20u8, 0x00u8, 0x10u8, 0x00u8, 0x6Au8, 0x21u8, 0x01u8, 0x1Au8, 0x20u8, 0x01u8, 0x0Bu8,
+    ])
+    let feats = FeatureSet.core3()
+    let unval = match decode_module(wasm_mod, feats, DecodeLimits.standard()) { Ok(u) => u, Err(_) => { assert false; return } }
+    let vm = match validate_module(unval, feats) { Ok(v) => v, Err(_) => { assert false; return } }
+    let res = compile_module_amd64_bytes(vm)
+    assert res.supported.len() == 3
+    assert res.supported[0] && res.supported[1] && res.supported[2]
+
+    // Extract func 1 and func 2 machine code slices
+    let f1_start = res.func_offsets[1]
+    let f1_end = res.func_offsets[2]
+    let f1_len = if f1_end > f1_start { f1_end - f1_start } else { 0 }
+    var s1 = Bytes.with_capacity(f1_len)
+    var k = f1_start
+    while k < f1_end {
+        s1.push(res.code_bytes[k])
+        k += 1
+    }
+
+    let f2_start = res.func_offsets[2]
+    let f2_end = len(res.code_bytes)
+    let f2_len = if f2_end > f2_start { f2_end - f2_start } else { 0 }
+    var s2 = Bytes.with_capacity(f2_len)
+    k = f2_start
+    while k < f2_end {
+        s2.push(res.code_bytes[k])
+        k += 1
+    }
+
+    // Func 1 has live v128 = 2 words (even): MUST NOT emit `sub rsp, 8` (`48 81 EC 08 00 00 00`),
+    // MUST emit `add rsp, 16` (`48 81 C4 10 00 00 00`) for `drop` of v128, AND MUST check `ctx->trap_code` after `call`!
+    assert !has_byte_seq(s1, [0x48u8, 0x81u8, 0xECu8, 0x08u8, 0x00u8, 0x00u8, 0x00u8])
+    assert has_byte_seq(s1, [0x48u8, 0x81u8, 0xC4u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8])
+    assert has_byte_seq(s1, [0x49u8, 0x8Bu8, 0x8Du8, 0x50u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x85u8, 0xC9u8, 0x0Fu8, 0x85u8])
+
+    // Func 2 has live v128 (2 words) + i32 (1 word) = 3 words (odd): MUST emit `sub rsp, 8` before `call` + `add rsp, 8` after,
+    // AND MUST check `ctx->trap_code` immediately after `call`!
+    assert has_byte_seq(s2, [0x48u8, 0x81u8, 0xECu8, 0x08u8, 0x00u8, 0x00u8, 0x00u8])
+    assert has_byte_seq(s2, [0x48u8, 0x81u8, 0xC4u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8])
+    assert has_byte_seq(s2, [0x49u8, 0x8Bu8, 0x8Du8, 0x50u8, 0x00u8, 0x00u8, 0x00u8, 0x48u8, 0x85u8, 0xC9u8, 0x0Fu8, 0x85u8])
+}
+
+@test
+fn test_r2_amd64_transitive_unsupported_callee_propagation() {
+    // func 0 calls func 1; func 1 calls func 2 (contains unsupported `memory.atomic.wait32`)
+    let wasm_mod = bytes_from_u8s([
+            0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+            0x01u8, 0x05u8, 0x01u8, 0x60u8, 0x00u8, 0x01u8, 0x7Fu8,
+            0x03u8, 0x04u8, 0x03u8, 0u8, 0u8, 0u8,
+            0x05u8, 0x04u8, 0x01u8, 0x03u8, 0x01u8, 0x01u8, // shared memory
+            0x0Au8, 0x18u8, 0x03u8,
+            0x04u8, 0x00u8, 0x10u8, 0x01u8, 0x0Bu8, // func 0: call 1
+            0x04u8, 0x00u8, 0x10u8, 0x02u8, 0x0Bu8, // func 1: call 2
+            0x0Cu8, 0x00u8, 0x41u8, 0u8, 0x41u8, 0u8, 0x42u8, 0u8, 0xFEu8, 0x01u8, 0x02u8, 0u8, 0x0Bu8, // func 2: wait32
+    ])
+    let feats = FeatureSet.core3().with(FEAT_THREADS)
+    let unval = match decode_module(wasm_mod, feats, DecodeLimits.standard()) { Ok(u) => u, Err(_) => { assert false; return } }
+    let vm = match validate_module(unval, feats) { Ok(v) => v, Err(_) => { assert false; return } }
+    let res = compile_module_amd64_bytes(vm)
+    assert res.supported.len() == 3
+    assert !res.supported[0]
+    assert !res.supported[1]
+    assert !res.supported[2]
 }

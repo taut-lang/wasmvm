@@ -476,6 +476,362 @@ pure fn text_to_bytes_spec(s Text) Bytes {
     out
 }
 
+fn exec_spec_common_cmd(
+    cmd_v JsonValue,
+    dir Text,
+    feats FeatureSet,
+    limits DecodeLimits,
+    store_cfg StoreConfig,
+    inout registry List[NamedInst],
+    inout defs List[NamedDef],
+    inout passed Int,
+    inout failed Int,
+    inout skipped Int,
+    inout fail_msgs List[Text],
+    max_fail_log Int,
+) Bool {
+    let ctype = match cmd_v.get_str("type") { Some(t) => t, None => "" }
+    let line_no = match cmd_v.get_int("line") { Some(l) => l, None => 0 }
+
+    if ctype == "module" {
+        let fname = match resolve_spec_wasm_file(cmd_v) {
+            Some(f) => f
+            None => {
+                skipped += 1
+                return true
+            }
+        }
+        let mname = match cmd_v.get_str("name") { Some(t) => t, None => "" }
+        let mpath = dir ++ "/" ++ fname
+        let mbytes = match fs.read_bytes(mpath) {
+            Ok(b) => b
+            Err(_) => {
+                failed += 1
+                if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} module read failed: {fname}") }
+                return true
+            }
+        }
+        match compile_and_instantiate_spec(mbytes, feats, limits, store_cfg, registry) {
+            Ok(my_idx) => {
+                let cur = registry[my_idx]
+                registry[my_idx] = NamedInst { name = mname, reg_as = "", inst = cur.inst, bindings = cur.bindings, active = true }
+                passed += 1
+            }
+            Err(e) => {
+                failed += 1
+                if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} module {fname}: {e.display()}") }
+            }
+        }
+        return true
+    }
+    if ctype == "module_definition" {
+        let fname = match resolve_spec_wasm_file(cmd_v) {
+            Some(f) => f
+            None => {
+                skipped += 1
+                return true
+            }
+        }
+        let mname = match cmd_v.get_str("name") { Some(t) => t, None => "" }
+        match fs.read_bytes(dir ++ "/" ++ fname) {
+            Ok(b) => {
+                match decode_module(b, feats, limits) {
+                    Ok(u) => match validate_module(u, feats) {
+                        Ok(_) => {
+                            defs.push(NamedDef { name = mname, bytes = b })
+                            passed += 1
+                        }
+                        Err(e) => {
+                            failed += 1
+                            if fail_msgs.len() < max_fail_log {
+                                fail_msgs.push(f"L{line_no} module_definition {fname}: {e.display()}")
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        failed += 1
+                        if fail_msgs.len() < max_fail_log {
+                            fail_msgs.push(f"L{line_no} module_definition {fname}: {e.display()}")
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                failed += 1
+                if fail_msgs.len() < max_fail_log {
+                    fail_msgs.push(f"L{line_no} module_definition read failed: {fname}")
+                }
+            }
+        }
+        return true
+    }
+    if ctype == "module_instance" {
+        let iname = match cmd_v.get_str("instance") { Some(t) => t, None => "" }
+        let dname = match cmd_v.get_str("module") { Some(t) => t, None => "" }
+        var found_def = -1
+        var di = defs.len() - 1
+        while di >= 0 {
+            if defs[di].name == dname {
+                found_def = di
+                break
+            }
+            di -= 1
+        }
+        if found_def < 0 {
+            failed += 1
+            if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} unknown module_definition {dname}") }
+        } else {
+            match compile_and_instantiate_spec(defs[found_def].bytes, feats, limits, store_cfg, registry) {
+                Ok(my_idx) => {
+                    let cur = registry[my_idx]
+                    registry[my_idx] = NamedInst { name = iname, reg_as = "", inst = cur.inst, bindings = cur.bindings, active = true }
+                    passed += 1
+                }
+                Err(e) => {
+                    failed += 1
+                    if fail_msgs.len() < max_fail_log {
+                        fail_msgs.push(f"L{line_no} module_instance {iname}: {e.display()}")
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if ctype == "register" {
+        let as_name = match cmd_v.get_str("as") { Some(t) => t, None => "" }
+        let idx = find_target_inst(registry, cmd_v.get_str("name"))
+        if idx >= 0 && idx < registry.len() {
+            let cur = registry[idx]
+            registry[idx] = NamedInst { name = cur.name, reg_as = as_name, inst = cur.inst, bindings = cur.bindings, active = cur.active }
+        }
+        return true
+    }
+    if ctype == "assert_invalid" || ctype == "assert_malformed" {
+        let fname_opt = if ctype == "assert_malformed" {
+            let mtype = match cmd_v.get_str("module_type") { Some(t) => t, None => "binary" }
+            if mtype == "binary" { cmd_v.get_str("filename") } else { None }
+        } else {
+            resolve_spec_wasm_file(cmd_v)
+        }
+        let fname = match fname_opt {
+            Some(f) => f
+            None => {
+                skipped += 1
+                return true
+            }
+        }
+        let mbytes = match fs.read_bytes(dir ++ "/" ++ fname) {
+            Ok(b) => b
+            Err(_) => {
+                skipped += 1
+                return true
+            }
+        }
+        var fail_phase = 0
+        var fail_err_opt Option[WasmError] = None
+        match decode_module(mbytes, feats, limits) {
+            Ok(unval) => match validate_module(unval, feats) {
+                Ok(_) => {}
+                Err(e) => {
+                    fail_phase = SPEC_PHASE_VALIDATE
+                    fail_err_opt = Some(e)
+                }
+            }
+            Err(e) => {
+                fail_phase = SPEC_PHASE_DECODE
+                fail_err_opt = Some(e)
+            }
+        }
+        match fail_err_opt {
+            Some(e) => {
+                if check_spec_compile_assertion(ctype, fail_phase, e) {
+                    passed += 1
+                } else {
+                    failed += 1
+                    if fail_msgs.len() < max_fail_log {
+                        fail_msgs.push(f"L{line_no} {ctype} wrong phase/kind (phase={fail_phase}): {fname} -> {e.display()}")
+                    }
+                }
+            }
+            None => {
+                failed += 1
+                if fail_msgs.len() < max_fail_log {
+                    fail_msgs.push(f"L{line_no} {ctype} unexpectedly succeeded: {fname}")
+                }
+            }
+        }
+        return true
+    }
+    if ctype == "assert_unlinkable" || ctype == "assert_uninstantiable" {
+        let fname = match resolve_spec_wasm_file(cmd_v) {
+            Some(f) => f
+            None => {
+                skipped += 1
+                return true
+            }
+        }
+        let mbytes = match fs.read_bytes(dir ++ "/" ++ fname) {
+            Ok(b) => b
+            Err(_) => {
+                skipped += 1
+                return true
+            }
+        }
+        let exp_txt = match cmd_v.get_str("text") { Some(t) => t, None => "" }
+        match compile_and_instantiate_spec_phased(mbytes, feats, limits, store_cfg, registry) {
+            Ok(_) => {
+                failed += 1
+                if fail_msgs.len() < max_fail_log {
+                    fail_msgs.push(f"L{line_no} {ctype} unexpectedly succeeded: {fname}")
+                }
+            }
+            Err((fail_phase, e)) => {
+                if check_spec_inst_assertion(ctype, fail_phase, e, exp_txt) {
+                    passed += 1
+                } else {
+                    failed += 1
+                    if fail_msgs.len() < max_fail_log {
+                        fail_msgs.push(f"L{line_no} {ctype} wrong phase/kind (phase={fail_phase}, exp='{exp_txt}'): {fname} -> {e.display()}")
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if ctype == "assert_return" || ctype == "assert_trap" || ctype == "assert_exhaustion"
+        || ctype == "assert_exception" || ctype == "action" {
+        let act = match cmd_v.get("action") { Some(a) => a, None => return true }
+        let atype = match act.get_str("type") { Some(t) => t, None => "" }
+        let field = match act.get_str("field") { Some(t) => t, None => "" }
+        let idx = find_target_inst(registry, act.get_str("module"))
+        if idx < 0 || idx >= registry.len() {
+            failed += 1
+            if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} no active module for {field}") }
+            return true
+        }
+        var cur_entry = registry[idx]
+        var cur_inst = cur_entry.inst
+
+        var eval_res Result[List[Value], WasmError] = Err(WasmError.link("unknown action"))
+        if atype == "invoke" {
+            var cargs List[Value] = []
+            if let Some(aarr) = act.get("args") {
+                var ai = 0
+                while ai < aarr.len() {
+                    if let Some(av) = aarr.at(ai) { cargs.push(parse_arg_json(av)) }
+                    ai += 1
+                }
+            }
+            match cur_inst.find_export_func(field) {
+                Some(fidx) => { eval_res = run_spec_call(cur_inst, cur_entry.bindings, fidx, cargs, registry) }
+                None => { eval_res = Err(WasmError.link(f"export `{field}` not found")) }
+            }
+        } else if atype == "get" {
+            sync_in(cur_inst, cur_entry.bindings, registry)
+            match cur_inst.find_export_global(field) {
+                Some(gidx) => {
+                    let g = cur_inst.globals[cur_inst.resolve_global(gidx.raw())]
+                    eval_res = Ok([Value { kind = g.val_ty.kind, lo = g.lo, hi = g.hi }])
+                }
+                None => { eval_res = Err(WasmError.link(f"global `{field}` not found")) }
+            }
+        }
+        registry[idx] = NamedInst { name = cur_entry.name, reg_as = cur_entry.reg_as, inst = cur_inst, bindings = cur_entry.bindings, active = cur_entry.active }
+
+        if ctype == "action" {
+            match eval_res {
+                Ok(_) => { passed += 1 }
+                Err(e) => {
+                    failed += 1
+                    if fail_msgs.len() < max_fail_log {
+                        fail_msgs.push(f"L{line_no} action {field} failed: {e.display()}")
+                    }
+                }
+            }
+        } else if ctype == "assert_trap" || ctype == "assert_exhaustion" || ctype == "assert_exception" {
+            let exp_txt = match cmd_v.get_str("text") { Some(t) => t, None => "" }
+            match eval_res {
+                Ok(_) => {
+                    failed += 1
+                    if fail_msgs.len() < max_fail_log {
+                        fail_msgs.push(f"L{line_no} {ctype} `{field}` did not trap")
+                    }
+                }
+                Err(e) => {
+                    if check_spec_action_assertion(ctype, e, exp_txt) {
+                        passed += 1
+                    } else {
+                        failed += 1
+                        if fail_msgs.len() < max_fail_log {
+                            fail_msgs.push(f"L{line_no} {ctype} `{field}` wrong error (exp='{exp_txt}', got={e.display()}, trap={e.trap.name()})")
+                        }
+                    }
+                }
+            }
+        } else {
+            // assert_return
+            match eval_res {
+                Ok(actuals) => {
+                    var exp_len = 0
+                    var matched = true
+                    if let Some(earr) = cmd_v.get("expected") {
+                        exp_len = earr.len()
+                        if actuals.len() != exp_len {
+                            matched = false
+                        } else {
+                            var k = 0
+                            while k < exp_len {
+                                if let Some(ev) = earr.at(k) {
+                                    if !value_matches_expected(actuals[k], ev) {
+                                        matched = false
+                                        break
+                                    }
+                                }
+                                k += 1
+                            }
+                        }
+                    } else if let Some(eith) = cmd_v.get("either") {
+                        // Relaxed SIMD top-level "either": array of alternative expected values (for 1-result invokes)
+                        exp_len = 1
+                        if actuals.len() != 1 {
+                            matched = false
+                        } else {
+                            matched = false
+                            var k = 0
+                            while k < eith.len() {
+                                if let Some(ev) = eith.at(k) {
+                                    if value_matches_expected(actuals[0], ev) {
+                                        matched = true
+                                        break
+                                    }
+                                }
+                                k += 1
+                            }
+                        }
+                    }
+                    if matched {
+                        passed += 1
+                    } else {
+                        failed += 1
+                        let got0 = if actuals.len() > 0 { actuals[0].lo } else { 0u64 }
+                        if fail_msgs.len() < max_fail_log {
+                            fail_msgs.push(f"L{line_no} assert_return `{field}` mismatch (len={actuals.len()}/{exp_len}, got0={got0})")
+                        }
+                    }
+                }
+                Err(e) => {
+                    failed += 1
+                    if fail_msgs.len() < max_fail_log {
+                        fail_msgs.push(f"L{line_no} assert_return `{field}` trapped: {e.display()}")
+                    }
+                }
+            }
+        }
+        return true
+    }
+    false
+}
+
 fn spectest_thread_worker(res_shm Int, cmd_idx Int, shared_shm Int, feats_bits Int) Int {
     if cmd_idx < 0 {
         shm_thread_done(res_shm)
@@ -484,6 +840,8 @@ fn spectest_thread_worker(res_shm Int, cmd_idx Int, shared_shm Int, feats_bits I
     let script_path = shm_copy_module_bytes(res_shm).to_text()
     var t_passed = 0
     var t_failed = 0
+    var t_skipped = 0
+    var t_fail_msgs List[Text] = []
     let ok_run = match fs.read_bytes(script_path) {
         Ok(raw_b) => match JsonValue.parse(raw_b.to_text()) {
             Ok(root) => match root.get("commands") {
@@ -494,6 +852,7 @@ fn spectest_thread_worker(res_shm Int, cmd_idx Int, shared_shm Int, feats_bits I
                         let limits = DecodeLimits.standard()
                         let store_cfg = StoreConfig.standard()
                         var reg List[NamedInst] = []
+                        var tdefs List[NamedDef] = []
                         let shared_mod = match cmd_v.get_str("shared_module") { Some(t) => t, None => "" }
                         if shared_mod != "" && shared_shm != 0 {
                             var si = cmd_idx - 1
@@ -531,103 +890,13 @@ fn spectest_thread_worker(res_shm Int, cmd_idx Int, shared_shm Int, feats_bits I
                             var ti = 0
                             while ti < tcmds.len() {
                                 if let Some(tc) = tcmds.at(ti) {
-                                    let ttype = match tc.get_str("type") { Some(t) => t, None => "" }
-                                    if ttype == "register" {
-                                        let as_name = match tc.get_str("as") { Some(t) => t, None => "" }
-                                        let ridx = find_target_inst(reg, tc.get_str("name"))
-                                        if ridx >= 0 && ridx < reg.len() {
-                                            let cur = reg[ridx]
-                                            reg[ridx] = NamedInst { name = cur.name, reg_as = as_name, inst = cur.inst, bindings = cur.bindings, active = cur.active }
-                                        }
-                                    } else if ttype == "module" {
-                                        let fname = match resolve_spec_wasm_file(tc) { Some(t) => t, None => "" }
-                                        let mname = match tc.get_str("name") { Some(t) => t, None => "" }
-                                        if !fname.is_empty() {
-                                            match fs.read_bytes(dir ++ "/" ++ fname) {
-                                                Ok(mbytes) => match compile_and_instantiate_spec(mbytes, feats, limits, store_cfg, reg) {
-                                                    Ok(my_idx) => {
-                                                        let cur = reg[my_idx]
-                                                        reg[my_idx] = NamedInst { name = mname, reg_as = "", inst = cur.inst, bindings = cur.bindings, active = true }
-                                                        t_passed += 1
-                                                    }
-                                                    Err(_) => { t_failed += 1 }
-                                                }
-                                                Err(_) => { t_failed += 1 }
-                                            }
-                                        }
-                                    } else if ttype == "action" || ttype == "assert_return" {
-                                        if let Some(act) = tc.get("action") {
-                                            let atype = match act.get_str("type") { Some(t) => t, None => "" }
-                                            let field = match act.get_str("field") { Some(t) => t, None => "" }
-                                            let aidx = find_target_inst(reg, act.get_str("module"))
-                                            if atype == "invoke" && aidx >= 0 && aidx < reg.len() {
-                                                var cargs List[Value] = []
-                                                if let Some(aarr) = act.get("args") {
-                                                    var ai = 0
-                                                    while ai < aarr.len() {
-                                                        if let Some(av) = aarr.at(ai) { cargs.push(parse_arg_json(av)) }
-                                                        ai += 1
-                                                    }
-                                                }
-                                                var cent = reg[aidx]
-                                                var cinst = cent.inst
-                                                if let Some(fidx) = cinst.find_export_func(field) {
-                                                    let res = run_spec_call(cinst, cent.bindings, fidx, cargs, reg)
-                                                    reg[aidx] = NamedInst { name = cent.name, reg_as = cent.reg_as, inst = cinst, bindings = cent.bindings, active = cent.active }
-                                                    if ttype == "assert_return" {
-                                                        match res {
-                                                            Ok(vals) => {
-                                                                var ok_m = true
-                                                                if let Some(exps) = tc.get("expected") {
-                                                                    if vals.len() != exps.len() {
-                                                                        ok_m = false
-                                                                    } else {
-                                                                        var ei = 0
-                                                                        while ei < vals.len() {
-                                                                            if let Some(ev) = exps.at(ei) {
-                                                                                if !value_matches_expected(vals[ei], ev) {
-                                                                                    ok_m = false
-                                                                                    break
-                                                                                }
-                                                                            }
-                                                                            ei += 1
-                                                                        }
-                                                                    }
-                                                                }
-                                                                if ok_m { t_passed += 1 } else { t_failed += 1 }
-                                                            }
-                                                            Err(_) => { t_failed += 1 }
-                                                        }
-                                                    }
-                                                } else {
-                                                    reg[aidx] = NamedInst { name = cent.name, reg_as = cent.reg_as, inst = cinst, bindings = cent.bindings, active = cent.active }
-                                                    if ttype == "assert_return" { t_failed += 1 }
-                                                }
-                                            }
-                                        }
-                                    } else if ttype == "assert_unlinkable" || ttype == "assert_uninstantiable" {
-                                        let fname = match resolve_spec_wasm_file(tc) { Some(t) => t, None => "" }
-                                        let exp_txt = match tc.get_str("text") { Some(t) => t, None => "" }
-                                        if !fname.is_empty() {
-                                            if let Ok(mbytes) = fs.read_bytes(dir ++ "/" ++ fname) {
-                                                match compile_and_instantiate_spec_phased(
-                                                    mbytes,
-                                                    feats,
-                                                    limits,
-                                                    store_cfg,
-                                                    reg
-                                                ) {
-                                                    Ok(_) => { t_failed += 1 }
-                                                    Err((phase, e)) => {
-                                                        if check_spec_inst_assertion(ttype, phase, e, exp_txt) {
-                                                            t_passed += 1
-                                                        } else {
-                                                            t_failed += 1
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
+                                    let handled = exec_spec_common_cmd(
+                                        tc, dir, feats, limits, store_cfg,
+                                        reg, tdefs, t_passed, t_failed, t_skipped, t_fail_msgs, 0
+                                    )
+                                    if !handled {
+                                        // Fail closed on any unsupported nested command inside a thread worker!
+                                        t_failed += 1
                                     }
                                 }
                                 ti += 1
@@ -694,114 +963,14 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
         let ctype = match cmd_v.get_str("type") { Some(t) => t, None => "" }
         let line_no = match cmd_v.get_int("line") { Some(l) => l, None => 0 }
 
-        if ctype == "module" {
-            let fname = match resolve_spec_wasm_file(cmd_v) {
-                Some(f) => f
-                None => {
-                    skipped += 1
-                    ci += 1
-                    continue
-                }
-            }
-            let mname = match cmd_v.get_str("name") { Some(t) => t, None => "" }
-            let mpath = dir ++ "/" ++ fname
-            let mbytes = match fs.read_bytes(mpath) {
-                Ok(b) => b
-                Err(_) => {
-                    failed += 1
-                    if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} module read failed: {fname}") }
-                    ci += 1; continue
-                }
-            }
-            match compile_and_instantiate_spec(mbytes, feats, limits, store_cfg, registry) {
-                Ok(my_idx) => {
-                    let cur = registry[my_idx]
-                    registry[my_idx] = NamedInst { name = mname, reg_as = "", inst = cur.inst, bindings = cur.bindings, active = true }
-                    passed += 1
-                }
-                Err(e) => {
-                    failed += 1
-                    if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} module {fname}: {e.display()}") }
-                }
-            }
-        } else if ctype == "module_definition" {
-            let fname = match resolve_spec_wasm_file(cmd_v) {
-                Some(f) => f
-                None => {
-                    skipped += 1
-                    ci += 1
-                    continue
-                }
-            }
-            let mname = match cmd_v.get_str("name") { Some(t) => t, None => "" }
-            match fs.read_bytes(dir ++ "/" ++ fname) {
-                Ok(b) => {
-                    match decode_module(b, feats, limits) {
-                        Ok(u) => match validate_module(u, feats) {
-                            Ok(_) => {
-                                defs.push(NamedDef { name = mname, bytes = b })
-                                passed += 1
-                            }
-                            Err(e) => {
-                                failed += 1
-                                if fail_msgs.len() < max_fail_log {
-                                    fail_msgs.push(f"L{line_no} module_definition {fname}: {e.display()}")
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            failed += 1
-                            if fail_msgs.len() < max_fail_log {
-                                fail_msgs.push(f"L{line_no} module_definition {fname}: {e.display()}")
-                            }
-                        }
-                    }
-                }
-                Err(_) => {
-                    failed += 1
-                    if fail_msgs.len() < max_fail_log {
-                        fail_msgs.push(f"L{line_no} module_definition read failed: {fname}")
-                    }
-                }
-            }
-        } else if ctype == "module_instance" {
-            let iname = match cmd_v.get_str("instance") { Some(t) => t, None => "" }
-            let dname = match cmd_v.get_str("module") { Some(t) => t, None => "" }
-            var found_def = -1
-            var di = defs.len() - 1
-            while di >= 0 {
-                if defs[di].name == dname {
-                    found_def = di
-                    break
-                }
-                di -= 1
-            }
-            if found_def < 0 {
-                failed += 1
-                if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} unknown module_definition {dname}") }
-            } else {
-                match compile_and_instantiate_spec(defs[found_def].bytes, feats, limits, store_cfg, registry) {
-                    Ok(my_idx) => {
-                        let cur = registry[my_idx]
-                        registry[my_idx] = NamedInst { name = iname, reg_as = "", inst = cur.inst, bindings = cur.bindings, active = true }
-                        passed += 1
-                    }
-                    Err(e) => {
-                        failed += 1
-                        if fail_msgs.len() < max_fail_log {
-                            fail_msgs.push(f"L{line_no} module_instance {iname}: {e.display()}")
-                        }
-                    }
-                }
-            }
-        } else if ctype == "register" {
-            let as_name = match cmd_v.get_str("as") { Some(t) => t, None => "" }
-            let idx = find_target_inst(registry, cmd_v.get_str("name"))
-            if idx >= 0 && idx < registry.len() {
-                let cur = registry[idx]
-                registry[idx] = NamedInst { name = cur.name, reg_as = as_name, inst = cur.inst, bindings = cur.bindings, active = cur.active }
-            }
-        } else if ctype == "thread" {
+        if exec_spec_common_cmd(
+            cmd_v, dir, feats, limits, store_cfg,
+            registry, defs, passed, failed, skipped, fail_msgs, max_fail_log
+        ) {
+            ci += 1
+            continue
+        }
+        if ctype == "thread" {
             // Spawn genuine concurrent OS thread sharing C11 atomic memory + POSIX futex wait/notify!
             let tname = match cmd_v.get_str("name") { Some(t) => t, None => "" }
             let shared_mod = match cmd_v.get_str("shared_module") { Some(t) => t, None => "" }
@@ -867,226 +1036,10 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
                 }
                 wi += 1
             }
-        } else if ctype == "assert_invalid" || ctype == "assert_malformed" {
-            let fname_opt = if ctype == "assert_malformed" {
-                let mtype = match cmd_v.get_str("module_type") { Some(t) => t, None => "binary" }
-                if mtype == "binary" { cmd_v.get_str("filename") } else { None }
-            } else {
-                resolve_spec_wasm_file(cmd_v)
-            }
-            let fname = match fname_opt {
-                Some(f) => f
-                None => {
-                    skipped += 1
-                    ci += 1
-                    continue
-                }
-            }
-            let mbytes = match fs.read_bytes(dir ++ "/" ++ fname) {
-                Ok(b) => b
-                Err(_) => {
-                    skipped += 1
-                    ci += 1
-                    continue
-                }
-            }
-            var fail_phase = 0
-            var fail_err_opt Option[WasmError] = None
-            match decode_module(mbytes, feats, limits) {
-                Ok(unval) => match validate_module(unval, feats) {
-                    Ok(_) => {}
-                    Err(e) => {
-                        fail_phase = SPEC_PHASE_VALIDATE
-                        fail_err_opt = Some(e)
-                    }
-                }
-                Err(e) => {
-                    fail_phase = SPEC_PHASE_DECODE
-                    fail_err_opt = Some(e)
-                }
-            }
-            match fail_err_opt {
-                Some(e) => {
-                    if check_spec_compile_assertion(ctype, fail_phase, e) {
-                        passed += 1
-                    } else {
-                        failed += 1
-                        if fail_msgs.len() < max_fail_log {
-                            fail_msgs.push(f"L{line_no} {ctype} wrong phase/kind (phase={fail_phase}): {fname} -> {e.display()}")
-                        }
-                    }
-                }
-                None => {
-                    failed += 1
-                    if fail_msgs.len() < max_fail_log {
-                        fail_msgs.push(f"L{line_no} {ctype} unexpectedly succeeded: {fname}")
-                    }
-                }
-            }
-        } else if ctype == "assert_unlinkable" || ctype == "assert_uninstantiable" {
-            let fname = match resolve_spec_wasm_file(cmd_v) {
-                Some(f) => f
-                None => {
-                    skipped += 1
-                    ci += 1
-                    continue
-                }
-            }
-            let mbytes = match fs.read_bytes(dir ++ "/" ++ fname) {
-                Ok(b) => b
-                Err(_) => {
-                    skipped += 1
-                    ci += 1
-                    continue
-                }
-            }
-            let exp_txt = match cmd_v.get_str("text") { Some(t) => t, None => "" }
-            match compile_and_instantiate_spec_phased(mbytes, feats, limits, store_cfg, registry) {
-                Ok(_) => {
-                    failed += 1
-                    if fail_msgs.len() < max_fail_log {
-                        fail_msgs.push(f"L{line_no} {ctype} unexpectedly succeeded: {fname}")
-                    }
-                }
-                Err((fail_phase, e)) => {
-                    if check_spec_inst_assertion(ctype, fail_phase, e, exp_txt) {
-                        passed += 1
-                    } else {
-                        failed += 1
-                        if fail_msgs.len() < max_fail_log {
-                            fail_msgs.push(f"L{line_no} {ctype} wrong phase/kind (phase={fail_phase}, exp='{exp_txt}'): {fname} -> {e.display()}")
-                        }
-                    }
-                }
-            }
-        } else if ctype == "assert_return" || ctype == "assert_trap" || ctype == "assert_exhaustion"
-            || ctype == "assert_exception" || ctype == "action" {
-            let act = match cmd_v.get("action") { Some(a) => a, None => { ci += 1; continue } }
-            let atype = match act.get_str("type") { Some(t) => t, None => "" }
-            let field = match act.get_str("field") { Some(t) => t, None => "" }
-            let idx = find_target_inst(registry, act.get_str("module"))
-            if idx < 0 || idx >= registry.len() {
-                failed += 1
-                if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} no active module for {field}") }
-                ci += 1; continue
-            }
-            var cur_entry = registry[idx]
-            var cur_inst = cur_entry.inst
-
-            var eval_res Result[List[Value], WasmError] = Err(WasmError.link("unknown action"))
-            if atype == "invoke" {
-                var cargs List[Value] = []
-                if let Some(aarr) = act.get("args") {
-                    var ai = 0
-                    while ai < aarr.len() {
-                        if let Some(av) = aarr.at(ai) { cargs.push(parse_arg_json(av)) }
-                        ai += 1
-                    }
-                }
-                match cur_inst.find_export_func(field) {
-                    Some(fidx) => { eval_res = run_spec_call(cur_inst, cur_entry.bindings, fidx, cargs, registry) }
-                    None => { eval_res = Err(WasmError.link(f"export `{field}` not found")) }
-                }
-            } else if atype == "get" {
-                sync_in(cur_inst, cur_entry.bindings, registry)
-                match cur_inst.find_export_global(field) {
-                    Some(gidx) => {
-                        let g = cur_inst.globals[cur_inst.resolve_global(gidx.raw())]
-                        eval_res = Ok([Value { kind = g.val_ty.kind, lo = g.lo, hi = g.hi }])
-                    }
-                    None => { eval_res = Err(WasmError.link(f"global `{field}` not found")) }
-                }
-            }
-            registry[idx] = NamedInst { name = cur_entry.name, reg_as = cur_entry.reg_as, inst = cur_inst, bindings = cur_entry.bindings, active = cur_entry.active }
-
-            if ctype == "action" {
-                match eval_res {
-                    Ok(_) => { passed += 1 }
-                    Err(e) => {
-                        failed += 1
-                        if fail_msgs.len() < max_fail_log {
-                            fail_msgs.push(f"L{line_no} action {field} failed: {e.display()}")
-                        }
-                    }
-                }
-            } else if ctype == "assert_trap" || ctype == "assert_exhaustion" || ctype == "assert_exception" {
-                let exp_txt = match cmd_v.get_str("text") { Some(t) => t, None => "" }
-                match eval_res {
-                    Ok(_) => {
-                        failed += 1
-                        if fail_msgs.len() < max_fail_log {
-                            fail_msgs.push(f"L{line_no} {ctype} `{field}` did not trap")
-                        }
-                    }
-                    Err(e) => {
-                        if check_spec_action_assertion(ctype, e, exp_txt) {
-                            passed += 1
-                        } else {
-                            failed += 1
-                            if fail_msgs.len() < max_fail_log {
-                                fail_msgs.push(f"L{line_no} {ctype} `{field}` wrong error (exp='{exp_txt}', got={e.display()}, trap={e.trap.name()})")
-                            }
-                        }
-                    }
-                }
-            } else {
-                // assert_return
-                match eval_res {
-                    Ok(actuals) => {
-                        var exp_len = 0
-                        var matched = true
-                        if let Some(earr) = cmd_v.get("expected") {
-                            exp_len = earr.len()
-                            if actuals.len() != exp_len {
-                                matched = false
-                            } else {
-                                var k = 0
-                                while k < exp_len {
-                                    if let Some(ev) = earr.at(k) {
-                                        if !value_matches_expected(actuals[k], ev) {
-                                            matched = false
-                                            break
-                                        }
-                                    }
-                                    k += 1
-                                }
-                            }
-                        } else if let Some(eith) = cmd_v.get("either") {
-                            // Relaxed SIMD top-level "either": array of alternative expected values (for 1-result invokes)
-                            exp_len = 1
-                            if actuals.len() != 1 {
-                                matched = false
-                            } else {
-                                matched = false
-                                var k = 0
-                                while k < eith.len() {
-                                    if let Some(ev) = eith.at(k) {
-                                        if value_matches_expected(actuals[0], ev) {
-                                            matched = true
-                                            break
-                                        }
-                                    }
-                                    k += 1
-                                }
-                            }
-                        }
-                        if matched {
-                            passed += 1
-                        } else {
-                            failed += 1
-                            let got0 = if actuals.len() > 0 { actuals[0].lo } else { 0u64 }
-                            if fail_msgs.len() < max_fail_log {
-                                fail_msgs.push(f"L{line_no} assert_return `{field}` mismatch (len={actuals.len()}/{exp_len}, got0={got0})")
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        failed += 1
-                        if fail_msgs.len() < max_fail_log {
-                            fail_msgs.push(f"L{line_no} assert_return `{field}` trapped: {e.display()}")
-                        }
-                    }
-                }
+        } else {
+            failed += 1
+            if fail_msgs.len() < max_fail_log {
+                fail_msgs.push(f"L{line_no} unsupported spec command `{ctype}`")
             }
         }
         ci += 1
