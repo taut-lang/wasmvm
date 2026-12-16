@@ -1,0 +1,492 @@
+// Hardening Regression Tests for WASI Preview 2/3 Host-Produced Stream Pumps (`R2/R3 Item 20`, `R4 Item 3`).
+
+import std.collections
+import std.os.fs
+import std.os.net
+import std.sync
+import std.testing
+import wasmvm.wasm.{Value, FeatureSet, WasmError, HostFd, NO_FUNC}
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.engine.state.{Instance, StoreConfig}
+import wasmvm.engine.execute.{instantiate_no_start}
+import wasmvm.platform.native.{host_tcp_shutdown_write, host_tcp_close_reset, host_tcp_has_readable}
+
+pure fn make_pump_test_tcp_sock(fd Int) CmTcpSocket {
+    CmTcpSocket {
+        family = 0, state = TCP_ST_CONNECTED, fd = fd,
+        local_addr = cm_zero_sock_addr(false), remote_addr = cm_zero_sock_addr(false),
+        pending_err = -1, backlog = 0u64, keep_alive_enabled = false, keep_alive_idle_ns = 0u64,
+        keep_alive_interval_ns = 0u64, keep_alive_count = 0u32, hop_limit = 64u8,
+        rcv_buf_size = 65536u64, snd_buf_size = 65536u64, rx_shutdown = false, local_rx_shutdown = false,
+        tx_shutdown = false, peer_idx = -1, active_refs = 1, send_started = false, receive_started = false,
+        bytes_sent = 0i64, bytes_recvd = 0i64,
+    }
+}
+
+fn make_pump_test_instance() Result[Instance, WasmError] {
+    var empty_mod = Bytes.with_capacity(14)
+    empty_mod.push(0x00u8); empty_mod.push(0x61u8); empty_mod.push(0x73u8); empty_mod.push(0x6Du8)
+    empty_mod.push(0x01u8); empty_mod.push(0x00u8); empty_mod.push(0x00u8); empty_mod.push(0x00u8)
+    empty_mod.push(0x05u8); empty_mod.push(0x03u8); empty_mod.push(0x01u8); empty_mod.push(0x00u8); empty_mod.push(0x04u8)
+    let feats = FeatureSet.core3()
+    let u = decode_module(empty_mod, feats, DecodeLimits.standard())?
+    let vm = validate_module(u, feats)?
+    instantiate_no_start(vm, StoreConfig.standard())
+}
+
+// --- R2/R3 Item 20: Transferred guest AND host-produced readable streams retire handles, pump data, resolve BOTH futures & drop refs to 0 ---
+@test
+fn test_wasi_p23_r2_item20_transferred_stream_handles_retired() {
+    let dir = "/tmp/wasmvm_p23_r2_item20_handle_test"
+    discard fs.remove_dir_all(dir)
+    assert fs.mkdir_all(dir)
+
+    var cfg = ComponentRunConfig.sandboxed(["test"])
+    cfg.max_handles = 16
+    cfg.capture_stdio = true
+    cfg.preopens = [(".", dir, false)]
+    var inst = match make_pump_test_instance() { Ok(i) => i, Err(e) => { panic(e.display()); return } }
+    var rt = ComponentRuntime.new(cfg, NO_FUNC)
+
+    // Open a writable file descriptor for descriptor.write-via-stream cycles
+    let fh = match fs.openat(fs.AT_FDCWD, dir ++ "/out.bin", fs.O_RDWR | fs.O_CREAT | fs.O_TRUNC, 420) { Ok(f) => f, Err(_) => -1 }
+    assert fh >= 0
+    let didx = rt.fs_descs.len()
+    rt.fs_descs.push(CmFsDesc { open = true, is_dir = false, read_only = false, host_fd = HostFd.from(fh), host_path = dir ++ "/out.bin", guest_path = "out.bin" })
+    let dh = match rt.alloc_handle(HK_FS_DESC, didx) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    let base_live = rt.live_handles
+
+    // Part A: Run 32 cycles (> max_handles = 16!) transferring guest-created readable streams into stdout and filesystem sinks!
+    var c = 0
+    while c < 32 {
+        let sp1 = match rt.new_stream_pair() { Ok(v) => v, Err(e) => { panic(f"cycle {c} stdout stream alloc failed: {e.display()}"); return } }
+        let rh1 = (sp1 & 0xFFFFFFFFu64).as(Int)
+        let wh1 = ((sp1 >> 32) & 0xFFFFFFFFu64).as(Int)
+        let f1_res = match rt.dispatch(
+            "wasi:cli/stdout@0.3.0",
+            "write-via-stream",
+            [Value.i32(rh1.wrapping_as(Int32))],
+            inst
+        ) {
+            Ok(v) => v
+            Err(e) => {
+                panic(f"cycle {c} stdout write-via-stream failed: {e.display()}")
+                return
+            }
+        }
+        assert !rt.h_alive[rh1]
+        let f1_h = (f1_res[0].lo.wrapping_as(UInt32)).as(Int)
+        assert rt.dispatch("$root", "[stream-drop-writable-u8]", [Value.i32(wh1.wrapping_as(Int32))], inst).is_ok()
+        assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(f1_h.wrapping_as(Int32))], inst).is_ok()
+
+        let sp2 = match rt.new_stream_pair() { Ok(v) => v, Err(e) => { panic(f"cycle {c} fs stream alloc failed: {e.display()}"); return } }
+        let rh2 = (sp2 & 0xFFFFFFFFu64).as(Int)
+        let wh2 = ((sp2 >> 32) & 0xFFFFFFFFu64).as(Int)
+        let f2_res = match rt.dispatch(
+            "wasi:filesystem/types@0.3.0",
+            "[method]descriptor.write-via-stream",
+            [Value.i32(dh.wrapping_as(Int32)), Value.i32(rh2.wrapping_as(Int32)), Value.i64(0i64)],
+            inst
+        ) {
+            Ok(v) => v
+            Err(e) => {
+                panic(f"cycle {c} fs write-via-stream failed: {e.display()}")
+                return
+            }
+        }
+        assert !rt.h_alive[rh2]
+        let f2_h = (f2_res[0].lo.wrapping_as(UInt32)).as(Int)
+        assert rt.dispatch("$root", "[stream-drop-writable-u8]", [Value.i32(wh2.wrapping_as(Int32))], inst).is_ok()
+        assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(f2_h.wrapping_as(Int32))], inst).is_ok()
+        c += 1
+    }
+    assert rt.live_handles == base_live
+
+    // Part B (R3 Item 8): Host-produced `tcp-socket.receive` transferred into `stdout`, `fs`, AND `tcp-socket.send`!
+    // 1) `tcp-socket.receive` -> `stdout.write-via-stream`
+    let l1 = net.raw_tcp_listen("127.0.0.1:0"); assert l1 >= 0
+    let p1 = net.raw_tcp_local_port(l1); assert p1 > 0
+    let peer1 = net.raw_tcp_connect(f"127.0.0.1:{p1}"); assert peer1 >= 0
+    let srv1 = net.raw_tcp_accept(l1); assert srv1 >= 0
+    net.raw_close(l1)
+    discard net.raw_set_nonblocking(srv1, true)
+    assert net.raw_write(peer1, Bytes.from_text("tcp-to-stdout")) == 13
+    net.raw_close(peer1)
+
+    let sidx1 = rt.sockets_tcp.len()
+    rt.sockets_tcp.push(make_pump_test_tcp_sock(srv1))
+    let sh1 = match rt.alloc_handle(HK_TCP_SOCK, sidx1) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    assert rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.receive",
+        [Value.i32(sh1.wrapping_as(Int32)), Value.i32(256i32)],
+        inst
+    ).is_ok()
+    let recv_sh1 = match inst.memories[0].load_u32(256u64, 0u64, -1) { Ok(v) => v.as(Int), Err(_) => 0 }
+    let recv_fh1 = match inst.memories[0].load_u32(260u64, 0u64, -1) { Ok(v) => v.as(Int), Err(_) => 0 }
+    assert rt.sockets_tcp[sidx1].active_refs == 2
+    let out_f1_res = match rt.dispatch(
+        "wasi:cli/stdout@0.3.0",
+        "write-via-stream",
+        [Value.i32(recv_sh1.wrapping_as(Int32))],
+        inst
+    ) {
+        Ok(v) => v, Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    let out_fh1 = (out_f1_res[0].lo.wrapping_as(UInt32)).as(Int)
+    assert !rt.h_alive[recv_sh1]
+    var polls = 0
+    while polls < 100 && (!rt.futures[rt.h_idx[recv_fh1]].ready || !rt.futures[rt.h_idx[out_fh1]].ready) {
+        discard rt.poll_pending_io(inst)
+        sync.sleep_ms(1)
+        polls += 1
+    }
+    assert rt.futures[rt.h_idx[recv_fh1]].ready && rt.futures[rt.h_idx[recv_fh1]].val_bytes[0] == 0u8
+    assert rt.futures[rt.h_idx[out_fh1]].ready && rt.futures[rt.h_idx[out_fh1]].val_byte == 0u8
+    assert rt.stdout_captured.to_text() == "tcp-to-stdout"
+    assert rt.sockets_tcp[sidx1].active_refs == 1
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(recv_fh1.wrapping_as(Int32))], inst).is_ok()
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(out_fh1.wrapping_as(Int32))], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sh1.wrapping_as(Int32))], inst).is_ok()
+    assert rt.sockets_tcp[sidx1].active_refs == 0 && rt.sockets_tcp[sidx1].fd == -1
+
+    // 2) `tcp-socket.receive` -> `descriptor.write-via-stream`
+    let l2 = net.raw_tcp_listen("127.0.0.1:0"); assert l2 >= 0
+    let p2 = net.raw_tcp_local_port(l2); assert p2 > 0
+    let peer2 = net.raw_tcp_connect(f"127.0.0.1:{p2}"); assert peer2 >= 0
+    let srv2 = net.raw_tcp_accept(l2); assert srv2 >= 0
+    net.raw_close(l2)
+    discard net.raw_set_nonblocking(srv2, true)
+    assert net.raw_write(peer2, Bytes.from_text("tcp-to-file")) == 11
+    net.raw_close(peer2)
+
+    let sidx2 = rt.sockets_tcp.len()
+    rt.sockets_tcp.push(make_pump_test_tcp_sock(srv2))
+    let sh2 = match rt.alloc_handle(HK_TCP_SOCK, sidx2) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    assert rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.receive",
+        [Value.i32(sh2.wrapping_as(Int32)), Value.i32(256i32)],
+        inst
+    ).is_ok()
+    let recv_sh2 = match inst.memories[0].load_u32(256u64, 0u64, -1) { Ok(v) => v.as(Int), Err(_) => 0 }
+    let recv_fh2 = match inst.memories[0].load_u32(260u64, 0u64, -1) { Ok(v) => v.as(Int), Err(_) => 0 }
+    let fs_f2_res = match rt.dispatch(
+        "wasi:filesystem/types@0.3.0",
+        "[method]descriptor.write-via-stream",
+        [Value.i32(dh.wrapping_as(Int32)), Value.i32(recv_sh2.wrapping_as(Int32)), Value.i64(0i64)],
+        inst
+    ) {
+        Ok(v) => v, Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    let fs_fh2 = (fs_f2_res[0].lo.wrapping_as(UInt32)).as(Int)
+    assert !rt.h_alive[recv_sh2]
+    polls = 0
+    while polls < 100 && (!rt.futures[rt.h_idx[recv_fh2]].ready || !rt.futures[rt.h_idx[fs_fh2]].ready) {
+        discard rt.poll_pending_io(inst)
+        sync.sleep_ms(1)
+        polls += 1
+    }
+    assert rt.futures[rt.h_idx[recv_fh2]].ready && rt.futures[rt.h_idx[recv_fh2]].val_bytes[0] == 0u8
+    assert rt.futures[rt.h_idx[fs_fh2]].ready && rt.futures[rt.h_idx[fs_fh2]].val_bytes[0] == 0u8
+    assert rt.sockets_tcp[sidx2].active_refs == 1
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(recv_fh2.wrapping_as(Int32))], inst).is_ok()
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(fs_fh2.wrapping_as(Int32))], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sh2.wrapping_as(Int32))], inst).is_ok()
+    assert rt.sockets_tcp[sidx2].active_refs == 0 && rt.sockets_tcp[sidx2].fd == -1
+    let fcontent = match fs.read_bytes(dir ++ "/out.bin") { Ok(b) => b.to_text(), Err(_) => "" }
+    assert fcontent == "tcp-to-file"
+
+    // 3) `tcp-socket.receive` -> `tcp-socket.send` (full TCP-to-TCP host pump splice!)
+    let l3a = net.raw_tcp_listen("127.0.0.1:0"); let p3a = net.raw_tcp_local_port(l3a)
+    let peer_in = net.raw_tcp_connect(f"127.0.0.1:{p3a}"); let sock_in_fd = net.raw_tcp_accept(l3a); net.raw_close(l3a)
+    let l3b = net.raw_tcp_listen("127.0.0.1:0"); let p3b = net.raw_tcp_local_port(l3b)
+    let sock_out_fd = net.raw_tcp_connect(f"127.0.0.1:{p3b}"); let peer_out = net.raw_tcp_accept(l3b); net.raw_close(l3b)
+    discard net.raw_set_nonblocking(sock_in_fd, true)
+    discard net.raw_set_nonblocking(sock_out_fd, true)
+    assert net.raw_write(peer_in, Bytes.from_text("tcp-proxy-ok")) == 12
+    net.raw_close(peer_in)
+
+    let sin_idx = rt.sockets_tcp.len()
+    rt.sockets_tcp.push(make_pump_test_tcp_sock(sock_in_fd))
+    let sout_idx = rt.sockets_tcp.len()
+    rt.sockets_tcp.push(make_pump_test_tcp_sock(sock_out_fd))
+    let sin_h = match rt.alloc_handle(HK_TCP_SOCK, sin_idx) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    let sout_h = match rt.alloc_handle(HK_TCP_SOCK, sout_idx) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    assert rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.receive",
+        [Value.i32(sin_h.wrapping_as(Int32)), Value.i32(256i32)],
+        inst
+    ).is_ok()
+    let recv_sh3 = match inst.memories[0].load_u32(256u64, 0u64, -1) { Ok(v) => v.as(Int), Err(_) => 0 }
+    let recv_fh3 = match inst.memories[0].load_u32(260u64, 0u64, -1) { Ok(v) => v.as(Int), Err(_) => 0 }
+    let send_f3_res = match rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.send",
+        [Value.i32(sout_h.wrapping_as(Int32)), Value.i32(recv_sh3.wrapping_as(Int32))],
+        inst
+    ) {
+        Ok(v) => v, Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    let send_fh3 = (send_f3_res[0].lo.wrapping_as(UInt32)).as(Int)
+    assert !rt.h_alive[recv_sh3]
+    polls = 0
+    while polls < 100 && (!rt.futures[rt.h_idx[recv_fh3]].ready || !rt.futures[rt.h_idx[send_fh3]].ready) {
+        discard rt.poll_pending_io(inst)
+        sync.sleep_ms(1)
+        polls += 1
+    }
+    assert rt.futures[rt.h_idx[recv_fh3]].ready && rt.futures[rt.h_idx[recv_fh3]].val_bytes[0] == 0u8
+    assert rt.futures[rt.h_idx[send_fh3]].ready && rt.futures[rt.h_idx[send_fh3]].val_bytes[0] == 0u8
+    assert rt.sockets_tcp[sin_idx].active_refs == 1 && rt.sockets_tcp[sout_idx].active_refs == 1
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(recv_fh3.wrapping_as(Int32))], inst).is_ok()
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(send_fh3.wrapping_as(Int32))], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sin_h.wrapping_as(Int32))], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sout_h.wrapping_as(Int32))], inst).is_ok()
+    assert rt.sockets_tcp[sin_idx].active_refs == 0 && rt.sockets_tcp[sout_idx].active_refs == 0
+    let got_proxy = net.raw_read(peer_out, 64)
+    net.raw_close(peer_out)
+    assert got_proxy.to_text() == "tcp-proxy-ok"
+
+    // 4a) R5 RFC 9293 §3.6.1: Destination peer half-closes (`shutdown(SHUT_WR)`) while source is idle ->
+    // pump MUST stay alive (NOT abort on receive EOF!) and deliver subsequent bytes cleanly!
+    let l4a = net.raw_tcp_listen("127.0.0.1:0"); let p4a = net.raw_tcp_local_port(l4a)
+    let peer_in4 = net.raw_tcp_connect(f"127.0.0.1:{p4a}"); let sock_in4 = net.raw_tcp_accept(l4a); net.raw_close(l4a)
+    let l4b = net.raw_tcp_listen("127.0.0.1:0"); let p4b = net.raw_tcp_local_port(l4b)
+    let sock_out4 = net.raw_tcp_connect(f"127.0.0.1:{p4b}"); let peer_out4 = net.raw_tcp_accept(l4b); net.raw_close(l4b)
+    discard net.raw_set_nonblocking(sock_in4, true)
+    discard net.raw_set_nonblocking(sock_out4, true)
+    let sin4 = rt.sockets_tcp.len(); rt.sockets_tcp.push(make_pump_test_tcp_sock(sock_in4))
+    let sout4 = rt.sockets_tcp.len(); rt.sockets_tcp.push(make_pump_test_tcp_sock(sock_out4))
+    let sin4_h = match rt.alloc_handle(HK_TCP_SOCK, sin4) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    let sout4_h = match rt.alloc_handle(HK_TCP_SOCK, sout4) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    assert rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.receive",
+        [Value.i32(sin4_h.wrapping_as(Int32)), Value.i32(256i32)],
+        inst
+    ).is_ok()
+    let rsh4 = match inst.memories[0].load_u32(256u64, 0u64, -1) { Ok(v) => v.as(Int), Err(_) => 0 }
+    let rfh4 = match inst.memories[0].load_u32(260u64, 0u64, -1) { Ok(v) => v.as(Int), Err(_) => 0 }
+    let sfh4 = match rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.send",
+        [Value.i32(sout4_h.wrapping_as(Int32)), Value.i32(rsh4.wrapping_as(Int32))],
+        inst
+    ) {
+        Ok(v) => (v[0].lo.wrapping_as(UInt32)).as(Int), Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    assert host_tcp_shutdown_write(peer_out4)
+    polls = 0
+    while polls < 100 && !host_tcp_has_readable(sock_out4) {
+        sync.sleep_ms(1)
+        polls += 1
+    }
+    assert host_tcp_has_readable(sock_out4)
+    discard rt.poll_pending_io(inst)
+    assert !rt.futures[rt.h_idx[rfh4]].ready && !rt.futures[rt.h_idx[sfh4]].ready
+    assert net.raw_write(peer_in4, Bytes.from_text("half-close-ok")) == 13
+    net.raw_close(peer_in4)
+    polls = 0
+    while polls < 100 && (!rt.futures[rt.h_idx[rfh4]].ready || !rt.futures[rt.h_idx[sfh4]].ready) {
+        discard rt.poll_pending_io(inst); sync.sleep_ms(1); polls += 1
+    }
+    assert rt.futures[rt.h_idx[rfh4]].ready && rt.futures[rt.h_idx[rfh4]].val_bytes[0] == 0u8
+    assert rt.futures[rt.h_idx[sfh4]].ready && rt.futures[rt.h_idx[sfh4]].val_bytes[0] == 0u8
+    assert rt.sockets_tcp[sin4].active_refs == 1 && rt.sockets_tcp[sout4].active_refs == 1
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(rfh4.wrapping_as(Int32))], inst).is_ok()
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(sfh4.wrapping_as(Int32))], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sin4_h.wrapping_as(Int32))], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sout4_h.wrapping_as(Int32))], inst).is_ok()
+    assert rt.sockets_tcp[sin4].active_refs == 0 && rt.sockets_tcp[sout4].active_refs == 0
+    let got_hc = net.raw_read(peer_out4, 64)
+    net.raw_close(peer_out4)
+    assert got_hc.to_text() == "half-close-ok"
+
+    // 4b) R4/R5 Item 2: Idle TCP source + destination peer aborts with TCP RST (even with unread data in recv buffer)!
+    let l4c = net.raw_tcp_listen("127.0.0.1:0"); let p4c = net.raw_tcp_local_port(l4c)
+    let peer_in4b = net.raw_tcp_connect(f"127.0.0.1:{p4c}"); let sock_in4b = net.raw_tcp_accept(l4c); net.raw_close(l4c)
+    let l4d = net.raw_tcp_listen("127.0.0.1:0"); let p4d = net.raw_tcp_local_port(l4d)
+    let sock_out4b = net.raw_tcp_connect(f"127.0.0.1:{p4d}"); let peer_out4b = net.raw_tcp_accept(l4d); net.raw_close(l4d)
+    discard net.raw_set_nonblocking(sock_in4b, true)
+    discard net.raw_set_nonblocking(sock_out4b, true)
+    let sin4b = rt.sockets_tcp.len(); rt.sockets_tcp.push(make_pump_test_tcp_sock(sock_in4b))
+    let sout4b = rt.sockets_tcp.len(); rt.sockets_tcp.push(make_pump_test_tcp_sock(sock_out4b))
+    let sin4b_h = match rt.alloc_handle(HK_TCP_SOCK, sin4b) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    let sout4b_h = match rt.alloc_handle(HK_TCP_SOCK, sout4b) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    assert rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.receive",
+        [Value.i32(sin4b_h.wrapping_as(Int32)), Value.i32(256i32)],
+        inst
+    ).is_ok()
+    let rsh4b = match inst.memories[0].load_u32(256u64, 0u64, -1) { Ok(v) => v.as(Int), Err(_) => 0 }
+    let rfh4b = match inst.memories[0].load_u32(260u64, 0u64, -1) { Ok(v) => v.as(Int), Err(_) => 0 }
+    let sfh4b = match rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.send",
+        [Value.i32(sout4b_h.wrapping_as(Int32)), Value.i32(rsh4b.wrapping_as(Int32))],
+        inst
+    ) {
+        Ok(v) => (v[0].lo.wrapping_as(UInt32)).as(Int), Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    assert net.raw_write(peer_out4b, Bytes.from_text("unread")) == 6
+    polls = 0
+    while polls < 100 && !host_tcp_has_readable(sock_out4b) {
+        sync.sleep_ms(1)
+        polls += 1
+    }
+    assert host_tcp_has_readable(sock_out4b)
+    host_tcp_close_reset(peer_out4b)
+    polls = 0
+    while polls < 100 && (!rt.futures[rt.h_idx[rfh4b]].ready || !rt.futures[rt.h_idx[sfh4b]].ready) {
+        discard rt.poll_pending_io(inst); sync.sleep_ms(1); polls += 1
+    }
+    assert rt.futures[rt.h_idx[rfh4b]].ready && rt.futures[rt.h_idx[rfh4b]].val_bytes[0] == 0u8
+    assert rt.futures[rt.h_idx[sfh4b]].ready && rt.futures[rt.h_idx[sfh4b]].val_bytes[0] == 1u8
+        && rt.futures[rt.h_idx[sfh4b]].val_bytes[4] == P3_SOCK_ERR_CONN_RESET
+    assert rt.sockets_tcp[sin4b].active_refs == 1 && rt.sockets_tcp[sout4b].active_refs == 1
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(rfh4b.wrapping_as(Int32))], inst).is_ok()
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(sfh4b.wrapping_as(Int32))], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sin4b_h.wrapping_as(Int32))], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sout4b_h.wrapping_as(Int32))], inst).is_ok()
+    assert rt.sockets_tcp[sin4b].active_refs == 0 && rt.sockets_tcp[sout4b].active_refs == 0
+    net.raw_close(peer_in4b)
+
+    // 5) R4 Item 3: Sustained OS `EAGAIN` backpressure retention on TCP pump (MUST NOT fail with CONN_RESET!).
+    let l5a = net.raw_tcp_listen("127.0.0.1:0"); let p5a = net.raw_tcp_local_port(l5a)
+    let peer_in5 = net.raw_tcp_connect(f"127.0.0.1:{p5a}"); let sock_in5 = net.raw_tcp_accept(l5a); net.raw_close(l5a)
+    let l5b = net.raw_tcp_listen("127.0.0.1:0"); let p5b = net.raw_tcp_local_port(l5b)
+    let sock_out5 = net.raw_tcp_connect(f"127.0.0.1:{p5b}"); let peer_out5 = net.raw_tcp_accept(l5b); net.raw_close(l5b)
+    discard net.raw_set_nonblocking(sock_in5, true)
+    discard net.raw_set_nonblocking(sock_out5, true)
+    discard net.raw_set_nonblocking(peer_out5, true)
+
+    // Pre-fill `sock_out5` across kernel TCP window auto-tuning rounds until OS genuinely advertises 0-window EAGAIN!
+    let pad_chunk = Bytes.zeroed(16384)
+    var pad_bytes = 0
+    var settle = 0
+    while settle < 8 {
+        var wrote_round = 0
+        var fill_iters = 0
+        while fill_iters < 512 {
+            let wn = net.raw_write(sock_out5, pad_chunk)
+            if wn > 0 {
+                pad_bytes += wn
+                wrote_round += wn
+            }
+            else { break }
+            fill_iters += 1
+        }
+        if wrote_round == 0 && settle > 0 { break }
+        sync.sleep_ms(2)
+        settle += 1
+    }
+    assert pad_bytes > 0 && net.last_would_block()
+
+    // Send 32,792-byte payload (32 KiB + 24B trailer) on `peer_in5` and close it so `sock_out5` MUST hit real OS EAGAIN!
+    let bp_msg = "backpressure-payload-ok!"
+    var bp_payload = Bytes.zeroed(32768)
+    let bp_tail = Bytes.from_text(bp_msg)
+    var bpi = 0
+    while bpi < len(bp_tail) {
+        bp_payload.push(bp_tail[bpi])
+        bpi += 1
+    }
+    let bp_total_len = len(bp_payload)
+    assert net.raw_write(peer_in5, bp_payload) == bp_total_len
+    net.raw_close(peer_in5)
+
+    let sin5 = rt.sockets_tcp.len(); rt.sockets_tcp.push(make_pump_test_tcp_sock(sock_in5))
+    let sout5 = rt.sockets_tcp.len(); rt.sockets_tcp.push(make_pump_test_tcp_sock(sock_out5))
+    let sin5_h = match rt.alloc_handle(HK_TCP_SOCK, sin5) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    let sout5_h = match rt.alloc_handle(HK_TCP_SOCK, sout5) { Ok(h) => h, Err(e) => { panic(e.display()); return } }
+    assert rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.receive",
+        [Value.i32(sin5_h.wrapping_as(Int32)), Value.i32(256i32)],
+        inst
+    ).is_ok()
+    let rsh5 = match inst.memories[0].load_u32(256u64, 0u64, -1) { Ok(v) => v.as(Int), Err(_) => 0 }
+    let rfh5 = match inst.memories[0].load_u32(260u64, 0u64, -1) { Ok(v) => v.as(Int), Err(_) => 0 }
+    let sfh5 = match rt.dispatch(
+        "wasi:sockets/types@0.3.0",
+        "[method]tcp-socket.send",
+        [Value.i32(sout5_h.wrapping_as(Int32)), Value.i32(rsh5.wrapping_as(Int32))],
+        inst
+    ) {
+        Ok(v) => (v[0].lo.wrapping_as(UInt32)).as(Int), Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    // Poll 5 times while `peer_out5` is NOT draining -> sustained EAGAIN MUST retain bytes without failing!
+    let bp_pidx = rt.stream_pumps.len() - 1
+    var bp_wait = 0
+    while bp_wait < 5 {
+        discard rt.poll_pending_io(inst)
+        sync.sleep_ms(1)
+        bp_wait += 1
+    }
+    assert rt.stream_pumps[bp_pidx].active
+    assert rt.stream_pumps[bp_pidx].pending_pos < len(rt.stream_pumps[bp_pidx].pending_buf)
+    assert !rt.futures[rt.h_idx[sfh5]].ready
+
+    // Now drain `peer_out5` while stepping `poll_pending_io`: pump MUST resume and deliver ALL bytes intact!
+    var got_total = 0
+    var tail_bytes = Bytes.new(0)
+    let tail_start = pad_bytes + bp_total_len - 24
+    polls = 0
+    while polls < 800
+        && (got_total < pad_bytes + bp_total_len || !rt.futures[rt.h_idx[rfh5]].ready || !rt.futures[rt.h_idx[sfh5]].ready) {
+        discard rt.poll_pending_io(inst)
+        let dr = net.raw_read(peer_out5, 65536)
+        if len(dr) > 0 {
+            let prev = got_total
+            got_total += len(dr)
+            if got_total > tail_start {
+                let start_k = if prev < tail_start { tail_start - prev } else { 0 }
+                var tk = start_k
+                while tk < len(dr) {
+                    tail_bytes.push(dr[tk])
+                    tk += 1
+                }
+            }
+        } else {
+            sync.sleep_ms(1)
+        }
+        polls += 1
+    }
+    net.raw_close(peer_out5)
+    assert got_total == pad_bytes + bp_total_len
+    assert tail_bytes.to_text() == bp_msg
+    assert rt.futures[rt.h_idx[rfh5]].ready && rt.futures[rt.h_idx[rfh5]].val_bytes[0] == 0u8
+    assert rt.futures[rt.h_idx[sfh5]].ready && rt.futures[rt.h_idx[sfh5]].val_bytes[0] == 0u8
+    assert rt.sockets_tcp[sin5].active_refs == 1 && rt.sockets_tcp[sout5].active_refs == 1
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(rfh5.wrapping_as(Int32))], inst).is_ok()
+    assert rt.dispatch("$root", "[future-drop-readable-u8]", [Value.i32(sfh5.wrapping_as(Int32))], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sin5_h.wrapping_as(Int32))], inst).is_ok()
+    assert rt.dispatch("$root", "[resource-drop]", [Value.i32(sout5_h.wrapping_as(Int32))], inst).is_ok()
+    assert rt.sockets_tcp[sin5].active_refs == 0 && rt.sockets_tcp[sout5].active_refs == 0
+    assert rt.live_handles == base_live
+
+    rt.close_all_host_fds()
+    discard fs.remove_dir_all(dir)
+}
