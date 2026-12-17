@@ -1,7 +1,10 @@
 // Thin `wasmvm` Tier-2 Optimizing JIT Bridge delegating to `taut_kit.kova_sdk.LibKova`.
-// Preserves `TAUT_WASMVM_NO_TIER2` / `TAUT_WASMVM_LIBKOVA` env controls and fail-closed `WasmError` mapping.
+// Preserves `TAUT_WASMVM_NO_TIER2` / `TAUT_WASMVM_LIBKOVA` env controls, Linux ARM64 support,
+// dynamic-linker (`LD_LIBRARY_PATH` / `DYLD_*` / system lib / CWD) fallback, and fail-closed `WasmError` mapping.
 
 import std.os.env as env
+import std.os.fs as fs
+import std.text
 import taut_kit.kova_sdk as ksdk
 import wasmvm.wasm.{WasmError}
 
@@ -14,6 +17,111 @@ pub pure fn kova_host_target_id() Int {
     }
 }
 
+pub pure fn wasmvm_libkova_load_options() ksdk.LibKovaLoadOptions {
+    ksdk.LibKovaLoadOptions
+    .for_project("TAUT_WASMVM", "WASMVM")
+    .with_require_kbc_jit(true)
+    .with_allow_linux_arm64(true)
+}
+
+pure fn libkova_soname_for_target(t ksdk.KovaTargetId) Text {
+    match t {
+        .DarwinArm64 | .DarwinAmd64 => "libkova.dylib"
+        .LinuxAmd64 | .LinuxArm64 | .LinuxRiscv64 => "libkova.so"
+        .WindowsAmd64 | .WindowsArm64 => "libkova.dll"
+        .Wasm32Target => ""
+    }
+}
+
+pure fn join_dir_soname(dir Text, soname Text) Text {
+    if dir.ends_with("/") { f"{dir}{soname}" } else { f"{dir}/{soname}" }
+}
+
+pure fn append_colon_path_candidates(raw_dirs Text, soname Text, inout out List[Text]) {
+    if raw_dirs.is_empty() || soname.is_empty() { return }
+    let parts = raw_dirs.split(":")
+    for _, part in parts {
+        let dir = part.trim()
+        if !dir.is_empty() {
+            out.push(join_dir_soname(dir, soname))
+        }
+    }
+}
+
+// Restores bare soname (`./libkova.{so,dylib}`), dynamic-linker env (`LD_LIBRARY_PATH` /
+// `DYLD_LIBRARY_PATH` / `DYLD_FALLBACK_LIBRARY_PATH`), and standard system library dir fallback
+// on top of `taut_kit.kova_sdk.LibKova.try_load_with` (which gates candidates on `fs.exists`).
+pub pure fn wasmvm_libkova_fallback_candidates(
+    target ksdk.KovaTargetId,
+    ld_library_path Text,
+    dyld_library_path Text,
+    dyld_fallback_path Text,
+) List[Text] {
+    let soname = libkova_soname_for_target(target)
+    var out List[Text] = []
+    if soname.is_empty() || soname == "libkova.dll" {
+        return out
+    }
+    out.push(soname)
+    match target {
+        .DarwinArm64 | .DarwinAmd64 => {
+            append_colon_path_candidates(dyld_library_path, soname, out)
+            append_colon_path_candidates(dyld_fallback_path, soname, out)
+            out.push(f"/usr/lib/{soname}")
+        }
+        .LinuxAmd64 => {
+            append_colon_path_candidates(ld_library_path, soname, out)
+            out.push(f"/usr/lib/x86_64-linux-gnu/{soname}")
+            out.push(f"/lib/x86_64-linux-gnu/{soname}")
+            out.push(f"/usr/lib64/{soname}")
+            out.push(f"/usr/lib/{soname}")
+            out.push(f"/lib/{soname}")
+        }
+        .LinuxArm64 => {
+            append_colon_path_candidates(ld_library_path, soname, out)
+            out.push(f"/usr/lib/aarch64-linux-gnu/{soname}")
+            out.push(f"/lib/aarch64-linux-gnu/{soname}")
+            out.push(f"/usr/lib64/{soname}")
+            out.push(f"/usr/lib/{soname}")
+            out.push(f"/lib/{soname}")
+        }
+        .LinuxRiscv64 => {
+            append_colon_path_candidates(ld_library_path, soname, out)
+            out.push(f"/usr/lib/riscv64-linux-gnu/{soname}")
+            out.push(f"/lib/riscv64-linux-gnu/{soname}")
+            out.push(f"/usr/lib64/{soname}")
+            out.push(f"/usr/lib/{soname}")
+            out.push(f"/lib/{soname}")
+        }
+        _ => {}
+    }
+    out
+}
+
+fn try_load_libkova_fallbacks(
+    opts ksdk.LibKovaLoadOptions,
+    ld_path Text,
+    dyld_path Text,
+    dyld_fb Text,
+    initial_err Text,
+) Result[ksdk.LibKova, WasmError] {
+    var last_msg = initial_err
+    let fallbacks = wasmvm_libkova_fallback_candidates(ksdk.KovaTargetId.host(), ld_path, dyld_path, dyld_fb)
+    for _, cand in fallbacks {
+        if !fs.exists(cand) { continue }
+        match ksdk.LibKova.try_load_with(opts.with_explicit_path(cand)) {
+            Ok(lib) => return Ok(lib)
+            Err(err) => {
+                if err.status == ksdk.LibKovaStatus.Disabled {
+                    return Err(WasmError.native_unavailable(err.message))
+                }
+                last_msg = err.message
+            }
+        }
+    }
+    Err(WasmError.native_unavailable(last_msg))
+}
+
 fn load_wasmvm_libkova() Result[ksdk.LibKova, WasmError] {
     if kova_host_target_id() == 0 {
         return Err(WasmError.native_unavailable("unsupported host target for Kova Tier-2"))
@@ -22,11 +130,21 @@ fn load_wasmvm_libkova() Result[ksdk.LibKova, WasmError] {
     if dis.starts_with("1") || dis.starts_with("t") || dis.starts_with("T") {
         return Err(WasmError.native_unavailable("Kova Tier-2 disabled via TAUT_WASMVM_NO_TIER2"))
     }
-    let opts = ksdk.LibKovaLoadOptions.for_project("TAUT_WASMVM", "WASMVM").with_require_kbc_jit(true)
+    let opts = wasmvm_libkova_load_options()
+    var last_msg = ""
     match ksdk.LibKova.try_load_with(opts) {
-        Ok(lib) => Ok(lib)
-        Err(err) => Err(WasmError.native_unavailable(err.message))
+        Ok(lib) => return Ok(lib)
+        Err(err) => {
+            if err.status == ksdk.LibKovaStatus.Disabled {
+                return Err(WasmError.native_unavailable(err.message))
+            }
+            last_msg = err.message
+        }
     }
+    let ld_path = env.Env.get("LD_LIBRARY_PATH").unwrap_or("")
+    let dyld_path = env.Env.get("DYLD_LIBRARY_PATH").unwrap_or("")
+    let dyld_fb = env.Env.get("DYLD_FALLBACK_LIBRARY_PATH").unwrap_or("")
+    try_load_libkova_fallbacks(opts, ld_path, dyld_path, dyld_fb, last_msg)
 }
 
 pub fn kova_tier2_available() Bool {
