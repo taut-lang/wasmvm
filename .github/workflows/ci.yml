@@ -183,25 +183,168 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ matrix.run_kova }}" = "true" ]; then
-            taut test --workspace --backend kova
+          export TAUT_KOVA_JOBS=1
+          RUN_KOVA="${{ matrix.run_kova }}"
+
+          # Choose safe concurrency from CPU + RAM budget (avoid OOM on 7 GiB macOS runners)
+          if [ "$(uname -s)" = "Darwin" ]; then
+            MEM_BYTES=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
+            if [ "$MEM_BYTES" -ge 12884901888 ]; then
+              MAX_JOBS=3
+            else
+              MAX_JOBS=2
+            fi
+          else
+            CPUS=$(nproc 2>/dev/null || echo 2)
+            MAX_JOBS=$CPUS
+            [ "$MAX_JOBS" -gt 4 ] && MAX_JOBS=4
+            [ "$MAX_JOBS" -lt 1 ] && MAX_JOBS=1
           fi
-          taut test --workspace --backend aot
+
+          # Dynamically discover every package containing `*_test.taut` (never miss new packages)
+          ALL_PKGS=()
+          while IFS= read -r d; do
+            ALL_PKGS+=("$d")
+          done < <(find . -name '*_test.taut' -not -path './.git/*' -not -path './target/*' -exec dirname {} \; | sed 's|^\./||' | sort -u)
+
+          # Longest-Processing-Time-first (LPT) ordering so heavy packages start at t=0
+          HEAVY=(wasi/preview23 vm cmd/wasmvm wasi/preview1 engine/nativeexec compiler/codegen engine/execute core/validate component platform/native binary wasm)
+          ORDERED=()
+          for h in "${HEAVY[@]}"; do
+            for p in "${ALL_PKGS[@]}"; do
+              if [ "$p" = "$h" ]; then ORDERED+=("$p"); break; fi
+            done
+          done
+          for p in "${ALL_PKGS[@]}"; do
+            seen=0
+            for o in "${ORDERED[@]+"${ORDERED[@]}"}"; do
+              if [ "$o" = "$p" ]; then seen=1; break; fi
+            done
+            [ "$seen" -eq 0 ] && ORDERED+=("$p")
+          done
+
+          # Schedule Kova LPT-first, then AOT rotated by 1 so `aot:wasi/preview23` runs last
+          # with 100% shared verify-cache hit and zero duplicate Z3 verification races.
+          TASKS=()
+          if [ "$RUN_KOVA" = "true" ]; then
+            for p in "${ORDERED[@]}"; do
+              TASKS+=("kova:$p")
+            done
+            i=1
+            while [ "$i" -lt "${#ORDERED[@]}" ]; do
+              TASKS+=("aot:${ORDERED[$i]}")
+              i=$((i + 1))
+            done
+            if [ "${#ORDERED[@]}" -gt 0 ]; then
+              TASKS+=("aot:${ORDERED[0]}")
+            fi
+          else
+            for p in "${ORDERED[@]}"; do
+              TASKS+=("aot:$p")
+            done
+          fi
+
+          TMP_ROOT=$(mktemp -d)
+          trap 'rm -rf "$TMP_ROOT"' EXIT
+
+          run_pkg_test() {
+            local backend="$1"
+            local pkg="$2"
+            local slug="${backend}_$(echo "$pkg" | tr '/' '_')"
+            local wtmp="$TMP_ROOT/tmp_${slug}"
+            mkdir -p "$wtmp"
+            local log="$TMP_ROOT/log_${slug}.txt"
+            local ts0 ts1 rc=0
+            ts0=$(date +%s)
+            TMPDIR="$wtmp" taut test "$pkg" --backend "$backend" >"$log" 2>&1 || rc=$?
+            ts1=$(date +%s)
+            echo "$rc $((ts1 - ts0))" > "$TMP_ROOT/rc_${slug}"
+            rm -rf "$wtmp"
+          }
+
+          echo "Running ${#TASKS[@]} package test job(s) across ${#ORDERED[@]} package(s) with MAX_JOBS=${MAX_JOBS} (TAUT_KOVA_JOBS=1, Perceus live=0)..."
+          T_START=$(date +%s)
+          PIDS=()
+          IDX=0
+          while [ "$IDX" -lt "${#TASKS[@]}" ] || [ "${#PIDS[@]}" -gt 0 ]; do
+            ALIVE=()
+            for pid in "${PIDS[@]+"${PIDS[@]}"}"; do
+              if kill -0 "$pid" 2>/dev/null; then
+                ALIVE+=("$pid")
+              else
+                wait "$pid" || true
+              fi
+            done
+            PIDS=("${ALIVE[@]+"${ALIVE[@]}"}")
+
+            while [ "$IDX" -lt "${#TASKS[@]}" ] && [ "${#PIDS[@]}" -lt "$MAX_JOBS" ]; do
+              item="${TASKS[$IDX]}"
+              IDX=$((IDX + 1))
+              run_pkg_test "${item%%:*}" "${item#*:}" &
+              PIDS+=("$!")
+            done
+
+            if [ "${#PIDS[@]}" -gt 0 ]; then
+              sleep 0.2
+            fi
+          done
+
+          T_END=$(date +%s)
+          FAILS=0
+          TOTAL_PASSED=0
+          for item in "${TASKS[@]}"; do
+            b="${item%%:*}"
+            p="${item#*:}"
+            slug="${b}_$(echo "$p" | tr '/' '_')"
+            read -r rc dur < "$TMP_ROOT/rc_${slug}"
+            if [ "$rc" -ne 0 ]; then
+              echo "FAIL [$b $p] (${dur}s, rc=$rc):"
+              cat "$TMP_ROOT/log_${slug}.txt"
+              FAILS=$((FAILS + 1))
+            else
+              pcnt=$(grep -oE '[0-9]+ passed' "$TMP_ROOT/log_${slug}.txt" | tail -n 1 | awk '{print $1}' || echo 0)
+              TOTAL_PASSED=$((TOTAL_PASSED + pcnt))
+              printf "  ok  %-4s %-20s %3ds (%s passed, live=0)\n" "$b" "$p" "$dur" "$pcnt"
+            fi
+          done
+          echo "Workspace Unit Tests finished in $((T_END - T_START))s: ${TOTAL_PASSED} passed, ${FAILS} package failure(s)"
+          [ "$FAILS" -eq 0 ]
 
       - name: Build Standalone Binaries & Benchmark Tool
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p bin
+          BUILD_TMP=$(mktemp -d)
+          trap 'rm -rf "$BUILD_TMP"' EXIT
+          mkdir -p "$BUILD_TMP/kova" "$BUILD_TMP/llvm"
+
           if [ "${{ matrix.run_kova }}" = "true" ]; then
-            taut build --backend kova --opt O2 cmd/wasmvm -o bin/wasmvm-kova
+            (
+              export TAUT_KOVA_JOBS=1
+              export TMPDIR="$BUILD_TMP/kova"
+              taut build --backend kova --opt O2 cmd/wasmvm -o bin/wasmvm-kova
+            ) >"$BUILD_TMP/kova.log" 2>&1 &
+            PID_KOVA=$!
+            (
+              export TMPDIR="$BUILD_TMP/llvm"
+              taut build --backend llvm --opt O2 cmd/wasmvm -o bin/wasmvm
+              taut build --backend llvm --opt O2 tools/bench/main.taut -o bin/wasmvm-bench
+            ) >"$BUILD_TMP/llvm.log" 2>&1 &
+            PID_LLVM=$!
+            RC_KOVA=0; wait "$PID_KOVA" || RC_KOVA=$?
+            RC_LLVM=0; wait "$PID_LLVM" || RC_LLVM=$?
+            cat "$BUILD_TMP/kova.log"
+            cat "$BUILD_TMP/llvm.log"
+            [ "$RC_KOVA" -eq 0 ] && [ "$RC_LLVM" -eq 0 ]
             ./bin/wasmvm-kova version
             ./bin/wasmvm-kova bench-p3 --requests 50
+          else
+            taut build --backend llvm --opt O2 cmd/wasmvm -o bin/wasmvm
+            taut build --backend llvm --opt O2 tools/bench/main.taut -o bin/wasmvm-bench
           fi
-          taut build --backend llvm --opt O2 cmd/wasmvm -o bin/wasmvm
           ./bin/wasmvm version
           ./bin/wasmvm bench-p3 --requests 50
-          taut build --backend llvm --opt O2 tools/bench/main.taut -o bin/wasmvm-bench
 
       - name: Cache Official Spec Fixtures (Core 3.0 + WASI P1 + wasi-threads + wasm-tools)
         id: specs_cache
@@ -267,17 +410,17 @@ jobs:
         run: |
           set -euo pipefail
           ROOT="${{ runner.temp }}/wasm-specs-ci"
-          BINS=("./bin/wasmvm")
-          if [ "${{ matrix.run_kova }}" = "true" ]; then
-            BINS=("./bin/wasmvm-kova" "./bin/wasmvm")
-          fi
+          CONF_TMP=$(mktemp -d)
+          trap 'rm -rf "$CONF_TMP"' EXIT
 
-          for BIN in "${BINS[@]}"; do
+          run_conformance_for_bin() {
+            local BIN="$1"
+            local errf
+            errf=$(mktemp "$CONF_TMP/wasip1_err.XXXXXX")
             echo "=== Conformance: $BIN ==="
 
             # 1. Core 3.0
-            c_ok=0
-            c_fail=0
+            local c_ok=0 c_fail=0 s sout rc
             for s in "$ROOT"/core3/*/script.json; do
               set +e
               sout=$("$BIN" spectest --profile core3 "$s" 2>&1)
@@ -294,8 +437,7 @@ jobs:
             [ "$c_fail" -eq 0 ]
 
             # 2. WASI P1 (72 official AssemblyScript + C + Rust tests)
-            p_ok=0
-            p_fail=0
+            local p_ok=0 p_fail=0 suite sdir w jf exp_rc has_out exp_out td d kv a out
             for suite in assemblyscript c rust; do
               sdir="$ROOT/wasi-p1/tests/$suite/testsuite/wasm32-wasip1"
               for w in "$sdir"/*.wasm; do
@@ -303,7 +445,7 @@ jobs:
                 exp_rc=0
                 has_out=0
                 exp_out=""
-                cmd=("$BIN" run --wasi)
+                local cmd=("$BIN" run --wasi)
                 td=""
                 if [ -f "$jf" ]; then
                   exp_rc=$(jq -r '.exit_code // 0' "$jf")
@@ -332,7 +474,7 @@ jobs:
                   done < <(jq -j '(.args // [])[] | "\(tostring)\u0000"' "$jf")
                 fi
                 set +e
-                out=$("${cmd[@]}" 2>/tmp/wasip1_err.txt)
+                out=$("${cmd[@]}" 2>"$errf")
                 rc=$?
                 set -e
                 [ -n "$td" ] && rm -rf "$td"
@@ -340,7 +482,7 @@ jobs:
                   p_ok=$((p_ok + 1))
                 else
                   echo "WASI-P1 FAIL: $suite/$(basename "$w") rc=$rc (exp $exp_rc)"
-                  head -c 160 /tmp/wasip1_err.txt; echo
+                  head -c 160 "$errf"; echo
                   p_fail=$((p_fail + 1))
                 fi
               done
@@ -349,8 +491,7 @@ jobs:
             [ "$p_fail" -eq 0 ]
 
             # 3. wasi-threads (14 official .wat tests)
-            t_ok=0
-            t_fail=0
+            local t_ok=0 t_fail=0
             for w in "$ROOT"/wasi-threads/*.wasm; do
               jf="${w%.wasm}.json"
               exp_rc=0
@@ -368,4 +509,18 @@ jobs:
             done
             echo "[$BIN] wasi-threads: ${t_ok} PASS, ${t_fail} FAIL"
             [ "$t_fail" -eq 0 ]
-          done
+          }
+
+          if [ "${{ matrix.run_kova }}" = "true" ]; then
+            run_conformance_for_bin "./bin/wasmvm-kova" >"$CONF_TMP/kova.log" 2>&1 &
+            PID_K=$!
+            run_conformance_for_bin "./bin/wasmvm" >"$CONF_TMP/llvm.log" 2>&1 &
+            PID_L=$!
+            RC_K=0; wait "$PID_K" || RC_K=$?
+            RC_L=0; wait "$PID_L" || RC_L=$?
+            cat "$CONF_TMP/kova.log"
+            cat "$CONF_TMP/llvm.log"
+            [ "$RC_K" -eq 0 ] && [ "$RC_L" -eq 0 ]
+          else
+            run_conformance_for_bin "./bin/wasmvm"
+          fi
