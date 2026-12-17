@@ -183,25 +183,136 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ matrix.run_kova }}" = "true" ]; then
-            taut test --workspace --backend kova
+          RUN_KOVA="${{ matrix.run_kova }}"
+
+          if [ "$RUN_KOVA" != "true" ]; then
+            # Single-backend runners (Linux ARM64): run one workspace process so Rayon/Z3/clang
+            # saturate all vCPUs cleanly with in-memory FN_MEM_CACHE + VC_CACHE + Z3_POOL reuse.
+            taut test --workspace --backend aot
+            exit 0
           fi
-          taut test --workspace --backend aot
+
+          # Dual-backend runners (macOS ARM64 & Linux x86_64):
+          # Phase 1 verifies all `*_test.taut` packages in ONE single process with `--profile-proofs`
+          # (`summary_only = false`, matching `taut test`'s exact `fn_v*`/`verify_v*` cache keys,
+          # zero Z3 CPU oversubscription, zero `vc_cache_v9` overwrite races, full in-memory cache).
+          # Phase 2 runs Kova and LLVM AOT workspace tests in parallel with 0 Z3 invocations
+          # (`TAUT_KOVA_JOBS=1`, isolated per-backend `TMPDIR`) and real-time streamed progress.
+          TEST_PKGS=()
+          while IFS= read -r d; do
+            TEST_PKGS+=("$d")
+          done < <(find . -name '*_test.taut' -not -path './.git/*' -not -path './target/*' -exec dirname {} \; | sed 's|^\./||' | sort -u)
+
+          TEST_TMP=$(mktemp -d)
+          trap 'rm -rf "$TEST_TMP"' EXIT
+          mkdir -p "$TEST_TMP/kova" "$TEST_TMP/aot"
+          T0=$(date +%s)
+
+          echo "=== Phase 1/2: Single-process test verification (${#TEST_PKGS[@]} packages, zero Z3 contention) ==="
+          set +e
+          taut check --tests --profile-proofs "${TEST_PKGS[@]}" 2>&1 \
+            | tee "$TEST_TMP/verify.log" \
+            | while IFS= read -r line; do
+                case "$line" in
+                  PASS\ *|FAIL\ *|error*|warning*)
+                    printf "[+%3ds][verify] %s\n" "$(( $(date +%s) - T0 ))" "$line"
+                    ;;
+                esac
+              done
+          RC_V="${PIPESTATUS[0]}"
+          set -e
+          if [ "$RC_V" -ne 0 ]; then
+            echo "=== Phase 1 verification FAILED (rc=$RC_V); full log: ==="
+            cat "$TEST_TMP/verify.log"
+            exit "$RC_V"
+          fi
+          T1=$(date +%s)
+          echo "=== Phase 1/2 complete in $((T1 - T0))s ==="
+
+          echo "=== Phase 2/2: Parallel workspace tests (kova || aot, 0 Z3, Perceus live=0) ==="
+          (
+            export TAUT_KOVA_JOBS=1
+            export TMPDIR="$TEST_TMP/kova"
+            set +e
+            taut test --workspace --backend kova 2>&1 \
+              | tee "$TEST_TMP/kova.log" \
+              | while IFS= read -r line; do
+                  case "$line" in
+                    running\ *|test\ result:*|*FAILED*|*FAIL*)
+                      printf "[+%3ds][kova ] %s\n" "$(( $(date +%s) - T0 ))" "$line"
+                      ;;
+                  esac
+                done
+            exit "${PIPESTATUS[0]}"
+          ) &
+          PID_KOVA=$!
+
+          (
+            export TMPDIR="$TEST_TMP/aot"
+            set +e
+            taut test --workspace --backend aot 2>&1 \
+              | tee "$TEST_TMP/aot.log" \
+              | while IFS= read -r line; do
+                  case "$line" in
+                    running\ *|test\ result:*|*FAILED*|*FAIL*)
+                      printf "[+%3ds][aot  ] %s\n" "$(( $(date +%s) - T0 ))" "$line"
+                      ;;
+                  esac
+                done
+            exit "${PIPESTATUS[0]}"
+          ) &
+          PID_AOT=$!
+
+          RC_KOVA=0; wait "$PID_KOVA" || RC_KOVA=$?
+          RC_AOT=0; wait "$PID_AOT" || RC_AOT=$?
+          T2=$(date +%s)
+          echo "=== Phase 2/2 complete in $((T2 - T1))s (total $((T2 - T0))s; rc_kova=$RC_KOVA, rc_aot=$RC_AOT) ==="
+
+          if [ "$RC_KOVA" -ne 0 ]; then
+            echo "=== Kova workspace tests FAILED (rc=$RC_KOVA); full log: ==="
+            cat "$TEST_TMP/kova.log"
+          fi
+          if [ "$RC_AOT" -ne 0 ]; then
+            echo "=== LLVM AOT workspace tests FAILED (rc=$RC_AOT); full log: ==="
+            cat "$TEST_TMP/aot.log"
+          fi
+          [ "$RC_KOVA" -eq 0 ] && [ "$RC_AOT" -eq 0 ]
 
       - name: Build Standalone Binaries & Benchmark Tool
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p bin
+          BUILD_TMP=$(mktemp -d)
+          trap 'rm -rf "$BUILD_TMP"' EXIT
+          mkdir -p "$BUILD_TMP/kova" "$BUILD_TMP/llvm"
+
           if [ "${{ matrix.run_kova }}" = "true" ]; then
-            taut build --backend kova --opt O2 cmd/wasmvm -o bin/wasmvm-kova
+            (
+              export TAUT_KOVA_JOBS=1
+              export TMPDIR="$BUILD_TMP/kova"
+              taut build --backend kova --opt O2 cmd/wasmvm -o bin/wasmvm-kova
+            ) >"$BUILD_TMP/kova.log" 2>&1 &
+            PID_KOVA=$!
+            (
+              export TMPDIR="$BUILD_TMP/llvm"
+              taut build --backend llvm --opt O2 cmd/wasmvm -o bin/wasmvm
+              taut build --backend llvm --opt O2 tools/bench/main.taut -o bin/wasmvm-bench
+            ) >"$BUILD_TMP/llvm.log" 2>&1 &
+            PID_LLVM=$!
+            RC_KOVA=0; wait "$PID_KOVA" || RC_KOVA=$?
+            RC_LLVM=0; wait "$PID_LLVM" || RC_LLVM=$?
+            cat "$BUILD_TMP/kova.log"
+            cat "$BUILD_TMP/llvm.log"
+            [ "$RC_KOVA" -eq 0 ] && [ "$RC_LLVM" -eq 0 ]
             ./bin/wasmvm-kova version
             ./bin/wasmvm-kova bench-p3 --requests 50
+          else
+            taut build --backend llvm --opt O2 cmd/wasmvm -o bin/wasmvm
+            taut build --backend llvm --opt O2 tools/bench/main.taut -o bin/wasmvm-bench
           fi
-          taut build --backend llvm --opt O2 cmd/wasmvm -o bin/wasmvm
           ./bin/wasmvm version
           ./bin/wasmvm bench-p3 --requests 50
-          taut build --backend llvm --opt O2 tools/bench/main.taut -o bin/wasmvm-bench
 
       - name: Cache Official Spec Fixtures (Core 3.0 + WASI P1 + wasi-threads + wasm-tools)
         id: specs_cache
@@ -267,17 +378,17 @@ jobs:
         run: |
           set -euo pipefail
           ROOT="${{ runner.temp }}/wasm-specs-ci"
-          BINS=("./bin/wasmvm")
-          if [ "${{ matrix.run_kova }}" = "true" ]; then
-            BINS=("./bin/wasmvm-kova" "./bin/wasmvm")
-          fi
+          CONF_TMP=$(mktemp -d)
+          trap 'rm -rf "$CONF_TMP"' EXIT
 
-          for BIN in "${BINS[@]}"; do
+          run_conformance_for_bin() {
+            local BIN="$1"
+            local errf
+            errf=$(mktemp "$CONF_TMP/wasip1_err.XXXXXX")
             echo "=== Conformance: $BIN ==="
 
             # 1. Core 3.0
-            c_ok=0
-            c_fail=0
+            local c_ok=0 c_fail=0 s sout rc
             for s in "$ROOT"/core3/*/script.json; do
               set +e
               sout=$("$BIN" spectest --profile core3 "$s" 2>&1)
@@ -294,8 +405,7 @@ jobs:
             [ "$c_fail" -eq 0 ]
 
             # 2. WASI P1 (72 official AssemblyScript + C + Rust tests)
-            p_ok=0
-            p_fail=0
+            local p_ok=0 p_fail=0 suite sdir w jf exp_rc has_out exp_out td d kv a out
             for suite in assemblyscript c rust; do
               sdir="$ROOT/wasi-p1/tests/$suite/testsuite/wasm32-wasip1"
               for w in "$sdir"/*.wasm; do
@@ -303,7 +413,7 @@ jobs:
                 exp_rc=0
                 has_out=0
                 exp_out=""
-                cmd=("$BIN" run --wasi)
+                local cmd=("$BIN" run --wasi)
                 td=""
                 if [ -f "$jf" ]; then
                   exp_rc=$(jq -r '.exit_code // 0' "$jf")
@@ -332,7 +442,7 @@ jobs:
                   done < <(jq -j '(.args // [])[] | "\(tostring)\u0000"' "$jf")
                 fi
                 set +e
-                out=$("${cmd[@]}" 2>/tmp/wasip1_err.txt)
+                out=$("${cmd[@]}" 2>"$errf")
                 rc=$?
                 set -e
                 [ -n "$td" ] && rm -rf "$td"
@@ -340,7 +450,7 @@ jobs:
                   p_ok=$((p_ok + 1))
                 else
                   echo "WASI-P1 FAIL: $suite/$(basename "$w") rc=$rc (exp $exp_rc)"
-                  head -c 160 /tmp/wasip1_err.txt; echo
+                  head -c 160 "$errf"; echo
                   p_fail=$((p_fail + 1))
                 fi
               done
@@ -349,8 +459,7 @@ jobs:
             [ "$p_fail" -eq 0 ]
 
             # 3. wasi-threads (14 official .wat tests)
-            t_ok=0
-            t_fail=0
+            local t_ok=0 t_fail=0
             for w in "$ROOT"/wasi-threads/*.wasm; do
               jf="${w%.wasm}.json"
               exp_rc=0
@@ -368,4 +477,18 @@ jobs:
             done
             echo "[$BIN] wasi-threads: ${t_ok} PASS, ${t_fail} FAIL"
             [ "$t_fail" -eq 0 ]
-          done
+          }
+
+          if [ "${{ matrix.run_kova }}" = "true" ]; then
+            run_conformance_for_bin "./bin/wasmvm-kova" >"$CONF_TMP/kova.log" 2>&1 &
+            PID_K=$!
+            run_conformance_for_bin "./bin/wasmvm" >"$CONF_TMP/llvm.log" 2>&1 &
+            PID_L=$!
+            RC_K=0; wait "$PID_K" || RC_K=$?
+            RC_L=0; wait "$PID_L" || RC_L=$?
+            cat "$CONF_TMP/kova.log"
+            cat "$CONF_TMP/llvm.log"
+            [ "$RC_K" -eq 0 ] && [ "$RC_L" -eq 0 ]
+          else
+            run_conformance_for_bin "./bin/wasmvm"
+          fi

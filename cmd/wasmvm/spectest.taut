@@ -5,6 +5,7 @@
 
 import std.collections
 import std.encoding.json.{JsonValue}
+import std.mem
 import std.os.fs
 import std.os.io.{println}
 import std.sync
@@ -275,23 +276,25 @@ fn resolve_spec_imports(vm ValidatedModule, registry List[NamedInst]) Result[(Li
 }
 
 fn run_spec_call(
-    inout inst Instance,
-    bindings List[SharedBinding],
+    inst_idx Int,
     fidx FuncIdx,
     args List[Value],
     inout registry List[NamedInst]
 ) Result[List[Value], WasmError] {
-    sync_in(inst, bindings, registry)
-    var session = ExecSession.start(inst, fidx, args)?
+    if inst_idx < 0 || inst_idx >= registry.len() {
+        return Err(WasmError.link("invalid instance index"))
+    }
+    sync_in_idx(inst_idx, registry)
+    var session = ExecSession.start(registry[inst_idx].inst, fidx, args)?
     var host_res List[Value] = []
     while true {
-        match resume_session(inst, session, host_res) {
+        match resume_session(registry[inst_idx].inst, session, host_res) {
             Ok(StepOutcome.Done(vals)) => {
-                sync_out(inst, bindings, registry)
+                sync_out_idx(inst_idx, registry)
                 return Ok(vals)
             }
             Ok(StepOutcome.HostCall(hfidx, m, nm, hargs)) => {
-                sync_out(inst, bindings, registry)
+                sync_out_idx(inst_idx, registry)
                 if m == "spectest" {
                     host_res = []
                 } else if m == "__cross_inst__" {
@@ -300,24 +303,32 @@ fn run_spec_call(
                     if found < 0 || found >= registry.len() {
                         return Err(WasmError.trap_err(TrapCode.UndefinedElement, -1, "unknown cross-instance table entry"))
                     }
-                    let te = registry[found]
-                    var target = te.inst
-                    let target_tidx = target.module.func_type_index(hfidx)
-                    if !func_sig_matches(target.module, target_tidx, inst.module, TypeIdx.from(expect_tidx)) {
+                    let target_tidx = registry[found].inst.module.func_type_index(hfidx)
+                    if !func_sig_matches(
+                        registry[found].inst.module,
+                        target_tidx,
+                        registry[inst_idx].inst.module,
+                        TypeIdx.from(expect_tidx)
+                    ) {
                         return Err(WasmError.trap_err(TrapCode.IndirectCallTypeMismatch, -1, "indirect call type mismatch"))
                     }
-                    match run_spec_call(target, te.bindings, hfidx, hargs, registry) {
-                        Ok(res) => {
-                            registry[found] = NamedInst { name = te.name, reg_as = te.reg_as, inst = target, bindings = te.bindings, active = te.active }
-                            sync_in(inst, bindings, registry)
-                            host_res = res
-                        }
+                    // Park active operand/local stacks so nested/re-entrant cross-instance calls run with RC == 1!
+                    let saved_slo = mem.take(registry[inst_idx].inst.stack_lo, [])
+                    let saved_shi = mem.take(registry[inst_idx].inst.stack_hi, [])
+                    let saved_llo = mem.take(registry[inst_idx].inst.locals_lo, [])
+                    let saved_lhi = mem.take(registry[inst_idx].inst.locals_hi, [])
+                    let sub_res = run_spec_call(found, hfidx, hargs, registry)
+                    registry[inst_idx].inst.stack_lo = saved_slo
+                    registry[inst_idx].inst.stack_hi = saved_shi
+                    registry[inst_idx].inst.locals_lo = saved_llo
+                    registry[inst_idx].inst.locals_hi = saved_lhi
+                    sync_in_idx(inst_idx, registry)
+                    match sub_res {
+                        Ok(res) => { host_res = res }
                         Err(e) => {
-                            registry[found] = NamedInst { name = te.name, reg_as = te.reg_as, inst = target, bindings = te.bindings, active = te.active }
-                            sync_in(inst, bindings, registry)
                             if e.kind.match(.GuestException) {
-                                session.pending_exn_tag = target.last_exn_tag
-                                session.pending_exn_vals = target.last_exn_vals
+                                session.pending_exn_tag = registry[found].inst.last_exn_tag
+                                session.pending_exn_vals = registry[found].inst.last_exn_vals
                                 host_res = []
                             } else {
                                 return Err(e)
@@ -325,7 +336,7 @@ fn run_spec_call(
                         }
                     }
                 } else {
-                    // Cross-module call dispatch (writes back updated target state + propagates exceptions!)
+                    // Cross-module call dispatch (zero-CoW in-place `registry[found].inst` + re-entrant stack parking!)
                     var found = -1
                     var ri = registry.len() - 1
                     while ri >= 0 {
@@ -338,22 +349,24 @@ fn run_spec_call(
                     if found < 0 {
                         return Err(WasmError.link(f"unresolved import {m}.{nm}"))
                     }
-                    let te = registry[found]
-                    var target = te.inst
-                    match target.find_export_func(nm) {
+                    match registry[found].inst.find_export_func(nm) {
                         Some(tfidx) => {
-                            match run_spec_call(target, te.bindings, tfidx, hargs, registry) {
-                                Ok(res) => {
-                                    registry[found] = NamedInst { name = te.name, reg_as = te.reg_as, inst = target, bindings = te.bindings, active = te.active }
-                                    sync_in(inst, bindings, registry)
-                                    host_res = res
-                                }
+                            let saved_slo = mem.take(registry[inst_idx].inst.stack_lo, [])
+                            let saved_shi = mem.take(registry[inst_idx].inst.stack_hi, [])
+                            let saved_llo = mem.take(registry[inst_idx].inst.locals_lo, [])
+                            let saved_lhi = mem.take(registry[inst_idx].inst.locals_hi, [])
+                            let sub_res = run_spec_call(found, tfidx, hargs, registry)
+                            registry[inst_idx].inst.stack_lo = saved_slo
+                            registry[inst_idx].inst.stack_hi = saved_shi
+                            registry[inst_idx].inst.locals_lo = saved_llo
+                            registry[inst_idx].inst.locals_hi = saved_lhi
+                            sync_in_idx(inst_idx, registry)
+                            match sub_res {
+                                Ok(res) => { host_res = res }
                                 Err(e) => {
-                                    registry[found] = NamedInst { name = te.name, reg_as = te.reg_as, inst = target, bindings = te.bindings, active = te.active }
-                                    sync_in(inst, bindings, registry)
                                     if e.kind.match(.GuestException) {
-                                        session.pending_exn_tag = target.last_exn_tag
-                                        session.pending_exn_vals = target.last_exn_vals
+                                        session.pending_exn_tag = registry[found].inst.last_exn_tag
+                                        session.pending_exn_vals = registry[found].inst.last_exn_vals
                                         host_res = []
                                     } else {
                                         return Err(e)
@@ -366,7 +379,7 @@ fn run_spec_call(
                 }
             }
             Err(e) => {
-                sync_out(inst, bindings, registry)
+                sync_out_idx(inst_idx, registry)
                 return Err(e)
             }
         }
@@ -435,19 +448,16 @@ fn compile_and_instantiate_spec_phased(
     }
     let my_idx = registry.len()
     registry.push(NamedInst { name = "", reg_as = "", inst = ins, bindings = bindings, active = false })
-    let seg_res = apply_active_segments(ins)
+    let seg_res = apply_active_segments(registry[my_idx].inst)
     // Always sync partial active elem/data writes to imported owners & preserve instance slot even on trap!
-    sync_out(ins, bindings, registry)
-    registry[my_idx] = NamedInst { name = "", reg_as = "", inst = ins, bindings = bindings, active = false }
+    sync_out_idx(my_idx, registry)
     if let Err(e) = seg_res {
         return Err((SPEC_PHASE_INSTANTIATE, e))
     }
-    let mod_raw = ins.module.raw()
-    if mod_raw.has_start {
-        let sf = mod_raw.start_func
-        let st_res = run_spec_call(ins, bindings, sf, [], registry)
-        sync_out(ins, bindings, registry)
-        registry[my_idx] = NamedInst { name = "", reg_as = "", inst = ins, bindings = bindings, active = false }
+    let has_start = registry[my_idx].inst.module.raw().has_start
+    let sf = registry[my_idx].inst.module.raw().start_func
+    if has_start {
+        let st_res = run_spec_call(my_idx, sf, [], registry)
         if let Err(e) = st_res {
             return Err((SPEC_PHASE_INSTANTIATE, e))
         }
@@ -515,8 +525,9 @@ fn exec_spec_common_cmd(
         }
         match compile_and_instantiate_spec(mbytes, feats, limits, store_cfg, registry) {
             Ok(my_idx) => {
-                let cur = registry[my_idx]
-                registry[my_idx] = NamedInst { name = mname, reg_as = "", inst = cur.inst, bindings = cur.bindings, active = true }
+                registry[my_idx].name = mname
+                registry[my_idx].reg_as = ""
+                registry[my_idx].active = true
                 passed += 1
             }
             Err(e) => {
@@ -585,8 +596,9 @@ fn exec_spec_common_cmd(
         } else {
             match compile_and_instantiate_spec(defs[found_def].bytes, feats, limits, store_cfg, registry) {
                 Ok(my_idx) => {
-                    let cur = registry[my_idx]
-                    registry[my_idx] = NamedInst { name = iname, reg_as = "", inst = cur.inst, bindings = cur.bindings, active = true }
+                    registry[my_idx].name = iname
+                    registry[my_idx].reg_as = ""
+                    registry[my_idx].active = true
                     passed += 1
                 }
                 Err(e) => {
@@ -603,8 +615,7 @@ fn exec_spec_common_cmd(
         let as_name = cmd_v.get_str("as") ?? ""
         let idx = find_target_inst(registry, cmd_v.get_str("name"))
         if idx >= 0 && idx < registry.len() {
-            let cur = registry[idx]
-            registry[idx] = NamedInst { name = cur.name, reg_as = as_name, inst = cur.inst, bindings = cur.bindings, active = cur.active }
+            registry[idx].reg_as = as_name
         }
         return true
     }
@@ -710,9 +721,6 @@ fn exec_spec_common_cmd(
             if fail_msgs.len() < max_fail_log { fail_msgs.push(f"L{line_no} no active module for {field}") }
             return true
         }
-        var cur_entry = registry[idx]
-        var cur_inst = cur_entry.inst
-
         var eval_res Result[List[Value], WasmError] = Err(WasmError.link("unknown action"))
         if atype == "invoke" {
             var cargs List[Value] = []
@@ -723,21 +731,21 @@ fn exec_spec_common_cmd(
                     ai += 1
                 }
             }
-            match cur_inst.find_export_func(field) {
-                Some(fidx) => { eval_res = run_spec_call(cur_inst, cur_entry.bindings, fidx, cargs, registry) }
+            match registry[idx].inst.find_export_func(field) {
+                Some(fidx) => { eval_res = run_spec_call(idx, fidx, cargs, registry) }
                 None => { eval_res = Err(WasmError.link(f"export `{field}` not found")) }
             }
         } else if atype == "get" {
-            sync_in(cur_inst, cur_entry.bindings, registry)
-            match cur_inst.find_export_global(field) {
+            sync_in_idx(idx, registry)
+            match registry[idx].inst.find_export_global(field) {
                 Some(gidx) => {
-                    let g = cur_inst.globals[cur_inst.resolve_global(gidx.raw())]
+                    let rgi = registry[idx].inst.resolve_global(gidx.raw())
+                    let g = registry[idx].inst.globals[rgi]
                     eval_res = Ok([Value { kind = g.val_ty.kind, lo = g.lo, hi = g.hi }])
                 }
                 None => { eval_res = Err(WasmError.link(f"global `{field}` not found")) }
             }
         }
-        registry[idx] = NamedInst { name = cur_entry.name, reg_as = cur_entry.reg_as, inst = cur_inst, bindings = cur_entry.bindings, active = cur_entry.active }
 
         if ctype == "action" {
             match eval_res {
@@ -866,18 +874,18 @@ fn spectest_thread_worker(res_shm Int, cmd_idx Int, shared_shm Int, feats_bits I
                                         if !sf.is_empty() {
                                             if let Ok(sb) = fs.read_bytes(dir ++ "/" ++ sf) {
                                                 if let Ok(my_idx) = compile_and_instantiate_spec(sb, feats, limits, store_cfg, reg) {
-                                                    var cur = reg[my_idx]
-                                                    var cins = cur.inst
-                                                    if cins.memories.len() > 0 {
-                                                        let lim = cins.memories[0].limits
+                                                    if reg[my_idx].inst.memories.len() > 0 {
+                                                        let lim = reg[my_idx].inst.memories[0].limits
                                                         let mhb = if store_cfg.max_memory_bytes >= 0 { store_cfg.max_memory_bytes } else { 0 }
-                                                        cins.memories[0] = LinearMemory.from_shared(
+                                                        reg[my_idx].inst.memories[0] = LinearMemory.from_shared(
                                                             shared_shm,
                                                             lim,
                                                             mhb
                                                         )
                                                     }
-                                                    reg[my_idx] = NamedInst { name = shared_mod, reg_as = "", inst = cins, bindings = cur.bindings, active = true }
+                                                    reg[my_idx].name = shared_mod
+                                                    reg[my_idx].reg_as = ""
+                                                    reg[my_idx].active = true
                                                 }
                                             }
                                         }
@@ -979,11 +987,9 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
             if shared_mod != "" {
                 let ridx = find_target_inst(registry, Some(shared_mod))
                 if ridx >= 0 && ridx < registry.len() {
-                    var cur = registry[ridx]
-                    var cins = cur.inst
-                    if cins.memories.len() > 0 && cins.memories[0].limits.is_shared {
-                        if cins.memories[0].shared_handle == 0 {
-                            let om = cins.memories[0]
+                    if registry[ridx].inst.memories.len() > 0 && registry[ridx].inst.memories[0].limits.is_shared {
+                        if registry[ridx].inst.memories[0].shared_handle == 0 {
+                            let om = registry[ridx].inst.memories[0]
                             let page_b = om.limits.page_bytes()
                             let init_b = om.byte_len()
                             let max_pages = if om.limits.has_max { om.limits.max } else { 65536 }
@@ -995,12 +1001,11 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
                                 if len(om.data) > 0 {
                                     discard smem.write_bytes_at(0u64, om.data, 0, len(om.data), -1)
                                 }
-                                cins.memories[0] = smem
-                                registry[ridx] = NamedInst { name = cur.name, reg_as = cur.reg_as, inst = cins, bindings = cur.bindings, active = cur.active }
+                                registry[ridx].inst.memories[0] = smem
                                 owned_shms.push(sh)
                             }
                         }
-                        shared_shm = cins.memories[0].shared_handle
+                        shared_shm = registry[ridx].inst.memories[0].shared_handle
                     }
                 }
             }
