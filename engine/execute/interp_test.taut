@@ -1,6 +1,6 @@
 import std.mem
 import std.testing
-import wasmvm.wasm.{FeatureSet, Value, FEAT_THREADS}
+import wasmvm.wasm.{FeatureSet, Value, WasmError, TrapCode, FuncIdx, FEAT_THREADS}
 import wasmvm.core.decode.{decode_module, DecodeLimits}
 import wasmvm.core.validate.{validate_module}
 import wasmvm.engine.state.{StoreConfig, Instance}
@@ -261,5 +261,189 @@ fn test_wave5_zero_cow_gc_struct_allocation() {
         Ok(vals) => { assert vals.len() == 1 }
         Err(_) => { assert false }
     }
+    assert mem.cow_count() == 0
+}
+
+pure fn build_sum_rec_wasm(with_v128_local Bool) Bytes {
+    // (module (func $sum (export "sum") (param i32) (result i32) [ (local v128) ]
+    //   (if (i32.eqz (local.get 0)) (then (return (i32.const 0))))
+    //   (i32.add (local.get 0) (call $sum (i32.sub (local.get 0) (i32.const 1))))))
+    // Supported by BOTH the stack interpreter (`ExecSession`) AND 3-addr register interpreter (`reg_lower`)!
+    let raw List[UInt8] = if with_v128_local {
+        [
+            0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+            0x01u8, 0x06u8, 0x01u8, 0x60u8, 0x01u8, 0x7fu8, 0x01u8, 0x7fu8,
+            0x03u8, 0x02u8, 0x01u8, 0x00u8,
+            0x07u8, 0x07u8, 0x01u8, 0x03u8, 0x73u8, 0x75u8, 0x6du8, 0x00u8, 0x00u8,
+            0x0au8, 0x19u8, 0x01u8, 0x17u8, 0x01u8, 0x01u8, 0x7bu8,
+            0x20u8, 0x00u8, 0x45u8, 0x04u8, 0x40u8, 0x41u8, 0x00u8, 0x0fu8, 0x0bu8,
+            0x20u8, 0x00u8, 0x20u8, 0x00u8, 0x41u8, 0x01u8, 0x6bu8, 0x10u8, 0x00u8, 0x6au8,
+            0x0bu8,
+        ]
+    } else {
+        [
+            0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+            0x01u8, 0x06u8, 0x01u8, 0x60u8, 0x01u8, 0x7fu8, 0x01u8, 0x7fu8,
+            0x03u8, 0x02u8, 0x01u8, 0x00u8,
+            0x07u8, 0x07u8, 0x01u8, 0x03u8, 0x73u8, 0x75u8, 0x6du8, 0x00u8, 0x00u8,
+            0x0au8, 0x17u8, 0x01u8, 0x15u8, 0x00u8,
+            0x20u8, 0x00u8, 0x45u8, 0x04u8, 0x40u8, 0x41u8, 0x00u8, 0x0fu8, 0x0bu8,
+            0x20u8, 0x00u8, 0x20u8, 0x00u8, 0x41u8, 0x01u8, 0x6bu8, 0x10u8, 0x00u8, 0x6au8,
+            0x0bu8,
+        ]
+    }
+    var out = Bytes.with_capacity(raw.len())
+    var i = 0
+    while i < raw.len() {
+        out.push(raw[i])
+        i += 1
+    }
+    out
+}
+
+fn run_stack_session_for_test(inout inst Instance, fidx FuncIdx, args List[Value]) Result[List[Value], WasmError] {
+    var session = ExecSession.start(inst, fidx, args)?
+    match resume_session(inst, session, [])? {
+        StepOutcome.Done(vals) => Ok(vals)
+        StepOutcome.HostCall(_, _, _, _) => Err(WasmError.link("unexpected host call"))
+    }
+}
+
+@test
+fn test_wave5_zero_cow_deep_recursion_growth() {
+    let c3 = FeatureSet.core3()
+    let deep_cfg = StoreConfig { ..StoreConfig.standard(), max_call_depth = 2048 }
+
+    // 1. Scalar recursive module (`sum(1200) == 720600`): grows stack_lo/locals_lo/stack_hi/regs > 1024 with 0 CoW!
+    let vm_scalar = match decode_module(build_sum_rec_wasm(false), c3, DecodeLimits.standard()) {
+        Ok(u) => match validate_module(u, c3) {
+            Ok(v) => v
+            Err(_) => {
+                assert false
+                return
+            }
+        }
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+
+    // 1a. Stack interpreter growth past 1024 frames
+    var inst_stk = match instantiate(vm_scalar, deep_cfg) {
+        Ok(i) => i
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert inst_stk.stack_lo.len() == 1024
+    assert inst_stk.locals_lo.len() == 1024
+    assert inst_stk.stack_hi.len() == 1024
+    mem.reset_cow_count()
+    match run_stack_session_for_test(inst_stk, FuncIdx.from(0), [Value.i32(1200i32)]) {
+        Ok(vals) => {
+            assert vals.len() == 1
+            assert vals[0].lo == 720600u64
+        }
+        Err(_) => { assert false }
+    }
+    assert inst_stk.stack_lo.len() > 1024
+    assert inst_stk.locals_lo.len() > 1024
+    assert inst_stk.stack_hi.len() > 1024
+    assert mem.cow_count() == 0
+
+    // 1b. Core 3.0 `fac.wast`-style CallStackExhausted past 1024 slots (default max_call_depth = 1024)
+    var inst_exh = match instantiate(vm_scalar, StoreConfig.standard()) {
+        Ok(i) => i
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    mem.reset_cow_count()
+    match run_stack_session_for_test(inst_exh, FuncIdx.from(0), [Value.i32(1000000i32)]) {
+        Ok(_) => { assert false }
+        Err(e) => { assert e.trap.match(.CallStackExhausted) }
+    }
+    assert inst_exh.stack_lo.len() > 1024
+    assert inst_exh.locals_lo.len() > 1024
+    assert inst_exh.stack_hi.len() > 1024
+    assert mem.cow_count() == 0
+
+    // 1c. Register-slot interpreter (`call_func`) growth past 1024 frames with 0 CoW!
+    var inst_reg = match instantiate(vm_scalar, deep_cfg) {
+        Ok(i) => i
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert inst_reg.reg_funcs.len() == 1 && inst_reg.reg_funcs[0].supported
+    mem.reset_cow_count()
+    match call_func(inst_reg, FuncIdx.from(0), [Value.i32(1200i32)]) {
+        Ok(vals) => {
+            assert vals.len() == 1
+            assert vals[0].lo == 720600u64
+        }
+        Err(_) => { assert false }
+    }
+    assert inst_reg.locals_lo.len() > 1024
+    assert mem.cow_count() == 0
+
+    // 2. v128-local recursive module: ALSO grows `locals_hi` (stack interp) & `regs_hi` (reg interp) > 1024 with 0 CoW!
+    let vm_v128 = match decode_module(build_sum_rec_wasm(true), c3, DecodeLimits.standard()) {
+        Ok(u) => match validate_module(u, c3) {
+            Ok(v) => v
+            Err(_) => {
+                assert false
+                return
+            }
+        }
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    var inst_v128_stk = match instantiate(vm_v128, deep_cfg) {
+        Ok(i) => i
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    mem.reset_cow_count()
+    match run_stack_session_for_test(inst_v128_stk, FuncIdx.from(0), [Value.i32(1200i32)]) {
+        Ok(vals) => {
+            assert vals.len() == 1
+            assert vals[0].lo == 720600u64
+        }
+        Err(_) => { assert false }
+    }
+    assert inst_v128_stk.stack_lo.len() > 1024
+    assert inst_v128_stk.locals_lo.len() > 1024
+    assert inst_v128_stk.stack_hi.len() > 1024
+    assert inst_v128_stk.locals_hi.len() > 1024
+    assert mem.cow_count() == 0
+
+    var inst_v128_reg = match instantiate(vm_v128, deep_cfg) {
+        Ok(i) => i
+        Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert inst_v128_reg.reg_funcs.len() == 1 && inst_v128_reg.reg_funcs[0].supported
+        && inst_v128_reg.reg_funcs[0].has_v128
+    mem.reset_cow_count()
+    match call_func(inst_v128_reg, FuncIdx.from(0), [Value.i32(1200i32)]) {
+        Ok(vals) => {
+            assert vals.len() == 1
+            assert vals[0].lo == 720600u64
+        }
+        Err(_) => { assert false }
+    }
+    assert inst_v128_reg.locals_lo.len() > 1024
+    assert inst_v128_reg.locals_hi.len() > 1024
     assert mem.cow_count() == 0
 }
