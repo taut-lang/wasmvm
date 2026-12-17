@@ -183,132 +183,100 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export TAUT_KOVA_JOBS=1
           RUN_KOVA="${{ matrix.run_kova }}"
 
-          # Choose safe concurrency from CPU + RAM budget (avoid OOM on 7 GiB macOS runners)
-          if [ "$(uname -s)" = "Darwin" ]; then
-            MEM_BYTES=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
-            if [ "$MEM_BYTES" -ge 12884901888 ]; then
-              MAX_JOBS=3
-            else
-              MAX_JOBS=2
-            fi
-          else
-            CPUS=$(nproc 2>/dev/null || echo 2)
-            MAX_JOBS=$CPUS
-            [ "$MAX_JOBS" -gt 4 ] && MAX_JOBS=4
-            [ "$MAX_JOBS" -lt 1 ] && MAX_JOBS=1
+          if [ "$RUN_KOVA" != "true" ]; then
+            # Single-backend runners (Linux ARM64): run one workspace process so Rayon/Z3/clang
+            # saturate all vCPUs cleanly with in-memory FN_MEM_CACHE + VC_CACHE + Z3_POOL reuse.
+            taut test --workspace --backend aot
+            exit 0
           fi
 
-          # Dynamically discover every package containing `*_test.taut` (never miss new packages)
-          ALL_PKGS=()
+          # Dual-backend runners (macOS ARM64 & Linux x86_64):
+          # Phase 1 verifies all `*_test.taut` packages in ONE single process with `--profile-proofs`
+          # (`summary_only = false`, matching `taut test`'s exact `fn_v*`/`verify_v*` cache keys,
+          # zero Z3 CPU oversubscription, zero `vc_cache_v9` overwrite races, full in-memory cache).
+          # Phase 2 runs Kova and LLVM AOT workspace tests in parallel with 0 Z3 invocations
+          # (`TAUT_KOVA_JOBS=1`, isolated per-backend `TMPDIR`) and real-time streamed progress.
+          TEST_PKGS=()
           while IFS= read -r d; do
-            ALL_PKGS+=("$d")
+            TEST_PKGS+=("$d")
           done < <(find . -name '*_test.taut' -not -path './.git/*' -not -path './target/*' -exec dirname {} \; | sed 's|^\./||' | sort -u)
 
-          # Longest-Processing-Time-first (LPT) ordering so heavy packages start at t=0
-          HEAVY=(wasi/preview23 vm cmd/wasmvm wasi/preview1 engine/nativeexec compiler/codegen engine/execute core/validate component platform/native binary wasm)
-          ORDERED=()
-          for h in "${HEAVY[@]}"; do
-            for p in "${ALL_PKGS[@]}"; do
-              if [ "$p" = "$h" ]; then ORDERED+=("$p"); break; fi
-            done
-          done
-          for p in "${ALL_PKGS[@]}"; do
-            seen=0
-            for o in "${ORDERED[@]+"${ORDERED[@]}"}"; do
-              if [ "$o" = "$p" ]; then seen=1; break; fi
-            done
-            [ "$seen" -eq 0 ] && ORDERED+=("$p")
-          done
+          TEST_TMP=$(mktemp -d)
+          trap 'rm -rf "$TEST_TMP"' EXIT
+          mkdir -p "$TEST_TMP/kova" "$TEST_TMP/aot"
+          T0=$(date +%s)
 
-          # Schedule Kova LPT-first, then AOT rotated by 1 so `aot:wasi/preview23` runs last
-          # with 100% shared verify-cache hit and zero duplicate Z3 verification races.
-          TASKS=()
-          if [ "$RUN_KOVA" = "true" ]; then
-            for p in "${ORDERED[@]}"; do
-              TASKS+=("kova:$p")
-            done
-            i=1
-            while [ "$i" -lt "${#ORDERED[@]}" ]; do
-              TASKS+=("aot:${ORDERED[$i]}")
-              i=$((i + 1))
-            done
-            if [ "${#ORDERED[@]}" -gt 0 ]; then
-              TASKS+=("aot:${ORDERED[0]}")
-            fi
-          else
-            for p in "${ORDERED[@]}"; do
-              TASKS+=("aot:$p")
-            done
+          echo "=== Phase 1/2: Single-process test verification (${#TEST_PKGS[@]} packages, zero Z3 contention) ==="
+          set +e
+          taut check --tests --profile-proofs "${TEST_PKGS[@]}" 2>&1 \
+            | tee "$TEST_TMP/verify.log" \
+            | while IFS= read -r line; do
+                case "$line" in
+                  PASS\ *|FAIL\ *|error*|warning*)
+                    printf "[+%3ds][verify] %s\n" "$(( $(date +%s) - T0 ))" "$line"
+                    ;;
+                esac
+              done
+          RC_V="${PIPESTATUS[0]}"
+          set -e
+          if [ "$RC_V" -ne 0 ]; then
+            echo "=== Phase 1 verification FAILED (rc=$RC_V); full log: ==="
+            cat "$TEST_TMP/verify.log"
+            exit "$RC_V"
           fi
+          T1=$(date +%s)
+          echo "=== Phase 1/2 complete in $((T1 - T0))s ==="
 
-          TMP_ROOT=$(mktemp -d)
-          trap 'rm -rf "$TMP_ROOT"' EXIT
+          echo "=== Phase 2/2: Parallel workspace tests (kova || aot, 0 Z3, Perceus live=0) ==="
+          (
+            export TAUT_KOVA_JOBS=1
+            export TMPDIR="$TEST_TMP/kova"
+            set +e
+            taut test --workspace --backend kova 2>&1 \
+              | tee "$TEST_TMP/kova.log" \
+              | while IFS= read -r line; do
+                  case "$line" in
+                    running\ *|test\ result:*|*FAILED*|*FAIL*)
+                      printf "[+%3ds][kova ] %s\n" "$(( $(date +%s) - T0 ))" "$line"
+                      ;;
+                  esac
+                done
+            exit "${PIPESTATUS[0]}"
+          ) &
+          PID_KOVA=$!
 
-          run_pkg_test() {
-            local backend="$1"
-            local pkg="$2"
-            local slug="${backend}_$(echo "$pkg" | tr '/' '_')"
-            local wtmp="$TMP_ROOT/tmp_${slug}"
-            mkdir -p "$wtmp"
-            local log="$TMP_ROOT/log_${slug}.txt"
-            local ts0 ts1 rc=0
-            ts0=$(date +%s)
-            TMPDIR="$wtmp" taut test "$pkg" --backend "$backend" >"$log" 2>&1 || rc=$?
-            ts1=$(date +%s)
-            echo "$rc $((ts1 - ts0))" > "$TMP_ROOT/rc_${slug}"
-            rm -rf "$wtmp"
-          }
+          (
+            export TMPDIR="$TEST_TMP/aot"
+            set +e
+            taut test --workspace --backend aot 2>&1 \
+              | tee "$TEST_TMP/aot.log" \
+              | while IFS= read -r line; do
+                  case "$line" in
+                    running\ *|test\ result:*|*FAILED*|*FAIL*)
+                      printf "[+%3ds][aot  ] %s\n" "$(( $(date +%s) - T0 ))" "$line"
+                      ;;
+                  esac
+                done
+            exit "${PIPESTATUS[0]}"
+          ) &
+          PID_AOT=$!
 
-          echo "Running ${#TASKS[@]} package test job(s) across ${#ORDERED[@]} package(s) with MAX_JOBS=${MAX_JOBS} (TAUT_KOVA_JOBS=1, Perceus live=0)..."
-          T_START=$(date +%s)
-          PIDS=()
-          IDX=0
-          while [ "$IDX" -lt "${#TASKS[@]}" ] || [ "${#PIDS[@]}" -gt 0 ]; do
-            ALIVE=()
-            for pid in "${PIDS[@]+"${PIDS[@]}"}"; do
-              if kill -0 "$pid" 2>/dev/null; then
-                ALIVE+=("$pid")
-              else
-                wait "$pid" || true
-              fi
-            done
-            PIDS=("${ALIVE[@]+"${ALIVE[@]}"}")
+          RC_KOVA=0; wait "$PID_KOVA" || RC_KOVA=$?
+          RC_AOT=0; wait "$PID_AOT" || RC_AOT=$?
+          T2=$(date +%s)
+          echo "=== Phase 2/2 complete in $((T2 - T1))s (total $((T2 - T0))s; rc_kova=$RC_KOVA, rc_aot=$RC_AOT) ==="
 
-            while [ "$IDX" -lt "${#TASKS[@]}" ] && [ "${#PIDS[@]}" -lt "$MAX_JOBS" ]; do
-              item="${TASKS[$IDX]}"
-              IDX=$((IDX + 1))
-              run_pkg_test "${item%%:*}" "${item#*:}" &
-              PIDS+=("$!")
-            done
-
-            if [ "${#PIDS[@]}" -gt 0 ]; then
-              sleep 0.2
-            fi
-          done
-
-          T_END=$(date +%s)
-          FAILS=0
-          TOTAL_PASSED=0
-          for item in "${TASKS[@]}"; do
-            b="${item%%:*}"
-            p="${item#*:}"
-            slug="${b}_$(echo "$p" | tr '/' '_')"
-            read -r rc dur < "$TMP_ROOT/rc_${slug}"
-            if [ "$rc" -ne 0 ]; then
-              echo "FAIL [$b $p] (${dur}s, rc=$rc):"
-              cat "$TMP_ROOT/log_${slug}.txt"
-              FAILS=$((FAILS + 1))
-            else
-              pcnt=$(grep -oE '[0-9]+ passed' "$TMP_ROOT/log_${slug}.txt" | tail -n 1 | awk '{print $1}' || echo 0)
-              TOTAL_PASSED=$((TOTAL_PASSED + pcnt))
-              printf "  ok  %-4s %-20s %3ds (%s passed, live=0)\n" "$b" "$p" "$dur" "$pcnt"
-            fi
-          done
-          echo "Workspace Unit Tests finished in $((T_END - T_START))s: ${TOTAL_PASSED} passed, ${FAILS} package failure(s)"
-          [ "$FAILS" -eq 0 ]
+          if [ "$RC_KOVA" -ne 0 ]; then
+            echo "=== Kova workspace tests FAILED (rc=$RC_KOVA); full log: ==="
+            cat "$TEST_TMP/kova.log"
+          fi
+          if [ "$RC_AOT" -ne 0 ]; then
+            echo "=== LLVM AOT workspace tests FAILED (rc=$RC_AOT); full log: ==="
+            cat "$TEST_TMP/aot.log"
+          fi
+          [ "$RC_KOVA" -eq 0 ] && [ "$RC_AOT" -eq 0 ]
 
       - name: Build Standalone Binaries & Benchmark Tool
         shell: bash
