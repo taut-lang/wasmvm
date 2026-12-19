@@ -194,7 +194,7 @@ static void taut_wasm_fiber_yield_trap(taut_wasm_jit_ctx_t *ctx, uint64_t tc) {
     taut_a64_fiber_swap(ctx->jit_regs, ctx->host_regs);
 }
 __attribute__((naked)) static uint64_t taut_a64_wasi_call_sync(
-    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, void *m0, taut_wasm_jit_ctx_t *ctx, int64_t fn
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, void *m0, taut_wasm_jit_ctx_t *ctx, const void *fn
 ) {
     __asm__ volatile(
         "stp x29, x30, [sp, #-48]!\n stp x19, x21, [sp, #16]\n stp x27, x28, [sp, #32]\n"
@@ -202,7 +202,7 @@ __attribute__((naked)) static uint64_t taut_a64_wasi_call_sync(
         "ldp x27, x28, [sp, #32]\n ldp x19, x21, [sp, #16]\n ldp x29, x30, [sp], #48\n ret\n");
 }
 __attribute__((naked)) static uint64_t taut_a64_call2_pinned(
-    uint64_t a0, uint64_t a1, void *m0, taut_wasm_jit_ctx_t *ctx, int64_t fn
+    uint64_t a0, uint64_t a1, void *m0, taut_wasm_jit_ctx_t *ctx, const void *fn
 ) {
     __asm__ volatile(
         "stp x29, x30, [sp, #-32]!\n stp x27, x28, [sp, #16]\n"
@@ -218,7 +218,7 @@ static void taut_wasm_fiber_yield_trap(taut_wasm_jit_ctx_t *c, uint64_t tc) {
 }
 #if defined(__x86_64__)
 __attribute__((naked)) static uint64_t taut_x64_call2_pinned(
-    uint64_t a0, uint64_t a1, void *m0, taut_wasm_jit_ctx_t *ctx, int64_t fn
+    uint64_t a0, uint64_t a1, void *m0, taut_wasm_jit_ctx_t *ctx, const void *fn
 ) {
     __asm__ volatile(
         "push %%r14\n push %%r15\n sub $8, %%rsp\n mov %%rdx, %%r14\n mov %%rcx, %%r15\n"
@@ -228,8 +228,8 @@ __attribute__((naked)) static uint64_t taut_x64_call2_pinned(
 #endif
 
 // --- Exported Minimal Entry Points (called from `platform/native/ctx_ops.taut` & `native.taut`) ---
-int64_t taut_wasm_ctx_bind_helpers(int64_t ctx_addr, int64_t install_faults, int64_t need_gc) {
-    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+int64_t taut_wasm_ctx_bind_helpers(void *ctx_addr, int64_t install_faults, int64_t need_gc) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)ctx_addr;
     if (!ctx) return 0;
     if (install_faults) pthread_once(&g_trap_once, taut_wasm_install_fault_handlers);
     if (need_gc && !taut_wasm_gc_add_slab(ctx, TAUT_WASM_GC_SLAB_BYTES)) return 0;
@@ -243,8 +243,8 @@ int64_t taut_wasm_ctx_bind_helpers(int64_t ctx_addr, int64_t install_faults, int
     return 1;
 }
 
-void taut_wasm_gc_free_slabs(int64_t ctx_addr) {
-    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+void taut_wasm_gc_free_slabs(void *ctx_addr) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)ctx_addr;
     if (!ctx) return;
     for (gc_slab_node_t *cur = ctx->gc_slab_list; cur; ) {
         gc_slab_node_t *nxt = cur->next; free(cur->base); free(cur); cur = nxt;
@@ -254,9 +254,9 @@ void taut_wasm_gc_free_slabs(int64_t ctx_addr) {
 
 typedef uint64_t (*taut_wasm_entry2_fn)(uint64_t, uint64_t, taut_wasm_jit_ctx_t *);
 
-uint64_t taut_wasm_jit_call2(int64_t fn_addr, uint64_t a0, uint64_t a1, int64_t ctx_addr) {
+uint64_t taut_wasm_jit_call2(const void *fn_addr, uint64_t a0, uint64_t a1, void *ctx_addr) {
     taut_wasm_entry2_fn fn = (taut_wasm_entry2_fn)(uintptr_t)fn_addr;
-    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)ctx_addr;
     if (!ctx || !ctx->mem0_is_guarded) return fn(a0, a1, ctx);
     taut_wasm_jit_ctx_t *prev = g_wasm_trap_ctx; g_wasm_trap_ctx = ctx;
     uint64_t r = (_setjmp(g_wasm_trap_env) == 0) ? fn(a0, a1, ctx) : 0;
@@ -264,9 +264,9 @@ uint64_t taut_wasm_jit_call2(int64_t fn_addr, uint64_t a0, uint64_t a1, int64_t 
     return r;
 }
 
-uint64_t taut_wasm_jit_call2_pinned(int64_t fn_addr, uint64_t a0, uint64_t a1, int64_t ctx_addr) {
-    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
-    if (!ctx || fn_addr == 0) return 0;
+uint64_t taut_wasm_jit_call2_pinned(const void *fn_addr, uint64_t a0, uint64_t a1, void *ctx_addr) {
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)ctx_addr;
+    if (!ctx || !fn_addr) return 0;
 #if defined(__aarch64__) || defined(__x86_64__)
     taut_wasm_jit_ctx_t *prev = g_wasm_trap_ctx; uint64_t pn = ctx->in_nested_call;
     g_wasm_trap_ctx = ctx; ctx->in_nested_call = 1;
@@ -285,10 +285,10 @@ uint64_t taut_wasm_jit_call2_pinned(int64_t fn_addr, uint64_t a0, uint64_t a1, i
 #endif
 }
 
-int64_t taut_wasm_wasi_start_args(int64_t ctx_addr, int64_t entry, uint64_t a0, uint64_t a1, uint64_t a2, int64_t nargs) {
+int64_t taut_wasm_wasi_start_args(void *ctx_addr, const void *entry, uint64_t a0, uint64_t a1, uint64_t a2, int64_t nargs) {
 #if defined(__aarch64__)
-    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
-    if (!ctx || entry == 0 || nargs < 0 || nargs > 3 || !ctx->vstack_base || !ctx->jit_stack) return 2;
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)ctx_addr;
+    if (!ctx || !entry || nargs < 0 || nargs > 3 || !ctx->vstack_base || !ctx->jit_stack) return 2;
     ctx->vstack_base[0] = (nargs >= 1) ? a0 : 0;
     ctx->vstack_base[1] = (nargs >= 2) ? a1 : 0;
     ctx->vstack_base[2] = (nargs >= 3) ? a2 : 0;
@@ -313,9 +313,9 @@ int64_t taut_wasm_wasi_start_args(int64_t ctx_addr, int64_t entry, uint64_t a0, 
 #endif
 }
 
-int64_t taut_wasm_wasi_resume(int64_t ctx_addr) {
+int64_t taut_wasm_wasi_resume(void *ctx_addr) {
 #if defined(__aarch64__)
-    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)ctx_addr;
     if (!ctx) return 2;
     taut_wasm_jit_ctx_t *prev = g_wasm_trap_ctx; g_wasm_trap_ctx = ctx;
     if (_setjmp(g_wasm_trap_env) == 0) {
@@ -329,10 +329,10 @@ int64_t taut_wasm_wasi_resume(int64_t ctx_addr) {
 #endif
 }
 
-uint64_t taut_wasm_wasi_call_nested4(int64_t ctx_addr, int64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+uint64_t taut_wasm_wasi_call_nested4(void *ctx_addr, const void *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
 #if defined(__aarch64__)
-    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)(uintptr_t)ctx_addr;
-    if (!ctx || fn == 0) return 0;
+    taut_wasm_jit_ctx_t *ctx = (taut_wasm_jit_ctx_t *)ctx_addr;
+    if (!ctx || !fn) return 0;
     ctx->in_nested_call = 1;
     taut_wasm_jit_ctx_t *prev = g_wasm_trap_ctx; g_wasm_trap_ctx = ctx;
     uint64_t out = (_setjmp(g_wasm_trap_env) == 0)
