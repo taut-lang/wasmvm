@@ -465,11 +465,53 @@ pure fn k2_emit_div_rem_checked(
     op UInt16,
     lhs Int,
     rhs Int,
+    rhs_is_const Bool,
+    rhs_const UInt64,
     ty Int,
 ) Int {
     let is64 = ty == ksdk.K_TY_I64
     let is_signed = op.match(OP_I32_DIV_S | OP_I64_DIV_S | OP_I32_REM_S | OP_I64_REM_S)
     let is_rem = op.match(OP_I32_REM_S | OP_I32_REM_U | OP_I64_REM_S | OP_I64_REM_U)
+    let c_val = if is64 { rhs_const } else { rhs_const & 0xFFFFFFFFu64 }
+    let neg1_u = if is64 { 0xFFFFFFFFFFFFFFFFu64 } else { 0xFFFFFFFFu64 }
+
+    // Fast path proved sound by `kova_tier2_const_divisor_guard_elision_equiv_{i32,i64}`:
+    // compile-time non-zero constant divisors elide the `/ 0` guard (and `!= -1` elides `INT_MIN / -1` too!),
+    // letting Kova -O3 strength-reduce constant division/modulo straight-line without CFG barriers!
+    if rhs_is_const && c_val != 0u64 {
+        if !is_signed {
+            let kop = if is_rem { ksdk.K_OP_UREM } else { ksdk.K_OP_UDIV }
+            return fb.emit_binop(kop, ty, lhs, rhs)
+        }
+        if c_val != neg1_u {
+            let kop = if is_rem { ksdk.K_OP_SREM } else { ksdk.K_OP_SDIV }
+            return fb.emit_binop(kop, ty, lhs, rhs)
+        }
+        // Constant `-1`: only `lhs == INT_MIN` can overflow/special-case (`rem_s` returns 0, `div_s` traps).
+        let imin = fb.const_int(ty, if is64 { 0x8000000000000000u64 } else { 0x80000000u64 })
+        let is_ovf = fb.emit_icmp(ksdk.K_ICMP_EQ, lhs, imin)
+        if !is_rem {
+            let trap_ovf_bb = fb.new_block()
+            let ok_bb = fb.new_block()
+            fb.emit_br_args(is_ovf, ksdk.K_FLAG_COLD, trap_ovf_bb, [], ok_bb, [])
+            fb.switch_to(trap_ovf_bb)
+            k2_emit_trap_yield(fb, TrapCode.IntegerOverflow)
+            fb.switch_to(ok_bb)
+            return fb.emit_binop(ksdk.K_OP_SDIV, ty, lhs, rhs)
+        }
+        let ovf_bb = fb.new_block()
+        let ok_bb = fb.new_block()
+        let merge_bb = fb.new_block_with_params([ty])
+        fb.emit_br_args(is_ovf, ksdk.K_FLAG_COLD, ovf_bb, [], ok_bb, [])
+        fb.switch_to(ovf_bb)
+        let zero_r = fb.const_int(ty, 0u64)
+        fb.emit_jmp_args(merge_bb, [zero_r])
+        fb.switch_to(ok_bb)
+        let rem_r = fb.emit_binop(ksdk.K_OP_SREM, ty, lhs, rhs)
+        fb.emit_jmp_args(merge_bb, [rem_r])
+        fb.switch_to(merge_bb)
+        return fb.block_param_vid(merge_bb, 0)
+    }
 
     // 1. Divide-by-zero trap check
     let z = fb.const_int(ty, 0u64)
@@ -487,7 +529,7 @@ pure fn k2_emit_div_rem_checked(
     }
 
     // 2. Signed INT_MIN / -1 check (traps on div_s; returns 0 on rem_s!)
-    let m1 = fb.const_int(ty, if is64 { 0xFFFFFFFFFFFFFFFFu64 } else { 0xFFFFFFFFu64 })
+    let m1 = fb.const_int(ty, neg1_u)
     let imin = fb.const_int(ty, if is64 { 0x8000000000000000u64 } else { 0x80000000u64 })
     let eq_m1 = fb.emit_icmp(ksdk.K_ICMP_EQ, rhs, m1)
     let eq_min = fb.emit_icmp(ksdk.K_ICMP_EQ, lhs, imin)
@@ -517,8 +559,25 @@ pure fn k2_emit_div_rem_checked(
     fb.block_param_vid(merge_bb, 0)
 }
 
-pure fn k2_emit_mem0_addr(inout fb ksdk.KbcBuilder, addr_vid Int, moff UInt64, nbytes Int) Int {
+pure fn k2_emit_mem0_addr(
+    inout fb ksdk.KbcBuilder,
+    addr_vid Int,
+    addr_is_const Bool,
+    addr_const UInt64,
+    moff UInt64,
+    nbytes Int,
+) Int {
     let m0 = fb.emit_pinned_get(1, ksdk.K_TY_PTR)
+    if addr_is_const {
+        // Exact 64-bit unsigned sum: `(addr as u32) + (moff as u32) <= 0x1FFFFFFFE < 8 GiB guard`.
+        let ea = (addr_const & 0xFFFFFFFFu64) + moff
+        if ea == 0u64 { return m0 }
+        if ea <= 0x7FFFFFFFu64 {
+            return fb.ptr_add_off(m0, ea.as(Int))
+        }
+        let ea_v = fb.const_int(ksdk.K_TY_I64, ea)
+        return fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, m0, ea_v)
+    }
     let off64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, addr_vid)
     if moff == 0u64 {
         // Direct `[m0, w_addr, UXTW]` fusion in Kova AArch64 backend!

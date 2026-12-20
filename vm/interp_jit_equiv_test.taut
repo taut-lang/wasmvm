@@ -1,0 +1,686 @@
+// Executable Differential Semantic Equivalence Suite (`D-81`):
+// Mirrors every formal theorem and negative-control counterexample in `proofs/lean4/WasmInterpJitEquiv.lean`,
+// verifying bit-exact observable value, memory, and `TrapCode` parity across:
+//   1. Portable Stack Interpreter (`run_stack_only`)
+//   2. 3-Address Register-Slot Interpreter (`run_reg_interp`)
+//   3. Native Tier-1 JIT (`tier = 1`)
+//   4. Kova Tier-2 Optimizing SSA JIT (`tier = 2`)
+
+import std.collections
+import std.testing
+import wasmvm.wasm.{
+    WasmError, ErrorKind, TrapCode, FeatureSet, Value,
+}
+import wasmvm.platform.native.{host_arch, kova_tier2_available}
+import wasmvm.testutil.{read_bench_fixture}
+
+pure fn equiv_encode_code_sec(bodies List[List[UInt8]]) List[UInt8] {
+    var cs List[UInt8] = []
+    diff_push_uleb(cs, bodies.len())
+    var i = 0
+    while i < bodies.len() {
+        let b = bodies[i]
+        diff_push_uleb(cs, b.len())
+        var j = 0
+        while j < b.len() {
+            cs.push(b[j])
+            j += 1
+        }
+        i += 1
+    }
+    cs
+}
+
+// Build a compact single-function module `(p0, p1) -> ret` exported as `"run"`, optionally with 1 page of mem0.
+pure fn equiv_single_fn_mod(
+    params List[UInt8],
+    ret_ty UInt8,
+    with_mem0 Bool,
+    body List[UInt8],
+) Bytes {
+    var m = diff_wasm_header()
+    var tsec List[UInt8] = [1u8, 0x60u8]
+    diff_push_uleb(tsec, params.len())
+    var pi = 0
+    while pi < params.len() {
+        tsec.push(params[pi])
+        pi += 1
+    }
+    tsec.push(1u8)
+    tsec.push(ret_ty)
+    diff_push_section(m, 1u8, tsec)
+    diff_push_section(m, 3u8, [1u8, 0u8])
+    if with_mem0 {
+        diff_push_section(m, 5u8, [1u8, 0u8, 1u8])
+    }
+    diff_push_section(m, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 0u8])
+    diff_push_section(m, 10u8, equiv_encode_code_sec([body]))
+    diff_bytes(m)
+}
+
+fn assert_all_tiers_i32(
+    wb Bytes,
+    a0 UInt32,
+    a1 UInt32,
+    expected UInt32,
+    require_reg Bool,
+    label Text,
+) {
+    let c3 = FeatureSet.core3()
+    let args = [Value.i32(a0.wrapping_as(Int32)), Value.i32(a1.wrapping_as(Int32))]
+    match run_stack_only(wb, c3, "run", args) {
+        Ok((vs, _)) => {
+            let got = vs[0].lo.wrapping_as(UInt32)
+            if got != expected { panic(f"stack mismatch in {label}: got {got}, want {expected}") }
+        }
+        Err(e) => panic(f"stack failed in {label}: {e.display()}")
+    }
+    match run_reg_interp(wb, c3, "run", args, require_reg) {
+        Ok((vs, _)) => {
+            let got = vs[0].lo.wrapping_as(UInt32)
+            if got != expected { panic(f"reg mismatch in {label}: got {got}, want {expected}") }
+        }
+        Err(e) => panic(f"reg failed in {label}: {e.display()}")
+    }
+    if host_arch() == 1 {
+        match run_native_tier_u64(wb, c3, "run", a0.as(UInt64), a1.as(UInt64), 1) {
+            Ok((v, _)) => {
+                let got = v.wrapping_as(UInt32)
+                if got != expected { panic(f"tier1 mismatch in {label}: got {got}, want {expected}") }
+            }
+            Err(e) => panic(f"tier1 failed in {label}: {e.display()}")
+        }
+    }
+    if kova_tier2_available() {
+        match run_native_tier_u64(wb, c3, "run", a0.as(UInt64), a1.as(UInt64), 2) {
+            Ok((v, _)) => {
+                let got = v.wrapping_as(UInt32)
+                if got != expected { panic(f"kova tier2 mismatch in {label}: got {got}, want {expected}") }
+            }
+            Err(e) => panic(f"kova tier2 failed in {label}: {e.display()}")
+        }
+    }
+}
+
+fn assert_all_tiers_i64(
+    wb Bytes,
+    a0 UInt64,
+    a1 UInt64,
+    expected UInt64,
+    label Text,
+) {
+    let c3 = FeatureSet.core3()
+    let args = [Value.i64(a0.wrapping_as(Int64)), Value.i64(a1.wrapping_as(Int64))]
+    match run_stack_only(wb, c3, "run", args) {
+        Ok((vs, _)) => {
+            if vs[0].lo != expected { panic(f"stack i64 mismatch in {label}: got {vs[0].lo}, want {expected}") }
+        }
+        Err(e) => panic(f"stack i64 failed in {label}: {e.display()}")
+    }
+    match run_reg_interp(wb, c3, "run", args, false) {
+        Ok((vs, _)) => {
+            if vs[0].lo != expected { panic(f"reg i64 mismatch in {label}: got {vs[0].lo}, want {expected}") }
+        }
+        Err(e) => panic(f"reg i64 failed in {label}: {e.display()}")
+    }
+    if host_arch() == 1 {
+        match run_native_tier_u64(wb, c3, "run", a0, a1, 1) {
+            Ok((v, _)) => {
+                if v != expected { panic(f"tier1 i64 mismatch in {label}: got {v}, want {expected}") }
+            }
+            Err(e) => panic(f"tier1 i64 failed in {label}: {e.display()}")
+        }
+    }
+    if kova_tier2_available() {
+        match run_native_tier_u64(wb, c3, "run", a0, a1, 2) {
+            Ok((v, _)) => {
+                if v != expected { panic(f"kova tier2 i64 mismatch in {label}: got {v}, want {expected}") }
+            }
+            Err(e) => panic(f"kova tier2 i64 failed in {label}: {e.display()}")
+        }
+    }
+}
+
+fn assert_all_tiers_trap_i32(
+    wb Bytes,
+    a0 UInt32,
+    a1 UInt32,
+    expected_trap TrapCode,
+    require_reg Bool,
+    label Text,
+) {
+    let c3 = FeatureSet.core3()
+    let args = [Value.i32(a0.wrapping_as(Int32)), Value.i32(a1.wrapping_as(Int32))]
+    match run_stack_only(wb, c3, "run", args) {
+        Ok((vs, _)) => panic(f"stack expected trap in {label}, got {vs[0].lo}")
+        Err(e) => {
+            if !e.kind.match(.Trap) || e.trap != expected_trap {
+                panic(f"stack wrong trap in {label}: {e.display()}")
+            }
+        }
+    }
+    match run_reg_interp(wb, c3, "run", args, require_reg) {
+        Ok((vs, _)) => panic(f"reg expected trap in {label}, got {vs[0].lo}")
+        Err(e) => {
+            if !e.kind.match(.Trap) || e.trap != expected_trap {
+                panic(f"reg wrong trap in {label}: {e.display()}")
+            }
+        }
+    }
+    if host_arch() == 1 {
+        match run_native_tier_u64(wb, c3, "run", a0.as(UInt64), a1.as(UInt64), 1) {
+            Ok((v, _)) => panic(f"tier1 expected trap in {label}, got {v}")
+            Err(e) => {
+                if !e.kind.match(.Trap) || e.trap != expected_trap {
+                    panic(f"tier1 wrong trap in {label}: {e.display()}")
+                }
+            }
+        }
+    }
+    if kova_tier2_available() {
+        match run_native_tier_u64(wb, c3, "run", a0.as(UInt64), a1.as(UInt64), 2) {
+            Ok((v, _)) => panic(f"kova tier2 expected trap in {label}, got {v}")
+            Err(e) => {
+                if !e.kind.match(.Trap) || e.trap != expected_trap {
+                    panic(f"kova tier2 wrong trap in {label}: {e.display()}")
+                }
+            }
+        }
+    }
+}
+
+fn assert_all_tiers_trap_i64(
+    wb Bytes,
+    a0 UInt64,
+    a1 UInt64,
+    expected_trap TrapCode,
+    label Text,
+) {
+    let c3 = FeatureSet.core3()
+    let args = [Value.i64(a0.wrapping_as(Int64)), Value.i64(a1.wrapping_as(Int64))]
+    match run_stack_only(wb, c3, "run", args) {
+        Ok((vs, _)) => panic(f"stack i64 expected trap in {label}, got {vs[0].lo}")
+        Err(e) => {
+            if !e.kind.match(.Trap) || e.trap != expected_trap {
+                panic(f"stack i64 wrong trap in {label}: {e.display()}")
+            }
+        }
+    }
+    match run_reg_interp(wb, c3, "run", args, false) {
+        Ok((vs, _)) => panic(f"reg i64 expected trap in {label}, got {vs[0].lo}")
+        Err(e) => {
+            if !e.kind.match(.Trap) || e.trap != expected_trap {
+                panic(f"reg i64 wrong trap in {label}: {e.display()}")
+            }
+        }
+    }
+    if host_arch() == 1 {
+        match run_native_tier_u64(wb, c3, "run", a0, a1, 1) {
+            Ok((v, _)) => panic(f"tier1 i64 expected trap in {label}, got {v}")
+            Err(e) => {
+                if !e.kind.match(.Trap) || e.trap != expected_trap {
+                    panic(f"tier1 i64 wrong trap in {label}: {e.display()}")
+                }
+            }
+        }
+    }
+    if kova_tier2_available() {
+        match run_native_tier_u64(wb, c3, "run", a0, a1, 2) {
+            Ok((v, _)) => panic(f"kova tier2 i64 expected trap in {label}, got {v}")
+            Err(e) => {
+                if !e.kind.match(.Trap) || e.trap != expected_trap {
+                    panic(f"kova tier2 i64 wrong trap in {label}: {e.display()}")
+                }
+            }
+        }
+    }
+}
+
+// 1. i32 ALU, shift-mask elision (>= 32 & constant shift amounts), and fused `i32.eq; i32.eqz; select/br_if`
+//    (exact counterparts to Lean 4 theorems `kova_tier2_shift_mask_elision_equiv_i32`,
+//     `kova_tier2_cond_i1_fusion_equiv`, `neg_ctrl_drop_cond_inv_breaks_select`, `neg_ctrl_drop_cond_inv_breaks_br_if`).
+@test
+fn test_interp_jit_equiv_i32_shifts_and_cond_fusion() {
+    // A: dynamic + constant shifts with counts >= 32 (33 == 1 mod 32, 63 == 31 mod 32, 0xFFFFFFFF == 31 mod 32)
+    // ((a << b) ^ (a >>_u b) ^ (a >>_s 33) ^ (a << 35))
+    let sh_body List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x20u8, 1u8, 0x74u8, // i32.shl(a, b)
+        0x20u8, 0u8, 0x20u8, 1u8, 0x76u8, // i32.shr_u(a, b)
+        0x73u8,                           // xor
+        0x20u8, 0u8, 0x41u8, 33u8, 0x75u8, // i32.shr_s(a, 33) -> mask elision test (33 & 31 = 1)
+        0x73u8,
+        0x20u8, 0u8, 0x41u8, 35u8, 0x74u8, // i32.shl(a, 35) -> (35 & 31 = 3)
+        0x73u8,
+        0x0Bu8,
+    ]
+    let sh_wb = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, false, sh_body)
+    let a_neg = 0x81234567u32
+    let exp_sh = (a_neg << 1u32) ^ (a_neg >> 1u32) ^ (((a_neg.wrapping_as(Int32)) >> 1i32).wrapping_as(UInt32)) ^ (a_neg << 3u32)
+    assert_all_tiers_i32(sh_wb, a_neg, 33u32, exp_sh, true, "i32_shifts_ge32")
+    let exp_sh31 = (a_neg << 31u32) ^ (a_neg >> 31u32) ^ (((a_neg.wrapping_as(Int32)) >> 1i32).wrapping_as(UInt32)) ^ (a_neg << 3u32)
+    assert_all_tiers_i32(sh_wb, a_neg, 0xFFFFFFFFu32, exp_sh31, true, "i32_shifts_neg1")
+
+    // B: Fused `i32.eq; i32.eqz; select` (exact witness of `neg_ctrl_drop_cond_inv_breaks_select`)
+    // i32.const 10; i32.const 20; local.get 0; local.get 1; i32.eq; i32.eqz; select
+    let sel_body List[UInt8] = [
+        0u8,
+        0x41u8, 10u8,
+        0x41u8, 20u8,
+        0x20u8, 0u8,
+        0x20u8, 1u8,
+        0x46u8, // i32.eq
+        0x45u8, // i32.eqz (flips cond_inv!)
+        0x1Bu8, // select
+        0x0Bu8,
+    ]
+    let sel_wb = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, false, sel_body)
+    assert_all_tiers_i32(sel_wb, 5u32, 5u32, 20u32, true, "cond_inv_select_eq")
+    assert_all_tiers_i32(sel_wb, 5u32, 6u32, 10u32, true, "cond_inv_select_ne")
+
+    // C: Fused `i32.eq; i32.eqz; br_if 0` (exact witness of `neg_ctrl_drop_cond_inv_breaks_br_if`)
+    // block (result i32) { i32.const 10; local.get 0; local.get 1; i32.eq; i32.eqz; br_if 0; drop; i32.const 20 }
+    let br_body List[UInt8] = [
+        0u8,
+        0x02u8, 0x7Fu8,
+        0x41u8, 10u8,
+        0x20u8, 0u8,
+        0x20u8, 1u8,
+        0x46u8, // i32.eq
+        0x45u8, // i32.eqz
+        0x0Du8, 0u8, // br_if 0
+        0x1Au8, // drop
+        0x41u8, 20u8,
+        0x0Bu8,
+        0x0Bu8,
+    ]
+    let br_wb = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, false, br_body)
+    assert_all_tiers_i32(br_wb, 5u32, 5u32, 20u32, false, "cond_inv_br_if_eq")
+    assert_all_tiers_i32(br_wb, 5u32, 6u32, 10u32, false, "cond_inv_br_if_ne")
+}
+
+// 2. i64 ALU, shifts >= 64, comparisons, wrap & extend_i32_{s,u}
+@test
+fn test_interp_jit_equiv_i64_ops_and_conversions() {
+    // ((a << b) ^ (a >>_u 65) ^ i64.extend_i32_s(i32.wrap_i64(a)) ^ i64.extend_i32_u(i32.wrap_i64(b)))
+    var body List[UInt8] = [0u8]
+    body.push(0x20u8); body.push(0u8)
+    body.push(0x20u8); body.push(1u8)
+    body.push(0x86u8) // i64.shl
+    body.push(0x20u8); body.push(0u8)
+    body.push(0x42u8); diff_push_sleb(body, 65i64)
+    body.push(0x88u8) // i64.shr_u (65 & 63 = 1)
+    body.push(0x85u8) // i64.xor
+    body.push(0x20u8); body.push(0u8)
+    body.push(0xA7u8) // i32.wrap_i64
+    body.push(0xACu8) // i64.extend_i32_s
+    body.push(0x85u8)
+    body.push(0x20u8); body.push(1u8)
+    body.push(0xA7u8) // i32.wrap_i64
+    body.push(0xADu8) // i64.extend_i32_u
+    body.push(0x85u8)
+    body.push(0x0Bu8)
+    let wb = equiv_single_fn_mod([0x7Eu8, 0x7Eu8], 0x7Eu8, false, body)
+    let a = 0x123456789ABCDEF0u64
+    let b = 0x0000000100000043u64 // b & 63 = 3; wrap(b) = 67
+    let sext_a = (((a.wrapping_as(UInt32)).wrapping_as(Int32)).as(Int64)).wrapping_as(UInt64)
+    let zext_b = (b.wrapping_as(UInt32)).as(UInt64)
+    let expected = (a << 3u64) ^ (a >> 1u64) ^ sext_a ^ zext_b
+    assert_all_tiers_i64(wb, a, b, expected, "i64_shifts_wrap_extend")
+}
+
+// 3. Dynamic & constant-divisor div/rem parity (including `INT_MIN % -1 == 0` & constant-divisor guard elision!)
+@test
+fn test_interp_jit_equiv_div_rem_and_const_divisor_elision() {
+    // Dynamic i32.div_s, i32.div_u, i32.rem_s, i32.rem_u (require_reg=true tests ROP_I32_DIVREM too!)
+    let wb_i32_divs = equiv_single_fn_mod(
+        [0x7Fu8, 0x7Fu8],
+        0x7Fu8,
+        false,
+        [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x6Du8, 0x0Bu8]
+    )
+    let wb_i32_divu = equiv_single_fn_mod(
+        [0x7Fu8, 0x7Fu8],
+        0x7Fu8,
+        false,
+        [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x6Eu8, 0x0Bu8]
+    )
+    let wb_i32_rems = equiv_single_fn_mod(
+        [0x7Fu8, 0x7Fu8],
+        0x7Fu8,
+        false,
+        [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x6Fu8, 0x0Bu8]
+    )
+    let wb_i32_remu = equiv_single_fn_mod(
+        [0x7Fu8, 0x7Fu8],
+        0x7Fu8,
+        false,
+        [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x70u8, 0x0Bu8]
+    )
+
+    assert_all_tiers_i32(
+        wb_i32_divs,
+        (-100i32).wrapping_as(UInt32),
+        7u32,
+        (-14i32).wrapping_as(UInt32),
+        true,
+        "i32_div_s_neg"
+    )
+    assert_all_tiers_i32(wb_i32_divu, 0x80000000u32, 0xFFFFFFFFu32, 0u32, true, "i32_div_u_highbit")
+    assert_all_tiers_i32(
+        wb_i32_rems,
+        (-100i32).wrapping_as(UInt32),
+        7u32,
+        (-2i32).wrapping_as(UInt32),
+        true,
+        "i32_rem_s_neg"
+    )
+    // Critical Wasm edge case: `INT_MIN % -1 == 0` (must NOT trap!)
+    assert_all_tiers_i32(wb_i32_rems, 0x80000000u32, 0xFFFFFFFFu32, 0u32, true, "i32_rem_s_int_min_neg1")
+    assert_all_tiers_i32(wb_i32_remu, 0x80000000u32, 10u32, 8u32, true, "i32_rem_u_highbit")
+
+    // Dynamic i64.div_s / i64.rem_s (including `I64_MIN % -1 == 0`)
+    let wb_i64_divs = equiv_single_fn_mod(
+        [0x7Eu8, 0x7Eu8],
+        0x7Eu8,
+        false,
+        [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x7Fu8, 0x0Bu8]
+    )
+    let wb_i64_rems = equiv_single_fn_mod(
+        [0x7Eu8, 0x7Eu8],
+        0x7Eu8,
+        false,
+        [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x81u8, 0x0Bu8]
+    )
+    assert_all_tiers_i64(
+        wb_i64_divs,
+        (-100000000000i64).wrapping_as(UInt64),
+        7u64,
+        (-14285714285i64).wrapping_as(UInt64),
+        "i64_div_s_neg"
+    )
+    assert_all_tiers_i64(wb_i64_rems, 0x8000000000000000u64, 0xFFFFFFFFFFFFFFFFu64, 0u64, "i64_rem_s_int_min_neg1")
+
+    // Constant-divisor guard elision fast path (`kova_tier2_const_divisor_guard_elision_equiv_i32`):
+    // (a /s 10) + (a %s 10) + (b /u 7) + (b %u 7) + (a %s -1)
+    var cdiv_body List[UInt8] = [0u8]
+    cdiv_body.push(0x20u8); cdiv_body.push(0u8); cdiv_body.push(0x41u8); cdiv_body.push(10u8); cdiv_body.push(0x6Du8) // a /s 10
+    cdiv_body.push(0x20u8); cdiv_body.push(0u8); cdiv_body.push(0x41u8); cdiv_body.push(10u8); cdiv_body.push(0x6Fu8) // a %s 10
+    cdiv_body.push(0x6Au8)
+    cdiv_body.push(0x20u8); cdiv_body.push(1u8); cdiv_body.push(0x41u8); cdiv_body.push(7u8); cdiv_body.push(0x6Eu8)  // b /u 7
+    cdiv_body.push(0x6Au8)
+    cdiv_body.push(0x20u8); cdiv_body.push(1u8); cdiv_body.push(0x41u8); cdiv_body.push(7u8); cdiv_body.push(0x70u8)  // b %u 7
+    cdiv_body.push(0x6Au8)
+    cdiv_body.push(0x20u8); cdiv_body.push(0u8); cdiv_body.push(0x41u8); diff_push_sleb(cdiv_body, -1i64); cdiv_body.push(0x6Fu8) // a %s -1
+    cdiv_body.push(0x6Au8)
+    cdiv_body.push(0x0Bu8)
+    let wb_cdiv = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, false, cdiv_body)
+    // Test with a = INT_MIN (-2147483648): (-214748364) + (-8) + (1000 / 7 = 142) + (1000 % 7 = 6) + 0
+    let exp_cdiv = ((-214748364i32).wrapping_add(-8i32).wrapping_add(142i32).wrapping_add(6i32)).wrapping_as(UInt32)
+    assert_all_tiers_i32(wb_cdiv, 0x80000000u32, 1000u32, exp_cdiv, true, "i32_const_divisor_elision_int_min")
+}
+
+// 4. Exact `TrapCode` parity across Stack, Reg, Tier-1, and Kova Tier-2:
+//    `IntegerDivideByZero`, `IntegerOverflow` (`INT_MIN / -1`), `Unreachable`, `OutOfBoundsMemoryAccess`.
+@test
+fn test_interp_jit_equiv_exact_traps() {
+    // A: i32 div_s / div_u / rem_s / rem_u traps
+    let wb_i32_divs = equiv_single_fn_mod(
+        [0x7Fu8, 0x7Fu8],
+        0x7Fu8,
+        false,
+        [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x6Du8, 0x0Bu8]
+    )
+    let wb_i32_divu = equiv_single_fn_mod(
+        [0x7Fu8, 0x7Fu8],
+        0x7Fu8,
+        false,
+        [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x6Eu8, 0x0Bu8]
+    )
+    let wb_i32_rems = equiv_single_fn_mod(
+        [0x7Fu8, 0x7Fu8],
+        0x7Fu8,
+        false,
+        [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x6Fu8, 0x0Bu8]
+    )
+    let wb_i32_remu = equiv_single_fn_mod(
+        [0x7Fu8, 0x7Fu8],
+        0x7Fu8,
+        false,
+        [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x70u8, 0x0Bu8]
+    )
+
+    assert_all_tiers_trap_i32(wb_i32_divs, 42u32, 0u32, TrapCode.IntegerDivideByZero, true, "i32_div_s_zero")
+    assert_all_tiers_trap_i32(wb_i32_divu, 42u32, 0u32, TrapCode.IntegerDivideByZero, true, "i32_div_u_zero")
+    assert_all_tiers_trap_i32(wb_i32_rems, 42u32, 0u32, TrapCode.IntegerDivideByZero, true, "i32_rem_s_zero")
+    assert_all_tiers_trap_i32(wb_i32_remu, 42u32, 0u32, TrapCode.IntegerDivideByZero, true, "i32_rem_u_zero")
+    assert_all_tiers_trap_i32(
+        wb_i32_divs,
+        0x80000000u32,
+        0xFFFFFFFFu32,
+        TrapCode.IntegerOverflow,
+        true,
+        "i32_div_s_int_min"
+    )
+
+    // B: Constant `-1` and constant `0` divisor traps (verifies elision NEVER drops required guards!)
+    var cm1_body List[UInt8] = [0u8, 0x20u8, 0u8, 0x41u8]
+    diff_push_sleb(cm1_body, -1i64)
+    cm1_body.push(0x6Du8); cm1_body.push(0x0Bu8)
+    let wb_cm1 = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, false, cm1_body)
+    assert_all_tiers_trap_i32(
+        wb_cm1,
+        0x80000000u32,
+        0u32,
+        TrapCode.IntegerOverflow,
+        true,
+        "i32_const_neg1_int_min_trap"
+    )
+    assert_all_tiers_i32(wb_cm1, 42u32, 0u32, (-42i32).wrapping_as(UInt32), true, "i32_const_neg1_normal")
+
+    let wb_c0 = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, false, [0u8, 0x20u8, 0u8, 0x41u8, 0u8, 0x6Du8, 0x0Bu8])
+    assert_all_tiers_trap_i32(wb_c0, 42u32, 0u32, TrapCode.IntegerDivideByZero, true, "i32_const_zero_trap")
+
+    // C: i64 div_s / div_u / rem_s / rem_u traps
+    let wb_i64_divs = equiv_single_fn_mod(
+        [0x7Eu8, 0x7Eu8],
+        0x7Eu8,
+        false,
+        [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x7Fu8, 0x0Bu8]
+    )
+    let wb_i64_divu = equiv_single_fn_mod(
+        [0x7Eu8, 0x7Eu8],
+        0x7Eu8,
+        false,
+        [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x80u8, 0x0Bu8]
+    )
+    let wb_i64_rems = equiv_single_fn_mod(
+        [0x7Eu8, 0x7Eu8],
+        0x7Eu8,
+        false,
+        [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x81u8, 0x0Bu8]
+    )
+    let wb_i64_remu = equiv_single_fn_mod(
+        [0x7Eu8, 0x7Eu8],
+        0x7Eu8,
+        false,
+        [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x82u8, 0x0Bu8]
+    )
+
+    assert_all_tiers_trap_i64(wb_i64_divs, 42u64, 0u64, TrapCode.IntegerDivideByZero, "i64_div_s_zero")
+    assert_all_tiers_trap_i64(wb_i64_divu, 42u64, 0u64, TrapCode.IntegerDivideByZero, "i64_div_u_zero")
+    assert_all_tiers_trap_i64(wb_i64_rems, 42u64, 0u64, TrapCode.IntegerDivideByZero, "i64_rem_s_zero")
+    assert_all_tiers_trap_i64(wb_i64_remu, 42u64, 0u64, TrapCode.IntegerDivideByZero, "i64_rem_u_zero")
+    assert_all_tiers_trap_i64(
+        wb_i64_divs,
+        0x8000000000000000u64,
+        0xFFFFFFFFFFFFFFFFu64,
+        TrapCode.IntegerOverflow,
+        "i64_div_s_int_min"
+    )
+
+    // D: Unreachable trap on taken branch, normal return on untaken branch
+    let unreach_body List[UInt8] = [
+        0u8,
+        0x20u8, 0u8,
+        0x04u8, 0x40u8, // if (void)
+        0x00u8,         // unreachable
+        0x0Bu8,
+        0x20u8, 1u8,
+        0x0Bu8,
+    ]
+    let wb_unreach = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, false, unreach_body)
+    assert_all_tiers_trap_i32(wb_unreach, 1u32, 77u32, TrapCode.Unreachable, true, "unreachable_taken")
+    assert_all_tiers_i32(wb_unreach, 0u32, 77u32, 77u32, true, "unreachable_untaken")
+
+    // E: OOB linear memory access (dynamic + constant-address folding OOB!)
+    let oob_dyn_body List[UInt8] = [
+        0u8,
+        0x20u8, 0u8,
+        0x28u8, 2u8, 0u8, // i32.load align=4 offset=0
+        0x0Bu8,
+    ]
+    let wb_oob_dyn = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, true, oob_dyn_body)
+    assert_all_tiers_trap_i32(wb_oob_dyn, 65536u32, 0u32, TrapCode.OutOfBoundsMemoryAccess, true, "oob_mem_dyn_64k")
+    assert_all_tiers_trap_i32(
+        wb_oob_dyn,
+        65533u32,
+        0u32,
+        TrapCode.OutOfBoundsMemoryAccess,
+        true,
+        "oob_mem_dyn_straddle"
+    )
+
+    // Constant address > 2^32 (addr = 0xFFFFFFFF, offset = 16 -> ea = 0x10000000F) MUST trap OOB!
+    var oob_const_body List[UInt8] = [0u8, 0x41u8]
+    diff_push_sleb(oob_const_body, -1i64)
+    oob_const_body.push(0x28u8); oob_const_body.push(2u8); oob_const_body.push(16u8)
+    oob_const_body.push(0x0Bu8)
+    let wb_oob_const = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, true, oob_const_body)
+    assert_all_tiers_trap_i32(wb_oob_const, 0u32, 0u32, TrapCode.OutOfBoundsMemoryAccess, true, "oob_mem_const_33bit")
+}
+
+// 5. Loop SSA phi parallel swap (iterative Fibonacci) + real LCG/Memory/Modulo computational kernel
+@test
+fn test_interp_jit_equiv_ssa_phi_loops_and_kernel() {
+    // A: Iterative Fibonacci(n) using parallel local swap `(a, b) = (b, a + b)` inside a `loop`!
+    // params: (n: i32, _unused: i32), locals: (a: i32 = 0, b: i32 = 1, i: i32 = 0, t: i32 = 0)
+    let fib_body List[UInt8] = [
+        1u8, 4u8, 0x7Fu8, // 4 extra i32 locals: 2=a, 3=b, 4=i, 5=t
+        0x41u8, 1u8, 0x21u8, 3u8, // b = 1
+        0x02u8, 0x40u8, // block
+        0x03u8, 0x40u8, // loop
+        0x20u8, 4u8, 0x20u8, 0u8, 0x4Fu8, // i >=_u n
+        0x0Du8, 1u8, // br_if 1 (exit block)
+        0x20u8, 2u8, 0x20u8, 3u8, 0x6Au8, 0x21u8, 5u8, // t = a + b
+        0x20u8, 3u8, 0x21u8, 2u8, // a = b
+        0x20u8, 5u8, 0x21u8, 3u8, // b = t
+        0x20u8, 4u8, 0x41u8, 1u8, 0x6Au8, 0x21u8, 4u8, // i += 1
+        0x0Cu8, 0u8, // br 0 (loop)
+        0x0Bu8, // end loop
+        0x0Bu8, // end block
+        0x20u8, 2u8, // return a
+        0x0Bu8,
+    ]
+    let wb_fib = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, false, fib_body)
+    assert_all_tiers_i32(wb_fib, 0u32, 0u32, 0u32, true, "fib_0")
+    assert_all_tiers_i32(wb_fib, 10u32, 0u32, 55u32, true, "fib_10")
+    assert_all_tiers_i32(wb_fib, 30u32, 0u32, 832040u32, true, "fib_30")
+
+    // B: Real computational kernel: LCG PRNG + memory ring write/read + constant modulo (`% 1000003`) + bitmix + `select`
+    // Stores final accumulator at constant mem0 address `0` and returns it!
+    var kern List[UInt8] = [1u8, 3u8, 0x7Fu8] // locals: 0=n, 1=seed, 2=acc, 3=i, 4=x
+    kern.push(0x20u8); kern.push(1u8); kern.push(0x21u8); kern.push(4u8) // x = seed
+    kern.push(0x02u8); kern.push(0x40u8) // block
+    kern.push(0x03u8); kern.push(0x40u8) // loop
+    kern.push(0x20u8); kern.push(3u8); kern.push(0x20u8); kern.push(0u8); kern.push(0x4Fu8) // i >=_u n
+    kern.push(0x0Du8); kern.push(1u8) // br_if 1
+    // x = x * 1664525 + 1013904223
+    kern.push(0x20u8); kern.push(4u8)
+    kern.push(0x41u8); diff_push_sleb(kern, 1664525i64); kern.push(0x6Cu8)
+    kern.push(0x41u8); diff_push_sleb(kern, 1013904223i64); kern.push(0x6Au8)
+    kern.push(0x22u8); kern.push(4u8) // local.tee 4
+    // mem[(i & 255) * 4] = x
+    kern.push(0x20u8); kern.push(3u8)
+    kern.push(0x41u8); diff_push_sleb(kern, 255i64); kern.push(0x71u8)
+    kern.push(0x41u8); kern.push(2u8); kern.push(0x74u8)
+    kern.push(0x20u8); kern.push(4u8)
+    kern.push(0x36u8); kern.push(2u8); kern.push(0u8) // i32.store
+    // drop teed x
+    kern.push(0x1Au8)
+    // acc = (acc + (mem[((i ^ 7) & 255) * 4] %_u 1000003)) ^ (x >>> 13)
+    kern.push(0x20u8); kern.push(2u8)
+    kern.push(0x20u8); kern.push(3u8); kern.push(0x41u8); kern.push(7u8); kern.push(0x73u8)
+    kern.push(0x41u8); diff_push_sleb(kern, 255i64); kern.push(0x71u8)
+    kern.push(0x41u8); kern.push(2u8); kern.push(0x74u8)
+    kern.push(0x28u8); kern.push(2u8); kern.push(0u8) // i32.load
+    kern.push(0x41u8); diff_push_sleb(kern, 1000003i64); kern.push(0x70u8) // i32.rem_u (const divisor!)
+    kern.push(0x6Au8) // add
+    kern.push(0x20u8); kern.push(4u8); kern.push(0x41u8); kern.push(13u8); kern.push(0x76u8) // shr_u 13
+    kern.push(0x73u8) // xor
+    kern.push(0x21u8); kern.push(2u8)
+    // i += 1
+    kern.push(0x20u8); kern.push(3u8); kern.push(0x41u8); kern.push(1u8); kern.push(0x6Au8); kern.push(0x21u8); kern.push(3u8)
+    kern.push(0x0Cu8); kern.push(0u8)
+    kern.push(0x0Bu8)
+    kern.push(0x0Bu8)
+    // Store acc at constant address 0 and load back via constant address 0 (tests const-addr folding!)
+    kern.push(0x41u8); kern.push(0u8); kern.push(0x20u8); kern.push(2u8); kern.push(0x36u8); kern.push(2u8); kern.push(0u8)
+    kern.push(0x41u8); kern.push(0u8); kern.push(0x28u8); kern.push(2u8); kern.push(0u8)
+    kern.push(0x0Bu8)
+    let wb_kern = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, true, kern)
+
+    // Compute exact golden reference in Pure Taut
+    var mem_ref List[UInt32] = []
+    var mi = 0
+    while mi < 256 {
+        mem_ref.push(0u32)
+        mi += 1
+    }
+    var x = 0x12345678u32
+    var acc = 0u32
+    var ki = 0u32
+    while ki < 512u32 {
+        x = x.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        mem_ref[(ki & 255u32).as(Int)] = x
+        let v = mem_ref[((ki ^ 7u32) & 255u32).as(Int)]
+        acc = (acc.wrapping_add(v % 1000003u32)) ^ (x >> 13u32)
+        ki += 1u32
+    }
+    assert_all_tiers_i32(wb_kern, 512u32, 0x12345678u32, acc, true, "lcg_mem_const_rem_kernel")
+}
+
+// 6. Real benchmark fixture parity across Stack, Reg, Tier-1, and Kova Tier-2 (normal + unreachable trap path).
+@test
+fn test_interp_jit_equiv_real_benchmarks() {
+    let fixtures List[(Text, UInt32, UInt32)] = [
+        ("embedded/fixtures/integer-mix.wasm", 1u32, 5000u32),
+        ("embedded/fixtures/function-calls.wasm", 7u32, 5000u32),
+        ("embedded/fixtures/memory-load-store.wasm", 13u32, 5000u32),
+        ("embedded/fixtures/call-control.wasm", 42u32, 1u32),
+    ]
+    let c3 = FeatureSet.core3()
+    var i = 0
+    while i < fixtures.len() {
+        let (rel, seed, iters) = fixtures[i]
+        match read_bench_fixture(rel) {
+            Ok(wb) => {
+                let args = [Value.i32(seed.wrapping_as(Int32)), Value.i32(iters.wrapping_as(Int32))]
+                let expected = match run_stack_only(wb, c3, "run", args) {
+                    Ok((vs, _)) => vs[0].lo.wrapping_as(UInt32)
+                    Err(e) => {
+                        panic(f"stack real bench {rel} failed: {e.display()}")
+                        0u32
+                    }
+                }
+                assert_all_tiers_i32(wb, seed, iters, expected, true, rel)
+                // Also verify `iterations = 0` traps with exact `TrapCode.Unreachable` across all tiers!
+                assert_all_tiers_trap_i32(wb, seed, 0u32, TrapCode.Unreachable, true, f"{rel}_trap0")
+            }
+            Err(_) => {
+                // External benchmark fixtures optional when WASMVM_BENCH_DIR is unset in standalone CI.
+            }
+        }
+        i += 1
+    }
+}
