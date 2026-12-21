@@ -27,7 +27,7 @@ typedef struct taut_wasm_jit_ctx {
     int64_t fuel_remaining; uint64_t cancel_flag; uint64_t *scratch_buf;
     uint64_t waiter_count, mem_fill_fn; gc_slab_node_t *gc_slab_list; uint64_t mem0_is_guarded;
     uint64_t *vstack_base; uint64_t *table0_ptrs; uint32_t *table0_types;
-    uint64_t table0_len, host_yield_fn, trap_yield_fn, mem_copy_fn, trunc_sat_fn, fminmax_fn;
+    uint64_t table0_len, host_yield_fn, trap_yield_fn, mem_copy_fn, trunc_sat_fn, reserved_216;
     uint64_t pending_imp_idx, pending_nargs, pending_nrets; uint64_t *pending_vsp;
     uint64_t host_ret_val, host_has_ret, fiber_status; uint8_t *jit_stack;
     uint64_t host_regs[22], jit_regs[22], in_nested_call;

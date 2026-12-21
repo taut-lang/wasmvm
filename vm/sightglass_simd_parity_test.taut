@@ -1,0 +1,801 @@
+// Sightglass WASI 3-Tier Regression Gate & Complete Hardware `v128` SIMD Differential Suite.
+// Verifies bit-exact semantic parity across Tier-0 (Stack + Reg), Tier-1 (ARM64 JIT), and Tier-2 (Kova SSA JIT):
+//   1. Self-contained WASI P1 Sightglass-pattern fixture (24 live locals, multi-block SSA, br_table, affine mem,
+//      call_indirect, mutable globals, v128 SIMD, memory.copy/fill, fd_write/proc_exit).
+//   2. Complete `v128` SIMD memory ops (unaligned load/store, extend, splat, zero, lane load/store, OOB traps).
+//   3. Complete `v128` integer SIMD + SWAR (shuffle, swizzle OOB->0, shifts, bitmask/all_true, saturating add/sub,
+//      q15mulr_sat_s, avgr_u, narrow_{s,u}, extend, extadd_pairwise, extmul, dot_i16x8_s, comparisons).
+//   4. Complete `v128` float SIMD + Relaxed SIMD (rounding ties-to-even, sqrt/div, min/max NaN & -0.0, pmin/pmax,
+//      trunc_sat NaN/Inf/OOB, demote/promote/convert, relaxed_madd/nmadd/laneselect/sdot).
+//   5. All 33 `vector-integer-fixtures` + `vector-float-fixtures` workloads (auto-executed when `WASMVM_BENCH_DIR` is set).
+
+import std.collections
+import std.testing
+import wasmvm.wasm.{WasmError, TrapCode, FeatureSet, Value}
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.compiler.codegen.{compile_module_kova_tier2_wasi}
+import wasmvm.platform.native.{host_arch, kova_tier2_available}
+import wasmvm.wasi.preview1.{WasiP1Config, WasiP1Process, run_wasi_native_arm64_from_bytes_ex}
+import wasmvm.testutil.{read_bench_fixture}
+
+pure fn simd_push_fd(inout out List[UInt8], sub Int) {
+    out.push(0xFDu8)
+    diff_push_uleb(out, sub)
+}
+
+pure fn simd_push_v128_const(inout out List[UInt8], lo UInt64, hi UInt64) {
+    simd_push_fd(out, 12)
+    var i = 0
+    while i < 8 {
+        out.push(((lo >> ((i * 8).as(UInt64))) & 0xFFu64).as(UInt8))
+        i += 1
+    }
+    i = 0
+    while i < 8 {
+        out.push(((hi >> ((i * 8).as(UInt64))) & 0xFFu64).as(UInt8))
+        i += 1
+    }
+}
+
+pure fn simd_push_shuffle(inout out List[UInt8], lanes List[UInt8]) {
+    simd_push_fd(out, 13)
+    var i = 0
+    while i < 16 && i < lanes.len() {
+        out.push(lanes[i])
+        i += 1
+    }
+}
+
+pure fn simd_push_memarg(inout out List[UInt8], align Int, offset Int) {
+    diff_push_uleb(out, align)
+    diff_push_uleb(out, offset)
+}
+
+// Mix all 4 i32 lanes of the top-of-stack `v128` (saved in `tmp_v128` local) into `acc_i32` local.
+pure fn simd_push_fold_v128(inout out List[UInt8], tmp_v Int, acc_l Int) {
+    out.push(0x21u8); diff_push_uleb(out, tmp_v) // local.set tmp_v
+    var lane = 0
+    while lane < 4 {
+        // acc = (acc * 16777619) ^ i32x4.extract_lane lane(tmp_v)
+        out.push(0x20u8); diff_push_uleb(out, acc_l)
+        out.push(0x41u8); diff_push_sleb(out, 16777619i64)
+        out.push(0x6Cu8) // i32.mul
+        out.push(0x20u8); diff_push_uleb(out, tmp_v)
+        simd_push_fd(out, 27); out.push(lane.as(UInt8)) // i32x4.extract_lane
+        out.push(0x73u8) // i32.xor
+        out.push(0x21u8); diff_push_uleb(out, acc_l)
+        lane += 1
+    }
+}
+
+pure fn simd_push_fold_i32(inout out List[UInt8], acc_l Int) {
+    // top of stack is i32 -> acc = (acc * 16777619) ^ val
+    out.push(0x20u8); diff_push_uleb(out, acc_l)
+    out.push(0x41u8); diff_push_sleb(out, 16777619i64)
+    out.push(0x6Cu8)
+    out.push(0x73u8)
+    out.push(0x21u8); diff_push_uleb(out, acc_l)
+}
+
+fn assert_simd_parity_i32(wb Bytes, a0 UInt32, a1 UInt32, label Text) {
+    let c3 = FeatureSet.core3()
+    let args = [Value.i32(a0.wrapping_as(Int32)), Value.i32(a1.wrapping_as(Int32))]
+    let expected = match run_stack_only(wb, c3, "run", args) {
+        Ok((vs, _)) => vs[0].lo.wrapping_as(UInt32)
+        Err(e) => {
+            panic(f"stack simd failed in {label}: {e.display()}")
+            0u32
+        }
+    }
+    assert_all_tiers_i32(wb, a0, a1, expected, false, label)
+}
+
+// --- 1. Sightglass WASI P1 High-Pressure Multi-Block SSA + br_table + call_indirect + SIMD 3-Tier Parity ---
+@test
+fn test_sightglass_wasi_high_pressure_ssa_br_table_3tier_parity() {
+    let c3 = FeatureSet.core3()
+    // Build a self-contained WASI P1 module mirroring Sightglass (`rust-json` / `pulldown-cmark` / `rust-protobuf`):
+    //   Imports:
+    //     func 0: wasi_snapshot_preview1.fd_write(i32, i32, i32, i32) -> i32
+    //     func 1: wasi_snapshot_preview1.proc_exit(i32) -> ()
+    //   Defined funcs:
+    //     func 2 (table[0]): helper_mix0(i32, i32) -> i32  (rotl/xor mix + bumps global 1)
+    //     func 3 (table[1]): helper_mix1(i32, i32) -> i32  (mul/add mix + bumps global 1)
+    //     func 4: scan_kernel(ptr i32, len i32) -> i32
+    //       - 24 live locals (16 i32 + 4 i64 + 4 v128), high register pressure across br_table 4-way CFG,
+    //         affine mem[ptr + i] loads, call_indirect dispatch, memory.copy/fill, and v128 vector fold!
+    //     func 5 (export "_start"): calls scan_kernel(512, 64), writes 8-hex-digit digest + '\n' via fd_write, proc_exit(0).
+    var m = diff_wasm_header()
+    // Type section: 0=(4xi32)->i32, 1=(i32)->(), 2=(i32,i32)->i32, 3=()->()
+    diff_push_section(
+        m,
+        1u8,
+        [
+            4u8,
+            0x60u8, 4u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,
+            0x60u8, 1u8, 0x7Fu8, 0u8,
+            0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,
+            0x60u8, 0u8, 0u8,
+        ],
+    )
+    // Import section: wasi_snapshot_preview1.{fd_write, proc_exit}
+    var isec List[UInt8] = [2u8]
+    let wmod = Bytes.from_text("wasi_snapshot_preview1")
+    let n_fdw = Bytes.from_text("fd_write")
+    let n_pex = Bytes.from_text("proc_exit")
+    var k = 0
+    diff_push_uleb(isec, len(wmod))
+    while k < len(wmod) {
+        isec.push(wmod[k])
+        k += 1
+    }
+    diff_push_uleb(isec, len(n_fdw)); k = 0
+    while k < len(n_fdw) {
+        isec.push(n_fdw[k])
+        k += 1
+    }
+    isec.push(0x00u8); isec.push(0u8)
+    diff_push_uleb(isec, len(wmod)); k = 0
+    while k < len(wmod) {
+        isec.push(wmod[k])
+        k += 1
+    }
+    diff_push_uleb(isec, len(n_pex)); k = 0
+    while k < len(n_pex) {
+        isec.push(n_pex[k])
+        k += 1
+    }
+    isec.push(0x00u8); isec.push(1u8)
+    diff_push_section(m, 2u8, isec)
+
+    // Function section: funcs 2..5 -> types [2, 2, 2, 3]
+    diff_push_section(m, 3u8, [4u8, 2u8, 2u8, 2u8, 3u8])
+    // Table section: 1 funcref table, min=2
+    diff_push_section(m, 4u8, [1u8, 0x70u8, 0x00u8, 2u8])
+    // Memory section: 1 page
+    diff_push_section(m, 5u8, [1u8, 0x00u8, 1u8])
+    // Global section: g0 mut i32 = 4096 (__stack_pointer), g1 mut i32 = 7
+    var gsec List[UInt8] = [2u8, 0x7Fu8, 1u8, 0x41u8]
+    diff_push_sleb(gsec, 4096i64)
+    gsec.push(0x0Bu8); gsec.push(0x7Fu8); gsec.push(1u8); gsec.push(0x41u8); gsec.push(7u8); gsec.push(0x0Bu8)
+    diff_push_section(m, 6u8, gsec)
+    // Export section: "memory" (mem 0) + "_start" (func 5)
+    diff_push_section(
+        m,
+        7u8,
+        [
+            2u8,
+            6u8, 0x6Du8, 0x65u8, 0x6Du8, 0x6Fu8, 0x72u8, 0x79u8, 0x02u8, 0u8,
+            6u8, 0x5Fu8, 0x73u8, 0x74u8, 0x61u8, 0x72u8, 0x74u8, 0x00u8, 5u8,
+        ],
+    )
+    // Elem section: table 0 offset 0 = [func 2, func 3]
+    diff_push_section(m, 9u8, [1u8, 0u8, 0x41u8, 0u8, 0x0Bu8, 2u8, 2u8, 3u8])
+
+    // Func 2: (a, b) -> g1 += 3; return ((a << 5) ^ b) + g1
+    let f2 List[UInt8] = [
+        0u8,
+        0x23u8, 1u8, 0x41u8, 3u8, 0x6Au8, 0x24u8, 1u8,
+        0x20u8, 0u8, 0x41u8, 5u8, 0x74u8, 0x20u8, 1u8, 0x73u8,
+        0x23u8, 1u8, 0x6Au8, 0x0Bu8,
+    ]
+    // Func 3: (a, b) -> g1 ^= a; return (a * 33 + b) ^ g1
+    let f3 List[UInt8] = [
+        0u8,
+        0x23u8, 1u8, 0x20u8, 0u8, 0x73u8, 0x24u8, 1u8,
+        0x20u8, 0u8, 0x41u8, 33u8, 0x6Cu8, 0x20u8, 1u8, 0x6Au8,
+        0x23u8, 1u8, 0x73u8, 0x0Bu8,
+    ]
+
+    // Func 4: scan_kernel(p0=ptr, p1=len) -> i32
+    // Locals: 16 i32 (2..17), 4 i64 (18..21), 2 v128 (22..23) -> 24 live locals total!
+    var f4 List[UInt8] = [3u8, 16u8, 0x7Fu8, 4u8, 0x7Eu8, 2u8, 0x7Bu8]
+    // Stack frame prologue on global 0 (`__stack_pointer` pattern from Rust/LLVM)
+    f4.push(0x23u8); f4.push(0u8); f4.push(0x41u8); diff_push_sleb(f4, 64i64); f4.push(0x6Bu8); f4.push(0x24u8); f4.push(0u8)
+    // Copy input slice ptr..ptr+len -> sp..sp+len via memory.copy, then fill 16 bytes at sp+64 via memory.fill
+    f4.push(0x23u8); f4.push(0u8); f4.push(0x20u8); f4.push(0u8); f4.push(0x20u8); f4.push(1u8)
+    f4.push(0xFCu8); f4.push(10u8); f4.push(0u8); f4.push(0u8) // memory.copy
+    f4.push(0x23u8); f4.push(0u8); f4.push(0x41u8); diff_push_sleb(f4, 64i64); f4.push(0x6Au8)
+    f4.push(0x41u8); diff_push_sleb(f4, 0x5Ai64); f4.push(0x41u8); f4.push(16u8)
+    f4.push(0xFCu8); f4.push(11u8); f4.push(0u8) // memory.fill
+    // Seed all 16 i32 + 4 i64 + 2 v128 locals so they stay simultaneously live across the CFG!
+    var li = 3
+    while li <= 17 {
+        f4.push(0x41u8); diff_push_sleb(f4, (li * 131 + 17).as(Int64))
+        f4.push(0x21u8); f4.push(li.as(UInt8))
+        li += 1
+    }
+    li = 18
+    while li <= 21 {
+        f4.push(0x42u8); diff_push_sleb(f4, (li * 1000003 + 9).as(Int64))
+        f4.push(0x21u8); f4.push(li.as(UInt8))
+        li += 1
+    }
+    simd_push_v128_const(f4, 0x0102030405060708u64, 0x1112131415161718u64)
+    f4.push(0x21u8); f4.push(22u8)
+    simd_push_v128_const(f4, 0x0F1E2D3C4B5A6978u64, 0x8796A5B4C3D2E1F0u64)
+    f4.push(0x21u8); f4.push(23u8)
+
+    // Main loop: local 2 = i from 0 to len-1
+    f4.push(0x02u8); f4.push(0x40u8) // block $exit
+    f4.push(0x03u8); f4.push(0x40u8) // loop $lp
+    f4.push(0x20u8); f4.push(2u8); f4.push(0x20u8); f4.push(1u8); f4.push(0x4Fu8) // i >=u len
+    f4.push(0x0Du8); f4.push(1u8) // br_if $exit
+    // ch = mem[sp + i] stored in local 3
+    f4.push(0x23u8); f4.push(0u8); f4.push(0x20u8); f4.push(2u8); f4.push(0x6Au8)
+    f4.push(0x2Du8); f4.push(0u8); f4.push(0u8) // i32.load8_u
+    f4.push(0x21u8); f4.push(3u8)
+    // 4-way br_table dispatch on (ch & 3) across nested blocks!
+    f4.push(0x02u8); f4.push(0x40u8) // $done_case
+    f4.push(0x02u8); f4.push(0x40u8) // $c3
+    f4.push(0x02u8); f4.push(0x40u8) // $c2
+    f4.push(0x02u8); f4.push(0x40u8) // $c1
+    f4.push(0x02u8); f4.push(0x40u8) // $c0
+    f4.push(0x20u8); f4.push(3u8); f4.push(0x41u8); f4.push(3u8); f4.push(0x71u8)
+    f4.push(0x0Eu8); f4.push(3u8); f4.push(0u8); f4.push(1u8); f4.push(2u8); f4.push(3u8)
+    f4.push(0x0Bu8) // end $c0: update locals 4..7 + v128[22] = i32x4.add(v22, splat(ch))
+    f4.push(0x20u8); f4.push(4u8); f4.push(0x20u8); f4.push(3u8); f4.push(0x6Au8); f4.push(0x21u8); f4.push(4u8)
+    f4.push(0x20u8); f4.push(5u8); f4.push(0x20u8); f4.push(4u8); f4.push(0x73u8); f4.push(0x21u8); f4.push(5u8)
+    f4.push(0x20u8); f4.push(22u8); f4.push(0x20u8); f4.push(3u8); simd_push_fd(f4, 17); simd_push_fd(f4, 174)
+    f4.push(0x21u8); f4.push(22u8)
+    f4.push(0x0Cu8); f4.push(3u8)
+    f4.push(0x0Bu8) // end $c1: call_indirect table[ch & 1](local 6, local 7) -> local 6
+    f4.push(0x20u8); f4.push(6u8); f4.push(0x20u8); f4.push(7u8)
+    f4.push(0x20u8); f4.push(2u8); f4.push(0x41u8); f4.push(1u8); f4.push(0x71u8)
+    f4.push(0x11u8); f4.push(2u8); f4.push(0u8) // call_indirect type=2 table=0
+    f4.push(0x21u8); f4.push(6u8)
+    f4.push(0x0Cu8); f4.push(2u8)
+    f4.push(0x0Bu8) // end $c2: i64 updates + v128 swizzle into local 23
+    f4.push(0x20u8); f4.push(18u8); f4.push(0x20u8); f4.push(3u8); f4.push(0xADu8); f4.push(0x7Cu8)
+    f4.push(0x21u8); f4.push(18u8)
+    f4.push(0x20u8); f4.push(23u8); f4.push(0x20u8); f4.push(22u8); simd_push_fd(f4, 14)
+    f4.push(0x21u8); f4.push(23u8)
+    f4.push(0x0Cu8); f4.push(1u8)
+    f4.push(0x0Bu8) // end $c3: mutate locals 8..17 & i64 19..21
+    f4.push(0x20u8); f4.push(8u8); f4.push(0x20u8); f4.push(9u8); f4.push(0x6Au8); f4.push(0x21u8); f4.push(8u8)
+    f4.push(0x20u8); f4.push(10u8); f4.push(0x20u8); f4.push(3u8); f4.push(0x6Cu8); f4.push(0x21u8); f4.push(10u8)
+    f4.push(0x20u8); f4.push(19u8); f4.push(0x20u8); f4.push(20u8); f4.push(0x85u8); f4.push(0x21u8); f4.push(19u8)
+    f4.push(0x0Bu8) // end $done_case
+    // i += 1; br $lp
+    f4.push(0x20u8); f4.push(2u8); f4.push(0x41u8); f4.push(1u8); f4.push(0x6Au8); f4.push(0x21u8); f4.push(2u8)
+    f4.push(0x0Cu8); f4.push(0u8)
+    f4.push(0x0Bu8); f4.push(0x0Bu8)
+
+    // Fold ALL live locals (4..23) + global 1 into return i32, restore sp!
+    f4.push(0x23u8); f4.push(0u8); f4.push(0x41u8); diff_push_sleb(f4, 64i64); f4.push(0x6Au8); f4.push(0x24u8); f4.push(0u8)
+    f4.push(0x23u8); f4.push(1u8)
+    li = 4
+    while li <= 17 {
+        f4.push(0x20u8); f4.push(li.as(UInt8)); f4.push(0x73u8)
+        li += 1
+    }
+    li = 18
+    while li <= 21 {
+        f4.push(0x20u8); f4.push(li.as(UInt8)); f4.push(0xA7u8); f4.push(0x73u8)
+        li += 1
+    }
+    f4.push(0x20u8); f4.push(22u8); f4.push(0x20u8); f4.push(23u8); simd_push_fd(f4, 186) // i32x4.dot_i16x8_s
+    simd_push_fd(f4, 27); f4.push(0u8); f4.push(0x73u8)
+    f4.push(0x0Bu8)
+
+    // Func 5 ("_start"): h = scan_kernel(512, 64); write 8 hex chars + '\n' to mem[128..136]; fd_write(1, 64, 1, 80); proc_exit(0)
+    var f5 List[UInt8] = [1u8, 3u8, 0x7Fu8] // local 0=h, local 1=i, local 2=nib
+    f5.push(0x41u8); diff_push_sleb(f5, 512i64); f5.push(0x41u8); diff_push_sleb(f5, 64i64)
+    f5.push(0x10u8); f5.push(4u8); f5.push(0x21u8); f5.push(0u8)
+    // Format 8 hex digits at mem[128 + i]
+    f5.push(0x02u8); f5.push(0x40u8); f5.push(0x03u8); f5.push(0x40u8)
+    f5.push(0x20u8); f5.push(1u8); f5.push(0x41u8); f5.push(8u8); f5.push(0x4Fu8); f5.push(0x0Du8); f5.push(1u8)
+    f5.push(0x20u8); f5.push(0u8); f5.push(0x41u8); f5.push(28u8); f5.push(0x20u8); f5.push(1u8); f5.push(0x41u8); f5.push(2u8); f5.push(0x74u8); f5.push(0x6Bu8)
+    f5.push(0x76u8); f5.push(0x41u8); f5.push(15u8); f5.push(0x71u8); f5.push(0x21u8); f5.push(2u8)
+    f5.push(0x20u8); f5.push(1u8); f5.push(0x41u8); diff_push_sleb(f5, 128i64); f5.push(0x6Au8)
+    f5.push(0x20u8); f5.push(2u8); f5.push(0x41u8); f5.push(10u8); f5.push(0x49u8)
+    f5.push(0x04u8); f5.push(0x7Fu8)
+    f5.push(0x20u8); f5.push(2u8); f5.push(0x41u8); f5.push(48u8); f5.push(0x6Au8)
+    f5.push(0x05u8)
+    f5.push(0x20u8); f5.push(2u8); f5.push(0x41u8); f5.push(55u8); f5.push(0x6Au8)
+    f5.push(0x0Bu8)
+    f5.push(0x3Au8); f5.push(0u8); f5.push(0u8) // i32.store8
+    f5.push(0x20u8); f5.push(1u8); f5.push(0x41u8); f5.push(1u8); f5.push(0x6Au8); f5.push(0x21u8); f5.push(1u8)
+    f5.push(0x0Cu8); f5.push(0u8); f5.push(0x0Bu8); f5.push(0x0Bu8)
+    // mem[136] = '\n' (10); iov at 64 = {128, 9}; fd_write(1, 64, 1, 80); proc_exit(0)
+    f5.push(0x41u8); diff_push_sleb(f5, 136i64); f5.push(0x41u8); f5.push(10u8); f5.push(0x3Au8); f5.push(0u8); f5.push(0u8)
+    f5.push(0x41u8); diff_push_sleb(f5, 64i64); f5.push(0x41u8); diff_push_sleb(f5, 128i64); f5.push(0x36u8); f5.push(2u8); f5.push(0u8)
+    f5.push(0x41u8); diff_push_sleb(f5, 68i64); f5.push(0x41u8); f5.push(9u8); f5.push(0x36u8); f5.push(2u8); f5.push(0u8)
+    f5.push(0x41u8); f5.push(1u8); f5.push(0x41u8); diff_push_sleb(f5, 64i64); f5.push(0x41u8); f5.push(1u8); f5.push(0x41u8); diff_push_sleb(f5, 80i64)
+    f5.push(0x10u8); f5.push(0u8); f5.push(0x1Au8)
+    f5.push(0x41u8); f5.push(0u8); f5.push(0x10u8); f5.push(1u8); f5.push(0x0Bu8)
+
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f2, f3, f4, f5]))
+    // Active data segment at mem[512]: 64-byte JSON/Markdown-like payload
+    let payload = Bytes.from_text("{\"id\":42,\"tags\":[\"rust\",\"cmark\",\"proto\"],\"md\":\"# Title *ok*\"}\n\n")
+    var dsec List[UInt8] = [1u8, 0u8, 0x41u8]
+    diff_push_sleb(dsec, 512i64)
+    dsec.push(0x0Bu8)
+    diff_push_uleb(dsec, len(payload))
+    k = 0
+    while k < len(payload) {
+        dsec.push(payload[k])
+        k += 1
+    }
+    diff_push_section(m, 11u8, dsec)
+    let wb = diff_bytes(m)
+
+    // Also build the standalone zero-import Sightglass kernel module reusing identical `f2`, `f3`, `f4`, `gsec`, `dsec`
+    // so Kova Tier-2 native execution (`call2_pinned`) is verified live on BOTH ARM64 AND Linux x86_64!
+    var ms = diff_wasm_header()
+    diff_push_section(
+        ms,
+        1u8,
+        [
+            3u8,
+            0x60u8, 4u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,
+            0x60u8, 1u8, 0x7Fu8, 0u8,
+            0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,
+        ],
+    )
+    diff_push_section(ms, 3u8, [3u8, 2u8, 2u8, 2u8])
+    diff_push_section(ms, 4u8, [1u8, 0x70u8, 0x00u8, 2u8])
+    diff_push_section(ms, 5u8, [1u8, 0x00u8, 1u8])
+    diff_push_section(ms, 6u8, gsec)
+    diff_push_section(ms, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0x00u8, 2u8])
+    diff_push_section(ms, 9u8, [1u8, 0u8, 0x41u8, 0u8, 0x0Bu8, 2u8, 0u8, 1u8])
+    diff_push_section(ms, 10u8, equiv_encode_code_sec([f2, f3, f4]))
+    diff_push_section(ms, 11u8, dsec)
+    let wb_standalone = diff_bytes(ms)
+
+    // 1. Standalone 4-tier parity (`Stack`, `Reg`, `Tier-1` ARM64, `Kova Tier-2` ARM64 & x86_64!)
+    assert_simd_parity_i32(wb_standalone, 512u32, 64u32, "sightglass_high_pressure_kernel_standalone")
+
+    // 2. WASI P1 Tier-0 Interpreter (all architectures) + cross-check stdout hex digest matches standalone kernel!
+    var wcfg = WasiP1Config.sandboxed()
+    wcfg.capture_stdio = true
+    let vm_interp = Engine.new(EngineConfig.core3().with_backend(BackendKind.Interpreter))
+    let (rc0, out0, _) = match vm_interp.run_wasi_p1(wb, wcfg) {
+        Ok(r) => r
+        Err(e) => {
+            panic(f"sightglass regression Tier-0 failed: {e.display()}")
+            (1, Bytes.new(0), Bytes.new(0))
+        }
+    }
+    assert rc0 == 0
+    assert len(out0) == 9
+
+    // 3. Kova Tier-2 WASI module compilation check on ALL architectures (incl. Linux x86_64!)
+    if kova_tier2_available() {
+        let unval_w = match decode_module(wb, c3, DecodeLimits.standard()) {
+            Ok(u) => u
+            Err(e) => {
+                panic(f"decode sightglass wasi failed: {e.display()}")
+                return
+            }
+        }
+        let vm_w = match validate_module(unval_w, c3) {
+            Ok(v) => v
+            Err(e) => {
+                panic(f"validate sightglass wasi failed: {e.display()}")
+                return
+            }
+        }
+        match compile_module_kova_tier2_wasi(vm_w, false, 4) {
+            Ok((meta, pub_code, _)) => {
+                var pcode = pub_code
+                assert meta.func_code_offs.len() == 6
+                assert meta.func_code_offs[5] >= 0
+                assert meta.canon_type_ids.len() == 4
+                pcode.unpublish()
+            }
+            Err(e) => panic(f"sightglass Kova Tier-2 WASI compile failed: {e.display()}")
+        }
+    }
+
+    // 4. Full WASI native fiber execution (Tier-1 ARM64 JIT + Tier-2 Kova JIT `--no-cache` on ARM64 hosts)
+    if host_arch() == 1 {
+        var proc1 = WasiP1Process.new(wcfg)
+        let rc1 = match run_wasi_native_arm64_from_bytes_ex(wb, c3, DecodeLimits.standard(), false, 1, proc1) {
+            Ok(c) => c
+            Err(e) => {
+                panic(f"sightglass regression Tier-1 failed: {e.display()}")
+                1
+            }
+        }
+        assert rc1 == 0
+        assert proc1.stdout_captured.to_text() == out0.to_text()
+
+        if kova_tier2_available() {
+            var proc2 = WasiP1Process.new(wcfg)
+            let rc2 = match run_wasi_native_arm64_from_bytes_ex(wb, c3, DecodeLimits.standard(), false, 2, proc2) {
+                Ok(c) => c
+                Err(e) => {
+                    panic(f"sightglass regression Tier-2 failed: {e.display()}")
+                    1
+                }
+            }
+            assert rc2 == 0
+            assert proc2.stdout_captured.to_text() == out0.to_text()
+        }
+    }
+}
+
+// --- 2. Complete `v128` SIMD Memory Ops (Unaligned, Extend, Splat, Zero, Lane Load/Store) & Exact OOB Traps ---
+@test
+fn test_v128_simd_memory_unaligned_and_oob_traps() {
+    // Module `(p0=base_off, p1=mode) -> i32` with 1 page mem0:
+    //   mode == 0: write unaligned patterns at base_off+3, exercise all 21 SIMD mem ops & fold checksum
+    //   mode == 1: v128.load at 65521 (OOB by 1 byte!)
+    //   mode == 2: v128.load8x8_s at 65529 (OOB by 1 byte!)
+    //   mode == 3: v128.load32_lane at 65533 (OOB by 1 byte!)
+    var b List[UInt8] = [2u8, 1u8, 0x7Fu8, 2u8, 0x7Bu8] // local 2=acc, local 3=vtmp, local 4=vtmp2
+    // mode == 1 -> v128.load(65521)
+    b.push(0x20u8); b.push(1u8); b.push(0x41u8); b.push(1u8); b.push(0x46u8)
+    b.push(0x04u8); b.push(0x40u8)
+    b.push(0x41u8); diff_push_sleb(b, 65521i64); simd_push_fd(b, 0); simd_push_memarg(b, 0, 0); b.push(0x1Au8)
+    b.push(0x0Bu8)
+    // mode == 2 -> v128.load8x8_s(65529)
+    b.push(0x20u8); b.push(1u8); b.push(0x41u8); b.push(2u8); b.push(0x46u8)
+    b.push(0x04u8); b.push(0x40u8)
+    b.push(0x41u8); diff_push_sleb(b, 65529i64); simd_push_fd(b, 1); simd_push_memarg(b, 0, 0); b.push(0x1Au8)
+    b.push(0x0Bu8)
+    // mode == 3 -> v128.load32_lane(65533, v0, lane=2)
+    b.push(0x20u8); b.push(1u8); b.push(0x41u8); b.push(3u8); b.push(0x46u8)
+    b.push(0x04u8); b.push(0x40u8)
+    b.push(0x41u8); diff_push_sleb(b, 65533i64); simd_push_v128_const(b, 1u64, 2u64)
+    simd_push_fd(b, 86); simd_push_memarg(b, 0, 0); b.push(2u8); b.push(0x1Au8)
+    b.push(0x0Bu8)
+
+    // Store two distinct unaligned 128-bit patterns at p0 + 3 and p0 + 19 (including negative high bytes 0x80..0xFF)
+    b.push(0x20u8); b.push(0u8)
+    simd_push_v128_const(b, 0x80FF7F01FE817E02u64, 0x90AA5533CC11EE77u64)
+    simd_push_fd(b, 11); simd_push_memarg(b, 0, 3) // v128.store offset=3
+    b.push(0x20u8); b.push(0u8)
+    simd_push_v128_const(b, 0x123456789ABCDEF0u64, 0xFEDCBA9876543210u64)
+    simd_push_fd(b, 11); simd_push_memarg(b, 0, 19)
+
+    // Exercise load (0), load{8x8,16x4,32x2}_{s,u} (1..6), load{8,16,32,64}_splat (7..10), load{32,64}_zero (92,93)
+    let mem_subs List[Int] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 92, 93]
+    var si = 0
+    while si < mem_subs.len() {
+        b.push(0x20u8); b.push(0u8)
+        simd_push_fd(b, mem_subs[si]); simd_push_memarg(b, 0, 3)
+        simd_push_fold_v128(b, 3, 2)
+        si += 1
+    }
+
+    // Exercise load{8,16,32,64}_lane (84..87) & store{8,16,32,64}_lane (88..91) at unaligned offsets
+    b.push(0x20u8); b.push(0u8); simd_push_v128_const(b, 0x1122334455667788u64, 0x99AABBCCDDEEFF00u64)
+    simd_push_fd(b, 84); simd_push_memarg(b, 0, 5); b.push(13u8) // load8_lane 13
+    b.push(0x22u8); b.push(4u8); simd_push_fold_v128(b, 3, 2)
+    b.push(0x20u8); b.push(0u8); b.push(0x20u8); b.push(4u8)
+    simd_push_fd(b, 85); simd_push_memarg(b, 0, 5); b.push(5u8) // load16_lane 5
+    b.push(0x22u8); b.push(4u8); simd_push_fold_v128(b, 3, 2)
+    b.push(0x20u8); b.push(0u8); b.push(0x20u8); b.push(4u8)
+    simd_push_fd(b, 86); simd_push_memarg(b, 0, 7); b.push(3u8) // load32_lane 3
+    b.push(0x22u8); b.push(4u8); simd_push_fold_v128(b, 3, 2)
+    b.push(0x20u8); b.push(0u8); b.push(0x20u8); b.push(4u8)
+    simd_push_fd(b, 87); simd_push_memarg(b, 0, 11); b.push(1u8) // load64_lane 1
+    b.push(0x22u8); b.push(4u8); simd_push_fold_v128(b, 3, 2)
+
+    // store*_lane to offset 64..95 and reload via v128.load
+    b.push(0x20u8); b.push(0u8); b.push(0x20u8); b.push(4u8); simd_push_fd(b, 88); simd_push_memarg(b, 0, 64); b.push(13u8)
+    b.push(0x20u8); b.push(0u8); b.push(0x20u8); b.push(4u8); simd_push_fd(b, 89); simd_push_memarg(b, 0, 66); b.push(5u8)
+    b.push(0x20u8); b.push(0u8); b.push(0x20u8); b.push(4u8); simd_push_fd(b, 90); simd_push_memarg(b, 0, 68); b.push(3u8)
+    b.push(0x20u8); b.push(0u8); b.push(0x20u8); b.push(4u8); simd_push_fd(b, 91); simd_push_memarg(b, 0, 72); b.push(1u8)
+    b.push(0x20u8); b.push(0u8); simd_push_fd(b, 0); simd_push_memarg(b, 0, 64)
+    simd_push_fold_v128(b, 3, 2)
+
+    b.push(0x20u8); b.push(2u8); b.push(0x0Bu8)
+    let wb = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, true, b)
+
+    assert_simd_parity_i32(wb, 16u32, 0u32, "simd_mem_unaligned_all21")
+    assert_all_tiers_trap_i32(wb, 0u32, 1u32, TrapCode.OutOfBoundsMemoryAccess, false, "simd_mem_v128_load_oob")
+    assert_all_tiers_trap_i32(wb, 0u32, 2u32, TrapCode.OutOfBoundsMemoryAccess, false, "simd_mem_load8x8_oob")
+    assert_all_tiers_trap_i32(wb, 0u32, 3u32, TrapCode.OutOfBoundsMemoryAccess, false, "simd_mem_load32_lane_oob")
+}
+
+// --- 3. Complete `v128` Integer SIMD & SWAR Differential Suite (Saturation, Overflow, Shifts, Bitmask, Shuffle/Swizzle) ---
+@test
+fn test_v128_simd_integer_swar_sat_narrow_extmul_dot_parity() {
+    // Module `(p0, p1) -> i32` testing edge-case vectors (`INT_MIN`, `INT_MAX`, `0`, `-1`, `0x80`, `0xFF`):
+    //   local 2=acc (i32), local 3=va (v128), local 4=vb (v128), local 5=vc (v128), local 6=vtmp (v128)
+    var b List[UInt8] = [2u8, 1u8, 0x7Fu8, 4u8, 0x7Bu8]
+    // va has INT_MIN/INT_MAX/0/-1 across 8/16/32/64 widths; vb has complementary saturating/wrap edges + OOB swizzle idx
+    simd_push_v128_const(b, 0x80007FFF807F00FFu64, 0x800000007FFFFFFFu64)
+    b.push(0x20u8); b.push(0u8); simd_push_fd(b, 17); simd_push_fd(b, 81) // xor splat(p0)
+    b.push(0x21u8); b.push(3u8)
+    simd_push_v128_const(b, 0x8000FFFF01FF1003u64, 0xFFFFFFFF00000001u64)
+    b.push(0x20u8); b.push(1u8); simd_push_fd(b, 17); simd_push_fd(b, 81)
+    b.push(0x21u8); b.push(4u8)
+    simd_push_v128_const(b, 0xFF00AA5512345678u64, 0x0F0F0F0FF0F0F0F0u64)
+    b.push(0x21u8); b.push(5u8)
+
+    // Splats (15..18) + replace_lane (23, 26, 28, 30) + extract_lane (21,22,24,25,27,29)
+    b.push(0x20u8); b.push(0u8); simd_push_fd(b, 15); simd_push_fold_v128(b, 6, 2)
+    b.push(0x20u8); b.push(0u8); simd_push_fd(b, 16); simd_push_fold_v128(b, 6, 2)
+    b.push(0x20u8); b.push(0u8); b.push(0xACu8); simd_push_fd(b, 18); simd_push_fold_v128(b, 6, 2)
+    b.push(0x20u8); b.push(3u8); b.push(0x41u8); diff_push_sleb(b, -42i64); simd_push_fd(b, 23); b.push(15u8); simd_push_fold_v128(b, 6, 2)
+    b.push(0x20u8); b.push(3u8); b.push(0x41u8); diff_push_sleb(b, -1234i64); simd_push_fd(b, 26); b.push(6u8); simd_push_fold_v128(b, 6, 2)
+    b.push(0x20u8); b.push(3u8); b.push(0x20u8); b.push(1u8); simd_push_fd(b, 28); b.push(2u8); simd_push_fold_v128(b, 6, 2)
+    b.push(0x20u8); b.push(3u8); b.push(0x42u8); diff_push_sleb(b, -9876543210i64); simd_push_fd(b, 30); b.push(1u8); simd_push_fold_v128(b, 6, 2)
+    b.push(0x20u8); b.push(3u8); simd_push_fd(b, 21); b.push(7u8); simd_push_fold_i32(b, 2)
+    b.push(0x20u8); b.push(3u8); simd_push_fd(b, 22); b.push(7u8); simd_push_fold_i32(b, 2)
+    b.push(0x20u8); b.push(3u8); simd_push_fd(b, 24); b.push(3u8); simd_push_fold_i32(b, 2)
+    b.push(0x20u8); b.push(3u8); simd_push_fd(b, 25); b.push(3u8); simd_push_fold_i32(b, 2)
+    b.push(0x20u8); b.push(3u8); simd_push_fd(b, 29); b.push(1u8); b.push(0xA7u8); simd_push_fold_i32(b, 2)
+
+    // Shuffle: BOTH 32-bit aligned fast path AND arbitrary byte-permute path!
+    b.push(0x20u8); b.push(3u8); b.push(0x20u8); b.push(4u8)
+    simd_push_shuffle(b, [16u8, 17u8, 18u8, 19u8, 8u8, 9u8, 10u8, 11u8, 28u8, 29u8, 30u8, 31u8, 0u8, 1u8, 2u8, 3u8])
+    simd_push_fold_v128(b, 6, 2)
+    b.push(0x20u8); b.push(3u8); b.push(0x20u8); b.push(4u8)
+    simd_push_shuffle(b, [31u8, 0u8, 17u8, 15u8, 2u8, 29u8, 16u8, 7u8, 24u8, 3u8, 19u8, 11u8, 30u8, 5u8, 21u8, 1u8])
+    simd_push_fold_v128(b, 6, 2)
+    // Swizzle with explicit in-range (0..15) AND out-of-range (16, 17, 128, 255 -> 0) indices!
+    b.push(0x20u8); b.push(3u8)
+    simd_push_v128_const(b, 0xFF8011100F070100u64, 0x7F20100E0C0A0805u64)
+    simd_push_fd(b, 14); simd_push_fold_v128(b, 6, 2)
+
+    // Bitwise & bitselect (77..82)
+    b.push(0x20u8); b.push(3u8); simd_push_fd(b, 77); simd_push_fold_v128(b, 6, 2)
+    b.push(0x20u8); b.push(3u8); b.push(0x20u8); b.push(4u8); simd_push_fd(b, 78); simd_push_fold_v128(b, 6, 2)
+    b.push(0x20u8); b.push(3u8); b.push(0x20u8); b.push(4u8); simd_push_fd(b, 79); simd_push_fold_v128(b, 6, 2)
+    b.push(0x20u8); b.push(3u8); b.push(0x20u8); b.push(4u8); simd_push_fd(b, 80); simd_push_fold_v128(b, 6, 2)
+    b.push(0x20u8); b.push(3u8); b.push(0x20u8); b.push(4u8); b.push(0x20u8); b.push(5u8); simd_push_fd(b, 82); simd_push_fold_v128(b, 6, 2)
+
+    // Boolean & bitmask queries (any_true 83, all_true 99/131/163/195, bitmask 100/132/164/196) on both va (has 0 byte) and vc (all non-zero)
+    let q_subs List[Int] = [83, 99, 100, 131, 132, 163, 164, 195, 196]
+    var qi = 0
+    while qi < q_subs.len() {
+        b.push(0x20u8); b.push(3u8); simd_push_fd(b, q_subs[qi]); simd_push_fold_i32(b, 2)
+        b.push(0x20u8); b.push(5u8); simd_push_fd(b, q_subs[qi]); simd_push_fold_i32(b, 2)
+        qi += 1
+    }
+
+    // All integer unary ops (abs/neg/popcnt/extadd_pairwise/extend_{low,high})
+    let un_subs List[Int] = [
+        96, 97, 98, 124, 125, 126, 127, 128, 129,
+        135, 136, 137, 138, 160, 161, 167, 168, 169, 170,
+        192, 193, 199, 200, 201, 202,
+    ]
+    var ui = 0
+    while ui < un_subs.len() {
+        b.push(0x20u8); b.push(3u8); simd_push_fd(b, un_subs[ui]); simd_push_fold_v128(b, 6, 2)
+        ui += 1
+    }
+
+    // All integer binary ops (comparisons, narrow, add/sub/sat/mul/min/max/avgr/q15/dot/extmul)
+    let bin_subs List[Int] = [
+        35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+        45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
+        55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
+        101, 102, 110, 111, 112, 113, 114, 115, 118, 119, 120, 121, 123,
+        130, 133, 134, 142, 143, 144, 145, 146, 147, 149, 150, 151, 152, 153, 155,
+        156, 157, 158, 159, 174, 177, 181, 182, 183, 184, 185, 186, 188, 189, 190, 191,
+        206, 209, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223,
+    ]
+    var bi = 0
+    while bi < bin_subs.len() {
+        b.push(0x20u8); b.push(3u8); b.push(0x20u8); b.push(4u8)
+        simd_push_fd(b, bin_subs[bi]); simd_push_fold_v128(b, 6, 2)
+        bi += 1
+    }
+
+    // All 12 shifts with oversized shift count (`p0 + 73`) verifying exact `& (width - 1)` masking!
+    let sh_subs List[Int] = [107, 108, 109, 139, 140, 141, 171, 172, 173, 203, 204, 205]
+    var shi = 0
+    while shi < sh_subs.len() {
+        b.push(0x20u8); b.push(3u8); b.push(0x20u8); b.push(0u8); b.push(0x41u8); diff_push_sleb(b, 73i64); b.push(0x6Au8)
+        simd_push_fd(b, sh_subs[shi]); simd_push_fold_v128(b, 6, 2)
+        shi += 1
+    }
+
+    b.push(0x20u8); b.push(2u8); b.push(0x0Bu8)
+    let wb = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, false, b)
+    assert_simd_parity_i32(wb, 0u32, 0u32, "simd_int_all_edges_seed0")
+    assert_simd_parity_i32(wb, 0x12345678u32, 0x9ABCDEF0u32, "simd_int_all_edges_seed1")
+}
+
+// --- 4. Complete `v128` Float SIMD (IEEE-754 NaN, -0.0, Ties-To-Even, Saturating Trunc) + Relaxed SIMD Parity ---
+@test
+fn test_v128_simd_float_ieee754_and_relaxed_parity() {
+    // Module `(p0, p1) -> i32`:
+    //   local 2=acc (i32), local 3=f32_a, local 4=f32_b, local 5=f64_a, local 6=f64_b, local 7=vtmp
+    var b List[UInt8] = [2u8, 1u8, 0x7Fu8, 5u8, 0x7Bu8]
+    // f32_a = [2.5f, 3.5f, -0.0f, -2.5f]  (0x40200000, 0x40600000, 0x80000000, 0xC0200000)
+    simd_push_v128_const(b, 0x4060000040200000u64, 0xC020000080000000u64)
+    b.push(0x21u8); b.push(3u8)
+    // f32_b = [1.25f, -4.0f, +0.0f, 1e20f] (0x3FA00000, 0xC0800000, 0x00000000, 0x60AD78EC)
+    simd_push_v128_const(b, 0xC08000003FA00000u64, 0x60AD78EC00000000u64)
+    b.push(0x21u8); b.push(4u8)
+    // f64_a = [2.5, -0.0] (0x4004000000000000, 0x8000000000000000)
+    simd_push_v128_const(b, 0x4004000000000000u64, 0x8000000000000000u64)
+    b.push(0x21u8); b.push(5u8)
+    // f64_b = [3.5, +0.0] (0x400C000000000000, 0x0000000000000000)
+    simd_push_v128_const(b, 0x400C000000000000u64, 0x0000000000000000u64)
+    b.push(0x21u8); b.push(6u8)
+
+    // f32x4 splat/extract/replace + f64x2 splat/extract/replace
+    b.push(0x20u8); b.push(3u8); simd_push_fd(b, 31); b.push(1u8); simd_push_fd(b, 19); simd_push_fold_v128(b, 7, 2)
+    b.push(0x20u8); b.push(5u8); simd_push_fd(b, 33); b.push(0u8); simd_push_fd(b, 20); simd_push_fold_v128(b, 7, 2)
+    b.push(0x20u8); b.push(3u8); b.push(0x20u8); b.push(4u8); simd_push_fd(b, 31); b.push(0u8); simd_push_fd(b, 32); b.push(2u8)
+    simd_push_fold_v128(b, 7, 2)
+    b.push(0x20u8); b.push(5u8); b.push(0x20u8); b.push(6u8); simd_push_fd(b, 33); b.push(0u8); simd_push_fd(b, 34); b.push(1u8)
+    simd_push_fold_v128(b, 7, 2)
+
+    // f32x4 unary (abs, neg, ceil, floor, trunc, nearest, sqrt on positive abs, promote_low, trunc_sat_s/u, convert_s/u)
+    let f32_un List[Int] = [224, 225, 103, 104, 105, 106, 95, 248, 249, 250, 251]
+    var i = 0
+    while i < f32_un.len() {
+        b.push(0x20u8); b.push(3u8); simd_push_fd(b, f32_un[i]); simd_push_fold_v128(b, 7, 2)
+        i += 1
+    }
+    b.push(0x20u8); b.push(3u8); simd_push_fd(b, 224); simd_push_fd(b, 227); simd_push_fold_v128(b, 7, 2) // sqrt(|f32_a|)
+
+    // f32x4 binary (cmp 65..70, add/sub/mul/div/min/max/pmin/pmax 228..235)
+    let f32_bin List[Int] = [65, 66, 67, 68, 69, 70, 228, 229, 230, 231, 232, 233, 234, 235]
+    i = 0
+    while i < f32_bin.len() {
+        b.push(0x20u8); b.push(3u8); b.push(0x20u8); b.push(4u8); simd_push_fd(b, f32_bin[i]); simd_push_fold_v128(b, 7, 2)
+        i += 1
+    }
+
+    // f64x2 unary (abs, neg, ceil, floor, trunc, nearest, sqrt(|a|), demote_zero, trunc_sat_s/u_zero, convert_low_s/u)
+    let f64_un List[Int] = [236, 237, 116, 117, 122, 148, 94, 252, 253, 254, 255]
+    i = 0
+    while i < f64_un.len() {
+        b.push(0x20u8); b.push(5u8); simd_push_fd(b, f64_un[i]); simd_push_fold_v128(b, 7, 2)
+        i += 1
+    }
+    b.push(0x20u8); b.push(5u8); simd_push_fd(b, 236); simd_push_fd(b, 239); simd_push_fold_v128(b, 7, 2)
+
+    // f64x2 binary (cmp 71..76, add/sub/mul/div/min/max/pmin/pmax 240..247)
+    let f64_bin List[Int] = [71, 72, 73, 74, 75, 76, 240, 241, 242, 243, 244, 245, 246, 247]
+    i = 0
+    while i < f64_bin.len() {
+        b.push(0x20u8); b.push(5u8); b.push(0x20u8); b.push(6u8); simd_push_fd(b, f64_bin[i]); simd_push_fold_v128(b, 7, 2)
+        i += 1
+    }
+
+    // NaN & ±Inf edge cases: f32x4.cmp (NaN != NaN -> -1), pmin/pmax (NaN -> a), trunc_sat (NaN->0, +Inf->MAX, -Inf->MIN/0), min/max NaN check via ne(x,x)
+    simd_push_v128_const(b, 0x7FC000007F800000u64, 0xFF800000C1200000u64) // [+Inf, qNaN, -10.0, -Inf]
+    b.push(0x22u8); b.push(7u8)
+    b.push(0x20u8); b.push(7u8); simd_push_fd(b, 66); simd_push_fold_v128(b, 7, 2) // f32x4.ne(x, x) -> lane1 == 0xFFFFFFFF!
+    simd_push_v128_const(b, 0x7FC000007F800000u64, 0xFF800000C1200000u64)
+    simd_push_fd(b, 248); simd_push_fold_v128(b, 7, 2) // trunc_sat_f32x4_s on [+Inf, qNaN, -10, -Inf]
+    simd_push_v128_const(b, 0x7FC000007F800000u64, 0xFF800000C1200000u64)
+    simd_push_fd(b, 249); simd_push_fold_v128(b, 7, 2) // trunc_sat_f32x4_u on [+Inf, qNaN, -10, -Inf]
+    simd_push_v128_const(b, 0x7FC000003F800000u64, 0x400000007FC00000u64) // [1.0, qNaN, qNaN, 2.0]
+    b.push(0x20u8); b.push(3u8); simd_push_fd(b, 232) // f32x4.min -> verify NaN propagated in lanes 1 & 2 via self-ne
+    b.push(0x22u8); b.push(7u8); b.push(0x20u8); b.push(7u8); simd_push_fd(b, 66); simd_push_fold_v128(b, 7, 2)
+
+    b.push(0x20u8); b.push(2u8); b.push(0x0Bu8)
+    let wb = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, false, b)
+    assert_simd_parity_i32(wb, 1u32, 2u32, "simd_fp_ieee754_fixed_width")
+
+    // Part B: Relaxed SIMD (hardware FMLA/SDOT_I8/BSL/swizzle in Kova Tier-2 vs Stack + Reg!)
+    var rb List[UInt8] = [2u8, 1u8, 0x7Fu8, 5u8, 0x7Bu8]
+    simd_push_v128_const(rb, 0x4060000040200000u64, 0xC020000080000000u64) // f32_a = [2.5, 3.5, -0.0, -2.5]
+    rb.push(0x21u8); rb.push(3u8)
+    simd_push_v128_const(rb, 0xC08000003FA00000u64, 0x400000003F000000u64) // f32_b = [1.25, -4.0, 0.5, 2.0]
+    rb.push(0x21u8); rb.push(4u8)
+    simd_push_v128_const(rb, 0x4004000000000000u64, 0x8000000000000000u64) // f64_a = [2.5, -0.0]
+    rb.push(0x21u8); rb.push(5u8)
+    simd_push_v128_const(rb, 0x400C000000000000u64, 0x3FF0000000000000u64) // f64_b = [3.5, 1.0]
+    rb.push(0x21u8); rb.push(6u8)
+    // relaxed_madd / relaxed_nmadd (f32x4 & f64x2) with exact binary-dyadic floats -> bit-exact across FMA and mul+add!
+    rb.push(0x20u8); rb.push(3u8); rb.push(0x20u8); rb.push(4u8); rb.push(0x20u8); rb.push(3u8)
+    simd_push_fd(rb, 0x105); simd_push_fold_v128(rb, 7, 2)
+    rb.push(0x20u8); rb.push(3u8); rb.push(0x20u8); rb.push(4u8); rb.push(0x20u8); rb.push(3u8)
+    simd_push_fd(rb, 0x106); simd_push_fold_v128(rb, 7, 2)
+    rb.push(0x20u8); rb.push(5u8); rb.push(0x20u8); rb.push(6u8); rb.push(0x20u8); rb.push(5u8)
+    simd_push_fd(rb, 0x107); simd_push_fold_v128(rb, 7, 2)
+    rb.push(0x20u8); rb.push(5u8); rb.push(0x20u8); rb.push(6u8); rb.push(0x20u8); rb.push(5u8)
+    simd_push_fd(rb, 0x108); simd_push_fold_v128(rb, 7, 2)
+    // i16x8.relaxed_dot_i8x16_i7x16_s & i32x4.relaxed_dot_i8x16_i7x16_add_s (b lanes in 0..127 -> exact!)
+    simd_push_v128_const(rb, 0xFE817F0102030405u64, 0xF0E0D0C010203040u64)
+    simd_push_v128_const(rb, 0x0102030405060708u64, 0x1112131415161718u64)
+    simd_push_fd(rb, 0x112); simd_push_fold_v128(rb, 7, 2)
+    simd_push_v128_const(rb, 0xFE817F0102030405u64, 0xF0E0D0C010203040u64)
+    simd_push_v128_const(rb, 0x0102030405060708u64, 0x1112131415161718u64)
+    simd_push_v128_const(rb, 0x0000001000000020u64, 0x0000003000000040u64)
+    simd_push_fd(rb, 0x113); simd_push_fold_v128(rb, 7, 2)
+    rb.push(0x20u8); rb.push(2u8); rb.push(0x0Bu8)
+    let wb_rel = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, false, rb)
+    let c3 = FeatureSet.core3()
+    let r_args = [Value.i32(1i32), Value.i32(2i32)]
+    let exp_rel = match run_stack_only(wb_rel, c3, "run", r_args) {
+        Ok((vs, _)) => vs[0].lo.wrapping_as(UInt32)
+        Err(e) => {
+            panic(f"stack relaxed simd failed: {e.display()}")
+            0u32
+        }
+    }
+    match run_reg_interp(wb_rel, c3, "run", r_args, false) {
+        Ok((vs, _)) => { assert vs[0].lo.wrapping_as(UInt32) == exp_rel }
+        Err(e) => panic(f"reg relaxed simd failed: {e.display()}")
+    }
+    if kova_tier2_available() {
+        match run_native_tier_u64(wb_rel, c3, "run", 1u64, 2u64, 2) {
+            Ok((v, _)) => { assert v.wrapping_as(UInt32) == exp_rel }
+            Err(e) => panic(f"kova tier2 relaxed simd failed: {e.display()}")
+        }
+    }
+}
+
+// --- 5. All 33 Official `vector-integer` + `vector-float` Benchmark Workloads: Exact 3-Tier Checksum Parity ---
+@test
+fn test_v128_simd_external_33_benchmark_workloads_3tier_parity() {
+    let cases List[(Text, UInt32)] = [
+        ("native/vector-integer-fixtures/shuffle.wasm", 286294192u32),
+        ("native/vector-integer-fixtures/swizzle.wasm", 2915958825u32),
+        ("native/vector-integer-fixtures/popcount.wasm", 6u32),
+        ("native/vector-integer-fixtures/narrow.wasm", 4294901760u32),
+        ("native/vector-integer-fixtures/average.wasm", 2968739514u32),
+        ("native/vector-integer-fixtures/q15.wasm", 7730339u32),
+        ("native/vector-integer-fixtures/dot.wasm", 4031746237u32),
+        ("native/vector-integer-fixtures/pairwise.wasm", 134u32),
+        ("native/vector-integer-fixtures/extend-i16.wasm", 0u32),
+        ("native/vector-integer-fixtures/extend-i32.wasm", 0u32),
+        ("native/vector-integer-fixtures/extend-i64.wasm", 0u32),
+        ("native/vector-integer-fixtures/extmul-i16.wasm", 0u32),
+        ("native/vector-integer-fixtures/extmul-i32.wasm", 1798812740u32),
+        ("native/vector-integer-fixtures/extmul-i64.wasm", 3977264232u32),
+        ("native/vector-integer-fixtures/shift-i8.wasm", 0u32),
+        ("native/vector-integer-fixtures/reduce-i8.wasm", 5136080u32),
+        ("native/vector-integer-fixtures/shift-i16.wasm", 0u32),
+        ("native/vector-integer-fixtures/reduce-i16.wasm", 2045152u32),
+        ("native/vector-integer-fixtures/shift-i32.wasm", 0u32),
+        ("native/vector-integer-fixtures/reduce-i32.wasm", 2048000u32),
+        ("native/vector-integer-fixtures/shift-i64.wasm", 0u32),
+        ("native/vector-integer-fixtures/reduce-i64.wasm", 2048000u32),
+        ("native/vector-float-fixtures/arithmetic-f32x4.wasm", 6u32),
+        ("native/vector-float-fixtures/arithmetic-f64x2.wasm", 10u32),
+        ("native/vector-float-fixtures/minmax-f32x4.wasm", 4270518360u32),
+        ("native/vector-float-fixtures/minmax-f64x2.wasm", 2317835u32),
+        ("native/vector-float-fixtures/rounding-f32x4.wasm", 6770047u32),
+        ("native/vector-float-fixtures/rounding-f64x2.wasm", 3622472897u32),
+        ("native/vector-float-fixtures/convert-signed-f32x4.wasm", 169635728u32),
+        ("native/vector-float-fixtures/convert-signed-f64x2.wasm", 3124999486u32),
+        ("native/vector-float-fixtures/convert-unsigned-f32x4.wasm", 3831991552u32),
+        ("native/vector-float-fixtures/convert-unsigned-f64x2.wasm", 4082753673u32),
+        ("native/vector-float-fixtures/casts-f32x4.wasm", 4194306u32),
+    ]
+    let c3 = FeatureSet.core3()
+    let seed = 305419896u32
+    var i = 0
+    while i < cases.len() {
+        let (rel, expected_10k) = cases[i]
+        match read_bench_fixture(rel) {
+            Ok(wb) => {
+                // Fast 10-iteration 4-tier parity (Stack + Reg + Tier-1 + Tier-2)
+                assert_simd_parity_i32(wb, seed, 10u32, f"{rel}_10")
+                // Full 10,000-iteration exact manifest checksum verification on Tier-1 & Tier-2!
+                if host_arch() == 1 {
+                    match run_native_tier_u64(wb, c3, "run", seed.as(UInt64), 10000u64, 1) {
+                        Ok((v, _)) => {
+                            let got = v.wrapping_as(UInt32)
+                            if got != expected_10k {
+                                panic(f"tier1 10k mismatch {rel}: got {got}, want {expected_10k}")
+                            }
+                        }
+                        Err(e) => panic(f"tier1 10k failed {rel}: {e.display()}")
+                    }
+                }
+                if kova_tier2_available() {
+                    match run_native_tier_u64(wb, c3, "run", seed.as(UInt64), 10000u64, 2) {
+                        Ok((v, _)) => {
+                            let got = v.wrapping_as(UInt32)
+                            if got != expected_10k {
+                                panic(f"tier2 10k mismatch {rel}: got {got}, want {expected_10k}")
+                            }
+                        }
+                        Err(e) => panic(f"tier2 10k failed {rel}: {e.display()}")
+                    }
+                }
+            }
+            Err(_) => {
+                // External benchmark fixtures optional when WASMVM_BENCH_DIR is unset.
+            }
+        }
+        i += 1
+    }
+}

@@ -1,11 +1,11 @@
 // Native Execution Engine Driver: Bridges ValidatedModule, NativeCtx, and PublishedCode (Linear Typestate!).
 // Uses 8 GiB hardware guard-page linear memory + direct bump-pointer WasmGC slabs + zero-cgo C-ABI entry!
 
-import wasmvm.wasm.{WasmError, TrapCode, CompKind, FuncIdx, GlobalIdx, MemAddr, CodePtr, NO_FUNC, NULL_CODE}
-import wasmvm.core.module.{ValidatedModule, SegmentMode}
+import wasmvm.wasm.{WasmError, TrapCode, CompKind, FuncIdx, GlobalIdx, MemAddr}
+import wasmvm.core.module.{ValidatedModule}
 import wasmvm.platform.native.{PublishedCode, NativeCtx, host_arch}
 import wasmvm.compiler.codegen.{
-    CompiledNativeModule, compile_module_arm64, compile_module_arm64_ex, compile_module_amd64,
+    CompiledNativeModule, compile_module_arm64_ex, compile_module_amd64,
     compile_module_kova_tier2_native, should_auto_tier2, compute_canon_type_ids,
 }
 
@@ -112,17 +112,20 @@ impl NativeInstance {
         }
 
         // 2. Initialize table 0 (`TableDecl.init_expr` FIRST per P1-04, then active element segments)!
-        if let Err(e) = init_native_table0_standalone(vm, meta, pub_code.base_addr(), uses_pinned, ctx) {
+        var _ts List[Int] = []
+        var _tc List[Int] = []
+        var _tid List[Int] = []
+        if let Err(e) = init_native_table0_ex(
+            vm, true, meta.func_internal_offsets, meta.supported, !uses_pinned,
+            compute_canon_type_ids(vm), pub_code.base_addr(), ctx, false, _ts, _tc, _tid
+        ) {
             ctx.close()
             pub_code.unpublish()
             return Err(e)
         }
 
         // 3. Initialize active data segments AFTER globals (bounds-checked, fail-closed)!
-        var _dmo List[Int] = []
-        var _dfo List[Int] = []
-        var _dln List[Int] = []
-        if let Err(e) = init_native_active_data(vm, wasm_bytes, mem_bytes, ctx, false, _dmo, _dfo, _dln) {
+        if let Err(e) = init_native_active_data_plain(vm, wasm_bytes, mem_bytes, ctx) {
             ctx.close()
             pub_code.unpublish()
             return Err(e)
@@ -217,100 +220,4 @@ impl NativeInstance {
         ctx.close()
         code.unpublish()
     }
-}
-
-fn init_native_table0_standalone(
-    vm ValidatedModule,
-    meta CompiledNativeModule,
-    base_addr CodePtr,
-    uses_pinned Bool,
-    inout ctx NativeCtx,
-) Result[Int, WasmError] {
-    let raw = vm.raw()
-    if raw.tables.len() == 0 {
-        return Ok(0)
-    }
-    let td = raw.tables[0]
-    let tlen = td.ty.limits.min
-    if tlen > 0 {
-        ctx.table0_init(tlen)
-    }
-    let canon_ids = compute_canon_type_ids(vm)
-    let n_imps = raw.num_imported_funcs
-    // P1-04: Evaluate & populate EVERY initial slot from `TableDecl.init_expr` before applying active elem segments!
-    if td.has_init {
-        match eval_native_funcref_const(td.init_expr, vm, ctx)? {
-            Some(init_fidx) => {
-                let local_f = init_fidx.local_offset(n_imps)
-                if local_f < 0 || local_f >= meta.func_internal_offsets.len()
-                    || (!uses_pinned && !meta.supported[local_f]) {
-                    return Err(WasmError.native_unavailable("table init_expr func unavailable in native backend"))
-                }
-                let tidx = vm.func_type_index(init_fidx).raw()
-                let cid = if tidx >= 0 && tidx < canon_ids.len() { canon_ids[tidx] } else { 0 }
-                let ptr = base_addr.offset_by(meta.func_internal_offsets[local_f])
-                var slot = 0
-                while slot < tlen {
-                    ctx.table0_set(slot, ptr, cid)
-                    slot += 1
-                }
-            }
-            None => {}
-        }
-    }
-    var eli = 0
-    while eli < raw.elems.len() {
-        let es = raw.elems[eli]
-        if es.mode.match(.Active) {
-            if es.table_idx.raw() != 0 {
-                return Err(WasmError.native_unavailable("native backend supports active elem segments only on table 0"))
-            }
-            let (toff_lo, _) = eval_native_const_expr(es.offset_expr, vm, ctx)?
-            let toff_u64 = if td.ty.limits.is_memory64 { toff_lo } else { (toff_lo.wrapping_as(UInt32)).as(UInt64) }
-            let seg_len = if es.uses_exprs { es.init_exprs.len() } else { es.func_indices.len() }
-            let tlen_u64 = tlen.as(UInt64)
-            let seg_u64 = seg_len.as(UInt64)
-            if toff_u64 > tlen_u64 || seg_u64 > tlen_u64 - toff_u64 {
-                return Err(WasmError.trap_err(TrapCode.OutOfBoundsTableAccess, -1, "out of bounds table access"))
-            }
-            let toff = toff_u64.as(Int)
-            if es.uses_exprs {
-                var k = 0
-                while k < seg_len {
-                    match eval_native_funcref_const(es.init_exprs[k], vm, ctx)? {
-                        Some(fidx) => {
-                            let local_f = fidx.local_offset(n_imps)
-                            if local_f < 0 || local_f >= meta.func_internal_offsets.len()
-                                || (!uses_pinned && !meta.supported[local_f]) {
-                                return Err(WasmError.native_unavailable("elem func unavailable in native backend"))
-                            }
-                            let tidx = vm.func_type_index(fidx).raw()
-                            let cid = if tidx >= 0 && tidx < canon_ids.len() { canon_ids[tidx] } else { 0 }
-                            ctx.table0_set(toff + k, base_addr.offset_by(meta.func_internal_offsets[local_f]), cid)
-                        }
-                        None => {
-                            ctx.table0_set(toff + k, NULL_CODE, -1)
-                        }
-                    }
-                    k += 1
-                }
-            } else {
-                var k = 0
-                while k < seg_len {
-                    let fidx = es.func_indices[k]
-                    let local_f = fidx.local_offset(n_imps)
-                    if local_f < 0 || local_f >= meta.func_internal_offsets.len()
-                        || (!uses_pinned && !meta.supported[local_f]) {
-                        return Err(WasmError.native_unavailable("elem func unavailable in native backend"))
-                    }
-                    let tidx = vm.func_type_index(fidx).raw()
-                    let cid = if tidx >= 0 && tidx < canon_ids.len() { canon_ids[tidx] } else { 0 }
-                    ctx.table0_set(toff + k, base_addr.offset_by(meta.func_internal_offsets[local_f]), cid)
-                    k += 1
-                }
-            }
-        }
-        eli += 1
-    }
-    Ok(tlen)
 }
