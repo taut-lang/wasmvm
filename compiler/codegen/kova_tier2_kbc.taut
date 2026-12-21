@@ -1,40 +1,57 @@
 // Pure-Taut Tier-2 Optimizing JIT Lowering Helpers: WebAssembly Core -> `taut_kit.kova_sdk.KbcBuilder`.
 // Delegates all `.kbc` v1 wire-format constants, SSA builder state, and binary module encoding to
-// `taut_kit.kova_sdk`, keeping only Wasm-specific lowering & SSA liveness helpers here.
+// `taut_kit.kova_sdk`, providing Wasm-specific lowering, Direct Block-Parameter SSA Local & Global
+// Promotion (`FuncSsaScan`), inline saturating/trapping float conversions, and checked div/rem guards.
 
 import std.collections
 import taut_kit.kova_sdk as ksdk
-import wasmvm.wasm.{TrapCode, ValKind, ValType}
+import wasmvm.wasm.{WasmError, TrapCode, ValKind, ValType}
 import wasmvm.core.module.{
     ValidatedModule, Instr,
     OP_BLOCK, OP_LOOP, OP_IF, OP_END,
-    OP_BR_IF, OP_SELECT, OP_SELECT_T,
-    OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE,
+    OP_BR_IF, OP_CALL, OP_CALL_INDIRECT, OP_RETURN_CALL, OP_SELECT, OP_SELECT_T,
+    OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE, OP_GLOBAL_GET, OP_GLOBAL_SET,
+    OP_I32_LOAD, OP_I64_STORE32, OP_MEMORY_GROW, OP_MEMORY_COPY, OP_MEMORY_FILL,
     OP_I32_EQZ,
-    OP_I32_DIV_S, OP_I32_DIV_U, OP_I32_REM_S, OP_I32_REM_U,
+    OP_I32_ADD, OP_I32_MUL, OP_I32_REM_U, OP_I32_AND, OP_I32_SHL, OP_I32_SHR_U,
+    OP_I32_DIV_S, OP_I32_DIV_U, OP_I32_REM_S,
     OP_I64_DIV_S, OP_I64_DIV_U, OP_I64_REM_S, OP_I64_REM_U,
     OP_I32_TRUNC_F32_S, OP_I32_TRUNC_F32_U, OP_I32_TRUNC_F64_S, OP_I32_TRUNC_F64_U,
     OP_I64_TRUNC_F32_S, OP_I64_TRUNC_F32_U, OP_I64_TRUNC_F64_S, OP_I64_TRUNC_F64_U,
+    OP_BASE_FD, OP_BASE_FE,
 }
 
 // =========================================================================
 // 1. WebAssembly Type & Block Signature Helpers
 // =========================================================================
-pure fn wasm_valkind_to_kir(k ValKind) Int {
+pure fn k2_target_is_aarch64(target_id Int) Bool {
+    target_id == (ksdk.KovaTargetId.DarwinArm64.tag().as(Int))
+        || target_id == (ksdk.KovaTargetId.LinuxArm64.tag().as(Int))
+}
+
+pure fn k2_target_supports_v128(target_id Int) Bool {
+    target_id == (ksdk.KovaTargetId.DarwinArm64.tag().as(Int))
+        || target_id == (ksdk.KovaTargetId.LinuxArm64.tag().as(Int))
+        || target_id == (ksdk.KovaTargetId.LinuxAmd64.tag().as(Int))
+        || target_id == (ksdk.KovaTargetId.DarwinAmd64.tag().as(Int))
+}
+
+pure fn wasm_valkind_to_kir(k ValKind, allow_v128 Bool) Int {
     k.match {
         .I32 => ksdk.K_TY_I32
         .I64 => ksdk.K_TY_I64
         .F32 => ksdk.K_TY_F32
         .F64 => ksdk.K_TY_F64
+        .V128 => if allow_v128 { ksdk.K_TY_V128 } else { -1 }
         _ => -1
     }
 }
 
-pure fn wasm_tys_to_kir(tys List[ValType]) Option[List[Int]] {
+pure fn wasm_tys_to_kir(tys List[ValType], allow_v128 Bool) Option[List[Int]] {
     var out List[Int] = []
     var i = 0
     while i < tys.len() {
-        let kt = wasm_valkind_to_kir(tys[i].kind)
+        let kt = wasm_valkind_to_kir(tys[i].kind, allow_v128)
         if kt < 0 { return None }
         out.push(kt)
         i += 1
@@ -42,37 +59,135 @@ pure fn wasm_tys_to_kir(tys List[ValType]) Option[List[Int]] {
     Some(out)
 }
 
-pure fn wasm_block_sig_kir(bt Int64, vm ValidatedModule) Option[(List[Int], List[Int])] {
+pure fn wasm_block_sig_kir(bt Int64, vm ValidatedModule, allow_v128 Bool) Option[(List[Int], List[Int])] {
     if bt == -1i64 { return Some(([], [])) }
     if bt == -2i64 { return Some(([], [ksdk.K_TY_I32])) }
     if bt == -3i64 { return Some(([], [ksdk.K_TY_I64])) }
     if bt == -4i64 { return Some(([], [ksdk.K_TY_F32])) }
     if bt == -5i64 { return Some(([], [ksdk.K_TY_F64])) }
+    if bt == -6i64 {
+        if allow_v128 { return Some(([], [ksdk.K_TY_V128])) }
+        return None
+    }
     if bt < 0i64 { return None }
     let tidx = bt.as(Int)
     let types = vm.types()
     if tidx < 0 || tidx >= types.len() { return None }
     let ft = types[tidx].func_ty
-    let pt = wasm_tys_to_kir(ft.params)?
-    let rt = wasm_tys_to_kir(ft.results)?
+    let pt = wasm_tys_to_kir(ft.params, allow_v128)?
+    let rt = wasm_tys_to_kir(ft.results, allow_v128)?
     Some((pt, rt))
 }
 
 // =========================================================================
-// 2. Wasm-Specific Lowering Helpers on `taut_kit.kova_sdk.KbcBuilder`
+// 2. Wasm-Specific Lowering & Global SSA Synchronization Helpers
 // =========================================================================
-pure fn k2_emit_trap_yield(inout fb ksdk.KbcBuilder, trap TrapCode) {
+pure fn k2_get_ctx_vid(inout fb ksdk.KbcBuilder, entry_ctx Int) Int {
+    if entry_ctx >= 0 { entry_ctx } else { fb.emit_pinned_get(0, ksdk.K_TY_PTR) }
+}
+
+pure fn k2_get_m0_vid(inout fb ksdk.KbcBuilder, entry_m0 Int) Int {
+    if entry_m0 >= 0 { entry_m0 } else { fb.emit_pinned_get(1, ksdk.K_TY_PTR) }
+}
+
+pure fn k2_emit_global_load_raw(
+    inout fb ksdk.KbcBuilder,
+    gp Int,
+    gidx Int,
+    gty Int,
+    is_mut Bool,
+) Int {
+    let slot = fb.ptr_add_off(gp, gidx * 16)
+    if gty == ksdk.K_TY_V128 {
+        return fb.emit_v128_load(slot)
+    }
+    let gfl = if is_mut { ksdk.K_FLAG_NONE } else { ksdk.K_FLAG_INVARIANT }
+    let al = if gty == ksdk.K_TY_I64 || gty == ksdk.K_TY_F64 { 8 } else { 4 }
+    fb.load_ty_flags(slot, gty, al, gfl)
+}
+
+pure fn k2_emit_global_store_raw(
+    inout fb ksdk.KbcBuilder,
+    gp Int,
+    gidx Int,
+    gty Int,
+    val_vid Int,
+) {
+    let slot = fb.ptr_add_off(gp, gidx * 16)
+    if gty == ksdk.K_TY_V128 {
+        fb.emit_v128_store(slot, val_vid)
+        return
+    }
+    let al = if gty == ksdk.K_TY_I64 || gty == ksdk.K_TY_F64 { 8 } else { 4 }
+    fb.store_ty(slot, val_vid, al)
+}
+
+// Flush every dirty promoted mutable global in `dirty_gmask` back to `ctx->globals` and clear `dirty_gmask`.
+pure fn k2_flush_dirty_globals(
+    inout fb ksdk.KbcBuilder,
+    entry_ctx Int,
+    gslots List[Int],
+    glob_tys List[Int],
+    cur_globals List[Int],
+    inout dirty_gmask UInt64,
+) {
+    if dirty_gmask == 0u64 { return }
+    let ctx = k2_get_ctx_vid(fb, entry_ctx)
+    let gp_addr = fb.ptr_add_off(ctx, 16)
+    let gp = fb.load_ty_flags(gp_addr, ksdk.K_TY_PTR, 8, ksdk.K_FLAG_INVARIANT)
+    var s = 0
+    while s < gslots.len() && s < 64 {
+        let bit = 1u64 << (s.as(UInt64))
+        if (dirty_gmask & bit) != 0u64 {
+            let gidx = gslots[s]
+            k2_emit_global_store_raw(fb, gp, gidx, glob_tys[gidx], cur_globals[s])
+        }
+        s += 1
+    }
+    dirty_gmask = 0u64
+}
+
+// Flush dirty globals on a cold/exiting edge without mutating caller's `dirty_gmask` (used by cold trap blocks).
+pure fn k2_flush_dirty_globals_readonly(
+    inout fb ksdk.KbcBuilder,
+    entry_ctx Int,
+    gslots List[Int],
+    glob_tys List[Int],
+    cur_globals List[Int],
+    dirty_gmask UInt64,
+) {
+    var tmp_dirty = dirty_gmask
+    k2_flush_dirty_globals(fb, entry_ctx, gslots, glob_tys, cur_globals, tmp_dirty)
+}
+
+pure fn k2_emit_trap_yield(
+    inout fb ksdk.KbcBuilder,
+    _entry_ctx Int,
+    trap TrapCode,
+    gslots List[Int],
+    glob_tys List[Int],
+    cur_globals List[Int],
+    dirty_gmask UInt64,
+) {
+    // Always materialize `ctx` locally inside the cold trap block so cold traps never extend
+    // a hoisted `entry_ctx` live range across unrelated hot loops!
+    k2_flush_dirty_globals_readonly(fb, -1, gslots, glob_tys, cur_globals, dirty_gmask)
     let ctx = fb.emit_pinned_get(0, ksdk.K_TY_PTR)
     let fn_ptr_addr = fb.ptr_add_off(ctx, 192) // ctx->trap_yield_fn
     let fn_ptr = fb.load_ty_flags(fn_ptr_addr, ksdk.K_TY_PTR, 8, ksdk.K_FLAG_INVARIANT)
     let tc_v = fb.const_int(ksdk.K_TY_I64, (trap.as(Int)).as(UInt64))
     discard fb.emit_call_ind(fn_ptr, ksdk.K_TY_VOID, [ctx, tc_v])
-    fb.emit_unreach()
+    // Emit `OP_TRAP` (hardware trap exit) instead of `OP_UNREACH` so `asm_abi_verify` recognizes
+    // trap-only panic functions as having a valid reachable trap exit!
+    fb.emit_trap()
 }
 
 pure fn k2_emit_zero_for_ty(inout fb ksdk.KbcBuilder, ty Int) Int {
     if ty == ksdk.K_TY_F32 || ty == ksdk.K_TY_F64 {
         fb.const_float(ty, 0u64)
+    } else if ty == ksdk.K_TY_V128 {
+        let z32 = fb.const_int(ksdk.K_TY_I32, 0u64)
+        fb.emit_v128_splat_i32(z32)
     } else {
         fb.const_int(ty, 0u64)
     }
@@ -131,6 +246,13 @@ pure fn build_wasi_import_bridge_fb(imp_idx Int, ptys List[Int], rtys List[Int])
 // =========================================================================
 // 3. WebAssembly Function -> KIR Direct Block-Parameter SSA State & Liveness
 // =========================================================================
+record K2Range {
+    u32_max UInt32 = 0xFFFFFFFFu32
+    addr_base Int = -1
+    addr_shift Int = 0
+    addr_off UInt64 = 0u64
+}
+
 record K2Val {
     vid Int
     ty Int
@@ -138,6 +260,10 @@ record K2Val {
     cond_inv Bool = false
     is_const Bool = false
     const_val UInt64 = 0u64
+    u32_max UInt32 = 0xFFFFFFFFu32
+    addr_base Int = -1
+    addr_shift Int = 0
+    addr_off UInt64 = 0u64
 }
 
 record K2Block {
@@ -151,8 +277,13 @@ record K2Block {
     result_tys List[Int]
     head_phis List[Int]
     end_phis List[Int]
+    head_gphis List[Int]
+    end_gphis List[Int]
     entry_vals List[K2Val]
     entry_locals List[Int]
+    entry_globals List[Int]
+    entry_dirty UInt64
+    end_dirty UInt64
     entry_unreachable Bool
     end_reachable Bool
 }
@@ -165,6 +296,14 @@ record FuncSsaScan {
     blk_mod2 List[UInt64]
     blk_mod3 List[UInt64]
     last_read_pc List[Int]
+    // Direct SSA Global Promotion metadata (up to 64 distinct referenced globals per function!)
+    gslots List[Int]
+    blk_gmod List[UInt64]
+    blk_gset List[UInt64]
+    g_last_read_pc List[Int]
+    g_ever_written UInt64
+    has_call Bool
+    has_mem_op Bool
 }
 
 pure fn bit256_set(inout m0 UInt64, inout m1 UInt64, inout m2 UInt64, inout m3 UInt64, idx Int) {
@@ -182,8 +321,43 @@ pure fn bit256_test(m0 UInt64, m1 UInt64, m2 UInt64, m3 UInt64, idx Int) Bool {
     else { false }
 }
 
-pure fn scan_func_ssa_info(code List[Instr], nlocals Int) FuncSsaScan {
+pure fn find_or_add_gslot(inout gslots List[Int], gidx Int) Int {
+    var i = 0
+    while i < gslots.len() {
+        if gslots[i] == gidx { return i }
+        i += 1
+    }
+    if gslots.len() >= 64 { return -1 }
+    let slot = gslots.len()
+    gslots.push(gidx)
+    slot
+}
+
+pure fn scan_func_ssa_info(code List[Instr], nlocals Int, glob_muts List[Bool]) FuncSsaScan {
     let clen = code.len()
+    // Pre-scan referenced globals so `mut_gmask` is exact before walking blocks/calls.
+    var gslots List[Int] = []
+    var pc0 = 0
+    while pc0 < clen {
+        let op0 = code[pc0].op
+        if op0 == OP_GLOBAL_GET || op0 == OP_GLOBAL_SET {
+            let gidx = code[pc0].imm_a.as(Int)
+            if gidx >= 0 && gidx < glob_muts.len() {
+                discard find_or_add_gslot(gslots, gidx)
+            }
+        }
+        pc0 += 1
+    }
+    let ng = gslots.len()
+    var mut_gmask = 0u64
+    var gsi = 0
+    while gsi < ng {
+        if glob_muts[gslots[gsi]] {
+            mut_gmask = mut_gmask | (1u64 << (gsi.as(UInt64)))
+        }
+        gsi += 1
+    }
+
     var blk_id_at = List.filled(clen, -1)
     var blk_end_pc List[Int] = []
     var blk_mod0 List[UInt64] = []
@@ -194,8 +368,15 @@ pure fn scan_func_ssa_info(code List[Instr], nlocals Int) FuncSsaScan {
     var blk_rd1 List[UInt64] = []
     var blk_rd2 List[UInt64] = []
     var blk_rd3 List[UInt64] = []
+    var blk_gmod List[UInt64] = []
+    var blk_gset List[UInt64] = []
+    var blk_grd List[UInt64] = []
     var blk_is_loop List[Bool] = []
     var last_read = List.filled(nlocals, -1)
+    var g_last_read = List.filled(ng, -1)
+    var g_ever_written = 0u64
+    var has_call = false
+    var has_mem_op = false
 
     var open_stk List[Int] = []
     var pc = 0
@@ -207,19 +388,27 @@ pure fn scan_func_ssa_info(code List[Instr], nlocals Int) FuncSsaScan {
             blk_end_pc.push(clen - 1)
             blk_mod0.push(0u64); blk_mod1.push(0u64); blk_mod2.push(0u64); blk_mod3.push(0u64)
             blk_rd0.push(0u64); blk_rd1.push(0u64); blk_rd2.push(0u64); blk_rd3.push(0u64)
+            blk_gmod.push(0u64); blk_gset.push(0u64); blk_grd.push(0u64)
             blk_is_loop.push(op == OP_LOOP)
             open_stk.push(bid)
         } else if op == OP_END {
             if let Some(bid) = open_stk.pop() {
                 blk_end_pc[bid] = pc
                 if blk_is_loop[bid] {
-                    // Any local read inside a loop can be read on back-edge up to `end_pc`!
+                    // Any local or global read inside a loop can be read on back-edge up to `end_pc`!
                     var l = 0
                     while l < nlocals {
                         if bit256_test(blk_rd0[bid], blk_rd1[bid], blk_rd2[bid], blk_rd3[bid], l) && pc > last_read[l] {
                             last_read[l] = pc
                         }
                         l += 1
+                    }
+                    var gs = 0
+                    while gs < ng {
+                        if (blk_grd[bid] & (1u64 << (gs.as(UInt64)))) != 0u64 && pc > g_last_read[gs] {
+                            g_last_read[gs] = pc
+                        }
+                        gs += 1
                     }
                 }
                 if open_stk.len() > 0 {
@@ -232,6 +421,9 @@ pure fn scan_func_ssa_info(code List[Instr], nlocals Int) FuncSsaScan {
                     blk_rd1[par] = blk_rd1[par] | blk_rd1[bid]
                     blk_rd2[par] = blk_rd2[par] | blk_rd2[bid]
                     blk_rd3[par] = blk_rd3[par] | blk_rd3[bid]
+                    blk_gmod[par] = blk_gmod[par] | blk_gmod[bid]
+                    blk_gset[par] = blk_gset[par] | blk_gset[bid]
+                    blk_grd[par] = blk_grd[par] | blk_grd[bid]
                 }
             }
         } else if op == OP_LOCAL_GET {
@@ -253,6 +445,52 @@ pure fn scan_func_ssa_info(code List[Instr], nlocals Int) FuncSsaScan {
                 bit256_set(m0, m1, m2, m3, l)
                 blk_mod0[cur] = m0; blk_mod1[cur] = m1; blk_mod2[cur] = m2; blk_mod3[cur] = m3
             }
+        } else if op == OP_GLOBAL_GET {
+            let gidx = code[pc].imm_a.as(Int)
+            var gs = 0
+            while gs < ng {
+                if gslots[gs] == gidx {
+                    if pc > g_last_read[gs] { g_last_read[gs] = pc }
+                    if open_stk.len() > 0 {
+                        let cur = open_stk[open_stk.len() - 1]
+                        blk_grd[cur] = blk_grd[cur] | (1u64 << (gs.as(UInt64)))
+                    }
+                    break
+                }
+                gs += 1
+            }
+        } else if op == OP_GLOBAL_SET {
+            let gidx = code[pc].imm_a.as(Int)
+            var gs = 0
+            while gs < ng {
+                if gslots[gs] == gidx {
+                    let bit = 1u64 << (gs.as(UInt64))
+                    g_ever_written = g_ever_written | bit
+                    if open_stk.len() > 0 {
+                        let cur = open_stk[open_stk.len() - 1]
+                        blk_gmod[cur] = blk_gmod[cur] | bit
+                        blk_gset[cur] = blk_gset[cur] | bit
+                    }
+                    break
+                }
+                gs += 1
+            }
+        } else if op == OP_CALL || op == OP_CALL_INDIRECT {
+            has_call = true
+            // Any call may modify any mutable global; mark all mutable global slots modified in this block!
+            if mut_gmask != 0u64 && open_stk.len() > 0 {
+                let cur = open_stk[open_stk.len() - 1]
+                blk_gmod[cur] = blk_gmod[cur] | mut_gmask
+            }
+        } else if op.match(OP_RETURN_CALL | OP_MEMORY_GROW | OP_MEMORY_COPY | OP_MEMORY_FILL) {
+            has_call = true
+        } else if op >= OP_I32_LOAD && op <= OP_I64_STORE32 {
+            has_mem_op = true
+        } else if (op.as(Int)) >= (OP_BASE_FD.as(Int)) && (op.as(Int)) < (OP_BASE_FE.as(Int)) {
+            let sub = (op.as(Int)) - (OP_BASE_FD.as(Int))
+            if sub == 0 || sub == 11 {
+                has_mem_op = true
+            }
         }
         pc += 1
     }
@@ -264,10 +502,30 @@ pure fn scan_func_ssa_info(code List[Instr], nlocals Int) FuncSsaScan {
         blk_mod2 = blk_mod2,
         blk_mod3 = blk_mod3,
         last_read_pc = last_read,
+        gslots = gslots,
+        blk_gmod = blk_gmod,
+        blk_gset = blk_gset,
+        g_last_read_pc = g_last_read,
+        g_ever_written = g_ever_written,
+        has_call = has_call,
+        has_mem_op = has_mem_op,
     }
 }
 
 impl FuncSsaScan {
+    pure fn find_gslot(self, gidx Int) Int {
+        var i = 0
+        while i < self.gslots.len() {
+            if self.gslots[i] == gidx { return i }
+            i += 1
+        }
+        -1
+    }
+
+    pure fn blk_gset_mask(self, bid Int) UInt64 {
+        if bid >= 0 && bid < self.blk_gset.len() { self.blk_gset[bid] } else { 0u64 }
+    }
+
     pure fn collect_phi_locals(self, bid Int, nlocals Int, min_last_read Int) List[Int] {
         var out List[Int] = []
         if bid < 0 || bid >= self.blk_mod0.len() { return out }
@@ -283,6 +541,85 @@ impl FuncSsaScan {
         }
         out
     }
+
+    pure fn collect_phi_globals(
+        self,
+        bid Int,
+        min_last_read Int,
+        glob_muts List[Bool],
+        entry_dirty UInt64,
+    ) List[Int] {
+        var out List[Int] = []
+        if bid < 0 || bid >= self.blk_gmod.len() { return out }
+        let gm = self.blk_gmod[bid]
+        if gm == 0u64 { return out }
+        let may_flush = entry_dirty | self.blk_gset[bid]
+        var gs = 0
+        while gs < self.gslots.len() && gs < 64 {
+            let bit = 1u64 << (gs.as(UInt64))
+            if (gm & bit) != 0u64 && glob_muts[self.gslots[gs]] {
+                if self.g_last_read_pc[gs] > min_last_read || (may_flush & bit) != 0u64 {
+                    out.push(gs)
+                }
+            }
+            gs += 1
+        }
+        out
+    }
+
+    pure fn reload_globals_after_call(
+        self,
+        inout fb ksdk.KbcBuilder,
+        entry_ctx Int,
+        pc Int,
+        blocks List[K2Block],
+        glob_tys List[Int],
+        glob_muts List[Bool],
+        inout cur_globals List[Int],
+    ) {
+        let ng = self.gslots.len()
+        if ng == 0 { return }
+        var active_phi_mask = 0u64
+        var bi = 0
+        while bi < blocks.len() {
+            var gi = 0
+            while gi < blocks[bi].head_gphis.len() {
+                let s = blocks[bi].head_gphis[gi]
+                if s >= 0 && s < 64 { active_phi_mask = active_phi_mask | (1u64 << (s.as(UInt64))) }
+                gi += 1
+            }
+            gi = 0
+            while gi < blocks[bi].end_gphis.len() {
+                let s = blocks[bi].end_gphis[gi]
+                if s >= 0 && s < 64 { active_phi_mask = active_phi_mask | (1u64 << (s.as(UInt64))) }
+                gi += 1
+            }
+            bi += 1
+        }
+        var need_mask = 0u64
+        var gs = 0
+        while gs < ng && gs < 64 {
+            let gidx = self.gslots[gs]
+            let bit = 1u64 << (gs.as(UInt64))
+            if glob_muts[gidx] && (self.g_last_read_pc[gs] > pc || (active_phi_mask & bit) != 0u64) {
+                need_mask = need_mask | bit
+            }
+            gs += 1
+        }
+        if need_mask == 0u64 { return }
+        let ctx = k2_get_ctx_vid(fb, entry_ctx)
+        let gp_addr = fb.ptr_add_off(ctx, 16)
+        let gp = fb.load_ty_flags(gp_addr, ksdk.K_TY_PTR, 8, ksdk.K_FLAG_INVARIANT)
+        gs = 0
+        while gs < ng && gs < 64 {
+            let bit = 1u64 << (gs.as(UInt64))
+            if (need_mask & bit) != 0u64 {
+                let gidx = self.gslots[gs]
+                cur_globals[gs] = k2_emit_global_load_raw(fb, gp, gidx, glob_tys[gidx], true)
+            }
+            gs += 1
+        }
+    }
 }
 
 pure fn clone_int_list(xs List[Int]) List[Int] {
@@ -295,22 +632,45 @@ pure fn clone_int_list(xs List[Int]) List[Int] {
     out
 }
 
-pure fn append_phi_tys(base List[Int], phis List[Int], local_tys List[Int]) List[Int] {
+pure fn append_phi_tys_all(
+    base List[Int],
+    phis List[Int],
+    local_tys List[Int],
+    gphis List[Int],
+    gslots List[Int],
+    glob_tys List[Int],
+) List[Int] {
     var out = clone_int_list(base)
     var i = 0
     while i < phis.len() {
         out.push(local_tys[phis[i]])
         i += 1
     }
+    var g = 0
+    while g < gphis.len() {
+        out.push(glob_tys[gslots[gphis[g]]])
+        g += 1
+    }
     out
 }
 
-pure fn append_phi_vids(base List[Int], phis List[Int], cur_locals List[Int]) List[Int] {
+pure fn append_phi_vids_all(
+    base List[Int],
+    phis List[Int],
+    cur_locals List[Int],
+    gphis List[Int],
+    cur_globals List[Int],
+) List[Int] {
     var out = clone_int_list(base)
     var i = 0
     while i < phis.len() {
         out.push(cur_locals[phis[i]])
         i += 1
+    }
+    var g = 0
+    while g < gphis.len() {
+        out.push(cur_globals[gphis[g]])
+        g += 1
     }
     out
 }
@@ -374,45 +734,94 @@ pure fn k2_push_cmp(inout fb ksdk.KbcBuilder, inout stk List[K2Val], c1 Int, inv
     stk.push(K2Val { vid = zv, ty = ksdk.K_TY_I32, cond_i1 = c1, cond_inv = inv })
 }
 
-pure fn k2_emit_fminmax_inline(inout fb ksdk.KbcBuilder, is_min Bool, a_vid Int, b_vid Int, ty Int) Int {
-    // Exact IEEE-754-2019 / WebAssembly NaN-propagating & `-0.0 < +0.0` min/max (0 C calls!).
-    let a_lt_b = fb.emit_fcmp(ksdk.K_FCMP_OLT, a_vid, b_vid)
-    let b_lt_a = fb.emit_fcmp(ksdk.K_FCMP_OLT, b_vid, a_vid)
-    let ord_ne = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I1, a_lt_b, b_lt_a)
+// Direct zero-C-call WebAssembly saturating float->int truncation (`0xFC 0..7`).
+// On AArch64, `K_OP_FPTOSI`/`K_OP_FPTOUI` lower directly to 1-instruction `FCVTZS`/`FCVTZU`
+// (exact IEEE-754 saturating Wasm semantics: NaN -> 0, <= MIN -> MIN, >= MAX -> MAX).
+// On x86-64 / RISC-V 64, emits exact inline SSA NaN/range-clamped conversion (0 C calls, stays leaf!).
+pure fn k2_emit_trunc_sat_inline(
+    inout fb ksdk.KbcBuilder,
+    kind_u UInt64,
+    a_vid Int,
+    src_ty Int,
+    is_aarch64 Bool,
+) (Int, Int) {
+    let k = kind_u & 7u64
+    let is_u = k.match(1u64 | 3u64 | 5u64 | 7u64)
+    let dty = if k <= 3u64 { ksdk.K_TY_I32 } else { ksdk.K_TY_I64 }
+    let kop = if is_u { ksdk.K_OP_FPTOUI } else { ksdk.K_OP_FPTOSI }
+    if is_aarch64 {
+        return (fb.emit_unop(kop, dty, a_vid), dty)
+    }
+    var lo_bits = 0u64
+    var hi_bits = 0u64
+    var lo_strict = true
+    var min_int = 0u64
+    var max_int = 0u64
+    if k == 0u64 {
+        lo_bits = 0xCF000000u64; hi_bits = 0x4F000000u64; lo_strict = false
+        min_int = 0x80000000u64; max_int = 0x7FFFFFFFu64
+    } else if k == 1u64 {
+        lo_bits = 0u64; hi_bits = 0x4F800000u64; lo_strict = false
+        min_int = 0u64; max_int = 0xFFFFFFFFu64
+    } else if k == 2u64 {
+        lo_bits = 0xC1E0000000200000u64; hi_bits = 0x41E0000000000000u64; lo_strict = true
+        min_int = 0x80000000u64; max_int = 0x7FFFFFFFu64
+    } else if k == 3u64 {
+        lo_bits = 0u64; hi_bits = 0x41F0000000000000u64; lo_strict = false
+        min_int = 0u64; max_int = 0xFFFFFFFFu64
+    } else if k == 4u64 {
+        lo_bits = 0xDF000000u64; hi_bits = 0x5F000000u64; lo_strict = false
+        min_int = 0x8000000000000000u64; max_int = 0x7FFFFFFFFFFFFFFFu64
+    } else if k == 5u64 {
+        lo_bits = 0u64; hi_bits = 0x5F800000u64; lo_strict = false
+        min_int = 0u64; max_int = 0xFFFFFFFFFFFFFFFFu64
+    } else if k == 6u64 {
+        lo_bits = 0xC3E0000000000000u64; hi_bits = 0x43E0000000000000u64; lo_strict = false
+        min_int = 0x8000000000000000u64; max_int = 0x7FFFFFFFFFFFFFFFu64
+    } else {
+        lo_bits = 0u64; hi_bits = 0x43F0000000000000u64; lo_strict = false
+        min_int = 0u64; max_int = 0xFFFFFFFFFFFFFFFFu64
+    }
+    let lo_c = fb.const_float(src_ty, lo_bits)
+    let hi_c = fb.const_float(src_ty, hi_bits)
+    let ok_lo = fb.emit_fcmp(if lo_strict { ksdk.K_FCMP_OGT } else { ksdk.K_FCMP_OGE }, a_vid, lo_c)
+    let ok_hi = fb.emit_fcmp(ksdk.K_FCMP_OLT, a_vid, hi_c)
+    let in_rng = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I1, ok_lo, ok_hi)
     let fast_bb = fb.new_block()
-    let slow_bb = fb.new_block()
-    let eq_bb = fb.new_block()
-    let nan_bb = fb.new_block()
-    let merge_bb = fb.new_block_with_params([ty])
-    fb.emit_br(ord_ne, fast_bb, slow_bb)
+    let sat_bb = fb.new_block()
+    let merge_bb = fb.new_block_with_params([dty])
+    fb.emit_br_args(in_rng, ksdk.K_FLAG_HOT, fast_bb, [], sat_bb, [])
 
     fb.switch_to(fast_bb)
-    let sel_cond = if is_min { a_lt_b } else { b_lt_a }
-    let fast_r = fb.emit_select(ty, sel_cond, a_vid, b_vid)
-    fb.emit_jmp_args(merge_bb, [fast_r])
+    let cvt = fb.emit_unop(kop, dty, a_vid)
+    fb.emit_jmp_args(merge_bb, [cvt])
 
-    fb.switch_to(slow_bb)
-    let is_eq = fb.emit_fcmp(ksdk.K_FCMP_OEQ, a_vid, b_vid)
-    fb.emit_br(is_eq, eq_bb, nan_bb)
-
-    fb.switch_to(eq_bb)
-    let ity = if ty == ksdk.K_TY_F64 { ksdk.K_TY_I64 } else { ksdk.K_TY_I32 }
-    let ab = fb.emit_unop(ksdk.K_OP_BITCAST, ity, a_vid)
-    let bb = fb.emit_unop(ksdk.K_OP_BITCAST, ity, b_vid)
-    let comb = fb.emit_binop(if is_min { ksdk.K_OP_OR } else { ksdk.K_OP_AND }, ity, ab, bb)
-    let eq_r = fb.emit_unop(ksdk.K_OP_BITCAST, ty, comb)
-    fb.emit_jmp_args(merge_bb, [eq_r])
-
-    fb.switch_to(nan_bb)
-    let nan_r = fb.emit_binop(ksdk.K_OP_FADD, ty, a_vid, b_vid)
-    fb.emit_jmp_args(merge_bb, [nan_r])
+    fb.switch_to(sat_bb)
+    let is_ord = fb.emit_fcmp(ksdk.K_FCMP_OEQ, a_vid, a_vid)
+    let is_hi = fb.emit_fcmp(ksdk.K_FCMP_OGE, a_vid, hi_c)
+    let zero_v = fb.const_int(dty, 0u64)
+    let min_v = fb.const_int(dty, min_int)
+    let max_v = fb.const_int(dty, max_int)
+    let sat_ord = fb.emit_select(dty, is_hi, max_v, min_v)
+    let sat_r = fb.emit_select(dty, is_ord, sat_ord, zero_v)
+    fb.emit_jmp_args(merge_bb, [sat_r])
 
     fb.switch_to(merge_bb)
-    fb.block_param_vid(merge_bb, 0)
+    (fb.block_param_vid(merge_bb, 0), dty)
 }
 
-pure fn k2_emit_trunc_trapping_inline(inout fb ksdk.KbcBuilder, op UInt16, a_vid Int, src_ty Int) (Int, Int) {
-    // Exact WebAssembly trapping float->int truncation with 1 hot branch and 0 C calls!
+pure fn k2_emit_trunc_trapping_inline(
+    inout fb ksdk.KbcBuilder,
+    entry_ctx Int,
+    op UInt16,
+    a_vid Int,
+    src_ty Int,
+    gslots List[Int],
+    glob_tys List[Int],
+    cur_globals List[Int],
+    dirty_gmask UInt64,
+) (Int, Int) {
+    // Exact WebAssembly trapping float->int truncation with 1 hot branch (cold trap outlined) and 0 C calls!
     let is_u = op.match(OP_I32_TRUNC_F32_U | OP_I32_TRUNC_F64_U | OP_I64_TRUNC_F32_U | OP_I64_TRUNC_F64_U)
     let dty = if op >= OP_I64_TRUNC_F32_S { ksdk.K_TY_I64 } else { ksdk.K_TY_I32 }
     var lo_bits = 0u64
@@ -444,15 +853,16 @@ pure fn k2_emit_trunc_trapping_inline(inout fb ksdk.KbcBuilder, op UInt16, a_vid
     let trap_bb = fb.new_block()
     let ovf_bb = fb.new_block()
     let nan_bb = fb.new_block()
-    fb.emit_br(in_rng, ok_bb, trap_bb)
+    // Mark false edge (`trap_bb`) cold (`K_FLAG_HOT` biases false branch cold in Kova hot/cold layout!)
+    fb.emit_br_args(in_rng, ksdk.K_FLAG_HOT, ok_bb, [], trap_bb, [])
 
     fb.switch_to(trap_bb)
     let is_ord = fb.emit_fcmp(ksdk.K_FCMP_OEQ, a_vid, a_vid)
     fb.emit_br(is_ord, ovf_bb, nan_bb)
     fb.switch_to(ovf_bb)
-    k2_emit_trap_yield(fb, TrapCode.IntegerOverflow)
+    k2_emit_trap_yield(fb, entry_ctx, TrapCode.IntegerOverflow, gslots, glob_tys, cur_globals, dirty_gmask)
     fb.switch_to(nan_bb)
-    k2_emit_trap_yield(fb, TrapCode.InvalidConversionToInteger)
+    k2_emit_trap_yield(fb, entry_ctx, TrapCode.InvalidConversionToInteger, gslots, glob_tys, cur_globals, dirty_gmask)
 
     fb.switch_to(ok_bb)
     let kop = if is_u { ksdk.K_OP_FPTOUI } else { ksdk.K_OP_FPTOSI }
@@ -462,12 +872,17 @@ pure fn k2_emit_trunc_trapping_inline(inout fb ksdk.KbcBuilder, op UInt16, a_vid
 
 pure fn k2_emit_div_rem_checked(
     inout fb ksdk.KbcBuilder,
+    entry_ctx Int,
     op UInt16,
     lhs Int,
     rhs Int,
     rhs_is_const Bool,
     rhs_const UInt64,
     ty Int,
+    gslots List[Int],
+    glob_tys List[Int],
+    cur_globals List[Int],
+    dirty_gmask UInt64,
 ) Int {
     let is64 = ty == ksdk.K_TY_I64
     let is_signed = op.match(OP_I32_DIV_S | OP_I64_DIV_S | OP_I32_REM_S | OP_I64_REM_S)
@@ -476,8 +891,6 @@ pure fn k2_emit_div_rem_checked(
     let neg1_u = if is64 { 0xFFFFFFFFFFFFFFFFu64 } else { 0xFFFFFFFFu64 }
 
     // Fast path proved sound by `kova_tier2_const_divisor_guard_elision_equiv_{i32,i64}`:
-    // compile-time non-zero constant divisors elide the `/ 0` guard (and `!= -1` elides `INT_MIN / -1` too!),
-    // letting Kova -O3 strength-reduce constant division/modulo straight-line without CFG barriers!
     if rhs_is_const && c_val != 0u64 {
         if !is_signed {
             let kop = if is_rem { ksdk.K_OP_UREM } else { ksdk.K_OP_UDIV }
@@ -487,7 +900,6 @@ pure fn k2_emit_div_rem_checked(
             let kop = if is_rem { ksdk.K_OP_SREM } else { ksdk.K_OP_SDIV }
             return fb.emit_binop(kop, ty, lhs, rhs)
         }
-        // Constant `-1`: only `lhs == INT_MIN` can overflow/special-case (`rem_s` returns 0, `div_s` traps).
         let imin = fb.const_int(ty, if is64 { 0x8000000000000000u64 } else { 0x80000000u64 })
         let is_ovf = fb.emit_icmp(ksdk.K_ICMP_EQ, lhs, imin)
         if !is_rem {
@@ -495,7 +907,7 @@ pure fn k2_emit_div_rem_checked(
             let ok_bb = fb.new_block()
             fb.emit_br_args(is_ovf, ksdk.K_FLAG_COLD, trap_ovf_bb, [], ok_bb, [])
             fb.switch_to(trap_ovf_bb)
-            k2_emit_trap_yield(fb, TrapCode.IntegerOverflow)
+            k2_emit_trap_yield(fb, entry_ctx, TrapCode.IntegerOverflow, gslots, glob_tys, cur_globals, dirty_gmask)
             fb.switch_to(ok_bb)
             return fb.emit_binop(ksdk.K_OP_SDIV, ty, lhs, rhs)
         }
@@ -520,7 +932,7 @@ pure fn k2_emit_div_rem_checked(
     let nz_bb = fb.new_block()
     fb.emit_br_args(is_z, ksdk.K_FLAG_COLD, trap_z_bb, [], nz_bb, [])
     fb.switch_to(trap_z_bb)
-    k2_emit_trap_yield(fb, TrapCode.IntegerDivideByZero)
+    k2_emit_trap_yield(fb, entry_ctx, TrapCode.IntegerDivideByZero, gslots, glob_tys, cur_globals, dirty_gmask)
     fb.switch_to(nz_bb)
 
     if !is_signed {
@@ -540,7 +952,7 @@ pure fn k2_emit_div_rem_checked(
         let ok_bb = fb.new_block()
         fb.emit_br_args(is_ovf, ksdk.K_FLAG_COLD, trap_ovf_bb, [], ok_bb, [])
         fb.switch_to(trap_ovf_bb)
-        k2_emit_trap_yield(fb, TrapCode.IntegerOverflow)
+        k2_emit_trap_yield(fb, entry_ctx, TrapCode.IntegerOverflow, gslots, glob_tys, cur_globals, dirty_gmask)
         fb.switch_to(ok_bb)
         return fb.emit_binop(ksdk.K_OP_SDIV, ty, lhs, rhs)
     }
@@ -559,15 +971,170 @@ pure fn k2_emit_div_rem_checked(
     fb.block_param_vid(merge_bb, 0)
 }
 
+pure fn k2_clear_local_meta(inout meta List[K2Range]) {
+    var i = 0
+    while i < meta.len() {
+        meta[i] = K2Range {}
+        i += 1
+    }
+}
+
+pure fn k2_make_range(ty Int, u32_max UInt32, addr_base Int, addr_shift Int, addr_off UInt64) K2Range {
+    if ty != ksdk.K_TY_I32 { return K2Range {} }
+    K2Range {
+        u32_max = u32_max,
+        addr_base = addr_base,
+        addr_shift = addr_shift,
+        addr_off = addr_off,
+    }
+}
+
+pure fn k2_pow2_shift_1_3(v UInt64) Int {
+    let u = v & 0xFFFFFFFFu64
+    if u == 2u64 { 1 }
+    else if u == 4u64 { 2 }
+    else if u == 8u64 { 3 }
+    else { 0 }
+}
+
+// Sound 32-bit unsigned value-range & overflow-free affine address decomposition:
+// Proves `0 <= val <= u32_max`, and whenever `(base << shift) + off <= 0xFFFFFFFF` holds for
+// all values satisfying `base <= base.u32_max`, preserves `(addr_base, addr_shift, addr_off)` so
+// linear-memory loads/stores lower directly to AArch64 `[base_p, w_idx, UXTW #shift]` & x86-64 SIB!
+pure fn k2_track_i32_binop(op UInt16, a K2Val, b K2Val, res_vid Int) K2Val {
+    if op == OP_I32_AND {
+        let um = if a.u32_max < b.u32_max { a.u32_max } else { b.u32_max }
+        return K2Val { vid = res_vid, ty = ksdk.K_TY_I32, u32_max = um }
+    }
+    if op == OP_I32_SHR_U && b.is_const {
+        let sh = (b.const_val & 31u64).as(UInt32)
+        return K2Val { vid = res_vid, ty = ksdk.K_TY_I32, u32_max = a.u32_max >> sh }
+    }
+    if op == OP_I32_REM_U && b.is_const {
+        let c = (b.const_val & 0xFFFFFFFFu64).as(UInt32)
+        if c > 0u32 {
+            let cm1 = c - 1u32
+            let um = if a.u32_max < cm1 { a.u32_max } else { cm1 }
+            return K2Val { vid = res_vid, ty = ksdk.K_TY_I32, u32_max = um }
+        }
+    }
+    if op == OP_I32_SHL || op == OP_I32_MUL {
+        var base_v = a
+        var s = 0
+        if op == OP_I32_SHL && b.is_const {
+            let sh = (b.const_val & 31u64).as(Int)
+            if sh >= 1 && sh <= 3 { s = sh }
+        } else if op == OP_I32_MUL {
+            if b.is_const {
+                s = k2_pow2_shift_1_3(b.const_val)
+            } else if a.is_const {
+                base_v = b
+                s = k2_pow2_shift_1_3(a.const_val)
+            }
+        }
+        if s >= 1 && s <= 3 {
+            let max_in = 0xFFFFFFFFu32 >> (s.as(UInt32))
+            if base_v.u32_max <= max_in {
+                let new_max = base_v.u32_max << (s.as(UInt32))
+                if base_v.addr_base < 0 {
+                    return K2Val {
+                        vid = res_vid,
+                        ty = ksdk.K_TY_I32,
+                        u32_max = new_max,
+                        addr_base = base_v.vid,
+                        addr_shift = s,
+                        addr_off = 0u64,
+                    }
+                }
+                if base_v.addr_shift + s <= 3 {
+                    return K2Val {
+                        vid = res_vid,
+                        ty = ksdk.K_TY_I32,
+                        u32_max = new_max,
+                        addr_base = base_v.addr_base,
+                        addr_shift = base_v.addr_shift + s,
+                        addr_off = base_v.addr_off << (s.as(UInt64)),
+                    }
+                }
+                return K2Val { vid = res_vid, ty = ksdk.K_TY_I32, u32_max = new_max }
+            }
+        }
+    }
+    if op == OP_I32_ADD {
+        if b.is_const || a.is_const {
+            let lhs_v = if b.is_const { a } else { b }
+            let c_u64 = (if b.is_const { b.const_val } else { a.const_val }) & 0xFFFFFFFFu64
+            let sum = (lhs_v.u32_max.as(UInt64)) + c_u64
+            if sum <= 0xFFFFFFFFu64 {
+                let new_max = sum.as(UInt32)
+                if lhs_v.addr_base >= 0 {
+                    return K2Val {
+                        vid = res_vid,
+                        ty = ksdk.K_TY_I32,
+                        u32_max = new_max,
+                        addr_base = lhs_v.addr_base,
+                        addr_shift = lhs_v.addr_shift,
+                        addr_off = lhs_v.addr_off + c_u64,
+                    }
+                }
+                return K2Val {
+                    vid = res_vid,
+                    ty = ksdk.K_TY_I32,
+                    u32_max = new_max,
+                    addr_base = lhs_v.vid,
+                    addr_shift = 0,
+                    addr_off = c_u64,
+                }
+            }
+        } else {
+            let sum = (a.u32_max.as(UInt64)) + (b.u32_max.as(UInt64))
+            if sum <= 0xFFFFFFFFu64 {
+                return K2Val { vid = res_vid, ty = ksdk.K_TY_I32, u32_max = sum.as(UInt32) }
+            }
+        }
+    }
+    K2Val { vid = res_vid, ty = ksdk.K_TY_I32 }
+}
+
+pure fn k2_emit_mem0_addr_val(
+    inout fb ksdk.KbcBuilder,
+    entry_m0 Int,
+    a K2Val,
+    moff UInt64,
+    nbytes Int,
+) Int {
+    // Only decompose when `a.addr_shift > 0` (scaled array indexing `base << 1..3 [+ off]`):
+    // unlocks AArch64 `[base_m, w_idx, UXTW #s]` / x86-64 SIB while preserving `[x_p, #disp]`
+    // struct-field base sharing when `addr_shift == 0`!
+    if !a.is_const && a.addr_base >= 0 && a.addr_shift > 0 {
+        let m0 = k2_get_m0_vid(fb, entry_m0)
+        let total_off = moff + a.addr_off
+        let base_m = if total_off == 0u64 {
+            m0
+        } else if total_off <= 0x7FFFFFFFu64 {
+            fb.ptr_add_off(m0, total_off.as(Int))
+        } else {
+            let ea_v = fb.const_int(ksdk.K_TY_I64, total_off)
+            fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, m0, ea_v)
+        }
+        let idx64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, a.addr_base)
+        let sh_v = fb.const_int(ksdk.K_TY_I64, a.addr_shift.as(UInt64))
+        let scaled = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, idx64, sh_v)
+        return fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, base_m, scaled)
+    }
+    k2_emit_mem0_addr(fb, entry_m0, a.vid, a.is_const, a.const_val, moff, nbytes)
+}
+
 pure fn k2_emit_mem0_addr(
     inout fb ksdk.KbcBuilder,
+    entry_m0 Int,
     addr_vid Int,
     addr_is_const Bool,
     addr_const UInt64,
     moff UInt64,
     nbytes Int,
 ) Int {
-    let m0 = fb.emit_pinned_get(1, ksdk.K_TY_PTR)
+    let m0 = k2_get_m0_vid(fb, entry_m0)
     if addr_is_const {
         // Exact 64-bit unsigned sum: `(addr as u32) + (moff as u32) <= 0x1FFFFFFFE < 8 GiB guard`.
         let ea = (addr_const & 0xFFFFFFFFu64) + moff
@@ -586,17 +1153,15 @@ pure fn k2_emit_mem0_addr(
     let nb = if nbytes > 0 { nbytes.as(UInt64) } else { 1u64 }
     let fits_disp = moff <= 255u64 || (moff <= 255u64 * nb && (moff % nb) == 0u64)
     if fits_disp {
-        // Struct-field pattern: GVN merges `m0 + zext(addr)` across sibling fields, each load/store fuses `[base, #moff]`!
         let base_p = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, m0, off64)
         return fb.ptr_add_off(base_p, moff.wrapping_as(Int))
     }
-    // Large static-array offset: LICM hoists `m0 + moff` out of loops, inner access fuses `[base_m, w_addr, UXTW]`!
     let base_m = fb.ptr_add_off(m0, moff.wrapping_as(Int))
     fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, base_m, off64)
 }
 
-pure fn k2_emit_check_ctx_trap(inout fb ksdk.KbcBuilder) {
-    let ctx = fb.emit_pinned_get(0, ksdk.K_TY_PTR)
+pure fn k2_emit_check_ctx_trap(inout fb ksdk.KbcBuilder, entry_ctx Int) {
+    let ctx = k2_get_ctx_vid(fb, entry_ctx)
     let tp = fb.ptr_add_off(ctx, 80) // ctx->trap_code
     let tc = fb.load_ty(tp, ksdk.K_TY_I64, 8)
     let z = fb.const_int(ksdk.K_TY_I64, 0u64)
@@ -608,6 +1173,163 @@ pure fn k2_emit_check_ctx_trap(inout fb ksdk.KbcBuilder) {
     let yfn_p = fb.ptr_add_off(ctx, 192)
     let yfn = fb.load_ty_flags(yfn_p, ksdk.K_TY_PTR, 8, ksdk.K_FLAG_INVARIANT)
     discard fb.emit_call_ind(yfn, ksdk.K_TY_VOID, [ctx, tc])
-    fb.emit_unreach()
+    fb.emit_trap()
     fb.switch_to(okbb)
+}
+
+pure fn k2_br_table_target_bb(
+    inout fb ksdk.KbcBuilder,
+    entry_ctx Int,
+    tidx Int,
+    inout blocks List[K2Block],
+    stk List[K2Val],
+    cur_locals List[Int],
+    gslots List[Int],
+    glob_tys List[Int],
+    cur_globals List[Int],
+    dirty_gmask UInt64,
+    inout tr_tidx List[Int],
+    inout tr_bb List[Int],
+) Int {
+    var ci_tr = 0
+    while ci_tr < tr_tidx.len() {
+        if tr_tidx[ci_tr] == tidx {
+            return tr_bb[ci_tr]
+        }
+        ci_tr += 1
+    }
+    if blocks[tidx].opcode == OP_LOOP && blocks[tidx].param_tys.len() == 0
+        && blocks[tidx].head_phis.len() == 0 && blocks[tidx].head_gphis.len() == 0 {
+        return blocks[tidx].head_bb
+    }
+    if blocks[tidx].opcode != OP_LOOP && blocks[tidx].end_bb >= 0
+        && blocks[tidx].result_tys.len() == 0 && blocks[tidx].end_phis.len() == 0
+        && blocks[tidx].end_gphis.len() == 0 {
+        blocks[tidx].end_dirty = blocks[tidx].end_dirty | dirty_gmask
+        blocks[tidx].end_reachable = true
+        return blocks[tidx].end_bb
+    }
+    let tr = fb.new_block()
+    fb.switch_to(tr)
+    if blocks[tidx].opcode == OP_LOOP {
+        fb.emit_jmp_args(
+            blocks[tidx].head_bb,
+            append_phi_vids_all(
+                peek_n_vids(stk, blocks[tidx].param_tys.len()),
+                blocks[tidx].head_phis,
+                cur_locals,
+                blocks[tidx].head_gphis,
+                cur_globals
+            )
+        )
+    } else if blocks[tidx].end_bb < 0 {
+        k2_flush_dirty_globals_readonly(fb, entry_ctx, gslots, glob_tys, cur_globals, dirty_gmask)
+        fb.emit_ret_vals(peek_n_vids(stk, blocks[tidx].result_tys.len()))
+    } else {
+        blocks[tidx].end_dirty = blocks[tidx].end_dirty | dirty_gmask
+        blocks[tidx].end_reachable = true
+        fb.emit_jmp_args(
+            blocks[tidx].end_bb,
+            append_phi_vids_all(
+                peek_n_vids(stk, blocks[tidx].result_tys.len()),
+                blocks[tidx].end_phis,
+                cur_locals,
+                blocks[tidx].end_gphis,
+                cur_globals
+            )
+        )
+    }
+    tr_tidx.push(tidx)
+    tr_bb.push(tr)
+    tr
+}
+
+pure fn k2_emit_call_indirect(
+    inout fb ksdk.KbcBuilder,
+    vm ValidatedModule,
+    tidx Int,
+    tbl_idx Int,
+    canon_ids List[Int],
+    table_is_const Bool,
+    entry_ctx Int,
+    pc Int,
+    ssa FuncSsaScan,
+    blocks List[K2Block],
+    glob_tys List[Int],
+    glob_muts List[Bool],
+    inout cur_globals List[Int],
+    inout dirty_gmask UInt64,
+    inout stk List[K2Val],
+) Result[Int, WasmError] {
+    let mod_types = vm.types()
+    if tbl_idx != 0 || tidx < 0 || tidx >= mod_types.len() {
+        return Err(WasmError.native_unavailable("unsupported call_indirect table"))
+    }
+    let ft = mod_types[tidx].func_ty
+    let cpt = match wasm_tys_to_kir(ft.params, false) { Some(v) => v, None => return Err(WasmError.native_unavailable("unsupported call_indirect param")) }
+    let crt = match wasm_tys_to_kir(ft.results, false) { Some(v) => v, None => return Err(WasmError.native_unavailable("unsupported call_indirect ret")) }
+    if crt.len() > 1 { return Err(WasmError.native_unavailable("multi-ret call_indirect")) }
+    let elem_i = pop_k2(stk)
+    let cargs = pop_n_vids(stk, cpt.len())
+    let ctx = fb.emit_pinned_get(0, ksdk.K_TY_PTR)
+    let tbl_fl = if table_is_const { ksdk.K_FLAG_INVARIANT } else { ksdk.K_FLAG_NONE }
+    let idx64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, elem_i.vid)
+    let tlen_p = fb.ptr_add_off(ctx, 176) // ctx->table0_len
+    let tlen = fb.load_ty_flags(tlen_p, ksdk.K_TY_I64, 8, tbl_fl)
+    let oob = fb.emit_icmp(ksdk.K_ICMP_UGE, idx64, tlen)
+    let trap_oob = fb.new_block()
+    let inb_bb = fb.new_block()
+    fb.emit_br_args(oob, ksdk.K_FLAG_COLD, trap_oob, [], inb_bb, [])
+    fb.switch_to(trap_oob)
+    k2_emit_trap_yield(fb, entry_ctx, TrapCode.UndefinedElement, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
+    fb.switch_to(inb_bb)
+
+    // 2-branch fast path: `table0_types` initializes null slots to `0xFFFFFFFF` (`!= exp_cid`),
+    // so a single type check catches BOTH null and signature mismatch; cold trap distinguishes them!
+    let ptrs_p = fb.ptr_add_off(ctx, 160) // ctx->table0_ptrs
+    let ptrs = fb.load_ty_flags(ptrs_p, ksdk.K_TY_PTR, 8, tbl_fl)
+    let sh3 = fb.const_int(ksdk.K_TY_I64, 3u64)
+    let boff8 = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, idx64, sh3)
+    let ep = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, ptrs, boff8)
+    let fn_ptr = fb.load_ty_flags(ep, ksdk.K_TY_PTR, 8, tbl_fl)
+
+    let types_p = fb.ptr_add_off(ctx, 168) // ctx->table0_types
+    let tarr = fb.load_ty_flags(types_p, ksdk.K_TY_PTR, 8, tbl_fl)
+    let sh2 = fb.const_int(ksdk.K_TY_I64, 2u64)
+    let boff4 = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, idx64, sh2)
+    let tp = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, tarr, boff4)
+    let got_cid = fb.load_ty_flags(tp, ksdk.K_TY_I32, 4, tbl_fl)
+    let exp_cid = if tidx < canon_ids.len() { canon_ids[tidx] } else { tidx }
+    let exp_v = fb.const_int(ksdk.K_TY_I32, (exp_cid.wrapping_as(UInt32)).as(UInt64))
+    let bad_ty = fb.emit_icmp(ksdk.K_ICMP_NE, got_cid, exp_v)
+    let trap_ty = fb.new_block()
+    let trap_null = fb.new_block()
+    let trap_mis = fb.new_block()
+    let call_bb = fb.new_block()
+    fb.emit_br_args(bad_ty, ksdk.K_FLAG_COLD, trap_ty, [], call_bb, [])
+    fb.switch_to(trap_ty)
+    let fn_i64 = fb.emit_ptr_to_int(fn_ptr)
+    let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+    let is_null = fb.emit_icmp(ksdk.K_ICMP_EQ, fn_i64, z64)
+    fb.emit_br(is_null, trap_null, trap_mis)
+    fb.switch_to(trap_null)
+    k2_emit_trap_yield(fb, entry_ctx, TrapCode.UninitializedElement, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
+    fb.switch_to(trap_mis)
+    k2_emit_trap_yield(
+        fb,
+        entry_ctx,
+        TrapCode.IndirectCallTypeMismatch,
+        ssa.gslots,
+        glob_tys,
+        cur_globals,
+        dirty_gmask
+    )
+    fb.switch_to(call_bb)
+
+    k2_flush_dirty_globals(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
+    let rty = if crt.len() == 1 { crt[0] } else { ksdk.K_TY_VOID }
+    let rv = fb.emit_call_ind(fn_ptr, rty, cargs)
+    ssa.reload_globals_after_call(fb, entry_ctx, pc, blocks, glob_tys, glob_muts, cur_globals)
+    if crt.len() == 1 { stk.push(K2Val { vid = rv, ty = rty }) }
+    Ok(1)
 }

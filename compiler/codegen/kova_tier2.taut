@@ -45,7 +45,7 @@ import wasmvm.core.module.{
     OP_F64_CONVERT_I32_S, OP_F64_CONVERT_I32_U, OP_F64_CONVERT_I64_S, OP_F64_CONVERT_I64_U, OP_F64_PROMOTE_F32,
     OP_I32_REINTERPRET_F32, OP_I64_REINTERPRET_F64, OP_F32_REINTERPRET_I32, OP_F64_REINTERPRET_I64,
     OP_I32_EXTEND8_S, OP_I32_EXTEND16_S, OP_I64_EXTEND8_S, OP_I64_EXTEND16_S, OP_I64_EXTEND32_S,
-    OP_MEMORY_COPY, OP_MEMORY_FILL, OP_BASE_FC,
+    OP_MEMORY_COPY, OP_MEMORY_FILL, OP_BASE_FC, OP_BASE_FD, OP_BASE_FE,
 }
 import wasmvm.platform.native.{
     WritableCodeBuf, PublishedCode,
@@ -61,6 +61,8 @@ pure fn lower_wasm_func_to_kbc(
     glob_tys List[Int],
     glob_muts List[Bool],
     table_is_const Bool,
+    is_aarch64 Bool,
+    allow_v128 Bool,
 ) Result[ksdk.KbcBuilder, WasmError] {
     let vf = vm.funcs()[local_fi]
     let fidx = vm.num_imported_funcs() + local_fi
@@ -69,7 +71,7 @@ pure fn lower_wasm_func_to_kbc(
     if rtys.len() > 1 {
         return Err(WasmError.native_unavailable("Kova Tier-2 requires <= 1 return value"))
     }
-    let extra_ltys = match wasm_tys_to_kir(vf.body.local_types) {
+    let extra_ltys = match wasm_tys_to_kir(vf.body.local_types, allow_v128) {
         Some(v) => v
         None => return Err(WasmError.native_unavailable("unsupported local type in Kova Tier-2"))
     }
@@ -92,21 +94,46 @@ pure fn lower_wasm_func_to_kbc(
 
     let code = vf.body.code
     let clen = code.len()
-    let ssa = scan_func_ssa_info(code, nlocals)
+    let ssa = scan_func_ssa_info(code, nlocals, glob_muts)
+    let ng = ssa.gslots.len()
 
     var fb = ksdk.KbcBuilder.new(f"f{fidx}", ptys, rtys)
 
+    // Leaf pinned-register hoisting: when `!ssa.has_call`, `M_PINNED_GET` binds directly to
+    // hardware `x28`/`x27` with 0 spills, shrinking loop KIR inst count & enabling Kova unrolling!
+    let entry_ctx = if !ssa.has_call && ng > 0 { fb.emit_pinned_get(0, ksdk.K_TY_PTR) } else { -1 }
+    let entry_m0 = if !ssa.has_call && ssa.has_mem_op { fb.emit_pinned_get(1, ksdk.K_TY_PTR) } else { -1 }
+    let v128_consts = k2_build_v128_const_pool(fb, vf, allow_v128)
+
     // Direct Block-Parameter SSA for ALL Wasm locals (0 OP_STACK_SLOTs, bypasses mem2reg slot caps!)
     var cur_locals List[Int] = []
+    var local_meta List[K2Range] = []
     li = 0
     while li < nlocals {
         if li < nparams {
             cur_locals.push(fb.param_vid(li))
+            local_meta.push(K2Range {})
         } else {
             cur_locals.push(k2_emit_zero_for_ty(fb, local_tys[li]))
+            local_meta.push(if local_tys[li] == ksdk.K_TY_I32 { K2Range { u32_max = 0u32 } } else { K2Range {} })
         }
         li += 1
     }
+
+    // Direct Block-Parameter SSA Global Promotion: load each referenced global once at function entry!
+    var cur_globals List[Int] = []
+    if ng > 0 {
+        let gctx = k2_get_ctx_vid(fb, entry_ctx)
+        let gp_addr = fb.ptr_add_off(gctx, 16)
+        let gp = fb.load_ty_flags(gp_addr, ksdk.K_TY_PTR, 8, ksdk.K_FLAG_INVARIANT)
+        var gsi = 0
+        while gsi < ng {
+            let gidx = ssa.gslots[gsi]
+            cur_globals.push(k2_emit_global_load_raw(fb, gp, gidx, glob_tys[gidx], glob_muts[gidx]))
+            gsi += 1
+        }
+    }
+    var dirty_gmask = 0u64
 
     var stk List[K2Val] = []
     var blocks List[K2Block] = [K2Block {
@@ -120,8 +147,13 @@ pure fn lower_wasm_func_to_kbc(
             result_tys = rtys,
             head_phis = [],
             end_phis = [],
+            head_gphis = [],
+            end_gphis = [],
             entry_vals = [],
             entry_locals = clone_int_list(cur_locals),
+            entry_globals = clone_int_list(cur_globals),
+            entry_dirty = 0u64,
+            end_dirty = 0u64,
             entry_unreachable = false,
             end_reachable = false,
     }]
@@ -136,7 +168,7 @@ pure fn lower_wasm_func_to_kbc(
         // Fast-skip unreachable instructions while maintaining structured block nesting
         if unreach {
             if op.match(OP_BLOCK | OP_LOOP | OP_IF) {
-                let (bpt, brt) = match wasm_block_sig_kir(imm_a, vm) {
+                let (bpt, brt) = match wasm_block_sig_kir(imm_a, vm, allow_v128) {
                     Some(p) => p
                     None => return Err(WasmError.native_unavailable("unsupported block signature"))
                 }
@@ -152,8 +184,13 @@ pure fn lower_wasm_func_to_kbc(
                         result_tys = brt,
                         head_phis = [],
                         end_phis = [],
+                        head_gphis = [],
+                        end_gphis = [],
                         entry_vals = [],
                         entry_locals = [],
+                        entry_globals = [],
+                        entry_dirty = 0u64,
+                        end_dirty = 0u64,
                         entry_unreachable = true,
                         end_reachable = false,
                 })
@@ -171,6 +208,9 @@ pure fn lower_wasm_func_to_kbc(
                         ei += 1
                     }
                     cur_locals = clone_int_list(blocks[bi].entry_locals)
+                    k2_clear_local_meta(local_meta)
+                    cur_globals = clone_int_list(blocks[bi].entry_globals)
+                    dirty_gmask = blocks[bi].entry_dirty
                     unreach = false
                 }
             } else if op == OP_END {
@@ -179,6 +219,7 @@ pure fn lower_wasm_func_to_kbc(
                         break
                     }
                     var end_reach = blk.end_reachable
+                    var merged_dirty = blk.end_dirty
                     if blk.opcode == OP_IF && !blk.has_else && !blk.entry_unreachable {
                         fb.switch_to(blk.else_bb)
                         var evids List[Int] = []
@@ -187,25 +228,41 @@ pure fn lower_wasm_func_to_kbc(
                             evids.push(blk.entry_vals[ei].vid)
                             ei += 1
                         }
-                        let all_args = append_phi_vids(evids, blk.end_phis, blk.entry_locals)
+                        let all_args = append_phi_vids_all(
+                            evids,
+                            blk.end_phis,
+                            blk.entry_locals,
+                            blk.end_gphis,
+                            blk.entry_globals
+                        )
                         fb.emit_jmp_args(blk.end_bb, all_args)
+                        merged_dirty = merged_dirty | blk.entry_dirty
                         end_reach = true
                     }
                     while stk.len() > blk.stack_base { discard stk.pop() }
                     if end_reach {
                         fb.switch_to(blk.end_bb)
                         let rcnt = blk.result_tys.len()
+                        let lcnt = blk.end_phis.len()
                         var ri = 0
                         while ri < rcnt {
                             stk.push(K2Val { vid = fb.block_param_vid(blk.end_bb, ri), ty = blk.result_tys[ri] })
                             ri += 1
                         }
                         cur_locals = clone_int_list(blk.entry_locals)
+                        k2_clear_local_meta(local_meta)
                         var phi_i = 0
-                        while phi_i < blk.end_phis.len() {
+                        while phi_i < lcnt {
                             cur_locals[blk.end_phis[phi_i]] = fb.block_param_vid(blk.end_bb, rcnt + phi_i)
                             phi_i += 1
                         }
+                        cur_globals = clone_int_list(blk.entry_globals)
+                        var gphi_i = 0
+                        while gphi_i < blk.end_gphis.len() {
+                            cur_globals[blk.end_gphis[gphi_i]] = fb.block_param_vid(blk.end_bb, rcnt + lcnt + gphi_i)
+                            gphi_i += 1
+                        }
+                        dirty_gmask = merged_dirty
                         unreach = false
                     } else {
                         unreach = true
@@ -220,18 +277,19 @@ pure fn lower_wasm_func_to_kbc(
         if op == OP_NOP {
             // no-op
         } else if op == OP_UNREACHABLE {
-            k2_emit_trap_yield(fb, TrapCode.Unreachable)
+            k2_emit_trap_yield(fb, entry_ctx, TrapCode.Unreachable, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
             unreach = true
         } else if op == OP_BLOCK {
-            let (bpt, brt) = match wasm_block_sig_kir(imm_a, vm) {
+            let (bpt, brt) = match wasm_block_sig_kir(imm_a, vm, allow_v128) {
                 Some(p) => p
                 None => return Err(WasmError.native_unavailable("unsupported block signature"))
             }
             let bid = ssa.blk_id_at[pc]
             let epc = if bid >= 0 && bid < ssa.blk_end_pc.len() { ssa.blk_end_pc[bid] } else { clen }
             let ephis = ssa.collect_phi_locals(bid, nlocals, epc)
+            let egphis = ssa.collect_phi_globals(bid, epc, glob_muts, dirty_gmask)
             let sbase = stk.len() - bpt.len()
-            let ebb = fb.new_block_with_params(append_phi_tys(brt, ephis, local_tys))
+            let ebb = fb.new_block_with_params(append_phi_tys_all(brt, ephis, local_tys, egphis, ssa.gslots, glob_tys))
             blocks.push(K2Block {
                     opcode = OP_BLOCK,
                     head_bb = -1,
@@ -243,13 +301,18 @@ pure fn lower_wasm_func_to_kbc(
                     result_tys = brt,
                     head_phis = [],
                     end_phis = ephis,
+                    head_gphis = [],
+                    end_gphis = egphis,
                     entry_vals = [],
                     entry_locals = clone_int_list(cur_locals),
+                    entry_globals = clone_int_list(cur_globals),
+                    entry_dirty = dirty_gmask,
+                    end_dirty = 0u64,
                     entry_unreachable = false,
                     end_reachable = false,
             })
         } else if op == OP_LOOP {
-            let (bpt, brt) = match wasm_block_sig_kir(imm_a, vm) {
+            let (bpt, brt) = match wasm_block_sig_kir(imm_a, vm, allow_v128) {
                 Some(p) => p
                 None => return Err(WasmError.native_unavailable("unsupported loop signature"))
             }
@@ -257,24 +320,37 @@ pure fn lower_wasm_func_to_kbc(
             let epc = if bid >= 0 && bid < ssa.blk_end_pc.len() { ssa.blk_end_pc[bid] } else { clen }
             let hphis = ssa.collect_phi_locals(bid, nlocals, pc)
             let ephis = ssa.collect_phi_locals(bid, nlocals, epc)
+            let hgphis = ssa.collect_phi_globals(bid, pc, glob_muts, dirty_gmask)
+            let egphis = ssa.collect_phi_globals(bid, epc, glob_muts, dirty_gmask)
             let pargs = pop_n_vids(stk, bpt.len())
             let sbase = stk.len()
-            let hbb = fb.new_block_with_params(append_phi_tys(bpt, hphis, local_tys))
-            let ebb = fb.new_block_with_params(append_phi_tys(brt, ephis, local_tys))
+            let hbb = fb.new_block_with_params(append_phi_tys_all(bpt, hphis, local_tys, hgphis, ssa.gslots, glob_tys))
+            let ebb = fb.new_block_with_params(append_phi_tys_all(brt, ephis, local_tys, egphis, ssa.gslots, glob_tys))
             let entry_locs = clone_int_list(cur_locals)
-            fb.emit_jmp_args(hbb, append_phi_vids(pargs, hphis, cur_locals))
+            let entry_globs = clone_int_list(cur_globals)
+            let entry_d = dirty_gmask
+            fb.emit_jmp_args(hbb, append_phi_vids_all(pargs, hphis, cur_locals, hgphis, cur_globals))
             fb.switch_to(hbb)
             let pcnt = bpt.len()
+            let lcnt = hphis.len()
             var pi = 0
             while pi < pcnt {
                 stk.push(K2Val { vid = fb.block_param_vid(hbb, pi), ty = bpt[pi] })
                 pi += 1
             }
             var phi_i = 0
-            while phi_i < hphis.len() {
+            while phi_i < lcnt {
                 cur_locals[hphis[phi_i]] = fb.block_param_vid(hbb, pcnt + phi_i)
                 phi_i += 1
             }
+            var gphi_i = 0
+            while gphi_i < hgphis.len() {
+                cur_globals[hgphis[gphi_i]] = fb.block_param_vid(hbb, pcnt + lcnt + gphi_i)
+                gphi_i += 1
+            }
+            k2_clear_local_meta(local_meta)
+            // Any global written inside this loop may be dirty on back-edge iterations (`>= 1`)!
+            dirty_gmask = dirty_gmask | ssa.blk_gset_mask(bid)
             blocks.push(K2Block {
                     opcode = OP_LOOP,
                     head_bb = hbb,
@@ -286,13 +362,18 @@ pure fn lower_wasm_func_to_kbc(
                     result_tys = brt,
                     head_phis = hphis,
                     end_phis = ephis,
+                    head_gphis = hgphis,
+                    end_gphis = egphis,
                     entry_vals = [],
                     entry_locals = entry_locs,
+                    entry_globals = entry_globs,
+                    entry_dirty = entry_d,
+                    end_dirty = 0u64,
                     entry_unreachable = false,
                     end_reachable = false,
             })
         } else if op == OP_IF {
-            let (bpt, brt) = match wasm_block_sig_kir(imm_a, vm) {
+            let (bpt, brt) = match wasm_block_sig_kir(imm_a, vm, allow_v128) {
                 Some(p) => p
                 None => return Err(WasmError.native_unavailable("unsupported if signature"))
             }
@@ -301,6 +382,7 @@ pure fn lower_wasm_func_to_kbc(
             let bid = ssa.blk_id_at[pc]
             let epc = if bid >= 0 && bid < ssa.blk_end_pc.len() { ssa.blk_end_pc[bid] } else { clen }
             let ephis = ssa.collect_phi_locals(bid, nlocals, epc)
+            let egphis = ssa.collect_phi_globals(bid, epc, glob_muts, dirty_gmask)
             let sbase = stk.len() - bpt.len()
             var evals List[K2Val] = []
             var ei = 0
@@ -310,7 +392,7 @@ pure fn lower_wasm_func_to_kbc(
             }
             let tbb = fb.new_block()
             let elbb = fb.new_block()
-            let ebb = fb.new_block_with_params(append_phi_tys(brt, ephis, local_tys))
+            let ebb = fb.new_block_with_params(append_phi_tys_all(brt, ephis, local_tys, egphis, ssa.gslots, glob_tys))
             if cond_inv {
                 fb.emit_br(cond_i1, elbb, tbb)
             } else {
@@ -328,8 +410,13 @@ pure fn lower_wasm_func_to_kbc(
                     result_tys = brt,
                     head_phis = [],
                     end_phis = ephis,
+                    head_gphis = [],
+                    end_gphis = egphis,
                     entry_vals = evals,
                     entry_locals = clone_int_list(cur_locals),
+                    entry_globals = clone_int_list(cur_globals),
+                    entry_dirty = dirty_gmask,
+                    end_dirty = 0u64,
                     entry_unreachable = false,
                     end_reachable = false,
             })
@@ -337,7 +424,11 @@ pure fn lower_wasm_func_to_kbc(
             let bi = blocks.len() - 1
             if bi < 0 { return Err(WasmError.native_unavailable("mismatched else")) }
             let rvals = pop_n_vids(stk, blocks[bi].result_tys.len())
-            fb.emit_jmp_args(blocks[bi].end_bb, append_phi_vids(rvals, blocks[bi].end_phis, cur_locals))
+            fb.emit_jmp_args(
+                blocks[bi].end_bb,
+                append_phi_vids_all(rvals, blocks[bi].end_phis, cur_locals, blocks[bi].end_gphis, cur_globals)
+            )
+            blocks[bi].end_dirty = blocks[bi].end_dirty | dirty_gmask
             blocks[bi].end_reachable = true
             blocks[bi].has_else = true
             let elbb = blocks[bi].else_bb
@@ -349,15 +440,23 @@ pure fn lower_wasm_func_to_kbc(
                 ei += 1
             }
             cur_locals = clone_int_list(blocks[bi].entry_locals)
+            k2_clear_local_meta(local_meta)
+            cur_globals = clone_int_list(blocks[bi].entry_globals)
+            dirty_gmask = blocks[bi].entry_dirty
         } else if op == OP_END {
             if let Some(blk) = blocks.pop() {
                 if blk.end_bb < 0 {
                     let rvals = pop_n_vids(stk, blk.result_tys.len())
+                    k2_flush_dirty_globals_readonly(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
                     fb.emit_ret_vals(rvals)
                     break
                 }
                 let rvals = pop_n_vids(stk, blk.result_tys.len())
-                fb.emit_jmp_args(blk.end_bb, append_phi_vids(rvals, blk.end_phis, cur_locals))
+                fb.emit_jmp_args(
+                    blk.end_bb,
+                    append_phi_vids_all(rvals, blk.end_phis, cur_locals, blk.end_gphis, cur_globals)
+                )
+                var merged_dirty = blk.end_dirty | dirty_gmask
                 if blk.opcode == OP_IF && !blk.has_else && !blk.entry_unreachable {
                     fb.switch_to(blk.else_bb)
                     var evids List[Int] = []
@@ -366,22 +465,35 @@ pure fn lower_wasm_func_to_kbc(
                         evids.push(blk.entry_vals[ei].vid)
                         ei += 1
                     }
-                    fb.emit_jmp_args(blk.end_bb, append_phi_vids(evids, blk.end_phis, blk.entry_locals))
+                    fb.emit_jmp_args(
+                        blk.end_bb,
+                        append_phi_vids_all(evids, blk.end_phis, blk.entry_locals, blk.end_gphis, blk.entry_globals)
+                    )
+                    merged_dirty = merged_dirty | blk.entry_dirty
                 }
                 while stk.len() > blk.stack_base { discard stk.pop() }
                 fb.switch_to(blk.end_bb)
                 let rcnt = blk.result_tys.len()
+                let lcnt = blk.end_phis.len()
                 var ri = 0
                 while ri < rcnt {
                     stk.push(K2Val { vid = fb.block_param_vid(blk.end_bb, ri), ty = blk.result_tys[ri] })
                     ri += 1
                 }
                 cur_locals = clone_int_list(blk.entry_locals)
+                k2_clear_local_meta(local_meta)
                 var phi_i = 0
-                while phi_i < blk.end_phis.len() {
+                while phi_i < lcnt {
                     cur_locals[blk.end_phis[phi_i]] = fb.block_param_vid(blk.end_bb, rcnt + phi_i)
                     phi_i += 1
                 }
+                cur_globals = clone_int_list(blk.entry_globals)
+                var gphi_i = 0
+                while gphi_i < blk.end_gphis.len() {
+                    cur_globals[blk.end_gphis[gphi_i]] = fb.block_param_vid(blk.end_bb, rcnt + lcnt + gphi_i)
+                    gphi_i += 1
+                }
+                dirty_gmask = merged_dirty
             }
         } else if op == OP_BR {
             let depth = imm_a.as(Int)
@@ -389,13 +501,21 @@ pure fn lower_wasm_func_to_kbc(
             if tidx < 0 || tidx >= blocks.len() { return Err(WasmError.native_unavailable("bad br depth")) }
             if blocks[tidx].opcode == OP_LOOP {
                 let bargs = peek_n_vids(stk, blocks[tidx].param_tys.len())
-                fb.emit_jmp_args(blocks[tidx].head_bb, append_phi_vids(bargs, blocks[tidx].head_phis, cur_locals))
+                fb.emit_jmp_args(
+                    blocks[tidx].head_bb,
+                    append_phi_vids_all(bargs, blocks[tidx].head_phis, cur_locals, blocks[tidx].head_gphis, cur_globals)
+                )
             } else if blocks[tidx].end_bb < 0 {
                 let bargs = peek_n_vids(stk, blocks[tidx].result_tys.len())
+                k2_flush_dirty_globals_readonly(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
                 fb.emit_ret_vals(bargs)
             } else {
                 let bargs = peek_n_vids(stk, blocks[tidx].result_tys.len())
-                fb.emit_jmp_args(blocks[tidx].end_bb, append_phi_vids(bargs, blocks[tidx].end_phis, cur_locals))
+                fb.emit_jmp_args(
+                    blocks[tidx].end_bb,
+                    append_phi_vids_all(bargs, blocks[tidx].end_phis, cur_locals, blocks[tidx].end_gphis, cur_globals)
+                )
+                blocks[tidx].end_dirty = blocks[tidx].end_dirty | dirty_gmask
                 blocks[tidx].end_reachable = true
             }
             unreach = true
@@ -408,7 +528,13 @@ pure fn lower_wasm_func_to_kbc(
             let cont_bb = fb.new_block()
             if blocks[tidx].opcode == OP_LOOP {
                 let bargs = peek_n_vids(stk, blocks[tidx].param_tys.len())
-                let targs = append_phi_vids(bargs, blocks[tidx].head_phis, cur_locals)
+                let targs = append_phi_vids_all(
+                    bargs,
+                    blocks[tidx].head_phis,
+                    cur_locals,
+                    blocks[tidx].head_gphis,
+                    cur_globals
+                )
                 if cond_inv {
                     fb.emit_br_args(cond_i1, ksdk.K_FLAG_NONE, cont_bb, [], blocks[tidx].head_bb, targs)
                 } else {
@@ -423,15 +549,23 @@ pure fn lower_wasm_func_to_kbc(
                     fb.emit_br(cond_i1, rbb, cont_bb)
                 }
                 fb.switch_to(rbb)
+                k2_flush_dirty_globals_readonly(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
                 fb.emit_ret_vals(bargs)
             } else {
                 let bargs = peek_n_vids(stk, blocks[tidx].result_tys.len())
-                let targs = append_phi_vids(bargs, blocks[tidx].end_phis, cur_locals)
+                let targs = append_phi_vids_all(
+                    bargs,
+                    blocks[tidx].end_phis,
+                    cur_locals,
+                    blocks[tidx].end_gphis,
+                    cur_globals
+                )
                 if cond_inv {
                     fb.emit_br_args(cond_i1, ksdk.K_FLAG_NONE, cont_bb, [], blocks[tidx].end_bb, targs)
                 } else {
                     fb.emit_br_args(cond_i1, ksdk.K_FLAG_NONE, blocks[tidx].end_bb, targs, cont_bb, [])
                 }
+                blocks[tidx].end_dirty = blocks[tidx].end_dirty | dirty_gmask
                 blocks[tidx].end_reachable = true
             }
             fb.switch_to(cont_bb)
@@ -449,28 +583,20 @@ pure fn lower_wasm_func_to_kbc(
             let def_d = vf.body.br_table_pool[st_t + cnt_t].as(Int)
             let def_tidx = blocks.len() - 1 - def_d
             if def_tidx < 0 || def_tidx >= blocks.len() { return Err(WasmError.native_unavailable("bad br_table def")) }
-            let def_bb = if blocks[def_tidx].opcode == OP_LOOP && blocks[def_tidx].param_tys.len() == 0
-                && blocks[def_tidx].head_phis.len() == 0 {
-                blocks[def_tidx].head_bb
-            } else if blocks[def_tidx].opcode != OP_LOOP && blocks[def_tidx].end_bb >= 0
-                && blocks[def_tidx].result_tys.len() == 0 && blocks[def_tidx].end_phis.len() == 0 {
-                blocks[def_tidx].end_reachable = true
-                blocks[def_tidx].end_bb
-            } else {
-                let tr = fb.new_block()
-                fb.switch_to(tr)
-                if blocks[def_tidx].opcode == OP_LOOP {
-                    fb.emit_jmp_args(blocks[def_tidx].head_bb, append_phi_vids(peek_n_vids(stk, blocks[def_tidx].param_tys.len()), blocks[def_tidx].head_phis, cur_locals))
-                } else if blocks[def_tidx].end_bb < 0 {
-                    fb.emit_ret_vals(peek_n_vids(stk, blocks[def_tidx].result_tys.len()))
-                } else {
-                    blocks[def_tidx].end_reachable = true
-                    fb.emit_jmp_args(blocks[def_tidx].end_bb, append_phi_vids(peek_n_vids(stk, blocks[def_tidx].result_tys.len()), blocks[def_tidx].end_phis, cur_locals))
-                }
-                tr_tidx.push(def_tidx)
-                tr_bb.push(tr)
-                tr
-            }
+            let def_bb = k2_br_table_target_bb(
+                fb,
+                entry_ctx,
+                def_tidx,
+                blocks,
+                stk,
+                cur_locals,
+                ssa.gslots,
+                glob_tys,
+                cur_globals,
+                dirty_gmask,
+                tr_tidx,
+                tr_bb
+            )
             var cvals List[Int] = []
             var cbbs List[Int] = []
             var tk = 0
@@ -478,39 +604,20 @@ pure fn lower_wasm_func_to_kbc(
                 let cd = vf.body.br_table_pool[st_t + tk].as(Int)
                 let ctidx = blocks.len() - 1 - cd
                 if ctidx < 0 || ctidx >= blocks.len() { return Err(WasmError.native_unavailable("bad br_table case")) }
-                var cached_bb = -1
-                var ci_tr = 0
-                while ci_tr < tr_tidx.len() {
-                    if tr_tidx[ci_tr] == ctidx {
-                        cached_bb = tr_bb[ci_tr]
-                        break
-                    }
-                    ci_tr += 1
-                }
-                let cbb = if cached_bb >= 0 {
-                    cached_bb
-                } else if blocks[ctidx].opcode == OP_LOOP && blocks[ctidx].param_tys.len() == 0
-                    && blocks[ctidx].head_phis.len() == 0 {
-                    blocks[ctidx].head_bb
-                } else if blocks[ctidx].opcode != OP_LOOP && blocks[ctidx].end_bb >= 0
-                    && blocks[ctidx].result_tys.len() == 0 && blocks[ctidx].end_phis.len() == 0 {
-                    blocks[ctidx].end_reachable = true
-                    blocks[ctidx].end_bb
-                } else {
-                    let tr = fb.new_block()
-                    fb.switch_to(tr)
-                    if blocks[ctidx].opcode == OP_LOOP {
-                        fb.emit_jmp_args(blocks[ctidx].head_bb, append_phi_vids(peek_n_vids(stk, blocks[ctidx].param_tys.len()), blocks[ctidx].head_phis, cur_locals))
-                    } else if blocks[ctidx].end_bb < 0 {
-                        fb.emit_ret_vals(peek_n_vids(stk, blocks[ctidx].result_tys.len()))
-                    } else {
-                        blocks[ctidx].end_reachable = true
-                        fb.emit_jmp_args(blocks[ctidx].end_bb, append_phi_vids(peek_n_vids(stk, blocks[ctidx].result_tys.len()), blocks[ctidx].end_phis, cur_locals))
-                    }
-                    tr_tidx.push(ctidx)
-                    tr_bb.push(tr)
-                    tr
-                }
+                let cbb = k2_br_table_target_bb(
+                    fb,
+                    entry_ctx,
+                    ctidx,
+                    blocks,
+                    stk,
+                    cur_locals,
+                    ssa.gslots,
+                    glob_tys,
+                    cur_globals,
+                    dirty_gmask,
+                    tr_tidx,
+                    tr_bb
+                )
                 cvals.push(tk)
                 cbbs.push(cbb)
                 tk += 1
@@ -520,6 +627,7 @@ pure fn lower_wasm_func_to_kbc(
             unreach = true
         } else if op == OP_RETURN {
             let rvals = peek_n_vids(stk, rtys.len())
+            k2_flush_dirty_globals_readonly(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
             fb.emit_ret_vals(rvals)
             unreach = true
         } else if op == OP_CALL || op == OP_RETURN_CALL {
@@ -530,6 +638,7 @@ pure fn lower_wasm_func_to_kbc(
             let cpt = all_param_tys[callee]
             let crt = all_ret_tys[callee]
             let cargs = pop_n_vids(stk, cpt.len())
+            k2_flush_dirty_globals(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
             if op == OP_RETURN_CALL && cpt.len() <= 8 {
                 fb.emit_tailcall(callee, cargs)
                 unreach = true
@@ -539,73 +648,31 @@ pure fn lower_wasm_func_to_kbc(
                 if op == OP_RETURN_CALL {
                     if crt.len() == 1 { fb.emit_ret1(rv) } else { fb.emit_ret_void() }
                     unreach = true
-                } else if crt.len() == 1 {
-                    stk.push(K2Val { vid = rv, ty = rty })
+                } else {
+                    ssa.reload_globals_after_call(fb, entry_ctx, pc, blocks, glob_tys, glob_muts, cur_globals)
+                    if crt.len() == 1 {
+                        stk.push(K2Val { vid = rv, ty = rty })
+                    }
                 }
             }
         } else if op == OP_CALL_INDIRECT {
-            let tidx = imm_a.as(Int)
-            let tbl_idx = imm_b.as(Int)
-            let mod_types = vm.types()
-            if tbl_idx != 0 || tidx < 0 || tidx >= mod_types.len() {
-                return Err(WasmError.native_unavailable("unsupported call_indirect table"))
-            }
-            let ft = mod_types[tidx].func_ty
-            let cpt = match wasm_tys_to_kir(ft.params) { Some(v) => v, None => return Err(WasmError.native_unavailable("unsupported call_indirect param")) }
-            let crt = match wasm_tys_to_kir(ft.results) { Some(v) => v, None => return Err(WasmError.native_unavailable("unsupported call_indirect ret")) }
-            if crt.len() > 1 { return Err(WasmError.native_unavailable("multi-ret call_indirect")) }
-            let elem_i = pop_k2(stk)
-            let cargs = pop_n_vids(stk, cpt.len())
-            let ctx = fb.emit_pinned_get(0, ksdk.K_TY_PTR)
-            let tbl_fl = if table_is_const { ksdk.K_FLAG_INVARIANT } else { ksdk.K_FLAG_NONE }
-            let idx64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, elem_i.vid)
-            let tlen_p = fb.ptr_add_off(ctx, 176) // ctx->table0_len
-            let tlen = fb.load_ty_flags(tlen_p, ksdk.K_TY_I64, 8, tbl_fl)
-            let oob = fb.emit_icmp(ksdk.K_ICMP_UGE, idx64, tlen)
-            let trap_oob = fb.new_block()
-            let inb_bb = fb.new_block()
-            fb.emit_br_args(oob, ksdk.K_FLAG_COLD, trap_oob, [], inb_bb, [])
-            fb.switch_to(trap_oob)
-            k2_emit_trap_yield(fb, TrapCode.UndefinedElement)
-            fb.switch_to(inb_bb)
-
-            // 2-branch fast path: `table0_types` initializes null slots to `0xFFFFFFFF` (`!= exp_cid`),
-            // so a single type check catches BOTH null and signature mismatch; cold trap distinguishes them!
-            let ptrs_p = fb.ptr_add_off(ctx, 160) // ctx->table0_ptrs
-            let ptrs = fb.load_ty_flags(ptrs_p, ksdk.K_TY_PTR, 8, tbl_fl)
-            let sh3 = fb.const_int(ksdk.K_TY_I64, 3u64)
-            let boff8 = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, idx64, sh3)
-            let ep = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, ptrs, boff8)
-            let fn_ptr = fb.load_ty_flags(ep, ksdk.K_TY_PTR, 8, tbl_fl)
-
-            let types_p = fb.ptr_add_off(ctx, 168) // ctx->table0_types
-            let tarr = fb.load_ty_flags(types_p, ksdk.K_TY_PTR, 8, tbl_fl)
-            let sh2 = fb.const_int(ksdk.K_TY_I64, 2u64)
-            let boff4 = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, idx64, sh2)
-            let tp = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, tarr, boff4)
-            let got_cid = fb.load_ty_flags(tp, ksdk.K_TY_I32, 4, tbl_fl)
-            let exp_cid = if tidx < canon_ids.len() { canon_ids[tidx] } else { tidx }
-            let exp_v = fb.const_int(ksdk.K_TY_I32, (exp_cid.wrapping_as(UInt32)).as(UInt64))
-            let bad_ty = fb.emit_icmp(ksdk.K_ICMP_NE, got_cid, exp_v)
-            let trap_ty = fb.new_block()
-            let trap_null = fb.new_block()
-            let trap_mis = fb.new_block()
-            let call_bb = fb.new_block()
-            fb.emit_br_args(bad_ty, ksdk.K_FLAG_COLD, trap_ty, [], call_bb, [])
-            fb.switch_to(trap_ty)
-            let fn_i64 = fb.emit_ptr_to_int(fn_ptr)
-            let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
-            let is_null = fb.emit_icmp(ksdk.K_ICMP_EQ, fn_i64, z64)
-            fb.emit_br(is_null, trap_null, trap_mis)
-            fb.switch_to(trap_null)
-            k2_emit_trap_yield(fb, TrapCode.UninitializedElement)
-            fb.switch_to(trap_mis)
-            k2_emit_trap_yield(fb, TrapCode.IndirectCallTypeMismatch)
-            fb.switch_to(call_bb)
-
-            let rty = if crt.len() == 1 { crt[0] } else { ksdk.K_TY_VOID }
-            let rv = fb.emit_call_ind(fn_ptr, rty, cargs)
-            if crt.len() == 1 { stk.push(K2Val { vid = rv, ty = rty }) }
+            discard k2_emit_call_indirect(
+                fb,
+                vm,
+                imm_a.as(Int),
+                imm_b.as(Int),
+                canon_ids,
+                table_is_const,
+                entry_ctx,
+                pc,
+                ssa,
+                blocks,
+                glob_tys,
+                glob_muts,
+                cur_globals,
+                dirty_gmask,
+                stk
+            )?
         } else if op == OP_DROP {
             discard pop_k2(stk)
         } else if op == OP_SELECT || op == OP_SELECT_T {
@@ -623,48 +690,69 @@ pure fn lower_wasm_func_to_kbc(
             // --- Locals & Globals (0-instruction Direct SSA!) ---
         } else if op == OP_LOCAL_GET {
             let lidx = imm_a.as(Int)
-            stk.push(K2Val { vid = cur_locals[lidx], ty = local_tys[lidx] })
+            let lm = local_meta[lidx]
+            stk.push(K2Val {
+                    vid = cur_locals[lidx],
+                    ty = local_tys[lidx],
+                    u32_max = lm.u32_max,
+                    addr_base = lm.addr_base,
+                    addr_shift = lm.addr_shift,
+                    addr_off = lm.addr_off,
+            })
         } else if op == OP_LOCAL_SET {
             let lidx = imm_a.as(Int)
             let v = pop_k2(stk)
+            let rm = k2_make_range(v.ty, v.u32_max, v.addr_base, v.addr_shift, v.addr_off)
             cur_locals[lidx] = v.vid
+            local_meta[lidx] = rm
         } else if op == OP_LOCAL_TEE {
             let lidx = imm_a.as(Int)
-            cur_locals[lidx] = stk[stk.len() - 1].vid
+            let v = stk[stk.len() - 1]
+            let rm = k2_make_range(v.ty, v.u32_max, v.addr_base, v.addr_shift, v.addr_off)
+            cur_locals[lidx] = v.vid
+            local_meta[lidx] = rm
         } else if op == OP_GLOBAL_GET {
             let gidx = imm_a.as(Int)
             if gidx < 0 || gidx >= glob_tys.len() { return Err(WasmError.native_unavailable("bad global")) }
             let gty = glob_tys[gidx]
-            let ctx = fb.emit_pinned_get(0, ksdk.K_TY_PTR)
-            let gp_addr = fb.ptr_add_off(ctx, 16)
-            let gp = fb.load_ty_flags(gp_addr, ksdk.K_TY_PTR, 8, ksdk.K_FLAG_INVARIANT)
-            let slot = fb.ptr_add_off(gp, gidx * 16)
-            let gfl = if glob_muts[gidx] { ksdk.K_FLAG_NONE } else { ksdk.K_FLAG_INVARIANT }
-            let al = if gty == ksdk.K_TY_I64 || gty == ksdk.K_TY_F64 { 8 } else { 4 }
-            let gv = fb.load_ty_flags(slot, gty, al, gfl)
-            stk.push(K2Val { vid = gv, ty = gty })
+            let gslot = ssa.find_gslot(gidx)
+            if gslot >= 0 {
+                stk.push(K2Val { vid = cur_globals[gslot], ty = gty })
+            } else {
+                let ctx = k2_get_ctx_vid(fb, entry_ctx)
+                let gp_addr = fb.ptr_add_off(ctx, 16)
+                let gp = fb.load_ty_flags(gp_addr, ksdk.K_TY_PTR, 8, ksdk.K_FLAG_INVARIANT)
+                let gv = k2_emit_global_load_raw(fb, gp, gidx, gty, glob_muts[gidx])
+                stk.push(K2Val { vid = gv, ty = gty })
+            }
         } else if op == OP_GLOBAL_SET {
             let gidx = imm_a.as(Int)
             if gidx < 0 || gidx >= glob_tys.len() { return Err(WasmError.native_unavailable("bad global")) }
             let gty = glob_tys[gidx]
             let v = pop_k2(stk)
-            let ctx = fb.emit_pinned_get(0, ksdk.K_TY_PTR)
-            let gp_addr = fb.ptr_add_off(ctx, 16)
-            let gp = fb.load_ty_flags(gp_addr, ksdk.K_TY_PTR, 8, ksdk.K_FLAG_INVARIANT)
-            let slot = fb.ptr_add_off(gp, gidx * 16)
-            let al = if gty == ksdk.K_TY_I64 || gty == ksdk.K_TY_F64 { 8 } else { 4 }
-            fb.store_ty(slot, v.vid, al)
+            let gslot = ssa.find_gslot(gidx)
+            if gslot >= 0 {
+                cur_globals[gslot] = v.vid
+                dirty_gmask = dirty_gmask | (1u64 << (gslot.as(UInt64)))
+            } else {
+                let ctx = k2_get_ctx_vid(fb, entry_ctx)
+                let gp_addr = fb.ptr_add_off(ctx, 16)
+                let gp = fb.load_ty_flags(gp_addr, ksdk.K_TY_PTR, 8, ksdk.K_FLAG_INVARIANT)
+                k2_emit_global_store_raw(fb, gp, gidx, gty, v.vid)
+            }
 
             // --- Linear Memory 0 Loads & Stores (8 GiB Hardware Guard-Page Elision!) ---
         } else if op >= OP_I32_LOAD && op <= OP_I64_LOAD32_U {
             let midx = ((imm_b >> 8) & 0xFFFFFFFFi64).as(Int)
             if midx != 0 { return Err(WasmError.native_unavailable("multi-memory")) }
+            // Flush any pending dirty SSA globals before hardware-faulting load so OOB SIGSEGV traps are exact!
+            k2_flush_dirty_globals(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
             let a = pop_k2(stk)
             let load_nb = if op == OP_I64_LOAD || op == OP_F64_LOAD { 8 }
             else if op.match(OP_I32_LOAD | OP_F32_LOAD | OP_I64_LOAD32_S | OP_I64_LOAD32_U) { 4 }
             else if op.match(OP_I32_LOAD16_S | OP_I32_LOAD16_U | OP_I64_LOAD16_S | OP_I64_LOAD16_U) { 2 }
             else { 1 }
-            let ptr = k2_emit_mem0_addr(fb, a.vid, a.is_const, a.const_val, imm_a.wrapping_as(UInt64), load_nb)
+            let ptr = k2_emit_mem0_addr_val(fb, entry_m0, a, imm_a.wrapping_as(UInt64), load_nb)
             if op == OP_I32_LOAD {
                 stk.push(K2Val { vid = fb.load_ty(ptr, ksdk.K_TY_I32, 1), ty = ksdk.K_TY_I32 })
             } else if op == OP_I64_LOAD {
@@ -677,13 +765,15 @@ pure fn lower_wasm_func_to_kbc(
                 let raw = fb.load_ty(ptr, ksdk.K_TY_I8, 1)
                 let dst_ty = if op == OP_I32_LOAD8_S || op == OP_I32_LOAD8_U { ksdk.K_TY_I32 } else { ksdk.K_TY_I64 }
                 let ext_op = if op == OP_I32_LOAD8_S || op == OP_I64_LOAD8_S { ksdk.K_OP_SEXT } else { ksdk.K_OP_ZEXT }
-                stk.push(K2Val { vid = fb.emit_unop(ext_op, dst_ty, raw), ty = dst_ty })
+                let um = if op == OP_I32_LOAD8_U { 255u32 } else { 0xFFFFFFFFu32 }
+                stk.push(K2Val { vid = fb.emit_unop(ext_op, dst_ty, raw), ty = dst_ty, u32_max = um })
             } else if op.match(OP_I32_LOAD16_S | OP_I32_LOAD16_U | OP_I64_LOAD16_S | OP_I64_LOAD16_U) {
                 let raw = fb.load_ty(ptr, ksdk.K_TY_I16, 1)
                 let dst_ty = if op == OP_I32_LOAD16_S || op == OP_I32_LOAD16_U { ksdk.K_TY_I32 } else { ksdk.K_TY_I64 }
                 let ext_op = if op == OP_I32_LOAD16_S
                     || op == OP_I64_LOAD16_S { ksdk.K_OP_SEXT } else { ksdk.K_OP_ZEXT }
-                stk.push(K2Val { vid = fb.emit_unop(ext_op, dst_ty, raw), ty = dst_ty })
+                let um = if op == OP_I32_LOAD16_U { 65535u32 } else { 0xFFFFFFFFu32 }
+                stk.push(K2Val { vid = fb.emit_unop(ext_op, dst_ty, raw), ty = dst_ty, u32_max = um })
             } else {
                 let raw = fb.load_ty(ptr, ksdk.K_TY_I32, 1)
                 let ext_op = if op == OP_I64_LOAD32_S { ksdk.K_OP_SEXT } else { ksdk.K_OP_ZEXT }
@@ -692,13 +782,14 @@ pure fn lower_wasm_func_to_kbc(
         } else if op >= OP_I32_STORE && op <= OP_I64_STORE32 {
             let midx = ((imm_b >> 8) & 0xFFFFFFFFi64).as(Int)
             if midx != 0 { return Err(WasmError.native_unavailable("multi-memory")) }
+            k2_flush_dirty_globals(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
             let val = pop_k2(stk)
             let a = pop_k2(stk)
             let store_nb = if op == OP_I64_STORE || op == OP_F64_STORE { 8 }
             else if op.match(OP_I32_STORE | OP_F32_STORE | OP_I64_STORE32) { 4 }
             else if op == OP_I32_STORE16 || op == OP_I64_STORE16 { 2 }
             else { 1 }
-            let ptr = k2_emit_mem0_addr(fb, a.vid, a.is_const, a.const_val, imm_a.wrapping_as(UInt64), store_nb)
+            let ptr = k2_emit_mem0_addr_val(fb, entry_m0, a, imm_a.wrapping_as(UInt64), store_nb)
             let sv = if op == OP_I32_STORE8 || op == OP_I64_STORE8 {
                 fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I8, val.vid)
             } else if op == OP_I32_STORE16 || op == OP_I64_STORE16 {
@@ -711,7 +802,7 @@ pure fn lower_wasm_func_to_kbc(
             fb.store_ty(ptr, sv, 1)
         } else if op == OP_MEMORY_SIZE {
             if (imm_a.as(Int)) != 0 { return Err(WasmError.native_unavailable("multi-memory size")) }
-            let ctx = fb.emit_pinned_get(0, ksdk.K_TY_PTR)
+            let ctx = k2_get_ctx_vid(fb, entry_ctx)
             let lp = fb.ptr_add_off(ctx, 8) // ctx->mem0_len
             let mlen = fb.load_ty(lp, ksdk.K_TY_I64, 8)
             let sh16 = fb.const_int(ksdk.K_TY_I64, 16u64)
@@ -730,6 +821,7 @@ pure fn lower_wasm_func_to_kbc(
             stk.push(K2Val { vid = r32, ty = ksdk.K_TY_I32 })
         } else if op == OP_MEMORY_FILL {
             if (imm_a.as(Int)) != 0 { return Err(WasmError.native_unavailable("multi-memory fill")) }
+            k2_flush_dirty_globals(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
             let n_v = pop_k2(stk); let val_v = pop_k2(stk); let d_v = pop_k2(stk)
             let ctx = fb.emit_pinned_get(0, ksdk.K_TY_PTR)
             let fp = fb.ptr_add_off(ctx, 128) // ctx->mem_fill_fn
@@ -738,11 +830,12 @@ pure fn lower_wasm_func_to_kbc(
             let v64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, val_v.vid)
             let n64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, n_v.vid)
             discard fb.emit_call_ind(fn_ptr, ksdk.K_TY_VOID, [ctx, d64, v64, n64])
-            k2_emit_check_ctx_trap(fb)
+            k2_emit_check_ctx_trap(fb, -1)
         } else if op == OP_MEMORY_COPY {
             if (imm_a.as(Int)) != 0 || (imm_b.as(Int)) != 0 {
                 return Err(WasmError.native_unavailable("multi-memory copy"))
             }
+            k2_flush_dirty_globals(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
             let n_v = pop_k2(stk); let s_v = pop_k2(stk); let d_v = pop_k2(stk)
             let ctx = fb.emit_pinned_get(0, ksdk.K_TY_PTR)
             let fp = fb.ptr_add_off(ctx, 200) // ctx->mem_copy_fn
@@ -751,7 +844,7 @@ pure fn lower_wasm_func_to_kbc(
             let s64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, s_v.vid)
             let n64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, n_v.vid)
             discard fb.emit_call_ind(fn_ptr, ksdk.K_TY_VOID, [ctx, d64, s64, n64])
-            k2_emit_check_ctx_trap(fb)
+            k2_emit_check_ctx_trap(fb, -1)
 
             // --- SHA-256 32-bit Byte-Swap (`((x & 0x00FF00FF) >>> 8) | ((x >>> 24) & 0x00FF00FF)` -> `INTRIN_BSWAP` / `REV`) ---
         } else if op == OP_I32_CONST && ((imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64) == 0x00FF00FFu64 && pc + 9 < clen
@@ -776,7 +869,13 @@ pure fn lower_wasm_func_to_kbc(
             // --- Constants ---
         } else if op == OP_I32_CONST {
             let cv = (imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64
-            stk.push(K2Val { vid = fb.const_int(ksdk.K_TY_I32, cv), ty = ksdk.K_TY_I32, is_const = true, const_val = cv })
+            stk.push(K2Val {
+                    vid = fb.const_int(ksdk.K_TY_I32, cv),
+                    ty = ksdk.K_TY_I32,
+                    is_const = true,
+                    const_val = cv,
+                    u32_max = cv.as(UInt32),
+            })
         } else if op == OP_I64_CONST {
             let cv = imm_a.wrapping_as(UInt64)
             stk.push(K2Val { vid = fb.const_int(ksdk.K_TY_I64, cv), ty = ksdk.K_TY_I64, is_const = true, const_val = cv })
@@ -852,8 +951,25 @@ pure fn lower_wasm_func_to_kbc(
                 OP_I32_DIV_S | OP_I32_DIV_U | OP_I32_REM_S | OP_I32_REM_U
                 | OP_I64_DIV_S | OP_I64_DIV_U | OP_I64_REM_S | OP_I64_REM_U
             ) {
-                let rv = k2_emit_div_rem_checked(fb, op, a.vid, b.vid, b.is_const, b.const_val, ty)
-                stk.push(K2Val { vid = rv, ty = ty })
+                let rv = k2_emit_div_rem_checked(
+                    fb,
+                    entry_ctx,
+                    op,
+                    a.vid,
+                    b.vid,
+                    b.is_const,
+                    b.const_val,
+                    ty,
+                    ssa.gslots,
+                    glob_tys,
+                    cur_globals,
+                    dirty_gmask
+                )
+                if !is64 {
+                    stk.push(k2_track_i32_binop(op, a, b, rv))
+                } else {
+                    stk.push(K2Val { vid = rv, ty = ty })
+                }
             } else if op.match(
                 OP_I32_SHL | OP_I32_SHR_S | OP_I32_SHR_U | OP_I32_ROTL | OP_I32_ROTR
                 | OP_I64_SHL | OP_I64_SHR_S | OP_I64_SHR_U | OP_I64_ROTL | OP_I64_ROTR
@@ -874,7 +990,12 @@ pure fn lower_wasm_func_to_kbc(
                     let kop = if op == OP_I32_SHL || op == OP_I64_SHL { ksdk.K_OP_SHL }
                     else if op == OP_I32_SHR_S || op == OP_I64_SHR_S { ksdk.K_OP_ASHR }
                     else { ksdk.K_OP_LSHR }
-                    stk.push(K2Val { vid = fb.emit_binop(kop, ty, a.vid, sh), ty = ty })
+                    let rv = fb.emit_binop(kop, ty, a.vid, sh)
+                    if !is64 {
+                        stk.push(k2_track_i32_binop(op, a, b, rv))
+                    } else {
+                        stk.push(K2Val { vid = rv, ty = ty })
+                    }
                 }
             } else {
                 let kop = match op {
@@ -890,7 +1011,12 @@ pure fn lower_wasm_func_to_kbc(
                 } else {
                     ksdk.K_FLAG_NONE
                 }
-                stk.push(K2Val { vid = fb.emit_binop_flags(kop, fl, ty, a.vid, b.vid), ty = ty })
+                let rv = fb.emit_binop_flags(kop, fl, ty, a.vid, b.vid)
+                if !is64 {
+                    stk.push(k2_track_i32_binop(op, a, b, rv))
+                } else {
+                    stk.push(K2Val { vid = rv, ty = ty })
+                }
             }
 
             // --- Floating-Point Unary & Binary Ops ---
@@ -919,9 +1045,12 @@ pure fn lower_wasm_func_to_kbc(
                 stk.push(K2Val { vid = fb.emit_intrin(ksdk.K_INTRIN_FCOPYSIGN, ty, [a.vid, b.vid]), ty = ty })
             } else if op.match(OP_F32_MIN | OP_F32_MAX | OP_F64_MIN | OP_F64_MAX) {
                 let b = pop_k2(stk); let a = pop_k2(stk)
-                let is_min = op == OP_F32_MIN || op == OP_F64_MIN
-                let rv = k2_emit_fminmax_inline(fb, is_min, a.vid, b.vid, ty)
-                stk.push(K2Val { vid = rv, ty = ty })
+                let iid = if op == OP_F32_MIN || op == OP_F64_MIN {
+                    ksdk.K_INTRIN_FMINIMUM
+                } else {
+                    ksdk.K_INTRIN_FMAXIMUM
+                }
+                stk.push(K2Val { vid = fb.emit_intrin(iid, ty, [a.vid, b.vid]), ty = ty })
             } else {
                 let b = pop_k2(stk); let a = pop_k2(stk)
                 let kop = match op {
@@ -980,20 +1109,38 @@ pure fn lower_wasm_func_to_kbc(
         } else if (op >= OP_I32_TRUNC_F32_S && op <= OP_I32_TRUNC_F64_U)
             || (op >= OP_I64_TRUNC_F32_S && op <= OP_I64_TRUNC_F64_U) {
             let a = pop_k2(stk)
-            let (rv, dty) = k2_emit_trunc_trapping_inline(fb, op, a.vid, a.ty)
+            let (rv, dty) = k2_emit_trunc_trapping_inline(
+                fb,
+                entry_ctx,
+                op,
+                a.vid,
+                a.ty,
+                ssa.gslots,
+                glob_tys,
+                cur_globals,
+                dirty_gmask
+            )
             stk.push(K2Val { vid = rv, ty = dty })
         } else if (op.as(Int)) >= (OP_BASE_FC.as(Int)) && (op.as(Int)) <= (OP_BASE_FC.as(Int)) + 7 {
             let a = pop_k2(stk)
             let kind_u = ((op.as(Int)) - (OP_BASE_FC.as(Int))).as(UInt64)
-            let dty = if (kind_u & 7u64) <= 3u64 { ksdk.K_TY_I32 } else { ksdk.K_TY_I64 }
-            let ctx = fb.emit_pinned_get(0, ksdk.K_TY_PTR)
-            let fp = fb.ptr_add_off(ctx, 208) // ctx->trunc_sat_fn
-            let fn_ptr = fb.load_ty_flags(fp, ksdk.K_TY_PTR, 8, ksdk.K_FLAG_INVARIANT)
-            let kv = fb.const_int(ksdk.K_TY_I64, kind_u)
-            let bits = k2_emit_val_to_u64_bits(fb, a.vid, a.ty)
-            let r64 = fb.emit_call_ind(fn_ptr, ksdk.K_TY_I64, [ctx, kv, bits])
-            let rv = if dty == ksdk.K_TY_I32 { fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, r64) } else { r64 }
+            let (rv, dty) = k2_emit_trunc_sat_inline(fb, kind_u, a.vid, a.ty, is_aarch64)
             stk.push(K2Val { vid = rv, ty = dty })
+        } else if allow_v128 && (op.as(Int)) >= (OP_BASE_FD.as(Int)) && (op.as(Int)) < (OP_BASE_FE.as(Int)) {
+            discard k2_emit_simd_op(
+                fb,
+                entry_ctx,
+                entry_m0,
+                op,
+                imm_a,
+                imm_b,
+                v128_consts,
+                ssa.gslots,
+                glob_tys,
+                cur_globals,
+                dirty_gmask,
+                stk
+            )?
         } else {
             return Err(WasmError.native_unavailable(f"Kova Tier-2 unsupported opcode 0x{op}"))
         }
@@ -1006,7 +1153,10 @@ pure fn lower_wasm_func_to_kbc(
 // =========================================================================
 // Whole-Module `.kbc` v1 Assembly via `KbcModuleBuilder` & Publication
 // =========================================================================
-pub pure fn build_wasm_module_kbc(vm ValidatedModule) Result[(Bytes, List[Int]), WasmError] {
+pub pure fn build_wasm_module_kbc_for_target(
+    vm ValidatedModule,
+    target_id Int,
+) Result[(Bytes, List[Int]), WasmError] {
     let raw = vm.raw()
     let funcs = vm.funcs()
     if raw.memories.len() > 1 || raw.num_imported_mems > 0 || raw.num_imported_tables > 0
@@ -1023,6 +1173,8 @@ pub pure fn build_wasm_module_kbc(vm ValidatedModule) Result[(Bytes, List[Int]),
         return Err(WasmError.native_unavailable("Kova Tier-2 supports <= 1 table"))
     }
 
+    let is_aarch64 = k2_target_is_aarch64(target_id)
+    let allow_v128 = k2_target_supports_v128(target_id)
     let canon_ids = compute_canon_type_ids(vm)
     let n_imps = raw.num_imported_funcs
     let n_defs = funcs.len()
@@ -1038,8 +1190,8 @@ pub pure fn build_wasm_module_kbc(vm ValidatedModule) Result[(Bytes, List[Int]),
             return Err(WasmError.native_unavailable("invalid func type index"))
         }
         let ft = raw.types[tidx].func_ty
-        let pt = match wasm_tys_to_kir(ft.params) { Some(v) => v, None => return Err(WasmError.native_unavailable("unsupported param type")) }
-        let rt = match wasm_tys_to_kir(ft.results) { Some(v) => v, None => return Err(WasmError.native_unavailable("unsupported ret type")) }
+        let pt = match wasm_tys_to_kir(ft.params, false) { Some(v) => v, None => return Err(WasmError.native_unavailable("unsupported param type")) }
+        let rt = match wasm_tys_to_kir(ft.results, false) { Some(v) => v, None => return Err(WasmError.native_unavailable("unsupported ret type")) }
         if rt.len() > 1 { return Err(WasmError.native_unavailable("multi-value return unsupported in Tier-2")) }
         all_param_tys.push(pt)
         all_ret_tys.push(rt)
@@ -1051,7 +1203,7 @@ pub pure fn build_wasm_module_kbc(vm ValidatedModule) Result[(Bytes, List[Int]),
     var gi = 0
     while gi < raw.globals.len() {
         let gt = raw.globals[gi].ty
-        let kt = wasm_valkind_to_kir(gt.val_ty.kind)
+        let kt = wasm_valkind_to_kir(gt.val_ty.kind, allow_v128)
         if kt < 0 { return Err(WasmError.native_unavailable("unsupported global type")) }
         glob_tys.push(kt)
         glob_muts.push(gt.mutable)
@@ -1097,7 +1249,9 @@ pub pure fn build_wasm_module_kbc(vm ValidatedModule) Result[(Bytes, List[Int]),
             all_ret_tys,
             glob_tys,
             glob_muts,
-            table_is_const
+            table_is_const,
+            is_aarch64,
+            allow_v128
         )?
         discard modb.add_func(fb)
         di += 1
@@ -1108,6 +1262,10 @@ pub pure fn build_wasm_module_kbc(vm ValidatedModule) Result[(Bytes, List[Int]),
         Err(msg) => return Err(WasmError.native_unavailable(msg))
     }
     Ok((kbc, canon_ids))
+}
+
+pub pure fn build_wasm_module_kbc(vm ValidatedModule) Result[(Bytes, List[Int]), WasmError] {
+    build_wasm_module_kbc_for_target(vm, ksdk.KovaTargetId.DarwinArm64.tag().as(Int))
 }
 
 pure fn extract_kjit_func_offsets(compiled ksdk.KjitCompiledModule, expected_funcs Int) Result[List[Int], WasmError] {
@@ -1175,7 +1333,7 @@ pub fn compile_module_kova_tier2_wasi(
         return Err(WasmError.native_unavailable("unsupported host target for Kova Tier-2"))
     }
     let eff_opt = effective_tier2_opt_level(vm, opt_level)
-    let (kbc, canon_ids) = build_wasm_module_kbc(vm)?
+    let (kbc, canon_ids) = build_wasm_module_kbc_for_target(vm, tid)?
     let compiled = kova_tier2_compile_kbc(kbc, tid, eff_opt)?
     let total_fns = vm.num_imported_funcs() + vm.func_count()
     let func_offs = extract_kjit_func_offsets(compiled, total_fns)?
@@ -1211,7 +1369,7 @@ pub fn compile_module_kova_tier2_native(
         return Err(WasmError.native_unavailable("standalone Tier-2 requires 0 imported funcs"))
     }
     let eff_opt = effective_tier2_opt_level(vm, opt_level)
-    let (kbc, _) = build_wasm_module_kbc(vm)?
+    let (kbc, _) = build_wasm_module_kbc_for_target(vm, tid)?
     let compiled = kova_tier2_compile_kbc(kbc, tid, eff_opt)?
     let funcs = vm.funcs()
     let mod_types = vm.types()

@@ -6331,4 +6331,357 @@ theorem neg_ctrl_drop_cond_inv_breaks_br_if :
   have hbad := kirTerminates_det hwrong h20
   cases hbad
 
+-- =========================================================================
+-- 15. Direct Typed-SSA Global Promotion, Range-Based Affine Address
+--     Decomposition, and Direct `v128.bitselect` Lowering Soundness +
+--     Negative Controls (`D-81`: 0 `sorry`, standard axioms only)
+-- =========================================================================
+
+-- 15A. 32-Bit Unsigned Value-Range & Overflow-Free Affine Address Decomposition
+--      (mirrors `k2_track_i32_binop` & `k2_emit_mem0_addr_val` in `kova_tier2_kbc.taut`)
+
+theorem k2_u32_max_and_sound (a b umA umB : BitVec 32)
+    (ha : a.toNat ≤ umA.toNat) (hb : b.toNat ≤ umB.toNat) :
+    (a &&& b).toNat ≤ min umA.toNat umB.toNat := by
+  have h1 : (a &&& b).toNat ≤ a.toNat := by
+    rw [BitVec.toNat_and]
+    exact Nat.and_le_left
+  have h2 : (a &&& b).toNat ≤ b.toNat := by
+    rw [BitVec.toNat_and]
+    exact Nat.and_le_right
+  exact Nat.le_min.mpr ⟨Nat.le_trans h1 ha, Nat.le_trans h2 hb⟩
+
+theorem k2_u32_max_shr_u_sound (a umA : BitVec 32) (k : Nat)
+    (ha : a.toNat ≤ umA.toNat) :
+    (BitVec.ushiftRight a (k % 32)).toNat ≤ (BitVec.ushiftRight umA (k % 32)).toNat := by
+  change (a >>> (k % 32)).toNat ≤ (umA >>> (k % 32)).toNat
+  simp only [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  exact Nat.div_le_div_right ha
+
+theorem k2_u32_max_rem_u_sound (a umA c : BitVec 32)
+    (ha : a.toNat ≤ umA.toNat) (hc : c.toNat > 0) :
+    (BitVec.umod a c).toNat ≤ min umA.toNat (c.toNat - 1) := by
+  have hlt : (BitVec.umod a c).toNat < c.toNat := by
+    change (a % c).toNat < c.toNat
+    rw [BitVec.toNat_umod]
+    exact Nat.mod_lt _ hc
+  have hleA : (BitVec.umod a c).toNat ≤ a.toNat := by
+    change (a % c).toNat ≤ a.toNat
+    rw [BitVec.toNat_umod]
+    exact Nat.mod_le _ _
+  exact Nat.le_min.mpr ⟨Nat.le_trans hleA ha, Nat.le_sub_one_of_lt hlt⟩
+
+theorem k2_u32_max_shl_sound (a : BitVec 32) (s : Nat)
+    (hbound : a.toNat ≤ (0xFFFFFFFF >>> s)) :
+    (BitVec.shiftLeft a s).toNat = a.toNat <<< s ∧
+    (BitVec.shiftLeft a s).toNat ≤ 0xFFFFFFFF := by
+  have hpow : a.toNat * 2 ^ s < 2 ^ 32 := by
+    have hshift : a.toNat ≤ (2 ^ 32 - 1) / 2 ^ s := by
+      simpa [Nat.shiftRight_eq_div_pow] using hbound
+    have hmul : a.toNat * 2 ^ s ≤ ((2 ^ 32 - 1) / 2 ^ s) * 2 ^ s :=
+      Nat.mul_le_mul_right (2 ^ s) hshift
+    have hdiv : ((2 ^ 32 - 1) / 2 ^ s) * 2 ^ s ≤ 2 ^ 32 - 1 :=
+      Nat.div_mul_le_self (2 ^ 32 - 1) (2 ^ s)
+    omega
+  have hsh : a.toNat <<< s = a.toNat * 2 ^ s := Nat.shiftLeft_eq a.toNat s
+  have hmod : (BitVec.shiftLeft a s).toNat = a.toNat <<< s := by
+    change (a <<< s).toNat = a.toNat <<< s
+    rw [BitVec.toNat_shiftLeft, hsh, Nat.mod_eq_of_lt hpow]
+  exact ⟨hmod, by omega⟩
+
+theorem k2_u32_max_add_sound (a c : BitVec 32)
+    (hbound : a.toNat + c.toNat ≤ 0xFFFFFFFF) :
+    (a + c).toNat = a.toNat + c.toNat := by
+  rw [BitVec.toNat_add]
+  exact Nat.mod_eq_of_lt (by omega)
+
+/-- **Main Affine Address Decomposition Theorem (`k2_emit_mem0_addr_val`)**:
+    When 32-bit range tracking proves `(base <<< s)` and `(base <<< s) + c` do not wrap
+    mod `2^32`, the hoisted 64-bit effective address `(zext(base) <<< s) + (zext(c) + zext(moff))`
+    is bit-identical to WebAssembly's `zext((base <<< s) + c) + zext(moff)`! -/
+theorem kova_tier2_affine_addr_no_wrap_equiv (base c moff : BitVec 32) (s : Nat)
+    (_hs : s ≤ 3)
+    (hsh : base.toNat ≤ (0xFFFFFFFF >>> s))
+    (hadd : (base.toNat <<< s) + c.toNat ≤ 0xFFFFFFFF) :
+    BitVec.zeroExtend 64 ((BitVec.shiftLeft base s) + c) + BitVec.zeroExtend 64 moff =
+    BitVec.shiftLeft (BitVec.zeroExtend 64 base) s +
+      (BitVec.zeroExtend 64 c + BitVec.zeroExtend 64 moff) := by
+  have ⟨hshEq, _⟩ := k2_u32_max_shl_sound base s hsh
+  have haddEq : ((BitVec.shiftLeft base s) + c).toNat = (base.toNat <<< s) + c.toNat := by
+    rw [k2_u32_max_add_sound _ c (by omega), hshEq]
+  apply BitVec.eq_of_toNat_eq
+  have hbase64 : (BitVec.zeroExtend 64 base).toNat = base.toNat := by
+    rw [BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth]
+    have := base.isLt; exact Nat.mod_eq_of_lt (by omega)
+  have hc64 : (BitVec.zeroExtend 64 c).toNat = c.toNat := by
+    rw [BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth]
+    have := c.isLt; exact Nat.mod_eq_of_lt (by omega)
+  have hm64 : (BitVec.zeroExtend 64 moff).toNat = moff.toNat := by
+    rw [BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth]
+    have := moff.isLt; exact Nat.mod_eq_of_lt (by omega)
+  have hlhs64 : (BitVec.zeroExtend 64 ((BitVec.shiftLeft base s) + c)).toNat =
+      (base.toNat <<< s) + c.toNat := by
+    rw [BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth, haddEq]
+    exact Nat.mod_eq_of_lt (by omega)
+  have hsh64 : (BitVec.shiftLeft (BitVec.zeroExtend 64 base) s).toNat = base.toNat <<< s := by
+    change ((BitVec.zeroExtend 64 base) <<< s).toNat = base.toNat <<< s
+    rw [BitVec.toNat_shiftLeft, hbase64]
+    have hlt64 : base.toNat <<< s < 2 ^ 64 := by
+      have : base.toNat <<< s ≤ 0xFFFFFFFF := by omega
+      omega
+    exact Nat.mod_eq_of_lt hlt64
+  simp only [BitVec.toNat_add, hlhs64, hc64, hm64, hsh64]
+  have hltL : (base.toNat <<< s) + c.toNat + moff.toNat < 2 ^ 64 := by
+    have : moff.toNat < 2 ^ 32 := moff.isLt
+    omega
+  have hltC : c.toNat + moff.toNat < 2 ^ 64 := by
+    have : c.toNat < 2 ^ 32 := c.isLt
+    have : moff.toNat < 2 ^ 32 := moff.isLt
+    omega
+  rw [Nat.mod_eq_of_lt hltL, Nat.mod_eq_of_lt hltC, Nat.mod_eq_of_lt (by omega)]
+  omega
+
+/-- **Negative Control 13 (`D-81` anti-vacuity)**:
+    Omitting the `base.toNat ≤ (0xFFFFFFFF >>> s)` guard breaks affine address decomposition:
+    for `base = 0x40000000`, `s = 2`, `c = 0`, `moff = 0`, Wasm32 wraps to `0#64`, whereas
+    unverified `zext(base) <<< 2` computes `0x100000000#64` (spurious 4 GiB OOB SIGSEGV!). -/
+theorem neg_ctrl_omit_u32_range_bound_breaks_affine_addr :
+    let base : BitVec 32 := 0x40000000#32
+    let c : BitVec 32 := 0#32
+    let moff : BitVec 32 := 0#32
+    BitVec.zeroExtend 64 ((BitVec.shiftLeft base 2) + c) + BitVec.zeroExtend 64 moff = 0#64 ∧
+    BitVec.shiftLeft (BitVec.zeroExtend 64 base) 2 +
+      (BitVec.zeroExtend 64 c + BitVec.zeroExtend 64 moff) = 0x100000000#64 ∧
+    BitVec.zeroExtend 64 ((BitVec.shiftLeft base 2) + c) + BitVec.zeroExtend 64 moff ≠
+      BitVec.shiftLeft (BitVec.zeroExtend 64 base) 2 +
+        (BitVec.zeroExtend 64 c + BitVec.zeroExtend 64 moff) := by
+  refine ⟨by rfl, by rfl, by decide⟩
+
+-- 15B. Direct Typed-SSA Global Promotion & Dirty-Flush Protocol Soundness
+--      (mirrors `k2_flush_dirty_globals`, `reload_globals_after_call`, and `dirty_gmask` in `kova_tier2*.taut`)
+
+abbrev GStore := Nat → BitVec 64
+
+inductive GStep where
+  | gGet (g : Nat)
+  | gSet (g : Nat) (v : BitVec 64)
+  | callMut (callee : GStore → GStore)
+  | memOp (oob : Bool)
+  | trap (code : TrapCode)
+  | ret
+
+structure GResult where
+  reads : List (BitVec 64)
+  store : GStore
+  trapped : Option TrapCode
+
+/-- Direct-memory (unpromoted) reference semantics for Wasm global operations. -/
+def runGlobalDirect (steps : List GStep) (mem : GStore) (reads : List (BitVec 64)) : GResult :=
+  match steps with
+  | [] => { reads := reads, store := mem, trapped := none }
+  | .gGet g :: rest => runGlobalDirect rest mem (reads ++ [mem g])
+  | .gSet g v :: rest => runGlobalDirect rest (fun k => if k = g then v else mem k) reads
+  | .callMut f :: rest => runGlobalDirect rest (f mem) reads
+  | .memOp oob :: rest =>
+    if oob then { reads := reads, store := mem, trapped := some .outOfBoundsMemoryAccess }
+    else runGlobalDirect rest mem reads
+  | .trap tc :: _ => { reads := reads, store := mem, trapped := some tc }
+  | .ret :: _ => { reads := reads, store := mem, trapped := none }
+
+/-- Flush all dirty promoted globals back to `mem` (`k2_flush_dirty_globals`). -/
+def flushDirtyGlobals (mem ssa : GStore) (dirty : Nat → Bool) : GStore :=
+  fun k => if dirty k then ssa k else mem k
+
+/-- Promoted SSA Global execution model mirroring `kova_tier2.taut`:
+    - `global.get`: 0-memory-op read from `ssa g`
+    - `global.set`: 0-memory-op update to `ssa g`, marks `dirty g = true`
+    - `call`: flush dirty globals, run callee on `mem`, reload `ssa := mem'`, clear `dirty`
+    - `memOp` / `trap` / `ret`: flush dirty globals before any fault/exit boundary! -/
+def runGlobalSsa (steps : List GStep) (mem ssa : GStore) (dirty : Nat → Bool)
+    (reads : List (BitVec 64)) : GResult :=
+  match steps with
+  | [] => { reads := reads, store := flushDirtyGlobals mem ssa dirty, trapped := none }
+  | .gGet g :: rest => runGlobalSsa rest mem ssa dirty (reads ++ [ssa g])
+  | .gSet g v :: rest =>
+    runGlobalSsa rest mem
+      (fun k => if k = g then v else ssa k)
+      (fun k => if k = g then true else dirty k)
+      reads
+  | .callMut f :: rest =>
+    let mem1 := flushDirtyGlobals mem ssa dirty
+    let mem2 := f mem1
+    runGlobalSsa rest mem2 mem2 (fun _ => false) reads
+  | .memOp oob :: rest =>
+    let mem1 := flushDirtyGlobals mem ssa dirty
+    if oob then { reads := reads, store := mem1, trapped := some .outOfBoundsMemoryAccess }
+    else runGlobalSsa rest mem1 ssa (fun _ => false) reads
+  | .trap tc :: _ =>
+    { reads := reads, store := flushDirtyGlobals mem ssa dirty, trapped := some tc }
+  | .ret :: _ =>
+    { reads := reads, store := flushDirtyGlobals mem ssa dirty, trapped := none }
+
+/-- Soundness invariant linking `(mem, ssa, dirty)` to the direct-memory global store `ref`:
+    1. `ssa` always equals `ref` (every promoted global holds the exact latest value);
+    2. For every clean global (`dirty k = false`), `mem k = ssa k`. -/
+def GlobalSsaInv (ref mem ssa : GStore) (dirty : Nat → Bool) : Prop :=
+  (∀ k, ssa k = ref k) ∧ (∀ k, dirty k = false → mem k = ssa k)
+
+theorem flushDirtyGlobals_eq_ref {ref mem ssa : GStore} {dirty : Nat → Bool}
+    (hinv : GlobalSsaInv ref mem ssa dirty) :
+    flushDirtyGlobals mem ssa dirty = ref := by
+  funext k
+  unfold flushDirtyGlobals
+  cases hd : dirty k
+  · simp [hinv.2 k hd, hinv.1 k]
+  · simp [hinv.1 k]
+
+/-- **Main Direct Typed-SSA Global Promotion Theorem (`kova_tier2_ssa_global_promotion_equiv`)**:
+    For EVERY trace of `global.get`, `global.set`, arbitrary mutating `call`s, faulting/non-faulting
+    `memOp`s, explicit `trap`s, and `ret`, Direct SSA Global Promotion produces the EXACT same
+    observable sequence of reads, trap outcome, and post-execution global store as direct memory! -/
+theorem kova_tier2_ssa_global_promotion_equiv (steps : List GStep)
+    (ref mem ssa : GStore) (dirty : Nat → Bool) (reads : List (BitVec 64))
+    (hinv : GlobalSsaInv ref mem ssa dirty) :
+    runGlobalSsa steps mem ssa dirty reads = runGlobalDirect steps ref reads := by
+  induction steps generalizing ref mem ssa dirty reads with
+  | nil =>
+    simp [runGlobalSsa, runGlobalDirect, flushDirtyGlobals_eq_ref hinv]
+  | cons st rest ih =>
+    cases st with
+    | gGet g =>
+      simp only [runGlobalSsa, runGlobalDirect, hinv.1 g]
+      exact ih ref mem ssa dirty (reads ++ [ref g]) hinv
+    | gSet g v =>
+      simp only [runGlobalSsa, runGlobalDirect]
+      apply ih (fun k => if k = g then v else ref k) mem
+        (fun k => if k = g then v else ssa k)
+        (fun k => if k = g then true else dirty k) reads
+      constructor
+      · intro k; by_cases hk : k = g <;> simp [hk, hinv.1 k]
+      · intro k hclean
+        by_cases hk : k = g
+        · simp [hk] at hclean
+        · simp only [hk, ite_false] at hclean ⊢
+          exact hinv.2 k hclean
+    | callMut f =>
+      simp only [runGlobalSsa, runGlobalDirect, flushDirtyGlobals_eq_ref hinv]
+      apply ih (f ref) (f ref) (f ref) (fun _ => false) reads
+      exact ⟨fun _ => rfl, fun _ _ => rfl⟩
+    | memOp oob =>
+      simp only [runGlobalSsa, runGlobalDirect, flushDirtyGlobals_eq_ref hinv]
+      cases oob
+      · simp only [Bool.false_eq_true, ite_false]
+        apply ih ref ref ssa (fun _ => false) reads
+        exact ⟨hinv.1, fun k _ => (hinv.1 k).symm⟩
+      · simp
+    | trap tc =>
+      simp [runGlobalSsa, runGlobalDirect, flushDirtyGlobals_eq_ref hinv]
+    | ret =>
+      simp [runGlobalSsa, runGlobalDirect, flushDirtyGlobals_eq_ref hinv]
+
+/-- Entry-point corollary: initializing `ssa := initStore` and `dirty := fun _ => false`
+    establishes `GlobalSsaInv`, guaranteeing exact equivalence on all traces! -/
+theorem kova_tier2_ssa_global_promotion_entry_equiv (steps : List GStep) (initStore : GStore) :
+    runGlobalSsa steps initStore initStore (fun _ => false) [] =
+    runGlobalDirect steps initStore [] :=
+  kova_tier2_ssa_global_promotion_equiv steps initStore initStore initStore (fun _ => false) []
+    ⟨fun _ => rfl, fun _ _ => rfl⟩
+
+/-- Buggy variant 1: omits dirty-global flush before explicit trap / hardware OOB memory trap. -/
+def runGlobalSsaBuggyNoTrapFlush (steps : List GStep) (mem ssa : GStore) (dirty : Nat → Bool)
+    (reads : List (BitVec 64)) : GResult :=
+  match steps with
+  | [] => { reads := reads, store := flushDirtyGlobals mem ssa dirty, trapped := none }
+  | .gGet g :: rest => runGlobalSsaBuggyNoTrapFlush rest mem ssa dirty (reads ++ [ssa g])
+  | .gSet g v :: rest =>
+    runGlobalSsaBuggyNoTrapFlush rest mem
+      (fun k => if k = g then v else ssa k)
+      (fun k => if k = g then true else dirty k)
+      reads
+  | .callMut f :: rest =>
+    let mem1 := flushDirtyGlobals mem ssa dirty
+    let mem2 := f mem1
+    runGlobalSsaBuggyNoTrapFlush rest mem2 mem2 (fun _ => false) reads
+  | .memOp oob :: rest =>
+    if oob then { reads := reads, store := mem, trapped := some .outOfBoundsMemoryAccess }
+    else runGlobalSsaBuggyNoTrapFlush rest mem ssa dirty reads
+  | .trap tc :: _ => { reads := reads, store := mem, trapped := some tc }
+  | .ret :: _ => { reads := reads, store := flushDirtyGlobals mem ssa dirty, trapped := none }
+
+/-- **Negative Control 14 (`D-81` anti-vacuity)**:
+    Omitting dirty-global flush before a trap (or hardware OOB memory access) loses the written
+    global value `999#64` (post-trap store still holds `0#64 ≠ 999#64`)! -/
+theorem neg_ctrl_omit_global_flush_before_trap_breaks_store :
+    let init : GStore := fun _ => 0#64
+    let trace : List GStep := [.gSet 0 999#64, .memOp true]
+    (runGlobalDirect trace init []).store 0 = 999#64 ∧
+    (runGlobalSsaBuggyNoTrapFlush trace init init (fun _ => false) []).store 0 = 0#64 ∧
+    (runGlobalDirect trace init []).store 0 ≠
+      (runGlobalSsaBuggyNoTrapFlush trace init init (fun _ => false) []).store 0 := by
+  refine ⟨by rfl, by rfl, by decide⟩
+
+/-- Buggy variant 2: omits SSA global reload after a mutating callee returns. -/
+def runGlobalSsaBuggyNoCallReload (steps : List GStep) (mem ssa : GStore) (dirty : Nat → Bool)
+    (reads : List (BitVec 64)) : GResult :=
+  match steps with
+  | [] => { reads := reads, store := flushDirtyGlobals mem ssa dirty, trapped := none }
+  | .gGet g :: rest => runGlobalSsaBuggyNoCallReload rest mem ssa dirty (reads ++ [ssa g])
+  | .gSet g v :: rest =>
+    runGlobalSsaBuggyNoCallReload rest mem
+      (fun k => if k = g then v else ssa k)
+      (fun k => if k = g then true else dirty k)
+      reads
+  | .callMut f :: rest =>
+    let mem1 := flushDirtyGlobals mem ssa dirty
+    let mem2 := f mem1
+    runGlobalSsaBuggyNoCallReload rest mem2 ssa (fun _ => false) reads
+  | .memOp oob :: rest =>
+    let mem1 := flushDirtyGlobals mem ssa dirty
+    if oob then { reads := reads, store := mem1, trapped := some .outOfBoundsMemoryAccess }
+    else runGlobalSsaBuggyNoCallReload rest mem1 ssa (fun _ => false) reads
+  | .trap tc :: _ =>
+    { reads := reads, store := flushDirtyGlobals mem ssa dirty, trapped := some tc }
+  | .ret :: _ =>
+    { reads := reads, store := flushDirtyGlobals mem ssa dirty, trapped := none }
+
+/-- **Negative Control 15 (`D-81` anti-vacuity)**:
+    Omitting SSA global reload after a call returns stale `10#64` instead of callee-mutated `77#64`! -/
+theorem neg_ctrl_omit_global_reload_after_call_breaks_get :
+    let init : GStore := fun _ => 10#64
+    let callee : GStore → GStore := fun m k => if k = 0 then 77#64 else m k
+    let trace : List GStep := [.callMut callee, .gGet 0, .ret]
+    (runGlobalDirect trace init []).reads = [77#64] ∧
+    (runGlobalSsaBuggyNoCallReload trace init init (fun _ => false) []).reads = [10#64] ∧
+    (runGlobalDirect trace init []).reads ≠
+      (runGlobalSsaBuggyNoCallReload trace init init (fun _ => false) []).reads := by
+  refine ⟨by rfl, by rfl, by decide⟩
+
+-- 15C. Direct Typed `v128.bitselect` Argument-Order Soundness
+--      (mirrors `k2_emit_simd_op` sub == 82 in `kova_tier2_simd.taut`)
+
+def wasmV128Bitselect (v1 v2 mask : BitVec 128) : BitVec 128 :=
+  (v1 &&& mask) ||| (v2 &&& ~~~mask)
+
+def kovaV128Bitselect (mask v1 v2 : BitVec 128) : BitVec 128 :=
+  (mask &&& v1) ||| (~~~mask &&& v2)
+
+/-- **Direct `v128.bitselect` Lowering Equivalence**:
+    Passing `[c, v1, v2]` to Kova `K_INTRIN_V128_BITSELECT` is bit-identical to Wasm
+    `v128.bitselect(v1, v2, c)` for ALL 128-bit vectors! -/
+theorem kova_tier2_v128_bitselect_arg_order_equiv (v1 v2 c : BitVec 128) :
+    kovaV128Bitselect c v1 v2 = wasmV128Bitselect v1 v2 c := by
+  unfold kovaV128Bitselect wasmV128Bitselect
+  rw [BitVec.and_comm c v1, BitVec.and_comm (~~~c) v2]
+
+/-- **Negative Control 16 (`D-81` anti-vacuity)**:
+    Passing Wasm operand order `[v1, v2, c]` unswapped to `K_INTRIN_V128_BITSELECT` breaks equivalence! -/
+theorem neg_ctrl_wrong_bitselect_arg_order_breaks_equiv :
+    let v1 : BitVec 128 := 0x0000000000000000000000000000000F#128
+    let v2 : BitVec 128 := 0x000000000000000000000000000000F0#128
+    let c  : BitVec 128 := 0x00000000000000000000000000000000#128
+    wasmV128Bitselect v1 v2 c = v2 ∧
+    kovaV128Bitselect v1 v2 c = 0#128 ∧
+    kovaV128Bitselect v1 v2 c ≠ wasmV128Bitselect v1 v2 c := by
+  refine ⟨by rfl, by rfl, by decide⟩
+
 end WasmInterpJitEquiv
