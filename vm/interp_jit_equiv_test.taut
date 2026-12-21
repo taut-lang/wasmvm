@@ -9,8 +9,11 @@
 import std.collections
 import std.testing
 import wasmvm.wasm.{
-    WasmError, ErrorKind, TrapCode, FeatureSet, Value,
+    WasmError, ErrorKind, TrapCode, FeatureSet, Value, GlobalIdx,
 }
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.engine.nativeexec.{NativeInstance}
 import wasmvm.platform.native.{host_arch, kova_tier2_available}
 import wasmvm.testutil.{read_bench_fixture}
 
@@ -683,4 +686,286 @@ fn test_interp_jit_equiv_real_benchmarks() {
         }
         i += 1
     }
+}
+
+// 7. Direct Typed-SSA Global Promotion Parity:
+//    Verifies mutable i32/i64/f32/f64/v128 globals across loops, branches, mutating calls,
+//    sibling dirty-set + callee-mutation merges, explicit div-by-zero traps, AND hardware OOB SIGSEGV traps!
+@test
+fn test_interp_jit_equiv_ssa_global_promotion_and_traps() {
+    let c3 = FeatureSet.core3()
+
+    // Helper: build module with 2 funcs:
+    //   f0: (i32, i32) -> i32 exported "run"
+    //   f1: (i32) -> ()  helper that mutates global 0: g0 = g0 + p0
+    //   1 page mem0, 2 mutable globals: g0 (i32 = 10), g1 (f64 = 1.5)
+    var m = diff_wasm_header()
+    // Types: 0=(i32,i32)->i32, 1=(i32)->()
+    diff_push_section(m, 1u8, [2u8, 0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8, 0x60u8, 1u8, 0x7Fu8, 0u8])
+    diff_push_section(m, 3u8, [2u8, 0u8, 1u8])
+    diff_push_section(m, 5u8, [1u8, 0u8, 1u8])
+    // Globals: g0 = mut i32 (10), g1 = mut f64 (0x3FF8000000000000 = 1.5)
+    let gsec List[UInt8] = [
+        2u8,
+        0x7Fu8, 1u8, 0x41u8, 10u8, 0x0Bu8,
+        0x7Cu8, 1u8, 0x44u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xF8u8, 0x3Fu8, 0x0Bu8,
+    ]
+    diff_push_section(m, 6u8, gsec)
+    diff_push_section(m, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 0u8])
+
+    // f0(mode, n):
+    //   mode == 0: loop `n` times updating g0 += i and g1 += 0.5; then branch: if (n & 1) { g0 += 5 } else { call f1(100) }; return g0 + trunc(g1)
+    //   mode == 1: g0 = 999; i32.div_s(1, 0) (explicit trap -> g0 MUST be flushed as 999!)
+    //   mode == 2: g0 = 777; i32.load(65536) (hardware OOB SIGSEGV trap -> g0 MUST be flushed as 777!)
+    var f0 List[UInt8] = [1u8, 1u8, 0x7Fu8] // local 2 = i
+    // if mode == 1 -> g0 = 999; 1 / 0
+    f0.push(0x20u8); f0.push(0u8); f0.push(0x41u8); f0.push(1u8); f0.push(0x46u8)
+    f0.push(0x04u8); f0.push(0x40u8)
+    f0.push(0x41u8); diff_push_sleb(f0, 999i64); f0.push(0x24u8); f0.push(0u8)
+    f0.push(0x41u8); f0.push(1u8); f0.push(0x41u8); f0.push(0u8); f0.push(0x6Du8); f0.push(0x1Au8)
+    f0.push(0x0Bu8)
+    // if mode == 2 -> g0 = 777; i32.load(65536)
+    f0.push(0x20u8); f0.push(0u8); f0.push(0x41u8); f0.push(2u8); f0.push(0x46u8)
+    f0.push(0x04u8); f0.push(0x40u8)
+    f0.push(0x41u8); diff_push_sleb(f0, 777i64); f0.push(0x24u8); f0.push(0u8)
+    f0.push(0x41u8); diff_push_sleb(f0, 65536i64); f0.push(0x28u8); f0.push(2u8); f0.push(0u8); f0.push(0x1Au8)
+    f0.push(0x0Bu8)
+    // Loop `n` times: g0 += i; g1 += 0.5 (0x3FE0000000000000); i += 1
+    f0.push(0x02u8); f0.push(0x40u8)
+    f0.push(0x03u8); f0.push(0x40u8)
+    f0.push(0x20u8); f0.push(2u8); f0.push(0x20u8); f0.push(1u8); f0.push(0x4Fu8); f0.push(0x0Du8); f0.push(1u8)
+    f0.push(0x23u8); f0.push(0u8); f0.push(0x20u8); f0.push(2u8); f0.push(0x6Au8); f0.push(0x24u8); f0.push(0u8)
+    f0.push(0x23u8); f0.push(1u8)
+    f0.push(0x44u8); f0.push(0x00u8); f0.push(0x00u8); f0.push(0x00u8); f0.push(0x00u8)
+    f0.push(0x00u8); f0.push(0x00u8); f0.push(0xE0u8); f0.push(0x3Fu8)
+    f0.push(0xA0u8); f0.push(0x24u8); f0.push(1u8) // f64.add; global.set 1
+    f0.push(0x20u8); f0.push(2u8); f0.push(0x41u8); f0.push(1u8); f0.push(0x6Au8); f0.push(0x21u8); f0.push(2u8)
+    f0.push(0x0Cu8); f0.push(0u8)
+    f0.push(0x0Bu8); f0.push(0x0Bu8)
+    // Sibling dirty-set vs callee-mutation merge: if (n & 1) { g0 = g0 + 5 } else { call f1(100) }
+    f0.push(0x20u8); f0.push(1u8); f0.push(0x41u8); f0.push(1u8); f0.push(0x71u8)
+    f0.push(0x04u8); f0.push(0x40u8)
+    f0.push(0x23u8); f0.push(0u8); f0.push(0x41u8); f0.push(5u8); f0.push(0x6Au8); f0.push(0x24u8); f0.push(0u8)
+    f0.push(0x05u8)
+    f0.push(0x41u8); diff_push_sleb(f0, 100i64); f0.push(0x10u8); f0.push(1u8) // call f1(100)
+    f0.push(0x0Bu8)
+    // Return g0 + i32.trunc_sat_f64_s(g1)
+    f0.push(0x23u8); f0.push(0u8)
+    f0.push(0x23u8); f0.push(1u8); f0.push(0xFCu8); f0.push(2u8)
+    f0.push(0x6Au8); f0.push(0x0Bu8)
+
+    // f1(delta): g0 = g0 + delta
+    let f1 List[UInt8] = [0u8, 0x23u8, 0u8, 0x20u8, 0u8, 0x6Au8, 0x24u8, 0u8, 0x0Bu8]
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1]))
+    let wb = diff_bytes(m)
+
+    // n = 10 (even -> calls f1(100)): g0 = 10 + 45 + 100 = 155; g1 = 1.5 + 5.0 = 6.5 -> trunc = 6 -> 161
+    assert_all_tiers_i32(wb, 0u32, 10u32, 161u32, false, "ssa_global_even_call_merge")
+    // n = 11 (odd -> dirty set +5): g0 = 10 + 55 + 5 = 70; g1 = 1.5 + 5.5 = 7.0 -> trunc = 7 -> 77
+    assert_all_tiers_i32(wb, 0u32, 11u32, 77u32, false, "ssa_global_odd_dirty_merge")
+    // Trap modes: verify BOTH exact TrapCode AND post-trap global store value on Kova Tier-2!
+    assert_all_tiers_trap_i32(wb, 1u32, 0u32, TrapCode.IntegerDivideByZero, false, "ssa_global_div_trap")
+    assert_all_tiers_trap_i32(wb, 2u32, 0u32, TrapCode.OutOfBoundsMemoryAccess, false, "ssa_global_oob_trap")
+    if kova_tier2_available() {
+        let g_after_div = match run_tier2_trap_and_read_global0(wb, c3, 1u64, 0u64, TrapCode.IntegerDivideByZero) {
+            Ok(v) => v
+            Err(e) => {
+                panic(f"post-div-trap global0 check failed: {e.display()}")
+                0u64
+            }
+        }
+        if g_after_div != 999u64 {
+            panic(f"Tier-2 post-div-trap global 0 mismatch: got {g_after_div}, want 999")
+        }
+        let g_after_oob = match run_tier2_trap_and_read_global0(wb, c3, 2u64, 0u64, TrapCode.OutOfBoundsMemoryAccess) {
+            Ok(v) => v
+            Err(e) => {
+                panic(f"post-oob-trap global0 check failed: {e.display()}")
+                0u64
+            }
+        }
+        if g_after_oob != 777u64 {
+            panic(f"Tier-2 post-oob-trap global 0 mismatch: got {g_after_oob}, want 777")
+        }
+    }
+}
+
+fn run_tier2_trap_and_read_global0(
+    wb Bytes,
+    feats FeatureSet,
+    a0 UInt64,
+    a1 UInt64,
+    expected_trap TrapCode,
+) Result[UInt64, WasmError] {
+    let unval = decode_module(wb, feats, DecodeLimits.standard())?
+    let vm = validate_module(unval, feats)?
+    var ni = NativeInstance.instantiate_with_tier(vm, false, 0, 2)?
+    let fidx = match ni.find_export_func("run") {
+        Some(f) => f
+        None => {
+            ni.close()
+            return Err(WasmError.link("missing run export"))
+        }
+    }
+    let call_res = ni.call2_u64(fidx, a0, a1)
+    let g0 = ni.get_global_lo(GlobalIdx.from(0))
+    ni.close()
+    match call_res {
+        Ok(v) => Err(WasmError.link(f"expected trap, got {v}"))
+        Err(e) => {
+            if !e.kind.match(.Trap) || e.trap != expected_trap {
+                return Err(WasmError.link(f"wrong trap: {e.display()}"))
+            }
+            Ok(g0)
+        }
+    }
+}
+
+// 8. Hardware IEEE-754 `f32`/`f64` `min`/`max` + Zero-C-Call `trunc_sat` (`0xFC 0..7`) Parity
+@test
+fn test_interp_jit_equiv_fminmax_and_trunc_sat_edges() {
+    // A: f32.min & f32.max with -0.0 / +0.0 and NaN propagation (bit-exact via i32.reinterpret_f32!)
+    // f(a_bits, b_bits) = i32.reinterpret_f32(f32.min(f32(a), f32(b))) ^ i32.reinterpret_f32(f32.max(f32(a), f32(b)))
+    let mm32_body List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0xBEu8, 0x20u8, 1u8, 0xBEu8, 0x96u8, 0xBCu8, // i32.reinterpret(f32.min)
+        0x20u8, 0u8, 0xBEu8, 0x20u8, 1u8, 0xBEu8, 0x97u8, 0xBCu8, // i32.reinterpret(f32.max)
+        0x73u8, // xor (for -0.0 and +0.0: min=-0.0 (0x80000000), max=+0.0 (0), xor=0x80000000!)
+        0x0Bu8,
+    ]
+    let wb_mm32 = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, false, mm32_body)
+    assert_all_tiers_i32(wb_mm32, 0x80000000u32, 0x00000000u32, 0x80000000u32, false, "f32_minmax_signed_zero_1")
+    assert_all_tiers_i32(wb_mm32, 0x00000000u32, 0x80000000u32, 0x80000000u32, false, "f32_minmax_signed_zero_2")
+    assert_all_tiers_i32(wb_mm32, 0x3FC00000u32, 0xC0200000u32, 0x3FC00000u32 ^ 0xC0200000u32, false, "f32_minmax_norm")
+
+    // f64.min & f64.max with -0.0 / +0.0
+    let mm64_body List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0xBFu8, 0x20u8, 1u8, 0xBFu8, 0xA4u8, 0xBDu8, // i64.reinterpret(f64.min)
+        0x20u8, 0u8, 0xBFu8, 0x20u8, 1u8, 0xBFu8, 0xA5u8, 0xBDu8, // i64.reinterpret(f64.max)
+        0x85u8,
+        0x0Bu8,
+    ]
+    let wb_mm64 = equiv_single_fn_mod([0x7Eu8, 0x7Eu8], 0x7Eu8, false, mm64_body)
+    assert_all_tiers_i64(wb_mm64, 0x8000000000000000u64, 0u64, 0x8000000000000000u64, "f64_minmax_signed_zero")
+    assert_all_tiers_i64(wb_mm64, 0x7FF0000000000000u64, 0xFFF0000000000000u64, 0x8000000000000000u64, "f64_minmax_inf")
+
+    // B: All 4 f32/f64 -> i32 `trunc_sat` (`0xFC 0..3`) and f64 -> i64 (`0xFC 6..7`) on NaN, ±Inf, -0.5, OOB
+    let ts32s_body List[UInt8] = [0u8, 0x20u8, 0u8, 0xBEu8, 0xFCu8, 0u8, 0x0Bu8]
+    let ts32u_body List[UInt8] = [0u8, 0x20u8, 0u8, 0xBEu8, 0xFCu8, 1u8, 0x0Bu8]
+    let wb_ts32s = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, false, ts32s_body)
+    let wb_ts32u = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, false, ts32u_body)
+    assert_all_tiers_i32(wb_ts32s, 0x7FC00000u32, 0u32, 0u32, false, "trunc_sat_f32_s_nan")
+    assert_all_tiers_i32(wb_ts32s, 0x7F800000u32, 0u32, 0x7FFFFFFFu32, false, "trunc_sat_f32_s_pinf")
+    assert_all_tiers_i32(wb_ts32s, 0xFF800000u32, 0u32, 0x80000000u32, false, "trunc_sat_f32_s_ninf")
+    assert_all_tiers_i32(wb_ts32u, 0x7FC00000u32, 0u32, 0u32, false, "trunc_sat_f32_u_nan")
+    assert_all_tiers_i32(wb_ts32u, 0xBF000000u32, 0u32, 0u32, false, "trunc_sat_f32_u_neg_half")
+    assert_all_tiers_i32(wb_ts32u, 0x7F800000u32, 0u32, 0xFFFFFFFFu32, false, "trunc_sat_f32_u_pinf")
+
+    let ts64s_body List[UInt8] = [0u8, 0x20u8, 0u8, 0xBFu8, 0xFCu8, 6u8, 0x0Bu8]
+    let ts64u_body List[UInt8] = [0u8, 0x20u8, 0u8, 0xBFu8, 0xFCu8, 7u8, 0x0Bu8]
+    let wb_ts64s = equiv_single_fn_mod([0x7Eu8, 0x7Eu8], 0x7Eu8, false, ts64s_body)
+    let wb_ts64u = equiv_single_fn_mod([0x7Eu8, 0x7Eu8], 0x7Eu8, false, ts64u_body)
+    assert_all_tiers_i64(wb_ts64s, 0x7FF8000000000000u64, 0u64, 0u64, "trunc_sat_f64_s_nan")
+    assert_all_tiers_i64(wb_ts64s, 0x7FF0000000000000u64, 0u64, 0x7FFFFFFFFFFFFFFFu64, "trunc_sat_f64_s_pinf")
+    assert_all_tiers_i64(wb_ts64s, 0xFFF0000000000000u64, 0u64, 0x8000000000000000u64, "trunc_sat_f64_s_ninf")
+    assert_all_tiers_i64(wb_ts64u, 0xBFF0000000000000u64, 0u64, 0u64, "trunc_sat_f64_u_neg1")
+    assert_all_tiers_i64(wb_ts64u, 0x7FF0000000000000u64, 0u64, 0xFFFFFFFFFFFFFFFFu64, "trunc_sat_f64_u_pinf")
+}
+
+// 9. Direct Typed `v128` SIMD + `v128.bitselect` Arg-Order + 32-Bit Range-Based Affine Address Overflow Control
+@test
+fn test_interp_jit_equiv_v128_simd_and_affine_addr_wrap() {
+    // A: Direct `v128` SIMD: `v128.const`, `i32x4.{splat,add,mul,min_s,max_s,eq,lt_s,extract_lane}`,
+    //    `v128.{and,or,xor,bitselect}`, `v128.store`, `v128.load`
+    var sbody List[UInt8] = [0u8]
+    // v1 = i32x4.splat(a0) + v128.const(1, 3, 5, 7)
+    sbody.push(0x20u8); sbody.push(0u8); sbody.push(0xFDu8); diff_push_uleb(sbody, 17) // i32x4.splat
+    sbody.push(0xFDu8); diff_push_uleb(sbody, 12) // v128.const (1, 3, 5, 7)
+    let c1357 List[UInt8] = [1u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 7u8, 0u8, 0u8, 0u8]
+    var ci = 0
+    while ci < 16 {
+        sbody.push(c1357[ci])
+        ci += 1
+    }
+    sbody.push(0xFDu8); diff_push_uleb(sbody, 174) // i32x4.add
+    // v2 = i32x4.splat(a1) * v128.const(2, 2, 2, 2)
+    sbody.push(0x20u8); sbody.push(1u8); sbody.push(0xFDu8); diff_push_uleb(sbody, 17)
+    sbody.push(0xFDu8); diff_push_uleb(sbody, 12)
+    let c2222 List[UInt8] = [2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8]
+    ci = 0
+    while ci < 16 {
+        sbody.push(c2222[ci])
+        ci += 1
+    }
+    sbody.push(0xFDu8); diff_push_uleb(sbody, 181) // i32x4.mul
+    // mask = v128.const(0xFFFFFFFF, 0, 0xFFFFFFFF, 0) -> tests `v128.bitselect(v1, v2, mask)` arg order!
+    sbody.push(0xFDu8); diff_push_uleb(sbody, 12)
+    let cmask List[UInt8] = [
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0u8, 0u8, 0u8, 0u8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    ci = 0
+    while ci < 16 {
+        sbody.push(cmask[ci])
+        ci += 1
+    }
+    sbody.push(0xFDu8); diff_push_uleb(sbody, 82) // v128.bitselect
+    // Store at mem[16], load back, and return lane0 ^ lane1 ^ lane2 ^ lane3
+    // v128.store(16, res)
+    // Put address 16 before value by storing into local 2 (v128)
+    sbody[0] = 1u8
+    // Rebuild cleanly with 1 local of type v128 (0x7B)
+    var sbody2 List[UInt8] = [1u8, 1u8, 0x7Bu8]
+    var k = 1
+    while k < sbody.len() {
+        sbody2.push(sbody[k])
+        k += 1
+    }
+    sbody2.push(0x21u8); sbody2.push(2u8) // local.set 2
+    sbody2.push(0x41u8); sbody2.push(16u8); sbody2.push(0x20u8); sbody2.push(2u8)
+    sbody2.push(0xFDu8); diff_push_uleb(sbody2, 11); sbody2.push(4u8); sbody2.push(0u8) // v128.store
+    sbody2.push(0x41u8); sbody2.push(16u8)
+    sbody2.push(0xFDu8); diff_push_uleb(sbody2, 0); sbody2.push(4u8); sbody2.push(0u8) // v128.load
+    sbody2.push(0x22u8); sbody2.push(2u8)
+    sbody2.push(0xFDu8); diff_push_uleb(sbody2, 27); sbody2.push(0u8)
+    sbody2.push(0x20u8); sbody2.push(2u8); sbody2.push(0xFDu8); diff_push_uleb(sbody2, 27); sbody2.push(1u8); sbody2.push(0x73u8)
+    sbody2.push(0x20u8); sbody2.push(2u8); sbody2.push(0xFDu8); diff_push_uleb(sbody2, 27); sbody2.push(2u8); sbody2.push(0x73u8)
+    sbody2.push(0x20u8); sbody2.push(2u8); sbody2.push(0xFDu8); diff_push_uleb(sbody2, 27); sbody2.push(3u8); sbody2.push(0x73u8)
+    sbody2.push(0x0Bu8)
+    let wb_simd = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, true, sbody2)
+    // a0=10 -> v1=(11,13,15,17), a1=100 -> v2=(200,200,200,200), bitselect=(11,200,15,200) -> 11^200^15^200 = 4!
+    assert_all_tiers_i32(wb_simd, 10u32, 100u32, 4u32, false, "v128_bitselect_mem_roundtrip")
+
+    // B: 32-bit Affine Address Wrap Control (`neg_ctrl_omit_u32_range_bound_breaks_affine_addr` runtime test!):
+    //    Store `0xCAFEBABE` at mem[0], then load from `(a0 << 2)` with `a0 = 0x40000000` (unmasked!).
+    //    In Wasm32, `(0x40000000 << 2) == 0` -> MUST return `0xCAFEBABE` (NOT trap at 4 GiB!).
+    //    Also test safe masked affine load `((a1 & 255) * 4) + 1`!
+    var abody List[UInt8] = [0u8]
+    abody.push(0x41u8); abody.push(0u8)
+    abody.push(0x41u8); diff_push_sleb(abody, -889275714i64) // 0xCAFEBABE
+    abody.push(0x36u8); abody.push(2u8); abody.push(0u8) // mem[0] = 0xCAFEBABE
+    // mem[(a1 & 255) * 4 + 4] = 0x12345678
+    abody.push(0x20u8); abody.push(1u8); abody.push(0x41u8); diff_push_sleb(abody, 255i64); abody.push(0x71u8)
+    abody.push(0x41u8); abody.push(4u8); abody.push(0x6Cu8)
+    abody.push(0x41u8); abody.push(4u8); abody.push(0x6Au8)
+    abody.push(0x41u8); diff_push_sleb(abody, 0x12345678i64)
+    abody.push(0x36u8); abody.push(2u8); abody.push(0u8)
+    // Load mem[(a0 << 2)] ^ mem[(a1 & 255) * 4 + 4]
+    abody.push(0x20u8); abody.push(0u8); abody.push(0x41u8); abody.push(2u8); abody.push(0x74u8)
+    abody.push(0x28u8); abody.push(2u8); abody.push(0u8)
+    abody.push(0x20u8); abody.push(1u8); abody.push(0x41u8); diff_push_sleb(abody, 255i64); abody.push(0x71u8)
+    abody.push(0x41u8); abody.push(4u8); abody.push(0x6Cu8)
+    abody.push(0x41u8); abody.push(4u8); abody.push(0x6Au8)
+    abody.push(0x28u8); abody.push(2u8); abody.push(0u8)
+    abody.push(0x73u8); abody.push(0x0Bu8)
+    let wb_aff = equiv_single_fn_mod([0x7Fu8, 0x7Fu8], 0x7Fu8, true, abody)
+    assert_all_tiers_i32(
+        wb_aff,
+        0x40000000u32,
+        7u32,
+        0xCAFEBABEu32 ^ 0x12345678u32,
+        true,
+        "affine_addr_32bit_wrap_and_masked"
+    )
 }

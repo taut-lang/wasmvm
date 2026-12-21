@@ -1,0 +1,261 @@
+// Pure-Taut Tier-2 Direct Typed `v128` SIMD Lowering into Kova `.kbc` v1 SSA IR (`K_TY_V128`).
+// Pre-materializes loop-invariant `v128.const` pool values once in the entry block and lowers
+// Kova-supported 128-bit SIMD memory, splat, extract, bitwise, bitselect, i32x4, i64x2, f32x4,
+// and f64x2 operations directly to typed SSA vectors (failing closed to Tier-1 NEON on others).
+
+import std.collections
+import taut_kit.kova_sdk as ksdk
+import wasmvm.wasm.{WasmError}
+import wasmvm.core.module.{ValidatedFunc, OP_BASE_FD}
+
+// Pre-materialize every `v128.const` used by `vf` once in the entry block (`bb0`), so loops see
+// zero-cost invariant SSA vector registers and `OP_STACK_SLOT` stays strictly in `bb0`!
+pure fn k2_build_v128_const_pool(
+    inout fb ksdk.KbcBuilder,
+    vf ValidatedFunc,
+    allow_v128 Bool,
+) List[Int] {
+    var out List[Int] = []
+    if !allow_v128 { return out }
+    let n = vf.body.v128_lo.len()
+    if n <= 0 { return out }
+
+    // Check which pool indices are actually referenced by `v128.const` (sub == 12).
+    let op_vconst = ((OP_BASE_FD.as(Int)) + 12).as(UInt16)
+    var used = List.filled(n, false)
+    var any_general = false
+    let code = vf.body.code
+    var pc = 0
+    while pc < code.len() {
+        if code[pc].op == op_vconst {
+            let idx = code[pc].imm_a.as(Int)
+            if idx >= 0 && idx < n && !used[idx] {
+                used[idx] = true
+                let lo = vf.body.v128_lo[idx]
+                let hi = vf.body.v128_hi[idx]
+                if lo != hi {
+                    any_general = true
+                }
+            }
+        }
+        pc += 1
+    }
+
+    var scratch_slot = -1
+    if any_general {
+        scratch_slot = fb.stack_slot(16, 16)
+    }
+
+    var i = 0
+    while i < n {
+        if !used[i] {
+            out.push(-1)
+            i += 1
+            continue
+        }
+        let lo = vf.body.v128_lo[i]
+        let hi = vf.body.v128_hi[i]
+        if lo == 0u64 && hi == 0u64 {
+            let z32 = fb.const_int(ksdk.K_TY_I32, 0u64)
+            out.push(fb.emit_v128_splat_i32(z32))
+        } else if lo == hi {
+            let lo32 = lo & 0xFFFFFFFFu64
+            let hi32 = (lo >> 32u64) & 0xFFFFFFFFu64
+            if lo32 == hi32 {
+                let c32 = fb.const_int(ksdk.K_TY_I32, lo32)
+                out.push(fb.emit_v128_splat_i32(c32))
+            } else {
+                let c64 = fb.const_int(ksdk.K_TY_I64, lo)
+                out.push(fb.emit_intrin(ksdk.K_INTRIN_V128_SPLAT_I64, ksdk.K_TY_V128, [c64]))
+            }
+        } else {
+            let c_lo = fb.const_int(ksdk.K_TY_I64, lo)
+            let c_hi = fb.const_int(ksdk.K_TY_I64, hi)
+            fb.store_ty(scratch_slot, c_lo, 8)
+            let hi_p = fb.ptr_add_off(scratch_slot, 8)
+            fb.store_ty(hi_p, c_hi, 8)
+            out.push(fb.emit_v128_load(scratch_slot))
+        }
+        i += 1
+    }
+    out
+}
+
+pure fn k2_emit_simd_op(
+    inout fb ksdk.KbcBuilder,
+    entry_ctx Int,
+    entry_m0 Int,
+    op UInt16,
+    imm_a Int64,
+    imm_b Int64,
+    v128_consts List[Int],
+    gslots List[Int],
+    glob_tys List[Int],
+    cur_globals List[Int],
+    inout dirty_gmask UInt64,
+    inout stk List[K2Val],
+) Result[Int, WasmError] {
+    let sub = (op.as(Int)) - (OP_BASE_FD.as(Int))
+
+    // 1. v128.load (0) / v128.store (11)
+    if sub == 0 {
+        let midx = ((imm_b >> 8) & 0xFFFFFFFFi64).as(Int)
+        if midx != 0 { return Err(WasmError.native_unavailable("Kova Tier-2 multi-memory v128.load")) }
+        k2_flush_dirty_globals(fb, entry_ctx, gslots, glob_tys, cur_globals, dirty_gmask)
+        let a = pop_k2(stk)
+        let ptr = k2_emit_mem0_addr_val(fb, entry_m0, a, imm_a.wrapping_as(UInt64), 16)
+        stk.push(K2Val { vid = fb.emit_v128_load(ptr), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 11 {
+        let midx = ((imm_b >> 8) & 0xFFFFFFFFi64).as(Int)
+        if midx != 0 { return Err(WasmError.native_unavailable("Kova Tier-2 multi-memory v128.store")) }
+        k2_flush_dirty_globals(fb, entry_ctx, gslots, glob_tys, cur_globals, dirty_gmask)
+        let val = pop_k2(stk)
+        let a = pop_k2(stk)
+        let ptr = k2_emit_mem0_addr_val(fb, entry_m0, a, imm_a.wrapping_as(UInt64), 16)
+        fb.emit_v128_store(ptr, val.vid)
+        return Ok(1)
+    }
+
+    // 2. v128.const (12) — zero-instruction entry-hoisted SSA vector!
+    if sub == 12 {
+        let idx = imm_a.as(Int)
+        if idx < 0 || idx >= v128_consts.len() || v128_consts[idx] < 0 {
+            return Err(WasmError.native_unavailable("Kova Tier-2 invalid v128.const index"))
+        }
+        stk.push(K2Val { vid = v128_consts[idx], ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+
+    // 3. Splats: i8x16 (15), i32x4 (17), i64x2 (18), f64x2 (20)
+    if sub == 15 {
+        let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_intrin(ksdk.K_INTRIN_V128_SPLAT_I8, ksdk.K_TY_V128, [a.vid]), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 17 {
+        let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_v128_splat_i32(a.vid), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 18 {
+        let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_intrin(ksdk.K_INTRIN_V128_SPLAT_I64, ksdk.K_TY_V128, [a.vid]), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 20 {
+        let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_v128_splat_f64(a.vid), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+
+    // 4. i32x4.extract_lane (27)
+    if sub == 27 {
+        let lane = imm_a.as(Int)
+        if lane < 0 || lane > 3 { return Err(WasmError.native_unavailable("invalid i32x4 lane")) }
+        let v = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_v128_extract_i32(v.vid, lane), ty = ksdk.K_TY_I32 })
+        return Ok(1)
+    }
+
+    // 5. Bitwise & bitselect: and (78), or (80), xor (81), bitselect (82)
+    if sub == 78 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_intrin(ksdk.K_INTRIN_V128_AND, ksdk.K_TY_V128, [a.vid, b.vid]), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 80 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_intrin(ksdk.K_INTRIN_V128_OR, ksdk.K_TY_V128, [a.vid, b.vid]), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 81 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_intrin(ksdk.K_INTRIN_V128_XOR, ksdk.K_TY_V128, [a.vid, b.vid]), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 82 {
+        // Wasm pops `[v1, v2, c]` -> `(v1 & c) | (v2 & ~c)`; Kova `V128_BITSELECT(mask, v1, v2)` puts `c` first!
+        let c = pop_k2(stk); let v2 = pop_k2(stk); let v1 = pop_k2(stk)
+        let rv = fb.emit_intrin(ksdk.K_INTRIN_V128_BITSELECT, ksdk.K_TY_V128, [c.vid, v1.vid, v2.vid])
+        stk.push(K2Val { vid = rv, ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+
+    // 6. i32x4 comparisons & arithmetic: eq (55), lt_s (57), gt_s (59), add (174), sub (177), mul (181), min_s (182), max_s (184)
+    if sub == 55 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_intrin(ksdk.K_INTRIN_V128_CMPEQ_I32, ksdk.K_TY_V128, [a.vid, b.vid]), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 57 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_intrin(ksdk.K_INTRIN_V128_CMPGT_I32, ksdk.K_TY_V128, [b.vid, a.vid]), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 59 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_intrin(ksdk.K_INTRIN_V128_CMPGT_I32, ksdk.K_TY_V128, [a.vid, b.vid]), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 174 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_v128_add_i32(a.vid, b.vid), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 177 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_intrin(ksdk.K_INTRIN_V128_SUB_I32, ksdk.K_TY_V128, [a.vid, b.vid]), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 181 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_v128_mul_i32(a.vid, b.vid), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 182 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_intrin(ksdk.K_INTRIN_V128_SMIN_I32, ksdk.K_TY_V128, [a.vid, b.vid]), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 184 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_intrin(ksdk.K_INTRIN_V128_SMAX_I32, ksdk.K_TY_V128, [a.vid, b.vid]), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+
+    // 7. i64x2.add (206), f32x4.add (228) / mul (230), f64x2.add (240) / sub (241) / mul (242)
+    if sub == 206 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_intrin(ksdk.K_INTRIN_V128_ADD_I64, ksdk.K_TY_V128, [a.vid, b.vid]), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 228 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_binop(ksdk.K_OP_V128_ADD_F32, ksdk.K_TY_V128, a.vid, b.vid), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 230 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_intrin(ksdk.K_INTRIN_V128_MUL_F32, ksdk.K_TY_V128, [a.vid, b.vid]), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 240 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_v128_add_f64(a.vid, b.vid), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 241 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_v128_sub_f64(a.vid, b.vid), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 242 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        stk.push(K2Val { vid = fb.emit_v128_mul_f64(a.vid, b.vid), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+
+    Err(WasmError.native_unavailable(f"Kova Tier-2 unsupported SIMD opcode 0xFD:{sub}"))
+}
