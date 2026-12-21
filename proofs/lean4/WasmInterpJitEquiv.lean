@@ -6684,4 +6684,296 @@ theorem neg_ctrl_wrong_bitselect_arg_order_breaks_equiv :
     kovaV128Bitselect v1 v2 c ≠ wasmV128Bitselect v1 v2 c := by
   refine ⟨by rfl, by rfl, by decide⟩
 
+-- =========================================================================
+-- 16. Complete Hardware `v128` SIMD & 64-Bit SWAR Lowering Soundness +
+--     Negative Controls (`kova_tier2_simd.taut`, `kova_tier2_simd_lanes.taut`)
+--     (`D-81`: 0 `sorry`, standard axioms only)
+-- =========================================================================
+
+-- 16A. Unsigned `i32x4` Comparisons & Min/Max via Sign-Bit Bias (`^ 0x80000000`)
+
+private theorem nat_testBit_false_of_lt {m k : Nat} (h : m < 2 ^ k) : m.testBit k = false := by
+  rw [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt h]; rfl
+
+private theorem bv32_xor_sign_eq_add (x : BitVec 32) :
+    x ^^^ 0x80000000#32 = x + 0x80000000#32 := by
+  apply BitVec.eq_of_getLsbD_eq; intro i hi
+  rw [BitVec.getLsbD_xor, BitVec.getLsbD_add (i_lt := hi)]
+  have hcarry : ∀ k, k ≤ 31 → BitVec.carry k x 0x80000000#32 false = false := by
+    intro k hk
+    induction k with
+    | zero => simp [BitVec.carry_zero]
+    | succ m ih =>
+      rw [BitVec.carry_succ, ih (by omega)]
+      have hzero : (0x80000000#32).getLsbD m = false := by
+        rw [BitVec.getLsbD_ofNat]
+        have hpow : (2147483648 : Nat) = 2 ^ 31 := by omega
+        rw [hpow, Nat.testBit_two_pow]
+        have hne : decide (31 = m) = false := decide_eq_false (by omega)
+        simp [hne]
+      simp [hzero]
+  rw [hcarry i (by omega)]
+  simp
+
+private theorem bv32_xor_sign_toInt (x : BitVec 32) :
+    (x ^^^ 0x80000000#32).toInt = (x.toNat : Int) - 2147483648 := by
+  rw [bv32_xor_sign_eq_add, BitVec.toInt_eq_toNat_cond, BitVec.toNat_add, BitVec.toNat_ofNat]
+  have := x.isLt
+  split <;> omega
+
+/-- **Unsigned `i32x4` Comparison via Sign-Bit Bias (`sub = 58, 60, 62, 64`)**:
+    XORing both lanes with `0x80000000` maps unsigned `<` identically to signed `<`! -/
+theorem kova_tier2_i32_unsigned_bias_cmp_equiv (a b : BitVec 32) :
+    BitVec.slt (a ^^^ 0x80000000#32) (b ^^^ 0x80000000#32) = BitVec.ult a b := by
+  simp only [BitVec.slt, BitVec.ult, bv32_xor_sign_toInt]
+  apply decide_eq_decide.mpr
+  omega
+
+/-- **Unsigned `i32x4.min_u` / `max_u` via Biased `smin`/`smax` (`sub = 183, 185`)**:
+    `smin(a ^ 0x80000000, b ^ 0x80000000) ^ 0x80000000 = umin(a, b)` for ALL `a, b : BitVec 32`! -/
+theorem kova_tier2_i32_umin_via_bias_smin_equiv (a b : BitVec 32) :
+    let bias : BitVec 32 := 0x80000000#32
+    let smin_b := if BitVec.slt (a ^^^ bias) (b ^^^ bias) then (a ^^^ bias) else (b ^^^ bias)
+    (smin_b ^^^ bias) = (if BitVec.ult a b then a else b) := by
+  dsimp only
+  rw [kova_tier2_i32_unsigned_bias_cmp_equiv]
+  have hcancel : ∀ x : BitVec 32, (x ^^^ 0x80000000#32) ^^^ 0x80000000#32 = x := by
+    intro x; rw [BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+  by_cases h : BitVec.ult a b
+  · simp [h, hcancel]
+  · simp [h, hcancel]
+
+-- 16B. Hardware `i32x4.abs` (`smax(a, 0 - a)`) and `i64x2.sub` (`a + (~b + 1)`)
+
+/-- **`i32x4.abs` via `smax(a, 0 - a)` (`sub = 160`)**:
+    Exact for ALL `BitVec 32` including `I32_MIN = 0x80000000` (where `-I32_MIN = I32_MIN`)! -/
+theorem kova_tier2_i32_abs_smax_equiv (a : BitVec 32) :
+    (if BitVec.slt a (0#32 - a) then (0#32 - a) else a) =
+    (if BitVec.slt a 0#32 then (0#32 - a) else a) := by
+  have hneg : (0#32 - a).toNat = (4294967296 - a.toNat) % 4294967296 := by
+    rw [BitVec.toNat_sub]; rfl
+  have hlt : a.toNat < 4294967296 := a.isLt
+  by_cases h0 : a.toNat = 0
+  · have ha0 : a = 0#32 := BitVec.eq_of_toNat_eq h0
+    subst ha0; decide
+  · by_cases hmin : a.toNat = 2147483648
+    · have haMin : a = 0x80000000#32 := BitVec.eq_of_toNat_eq hmin
+      subst haMin; decide
+    · have hcmp : BitVec.slt a (0#32 - a) = BitVec.slt a 0#32 := by
+        simp only [BitVec.slt, BitVec.toInt_eq_toNat_cond, hneg]
+        change decide ((if 2 * a.toNat < 4294967296 then (a.toNat : Int) else (a.toNat : Int) - 4294967296) <
+            (if 2 * ((4294967296 - a.toNat) % 4294967296) < 4294967296
+             then (((4294967296 - a.toNat) % 4294967296 : Nat) : Int)
+             else (((4294967296 - a.toNat) % 4294967296 : Nat) : Int) - 4294967296)) =
+          decide ((if 2 * a.toNat < 4294967296 then (a.toNat : Int) else (a.toNat : Int) - 4294967296) < (0 : Int))
+        apply decide_eq_decide.mpr
+        have hmod : (4294967296 - a.toNat) % 4294967296 = 4294967296 - a.toNat :=
+          Nat.mod_eq_of_lt (by omega)
+        rw [hmod]
+        split <;> split <;> omega
+      rw [hcmp]
+
+/-- **`i64x2.sub` via `a + (~b + 1)` (`sub = 193, 209`)**:
+    Bit-identical to 2's-complement `a - b` for ALL `a, b : BitVec 64`! -/
+theorem kova_tier2_i64_sub_via_not_add_equiv (a b : BitVec 64) :
+    a + (~~~b + 1#64) = a - b := by
+  have hneg : ~~~b + 1#64 = -b := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_add, BitVec.toNat_not, BitVec.toNat_neg]
+    have := b.isLt
+    by_cases hb : b.toNat = 0
+    · simp [hb]
+    · simp; omega
+  rw [hneg, BitVec.sub_eq_add_neg]
+
+-- 16C. 64-Bit SWAR Identities (`avgr_u`, `popcnt`, `all_true`, `bitmask`)
+
+private theorem nat_or_and_xor_aux :
+    ∀ n x y : Nat, x + y ≤ n →
+      (x ||| y) + (x &&& y) = x + y ∧ (x &&& y) + (x ^^^ y) = (x ||| y)
+  | 0, x, y, h => by
+    have hx : x = 0 := by omega
+    have hy : y = 0 := by omega
+    subst hx; subst hy; simp
+  | n + 1, x, y, h => by
+    by_cases hz : x = 0 ∧ y = 0
+    · obtain ⟨rfl, rfl⟩ := hz; simp
+    · have hlt : x / 2 + y / 2 ≤ n := by omega
+      have ⟨h1, h2⟩ := nat_or_and_xor_aux n (x / 2) (y / 2) hlt
+      have hdiv_or : (x ||| y) / 2 = x / 2 ||| y / 2 := by
+        simpa [Nat.shiftRight_eq_div_pow] using (Nat.shiftRight_or_distrib : (x ||| y) >>> 1 = (x >>> 1) ||| (y >>> 1))
+      have hdiv_and : (x &&& y) / 2 = x / 2 &&& y / 2 := by
+        simpa [Nat.shiftRight_eq_div_pow] using (Nat.shiftRight_and_distrib : (x &&& y) >>> 1 = (x >>> 1) &&& (y >>> 1))
+      have hdiv_xor : (x ^^^ y) / 2 = x / 2 ^^^ y / 2 := by
+        simpa [Nat.shiftRight_eq_div_pow] using (Nat.shiftRight_xor_distrib : (x ^^^ y) >>> 1 = (x >>> 1) ^^^ (y >>> 1))
+      rw [← hdiv_or, ← hdiv_and] at h1
+      rw [← hdiv_and, ← hdiv_xor, ← hdiv_or] at h2
+      have hmod_or' : (x ||| y) % 2 = (x % 2) ||| (y % 2) := by
+        rw [← Nat.and_one_is_mod, ← Nat.and_one_is_mod, ← Nat.and_one_is_mod]
+        apply Nat.eq_of_testBit_eq; intro i
+        simp only [Nat.testBit_and, Nat.testBit_or]
+        cases x.testBit i <;> cases y.testBit i <;> cases (1 : Nat).testBit i <;> rfl
+      have hmod_and : (x &&& y) % 2 = (x % 2) &&& (y % 2) := by
+        rw [← Nat.and_one_is_mod, ← Nat.and_one_is_mod, ← Nat.and_one_is_mod]
+        apply Nat.eq_of_testBit_eq; intro i
+        simp only [Nat.testBit_and]
+        cases x.testBit i <;> cases y.testBit i <;> cases (1 : Nat).testBit i <;> rfl
+      have hmod_xor : (x ^^^ y) % 2 = (x % 2) ^^^ (y % 2) := by
+        rw [← Nat.and_one_is_mod, ← Nat.and_one_is_mod, ← Nat.and_one_is_mod]
+        apply Nat.eq_of_testBit_eq; intro i
+        simp only [Nat.testBit_and, Nat.testBit_xor]
+        cases x.testBit i <;> cases y.testBit i <;> cases (1 : Nat).testBit i <;> rfl
+      have hx_b : x % 2 = 0 ∨ x % 2 = 1 := by omega
+      have hy_b : y % 2 = 0 ∨ y % 2 = 1 := by omega
+      have hm1 : (x ||| y) % 2 + (x &&& y) % 2 = x % 2 + y % 2 := by
+        rcases hx_b with hxb | hxb <;> rcases hy_b with hyb | hyb <;>
+        (rw [hmod_or', hmod_and, hxb, hyb]; rfl)
+      have hm2 : (x &&& y) % 2 + (x ^^^ y) % 2 = (x ||| y) % 2 := by
+        rcases hx_b with hxb | hxb <;> rcases hy_b with hyb | hyb <;>
+        (rw [hmod_or', hmod_and, hmod_xor, hxb, hyb]; rfl)
+      exact ⟨by omega, by omega⟩
+
+private theorem nat_or_and_xor_identities (x y : Nat) :
+    (x ||| y) + (x &&& y) = x + y ∧ (x &&& y) + (x ^^^ y) = (x ||| y) :=
+  nat_or_and_xor_aux (x + y) x y (Nat.le_refl _)
+
+/-- **Universal SWAR `avgr_u` Exact Lane Formula & Zero-Borrow Proof (`i8x16` sub=123 & `i16x8` sub=155)**:
+    For ANY lane width `w ≥ 1` and ALL `a, b : BitVec w`:
+    1. `(((a ^^^ b) &&& ~~~1#w) >>> 1).toNat ≤ (a ||| b).toNat` (proving zero inter-lane borrow in 64-bit SWAR!), and
+    2. `((a ||| b) - (((a ^^^ b) &&& ~~~1#w) >>> 1)).toNat = (a.toNat + b.toNat + 1) / 2`! -/
+theorem kova_tier2_swar_avgr_equiv {w : Nat} (_hw : 1 ≤ w) (a b : BitVec w) :
+    ((((a ^^^ b) &&& ~~~(BitVec.ofNat w 1)) >>> 1).toNat ≤ (a ||| b).toNat) ∧
+    ((a ||| b) - (((a ^^^ b) &&& ~~~(BitVec.ofNat w 1)) >>> 1)).toNat = (a.toNat + b.toNat + 1) / 2 := by
+  have hshift : (((a ^^^ b) &&& ~~~(BitVec.ofNat w 1)) >>> 1).toNat = (a ^^^ b).toNat / 2 := by
+    have h1 : (((a ^^^ b) &&& ~~~(BitVec.ofNat w 1)) >>> 1) = (a ^^^ b) >>> 1 := by
+      apply BitVec.eq_of_getLsbD_eq; intro i
+      simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_ofNat]
+      have hne : (1 : Nat).testBit (1 + i) = false := by
+        have h2 : 1 < 2 ^ (1 + i) := by
+          have := Nat.pow_le_pow_right (by omega : 1 ≤ 2) (by omega : 1 ≤ 1 + i); omega
+        exact nat_testBit_false_of_lt h2
+      by_cases hi : 1 + i < w
+      · simp [hi, hne]
+      · have hge : w ≤ 1 + i := by omega
+        have ha : a.getLsbD (1 + i) = false := by
+          change a.toNat.testBit (1 + i) = false
+          exact nat_testBit_false_of_lt (Nat.lt_of_lt_of_le a.isLt (Nat.pow_le_pow_right (by omega) hge))
+        have hb : b.getLsbD (1 + i) = false := by
+          change b.toNat.testBit (1 + i) = false
+          exact nat_testBit_false_of_lt (Nat.lt_of_lt_of_le b.isLt (Nat.pow_le_pow_right (by omega) hge))
+        simp [hi, ha, hb]
+    rw [h1, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  have ⟨hsum, hxor⟩ := nat_or_and_xor_identities a.toNat b.toNat
+  have htor : (a ||| b).toNat = a.toNat ||| b.toNat := BitVec.toNat_or a b
+  have htxor : (a ^^^ b).toNat = a.toNat ^^^ b.toNat := BitVec.toNat_xor a b
+  have hle : (a ^^^ b).toNat / 2 ≤ (a ||| b).toNat := by omega
+  constructor
+  · rw [hshift]; exact hle
+  · rw [BitVec.toNat_sub, hshift]
+    have hlt_or : (a ||| b).toNat < 2 ^ w := (a ||| b).isLt
+    have hsub : (2 ^ w - (a ^^^ b).toNat / 2 + (a ||| b).toNat) % 2 ^ w =
+        (a ||| b).toNat - (a ^^^ b).toNat / 2 := by
+      have : 2 ^ w - (a ^^^ b).toNat / 2 + (a ||| b).toNat =
+          2 ^ w + ((a ||| b).toNat - (a ^^^ b).toNat / 2) := by omega
+      rw [this, Nat.add_mod_left]
+      exact Nat.mod_eq_of_lt (by omega)
+    rw [hsub]; omega
+
+private def refPopcnt8 (x : BitVec 8) : Nat :=
+  (if x.getLsbD 0 then 1 else 0) + (if x.getLsbD 1 then 1 else 0) +
+  (if x.getLsbD 2 then 1 else 0) + (if x.getLsbD 3 then 1 else 0) +
+  (if x.getLsbD 4 then 1 else 0) + (if x.getLsbD 5 then 1 else 0) +
+  (if x.getLsbD 6 then 1 else 0) + (if x.getLsbD 7 then 1 else 0)
+
+/-- **SWAR `i8x16.popcnt` Exact Per-Byte Popcount & Zero-Carry Bound (`sub = 98`)**:
+    For ALL `x : BitVec 8`, `k2_swar_popcnt_u8x8` computes exact `refPopcnt8 x ≤ 8` with zero inter-byte bleed! -/
+theorem kova_tier2_swar_popcnt_u8_equiv :
+    ∀ x : BitVec 8,
+      let a := x - ((x >>> 1) &&& 0x55#8)
+      let b := (a &&& 0x33#8) + ((a >>> 2) &&& 0x33#8)
+      let c := (b + (b >>> 4)) &&& 0x0F#8
+      c.toNat = refPopcnt8 x ∧ c.toNat ≤ 8 := by
+  decide
+
+/-- **SWAR Mycroft Zero-Byte Detector (`i8x16.all_true`, `sub = 99`)**:
+    For ALL `b : BitVec 8`, `((b - 1) & ~b) & 0x80 == 0` iff `b != 0`! -/
+theorem kova_tier2_swar_all_true_byte_equiv :
+    ∀ b : BitVec 8, (((b - 1#8) &&& ~~~b) &&& 0x80#8 == 0#8) = (b != 0#8) := by
+  decide
+
+/-- **SWAR Magic-Multiplier `i8x16.bitmask` (8 lanes in 1 multiply, `sub = 100`)**:
+    For ALL 8 lane sign bits `s0..s7 : Bool`, `(packed_msbs * 0x0002040810204081) >>> 56`
+    collects the exact 8-bit bitmask with zero bit collisions! -/
+theorem kova_tier2_swar_bitmask_i8x8_equiv :
+    ∀ s0 s1 s2 s3 s4 s5 s6 s7 : Bool,
+      let lane (s : Bool) (sh : Nat) : BitVec 64 := if s then (0x80#64 <<< sh) else 0#64
+      let packed : BitVec 64 :=
+        lane s0 0 ||| lane s1 8 ||| lane s2 16 ||| lane s3 24 |||
+        lane s4 32 ||| lane s5 40 ||| lane s6 48 ||| lane s7 56
+      let expected : BitVec 64 :=
+        (if s0 then 1#64 else 0#64) ||| (if s1 then 2#64 else 0#64) |||
+        (if s2 then 4#64 else 0#64) ||| (if s3 then 8#64 else 0#64) |||
+        (if s4 then 16#64 else 0#64) ||| (if s5 then 32#64 else 0#64) |||
+        (if s6 then 64#64 else 0#64) ||| (if s7 then 128#64 else 0#64)
+      ((packed * 0x0002040810204081#64) >>> 56) = expected := by
+  decide
+
+/-- **SWAR Magic-Multiplier `i16x8.bitmask` (4 lanes in 1 multiply, `sub = 132`)**:
+    For ALL 4 lane sign bits `s0..s3 : Bool`, `(packed_msbs * 0x0000200040008001) >>> 60`
+    collects the exact 4-bit bitmask with zero bit collisions! -/
+theorem kova_tier2_swar_bitmask_i16x4_equiv :
+    ∀ s0 s1 s2 s3 : Bool,
+      let lane (s : Bool) (sh : Nat) : BitVec 64 := if s then (0x8000#64 <<< sh) else 0#64
+      let packed : BitVec 64 := lane s0 0 ||| lane s1 16 ||| lane s2 32 ||| lane s3 48
+      let expected : BitVec 64 :=
+        (if s0 then 1#64 else 0#64) ||| (if s1 then 2#64 else 0#64) |||
+        (if s2 then 4#64 else 0#64) ||| (if s3 then 8#64 else 0#64)
+      ((packed * 0x0000200040008001#64) >>> 60) = expected := by
+  decide
+
+-- 16D. Negative Controls for SIMD Lowering (`D-81` anti-vacuity)
+
+/-- **Negative Control 17 (`D-81`)**:
+    Omitting the `^ 0x80000000` sign-bit bias breaks unsigned `i32x4.lt_u`:
+    `slt(0xFFFFFFFF, 0) = true ≠ ult(0xFFFFFFFF, 0) = false`! -/
+theorem neg_ctrl_unbiased_signed_cmp_breaks_i32_lt_u :
+    BitVec.slt 0xFFFFFFFF#32 0#32 = true ∧
+    BitVec.ult 0xFFFFFFFF#32 0#32 = false ∧
+    BitVec.slt 0xFFFFFFFF#32 0#32 ≠ BitVec.ult 0xFFFFFFFF#32 0#32 := by
+  decide
+
+/-- **Negative Control 18 (`D-81`)**:
+    Omitting the `0xFEFE` even-bit mask before `>>> 1` in SWAR `i8x16.avgr_u` leaks bit 0 of lane 1
+    into bit 7 of lane 0 (corrupting `(0, 0)` from `0` to `0x80` = `128`)! -/
+theorem neg_ctrl_swar_avgr_missing_even_mask_bleeds_lane :
+    let a : BitVec 16 := 0x0100#16  -- lane0 = 0, lane1 = 1
+    let b : BitVec 16 := 0x0000#16  -- lane0 = 0, lane1 = 0
+    let good := (a ||| b) - (((a ^^^ b) &&& 0xFEFE#16) >>> 1)
+    let buggy := (a ||| b) - ((a ^^^ b) >>> 1)
+    (good &&& 0x00FF#16) = 0x0000#16 ∧
+    (buggy &&& 0x00FF#16) = 0x0080#16 ∧
+    good ≠ buggy := by
+  decide
+
+/-- **Negative Control 19 (`D-81`)**:
+    Treating negative `i16` (`-1 = 0xFFFF`) as unsigned in `i8x16.narrow_i16x8_u` yields `255` instead of `0`! -/
+theorem neg_ctrl_narrow_u_unsigned_input_breaks_neg_i16 :
+    let x : BitVec 16 := 0xFFFF#16 -- signed -1, unsigned 65535
+    let satSignedToU8 (v : BitVec 16) : Nat :=
+      if v.toInt < 0 then 0 else if v.toInt > 255 then 255 else v.toInt.toNat
+    let buggyUnsignedToU8 (v : BitVec 16) : Nat :=
+      if v.toNat > 255 then 255 else v.toNat
+    satSignedToU8 x = 0 ∧ buggyUnsignedToU8 x = 255 ∧ satSignedToU8 x ≠ buggyUnsignedToU8 x := by
+  decide
+
+/-- **Negative Control 20 (`D-81`)**:
+    Omitting saturation on `i16x8.q15mulr_sat_s(-32768, -32768)` wraps `32768` to `-32768` instead of `32767`! -/
+theorem neg_ctrl_q15mulr_min_min_no_sat_breaks_i16 :
+    let prod : Int := (-32768) * (-32768)
+    let rounded : Int := (prod + 0x4000) / 32768
+    let satI16 : Int := if rounded > 32767 then 32767 else rounded
+    let wrapI16 : BitVec 16 := BitVec.ofInt 16 rounded
+    satI16 = 32767 ∧ wrapI16.toInt = -32768 ∧ satI16 ≠ wrapI16.toInt := by
+  decide
+
 end WasmInterpJitEquiv

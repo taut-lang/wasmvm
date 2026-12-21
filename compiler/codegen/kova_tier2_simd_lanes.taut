@@ -1,0 +1,975 @@
+// Pure-Taut Tier-2 SWAR & Parameterized SSA Lane Lowering for Complete WebAssembly SIMD128 + Relaxed SIMD.
+// Covers shuffle/swizzle, i8x16/i16x8/i64x2/f32x4/f64x2 comparisons, shifts, saturating & widening/narrowing
+// integer ops, i32x4.dot_i16x8_s, and IEEE-754 float rounding/div/sqrt/min/max/pmin/pmax/conversions in
+// pure cross-platform Kova `.kbc` v1 SSA IR (AArch64 & x86-64, 0 C helper calls, 0 Tier-0 fallback).
+
+import std.collections
+import taut_kit.kova_sdk as ksdk
+import wasmvm.wasm.{WasmError}
+import wasmvm.core.module.{ValidatedFunc}
+
+// --- 64-Bit SWAR Primitives (8xi8 or 4xi16 per GPR, zero loops!) ---
+
+pure fn k2_swar_popcnt_u8x8(inout fb ksdk.KbcBuilder, x Int) Int {
+    let m1 = fb.const_int(ksdk.K_TY_I64, 0x5555555555555555u64)
+    let m2 = fb.const_int(ksdk.K_TY_I64, 0x3333333333333333u64)
+    let m4 = fb.const_int(ksdk.K_TY_I64, 0x0F0F0F0F0F0F0F0Fu64)
+    let s1 = fb.const_int(ksdk.K_TY_I64, 1u64)
+    let s2 = fb.const_int(ksdk.K_TY_I64, 2u64)
+    let s4 = fb.const_int(ksdk.K_TY_I64, 4u64)
+    let x_s1 = fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, x, s1)
+    let t1 = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, x_s1, m1)
+    let a = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, x, t1)
+    let a_lo = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, a, m2)
+    let a_s2 = fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, a, s2)
+    let a_hi = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, a_s2, m2)
+    let b = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, a_lo, a_hi)
+    let b_sh = fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, b, s4)
+    let b_sum = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, b, b_sh)
+    fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, b_sum, m4)
+}
+
+pure fn k2_swar_add_sub_lane64(inout fb ksdk.KbcBuilder, a Int, b Int, is_16 Bool, is_sub Bool) Int {
+    let lo_m = fb.const_int(ksdk.K_TY_I64, if is_16 { 0x7FFF7FFF7FFF7FFFu64 } else { 0x7F7F7F7F7F7F7F7Fu64 })
+    let hi_m = fb.const_int(ksdk.K_TY_I64, if is_16 { 0x8000800080008000u64 } else { 0x8080808080808080u64 })
+    if !is_sub {
+        let a_lo = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, a, lo_m)
+        let b_lo = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, b, lo_m)
+        let sum = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, a_lo, b_lo)
+        let ab_x = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, a, b)
+        let top = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, ab_x, hi_m)
+        return fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, sum, top)
+    }
+    let a_hi = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, a, hi_m)
+    let b_lo = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, b, lo_m)
+    let diff = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, a_hi, b_lo)
+    let all1 = fb.const_int(ksdk.K_TY_I64, 0xFFFFFFFFFFFFFFFFu64)
+    let not_b = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, b, all1)
+    let axnb = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, a, not_b)
+    let top = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, axnb, hi_m)
+    fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, diff, top)
+}
+
+pure fn k2_swar_avgr_u64(inout fb ksdk.KbcBuilder, a Int, b Int, is_16 Bool) Int {
+    let even_m = fb.const_int(ksdk.K_TY_I64, if is_16 { 0xFFFEFFFEFFFEFFFEu64 } else { 0xFEFEFEFEFEFEFEFEu64 })
+    let s1 = fb.const_int(ksdk.K_TY_I64, 1u64)
+    let bor = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, a, b)
+    let bxor = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, a, b)
+    let masked = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, bxor, even_m)
+    let half = fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, masked, s1)
+    fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, bor, half)
+}
+
+pure fn k2_clamp_i32(inout fb ksdk.KbcBuilder, x Int, lo_v UInt64, hi_v UInt64) Int {
+    let lo_c = fb.const_int(ksdk.K_TY_I32, lo_v)
+    let hi_c = fb.const_int(ksdk.K_TY_I32, hi_v)
+    let c_lo = fb.emit_icmp(ksdk.K_ICMP_SLT, x, lo_c)
+    let t1 = fb.emit_select(ksdk.K_TY_I32, c_lo, lo_c, x)
+    let c_hi = fb.emit_icmp(ksdk.K_ICMP_SGT, t1, hi_c)
+    fb.emit_select(ksdk.K_TY_I32, c_hi, hi_c, t1)
+}
+
+pure fn k2_load_lane_ext_i32(inout fb ksdk.KbcBuilder, base Int, off Int, is_16 Bool, is_signed Bool) Int {
+    let ptr = fb.ptr_add_off(base, off)
+    let raw = fb.load_ty(ptr, if is_16 { ksdk.K_TY_I16 } else { ksdk.K_TY_I8 }, if is_16 { 2 } else { 1 })
+    fb.emit_unop(if is_signed { ksdk.K_OP_SEXT } else { ksdk.K_OP_ZEXT }, ksdk.K_TY_I32, raw)
+}
+
+pure fn k2_store_i32_trunc_lane(inout fb ksdk.KbcBuilder, base Int, off Int, val Int, is_16 Bool) {
+    let tr = fb.emit_unop(ksdk.K_OP_TRUNC, if is_16 { ksdk.K_TY_I16 } else { ksdk.K_TY_I8 }, val)
+    let ptr = fb.ptr_add_off(base, off)
+    fb.store_ty(ptr, tr, if is_16 { 2 } else { 1 })
+}
+
+pure fn k2_store_two_v128(inout fb ksdk.KbcBuilder, scratch Int, a_vid Int, b_vid Int) {
+    fb.emit_v128_store(scratch, a_vid)
+    let p16 = fb.ptr_add_off(scratch, 16)
+    fb.emit_v128_store(p16, b_vid)
+}
+
+// --- Shuffle (13) & Swizzle (14, 0x100) ---
+
+pure fn k2_emit_simd_shuffle(
+    inout fb ksdk.KbcBuilder,
+    vf ValidatedFunc,
+    idx Int,
+    scratch Int,
+    a_vid Int,
+    b_vid Int,
+) Result[Int, WasmError] {
+    if idx < 0 || idx >= vf.body.v128_lo.len() {
+        return Err(WasmError.native_unavailable("Kova Tier-2 invalid shuffle mask index"))
+    }
+    let mlo = vf.body.v128_lo[idx]
+    let mhi = vf.body.v128_hi[idx]
+    k2_store_two_v128(fb, scratch, a_vid, b_vid)
+
+    // Fast path: 32-bit aligned shuffle copies 4 whole `i32`s instead of 16 bytes!
+    var aligned32 = true
+    var w_off List[Int] = []
+    var wl = 0
+    while wl < 4 && aligned32 {
+        let base_bi = wl * 4
+        let b0 = if base_bi < 8 { ((mlo >> ((base_bi * 8).as(UInt64))) & 0xFFu64).as(Int) }
+        else { ((mhi >> (((base_bi - 8) * 8).as(UInt64))) & 0xFFu64).as(Int) }
+        if (b0 & 3) != 0 || b0 > 28 {
+            aligned32 = false
+        } else {
+            var j = 1
+            while j < 4 {
+                let bi = base_bi + j
+                let bj = if bi < 8 { ((mlo >> ((bi * 8).as(UInt64))) & 0xFFu64).as(Int) }
+                else { ((mhi >> (((bi - 8) * 8).as(UInt64))) & 0xFFu64).as(Int) }
+                if bj != b0 + j { aligned32 = false }
+                j += 1
+            }
+            w_off.push(b0)
+        }
+        wl += 1
+    }
+    if aligned32 {
+        let p0 = fb.ptr_add_off(scratch, w_off[0]); let r0 = fb.load_ty(p0, ksdk.K_TY_I32, 4)
+        let p1 = fb.ptr_add_off(scratch, w_off[1]); let r1 = fb.load_ty(p1, ksdk.K_TY_I32, 4)
+        let p2 = fb.ptr_add_off(scratch, w_off[2]); let r2 = fb.load_ty(p2, ksdk.K_TY_I32, 4)
+        let p3 = fb.ptr_add_off(scratch, w_off[3]); let r3 = fb.load_ty(p3, ksdk.K_TY_I32, 4)
+        return Ok(k2_v128_pack4(fb, scratch, r0, r1, r2, r3))
+    }
+
+    var lo64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+    var hi64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+    var i = 0
+    while i < 16 {
+        let lane = if i < 8 { ((mlo >> ((i * 8).as(UInt64))) & 0xFFu64).as(Int) }
+        else { ((mhi >> (((i - 8) * 8).as(UInt64))) & 0xFFu64).as(Int) }
+        let safe_l = lane & 31
+        let pl = fb.ptr_add_off(scratch, safe_l)
+        let bv = fb.load_ty(pl, ksdk.K_TY_I8, 1)
+        let b64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, bv)
+        let sh = ((i & 7) * 8).as(UInt64)
+        let positioned = if sh == 0u64 {
+            b64
+        } else {
+            let sh_c = fb.const_int(ksdk.K_TY_I64, sh)
+            fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, b64, sh_c)
+        }
+        if i < 8 {
+            lo64 = if i == 0 { positioned } else { fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, lo64, positioned) }
+        } else {
+            hi64 = if i == 8 { positioned } else { fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, hi64, positioned) }
+        }
+        i += 1
+    }
+    Ok(k2_v128_pack2(fb, scratch, lo64, hi64))
+}
+
+pure fn k2_emit_simd_swizzle(inout fb ksdk.KbcBuilder, scratch Int, a_vid Int, idx_vid Int) Int {
+    // Store `a` at `scratch[0..15]` and zero at `scratch[16]`; clamp unsigned index >= 16 -> 16 (branchless!).
+    fb.emit_v128_store(scratch, a_vid)
+    let p16 = fb.ptr_add_off(scratch, 16)
+    let z8 = fb.const_int(ksdk.K_TY_I8, 0u64)
+    fb.store_ty(p16, z8, 1)
+    let c16_32 = fb.const_int(ksdk.K_TY_I32, 16u64)
+    let cff_32 = fb.const_int(ksdk.K_TY_I32, 0xFFu64)
+    let w0 = fb.emit_v128_extract_i32(idx_vid, 0)
+    let w1 = fb.emit_v128_extract_i32(idx_vid, 1)
+    let w2 = fb.emit_v128_extract_i32(idx_vid, 2)
+    let w3 = fb.emit_v128_extract_i32(idx_vid, 3)
+    var lo64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+    var hi64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+    var i = 0
+    while i < 16 {
+        let src_w = if i < 4 { w0 } else if i < 8 { w1 } else if i < 12 { w2 } else { w3 }
+        let bsh = ((i & 3) * 8).as(UInt64)
+        let sh_w = if bsh == 0u64 {
+            src_w
+        } else {
+            let bsh_c = fb.const_int(ksdk.K_TY_I32, bsh)
+            fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I32, src_w, bsh_c)
+        }
+        let raw_idx = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I32, sh_w, cff_32)
+        let in_b = fb.emit_icmp(ksdk.K_ICMP_ULT, raw_idx, c16_32)
+        let eff32 = fb.emit_select(ksdk.K_TY_I32, in_b, raw_idx, c16_32)
+        let eff64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, eff32)
+        let ptr = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, scratch, eff64)
+        let bv = fb.load_ty(ptr, ksdk.K_TY_I8, 1)
+        let b64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, bv)
+        let pos_sh = ((i & 7) * 8).as(UInt64)
+        let positioned = if pos_sh == 0u64 {
+            b64
+        } else {
+            let pos_c = fb.const_int(ksdk.K_TY_I64, pos_sh)
+            fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, b64, pos_c)
+        }
+        if i < 8 {
+            lo64 = if i == 0 { positioned } else { fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, lo64, positioned) }
+        } else {
+            hi64 = if i == 8 { positioned } else { fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, hi64, positioned) }
+        }
+        i += 1
+    }
+    k2_v128_pack2(fb, scratch, lo64, hi64)
+}
+
+// --- Lane-Loop Integer Comparisons (i8x16 35..44, i16x8 45..54, i64x2 214..219) ---
+
+pure fn k2_emit_simd_int_cmp_lanes(inout fb ksdk.KbcBuilder, sub Int, scratch Int, a_vid Int, b_vid Int) Int {
+    if sub >= 214 && sub <= 219 {
+        let pred = match sub {
+            214 => ksdk.K_ICMP_EQ
+            215 => ksdk.K_ICMP_NE
+            216 => ksdk.K_ICMP_SLT
+            217 => ksdk.K_ICMP_SGT
+            218 => ksdk.K_ICMP_SLE
+            _ => ksdk.K_ICMP_SGE
+        }
+        let all1 = fb.const_int(ksdk.K_TY_I64, 0xFFFFFFFFFFFFFFFFu64)
+        let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+        let a0 = k2_v128_extract_i64(fb, a_vid, 0); let b0 = k2_v128_extract_i64(fb, b_vid, 0)
+        let a1 = k2_v128_extract_i64(fb, a_vid, 1); let b1 = k2_v128_extract_i64(fb, b_vid, 1)
+        let c0 = fb.emit_icmp(pred, a0, b0)
+        let c1 = fb.emit_icmp(pred, a1, b1)
+        let r0 = fb.emit_select(ksdk.K_TY_I64, c0, all1, z64)
+        let r1 = fb.emit_select(ksdk.K_TY_I64, c1, all1, z64)
+        return k2_v128_pack2(fb, scratch, r0, r1)
+    }
+    let is_16 = sub >= 45
+    let kind = if is_16 { sub - 45 } else { sub - 35 }
+    let is_s = kind.match(2 | 4 | 6 | 8)
+    let pred = match kind {
+        0 => ksdk.K_ICMP_EQ
+        1 => ksdk.K_ICMP_NE
+        2 => ksdk.K_ICMP_SLT
+        3 => ksdk.K_ICMP_ULT
+        4 => ksdk.K_ICMP_SGT
+        5 => ksdk.K_ICMP_UGT
+        6 => ksdk.K_ICMP_SLE
+        7 => ksdk.K_ICMP_ULE
+        8 => ksdk.K_ICMP_SGE
+        _ => ksdk.K_ICMP_UGE
+    }
+    let nlanes = if is_16 { 8 } else { 16 }
+    let lw = if is_16 { 2 } else { 1 }
+    let m_all = fb.const_int(ksdk.K_TY_I32, if is_16 { 0xFFFFu64 } else { 0xFFu64 })
+    let z32 = fb.const_int(ksdk.K_TY_I32, 0u64)
+    k2_store_two_v128(fb, scratch, a_vid, b_vid)
+    var outs List[Int] = []
+    var i = 0
+    while i < nlanes {
+        let la = k2_load_lane_ext_i32(fb, scratch, i * lw, is_16, is_s)
+        let lb = k2_load_lane_ext_i32(fb, scratch, 16 + i * lw, is_16, is_s)
+        let cc = fb.emit_icmp(pred, la, lb)
+        outs.push(fb.emit_select(ksdk.K_TY_I32, cc, m_all, z32))
+        i += 1
+    }
+    i = 0
+    while i < nlanes {
+        k2_store_i32_trunc_lane(fb, scratch, i * lw, outs[i], is_16)
+        i += 1
+    }
+    fb.emit_v128_load(scratch)
+}
+
+// --- Float Comparisons (f32x4 65..70, f64x2 71..76), Exact IEEE-754 NaN Semantics ---
+
+pure fn k2_emit_simd_fp_cmp_lanes(inout fb ksdk.KbcBuilder, sub Int, scratch Int, a_vid Int, b_vid Int) Int {
+    let is64 = sub >= 71
+    let kind = if is64 { sub - 71 } else { sub - 65 }
+    let is_ne = kind == 1
+    let pred = match kind {
+        0 | 1 => ksdk.K_FCMP_OEQ
+        2 => ksdk.K_FCMP_OLT
+        3 => ksdk.K_FCMP_OGT
+        4 => ksdk.K_FCMP_OLE
+        _ => ksdk.K_FCMP_OGE
+    }
+    if !is64 {
+        let all1 = fb.const_int(ksdk.K_TY_I32, 0xFFFFFFFFu64)
+        let z32 = fb.const_int(ksdk.K_TY_I32, 0u64)
+        var res List[Int] = []
+        var i = 0
+        while i < 4 {
+            let wa = fb.emit_v128_extract_i32(a_vid, i)
+            let wb = fb.emit_v128_extract_i32(b_vid, i)
+            let fa = fb.emit_unop(ksdk.K_OP_BITCAST, ksdk.K_TY_F32, wa)
+            let fbv = fb.emit_unop(ksdk.K_OP_BITCAST, ksdk.K_TY_F32, wb)
+            let c1 = fb.emit_fcmp(pred, fa, fbv)
+            res.push(if is_ne { fb.emit_select(ksdk.K_TY_I32, c1, z32, all1) } else { fb.emit_select(ksdk.K_TY_I32, c1, all1, z32) })
+            i += 1
+        }
+        return k2_v128_pack4(fb, scratch, res[0], res[1], res[2], res[3])
+    }
+    let all1 = fb.const_int(ksdk.K_TY_I64, 0xFFFFFFFFFFFFFFFFu64)
+    let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+    k2_store_two_v128(fb, scratch, a_vid, b_vid)
+    let pa1 = fb.ptr_add_off(scratch, 8)
+    let pb0 = fb.ptr_add_off(scratch, 16)
+    let pb1 = fb.ptr_add_off(scratch, 24)
+    let fa0 = fb.load_ty(scratch, ksdk.K_TY_F64, 8)
+    let fa1 = fb.load_ty(pa1, ksdk.K_TY_F64, 8)
+    let fb0 = fb.load_ty(pb0, ksdk.K_TY_F64, 8)
+    let fb1 = fb.load_ty(pb1, ksdk.K_TY_F64, 8)
+    let c0 = fb.emit_fcmp(pred, fa0, fb0)
+    let c1 = fb.emit_fcmp(pred, fa1, fb1)
+    let r0 = if is_ne { fb.emit_select(ksdk.K_TY_I64, c0, z64, all1) } else { fb.emit_select(ksdk.K_TY_I64, c0, all1, z64) }
+    let r1 = if is_ne { fb.emit_select(ksdk.K_TY_I64, c1, z64, all1) } else { fb.emit_select(ksdk.K_TY_I64, c1, all1, z64) }
+    k2_v128_pack2(fb, scratch, r0, r1)
+}
+
+// --- Vector Shifts (i8x16 107..109, i16x8 139..141, i32x4 171..173, i64x2 203..205) ---
+
+pure fn k2_emit_simd_shift(inout fb ksdk.KbcBuilder, sub Int, scratch Int, a_vid Int, sh_vid Int) Int {
+    if sub >= 171 && sub <= 173 {
+        let m31 = fb.const_int(ksdk.K_TY_I32, 31u64)
+        let sh = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I32, sh_vid, m31)
+        let kop = if sub == 171 { ksdk.K_OP_SHL } else if sub == 172 { ksdk.K_OP_ASHR } else { ksdk.K_OP_LSHR }
+        let e0 = fb.emit_v128_extract_i32(a_vid, 0); let r0 = fb.emit_binop(kop, ksdk.K_TY_I32, e0, sh)
+        let e1 = fb.emit_v128_extract_i32(a_vid, 1); let r1 = fb.emit_binop(kop, ksdk.K_TY_I32, e1, sh)
+        let e2 = fb.emit_v128_extract_i32(a_vid, 2); let r2 = fb.emit_binop(kop, ksdk.K_TY_I32, e2, sh)
+        let e3 = fb.emit_v128_extract_i32(a_vid, 3); let r3 = fb.emit_binop(kop, ksdk.K_TY_I32, e3, sh)
+        return k2_v128_pack4(fb, scratch, r0, r1, r2, r3)
+    }
+    if sub >= 203 && sub <= 205 {
+        let m63 = fb.const_int(ksdk.K_TY_I32, 63u64)
+        let sh32 = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I32, sh_vid, m63)
+        let sh64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, sh32)
+        let kop = if sub == 203 { ksdk.K_OP_SHL } else if sub == 204 { ksdk.K_OP_ASHR } else { ksdk.K_OP_LSHR }
+        let e0 = k2_v128_extract_i64(fb, a_vid, 0); let r0 = fb.emit_binop(kop, ksdk.K_TY_I64, e0, sh64)
+        let e1 = k2_v128_extract_i64(fb, a_vid, 1); let r1 = fb.emit_binop(kop, ksdk.K_TY_I64, e1, sh64)
+        return k2_v128_pack2(fb, scratch, r0, r1)
+    }
+    let is_16 = sub >= 139
+    let kind = if is_16 { sub - 139 } else { sub - 107 } // 0=shl, 1=shr_s, 2=shr_u
+    let mask_c = fb.const_int(ksdk.K_TY_I32, if is_16 { 15u64 } else { 7u64 })
+    let sh = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I32, sh_vid, mask_c)
+    let kop = if kind == 0 { ksdk.K_OP_SHL } else if kind == 1 { ksdk.K_OP_ASHR } else { ksdk.K_OP_LSHR }
+    let nlanes = if is_16 { 8 } else { 16 }
+    let lw = if is_16 { 2 } else { 1 }
+    fb.emit_v128_store(scratch, a_vid)
+    var outs List[Int] = []
+    var i = 0
+    while i < nlanes {
+        let lv = k2_load_lane_ext_i32(fb, scratch, i * lw, is_16, kind == 1)
+        outs.push(fb.emit_binop(kop, ksdk.K_TY_I32, lv, sh))
+        i += 1
+    }
+    i = 0
+    while i < nlanes {
+        k2_store_i32_trunc_lane(fb, scratch, i * lw, outs[i], is_16)
+        i += 1
+    }
+    fb.emit_v128_load(scratch)
+}
+
+// --- Narrowing, Widening, Pairwise, Extmul & Dot ---
+
+pure fn k2_emit_simd_narrow(inout fb ksdk.KbcBuilder, sub Int, scratch Int, a_vid Int, b_vid Int) Int {
+    let to_16 = sub >= 133
+    let is_s = sub == 101 || sub == 133
+    let lo_c = if !is_s { 0u64 } else if to_16 { 0xFFFF8000u64 } else { 0xFFFFFF80u64 }
+    let hi_c = if to_16 { if is_s { 32767u64 } else { 65535u64 } } else { if is_s { 127u64 } else { 255u64 } }
+    if !to_16 {
+        k2_store_two_v128(fb, scratch, a_vid, b_vid)
+        var outs List[Int] = []
+        var i = 0
+        while i < 16 {
+            let x = k2_load_lane_ext_i32(fb, scratch, i * 2, true, true)
+            outs.push(k2_clamp_i32(fb, x, lo_c, hi_c))
+            i += 1
+        }
+        i = 0
+        while i < 16 {
+            k2_store_i32_trunc_lane(fb, scratch, i, outs[i], false)
+            i += 1
+        }
+        return fb.emit_v128_load(scratch)
+    }
+    var outs List[Int] = []
+    var i = 0
+    while i < 4 {
+        let e = fb.emit_v128_extract_i32(a_vid, i)
+        outs.push(k2_clamp_i32(fb, e, lo_c, hi_c))
+        i += 1
+    }
+    i = 0
+    while i < 4 {
+        let e = fb.emit_v128_extract_i32(b_vid, i)
+        outs.push(k2_clamp_i32(fb, e, lo_c, hi_c))
+        i += 1
+    }
+    i = 0
+    while i < 8 {
+        k2_store_i32_trunc_lane(fb, scratch, i * 2, outs[i], true)
+        i += 1
+    }
+    fb.emit_v128_load(scratch)
+}
+
+pure fn k2_emit_simd_widen_pairwise(inout fb ksdk.KbcBuilder, sub Int, scratch Int, a_vid Int) Int {
+    // extadd_pairwise (124..127)
+    if sub >= 124 && sub <= 127 {
+        let is_s = sub == 124 || sub == 126
+        let src16 = sub >= 126
+        let n_out = if src16 { 4 } else { 8 }
+        let sw = if src16 { 2 } else { 1 }
+        fb.emit_v128_store(scratch, a_vid)
+        var outs List[Int] = []
+        var i = 0
+        while i < n_out {
+            let v0 = k2_load_lane_ext_i32(fb, scratch, (i * 2) * sw, src16, is_s)
+            let v1 = k2_load_lane_ext_i32(fb, scratch, (i * 2 + 1) * sw, src16, is_s)
+            outs.push(fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, v0, v1))
+            i += 1
+        }
+        if src16 {
+            return k2_v128_pack4(fb, scratch, outs[0], outs[1], outs[2], outs[3])
+        }
+        i = 0
+        while i < 8 {
+            k2_store_i32_trunc_lane(fb, scratch, i * 2, outs[i], true)
+            i += 1
+        }
+        return fb.emit_v128_load(scratch)
+    }
+    // extend_{low,high} (135..138 -> i16x8, 167..170 -> i32x4, 199..202 -> i64x2)
+    if sub >= 199 && sub <= 202 {
+        let hi_off = if sub == 200 || sub == 202 { 2 } else { 0 }
+        let ext_op = if sub == 199 || sub == 200 { ksdk.K_OP_SEXT } else { ksdk.K_OP_ZEXT }
+        let e0 = fb.emit_v128_extract_i32(a_vid, hi_off)
+        let e1 = fb.emit_v128_extract_i32(a_vid, hi_off + 1)
+        let q0 = fb.emit_unop(ext_op, ksdk.K_TY_I64, e0)
+        let q1 = fb.emit_unop(ext_op, ksdk.K_TY_I64, e1)
+        return k2_v128_pack2(fb, scratch, q0, q1)
+    }
+    let to_32 = sub >= 167
+    let base_sub = if to_32 { 167 } else { 135 }
+    let off_b = if (sub - base_sub) == 1 || (sub - base_sub) == 3 { 8 } else { 0 }
+    let is_s = (sub - base_sub) <= 1
+    let n_out = if to_32 { 4 } else { 8 }
+    let sw = if to_32 { 2 } else { 1 }
+    fb.emit_v128_store(scratch, a_vid)
+    var outs List[Int] = []
+    var i = 0
+    while i < n_out {
+        outs.push(k2_load_lane_ext_i32(fb, scratch, off_b + i * sw, to_32, is_s))
+        i += 1
+    }
+    if to_32 {
+        return k2_v128_pack4(fb, scratch, outs[0], outs[1], outs[2], outs[3])
+    }
+    i = 0
+    while i < 8 {
+        k2_store_i32_trunc_lane(fb, scratch, i * 2, outs[i], true)
+        i += 1
+    }
+    fb.emit_v128_load(scratch)
+}
+
+pure fn k2_emit_simd_extmul_dot(inout fb ksdk.KbcBuilder, sub Int, scratch Int, a_vid Int, b_vid Int) Int {
+    if sub == 186 { // i32x4.dot_i16x8_s
+        k2_store_two_v128(fb, scratch, a_vid, b_vid)
+        var outs List[Int] = []
+        var i = 0
+        while i < 4 {
+            let a0 = k2_load_lane_ext_i32(fb, scratch, (i * 2) * 2, true, true)
+            let b0 = k2_load_lane_ext_i32(fb, scratch, 16 + (i * 2) * 2, true, true)
+            let a1 = k2_load_lane_ext_i32(fb, scratch, (i * 2 + 1) * 2, true, true)
+            let b1 = k2_load_lane_ext_i32(fb, scratch, 16 + (i * 2 + 1) * 2, true, true)
+            let p0 = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, a0, b0)
+            let p1 = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, a1, b1)
+            outs.push(fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, p0, p1))
+            i += 1
+        }
+        return k2_v128_pack4(fb, scratch, outs[0], outs[1], outs[2], outs[3])
+    }
+    if sub == 0x112 { // i16x8.relaxed_dot_i8x16_i7x16_s
+        k2_store_two_v128(fb, scratch, a_vid, b_vid)
+        var outs List[Int] = []
+        var i = 0
+        while i < 8 {
+            let a0 = k2_load_lane_ext_i32(fb, scratch, i * 2, false, true)
+            let b0 = k2_load_lane_ext_i32(fb, scratch, 16 + i * 2, false, true)
+            let a1 = k2_load_lane_ext_i32(fb, scratch, i * 2 + 1, false, true)
+            let b1 = k2_load_lane_ext_i32(fb, scratch, 16 + i * 2 + 1, false, true)
+            let p0 = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, a0, b0)
+            let p1 = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, a1, b1)
+            outs.push(fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, p0, p1))
+            i += 1
+        }
+        i = 0
+        while i < 8 {
+            k2_store_i32_trunc_lane(fb, scratch, i * 2, outs[i], true)
+            i += 1
+        }
+        return fb.emit_v128_load(scratch)
+    }
+    if sub >= 220 && sub <= 223 { // i64x2.extmul_{low,high}_i32x4_{s,u}
+        let hi_off = if sub == 221 || sub == 223 { 2 } else { 0 }
+        let ext_op = if sub == 220 || sub == 221 { ksdk.K_OP_SEXT } else { ksdk.K_OP_ZEXT }
+        let ea0 = fb.emit_v128_extract_i32(a_vid, hi_off)
+        let eb0 = fb.emit_v128_extract_i32(b_vid, hi_off)
+        let ea1 = fb.emit_v128_extract_i32(a_vid, hi_off + 1)
+        let eb1 = fb.emit_v128_extract_i32(b_vid, hi_off + 1)
+        let a0 = fb.emit_unop(ext_op, ksdk.K_TY_I64, ea0)
+        let b0 = fb.emit_unop(ext_op, ksdk.K_TY_I64, eb0)
+        let a1 = fb.emit_unop(ext_op, ksdk.K_TY_I64, ea1)
+        let b1 = fb.emit_unop(ext_op, ksdk.K_TY_I64, eb1)
+        let p0 = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, a0, b0)
+        let p1 = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, a1, b1)
+        return k2_v128_pack2(fb, scratch, p0, p1)
+    }
+    let to_32 = sub >= 188
+    let base_sub = if to_32 { 188 } else { 156 }
+    let off_b = if (sub - base_sub) == 1 || (sub - base_sub) == 3 { 8 } else { 0 }
+    let is_s = (sub - base_sub) <= 1
+    let n_out = if to_32 { 4 } else { 8 }
+    let sw = if to_32 { 2 } else { 1 }
+    k2_store_two_v128(fb, scratch, a_vid, b_vid)
+    var outs List[Int] = []
+    var i = 0
+    while i < n_out {
+        let la = k2_load_lane_ext_i32(fb, scratch, off_b + i * sw, to_32, is_s)
+        let lb = k2_load_lane_ext_i32(fb, scratch, 16 + off_b + i * sw, to_32, is_s)
+        outs.push(fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, la, lb))
+        i += 1
+    }
+    if to_32 {
+        return k2_v128_pack4(fb, scratch, outs[0], outs[1], outs[2], outs[3])
+    }
+    i = 0
+    while i < 8 {
+        k2_store_i32_trunc_lane(fb, scratch, i * 2, outs[i], true)
+        i += 1
+    }
+    fb.emit_v128_load(scratch)
+}
+
+// --- Float Lane Unary/Binary/Conversions (f32x4 & f64x2) ---
+
+pure fn k2_emit_simd_fp_bin_scalar(inout fb ksdk.KbcBuilder, sub Int, fty Int, fa Int, fbv Int) Int {
+    if sub == 231 || sub == 243 {
+        return fb.emit_binop(ksdk.K_OP_FDIV, fty, fa, fbv)
+    }
+    if sub.match(232 | 0x10D | 244 | 0x10F) {
+        return fb.emit_intrin(ksdk.K_INTRIN_FMINIMUM, fty, [fa, fbv])
+    }
+    if sub.match(233 | 0x10E | 245 | 0x110) {
+        return fb.emit_intrin(ksdk.K_INTRIN_FMAXIMUM, fty, [fa, fbv])
+    }
+    if sub == 234 || sub == 246 {
+        let c = fb.emit_fcmp(ksdk.K_FCMP_OLT, fbv, fa)
+        return fb.emit_select(fty, c, fbv, fa)
+    }
+    let c = fb.emit_fcmp(ksdk.K_FCMP_OLT, fa, fbv)
+    fb.emit_select(fty, c, fbv, fa)
+}
+
+pure fn k2_emit_simd_fp_lanes(
+    inout fb ksdk.KbcBuilder,
+    sub Int,
+    scratch Int,
+    is_aarch64 Bool,
+    inout stk List[K2Val],
+) Int {
+    // Unary rounding / sqrt (f32x4: 103..106, 227; f64x2: 116,117,122,148,239)
+    if sub.match(103 | 104 | 105 | 106 | 227 | 116 | 117 | 122 | 148 | 239) {
+        let a = pop_k2(stk)
+        let is64 = sub.match(116 | 117 | 122 | 148 | 239)
+        let iid = match sub {
+            103 | 116 => ksdk.K_INTRIN_FCEIL
+            104 | 117 => ksdk.K_INTRIN_FFLOOR
+            105 | 122 => ksdk.K_INTRIN_FTRUNC
+            106 | 148 => ksdk.K_INTRIN_FRINT
+            _ => ksdk.K_INTRIN_FSQRT
+        }
+        if !is64 {
+            var res List[Int] = []
+            var i = 0
+            while i < 4 {
+                let wi = fb.emit_v128_extract_i32(a.vid, i)
+                let f = fb.emit_unop(ksdk.K_OP_BITCAST, ksdk.K_TY_F32, wi)
+                res.push(fb.emit_intrin(iid, ksdk.K_TY_F32, [f]))
+                i += 1
+            }
+            return k2_v128_pack4(fb, scratch, res[0], res[1], res[2], res[3])
+        }
+        fb.emit_v128_store(scratch, a.vid)
+        let p8 = fb.ptr_add_off(scratch, 8)
+        let l0 = fb.load_ty(scratch, ksdk.K_TY_F64, 8)
+        let l1 = fb.load_ty(p8, ksdk.K_TY_F64, 8)
+        let d0 = fb.emit_intrin(iid, ksdk.K_TY_F64, [l0])
+        let d1 = fb.emit_intrin(iid, ksdk.K_TY_F64, [l1])
+        return k2_v128_pack2(fb, scratch, d0, d1)
+    }
+
+    // Binary div / min / max / pmin / pmax (f32x4: 231..235, 0x10D, 0x10E; f64x2: 243..247, 0x10F, 0x110)
+    if sub.match(231 | 232 | 233 | 234 | 235 | 0x10D | 0x10E | 243 | 244 | 245 | 246 | 247 | 0x10F | 0x110) {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        let is64 = sub.match(243 | 244 | 245 | 246 | 247 | 0x10F | 0x110)
+        let fty = if is64 { ksdk.K_TY_F64 } else { ksdk.K_TY_F32 }
+        if !is64 {
+            var res List[Int] = []
+            var i = 0
+            while i < 4 {
+                let wa = fb.emit_v128_extract_i32(a.vid, i)
+                let wb = fb.emit_v128_extract_i32(b.vid, i)
+                let fa = fb.emit_unop(ksdk.K_OP_BITCAST, fty, wa)
+                let fbv = fb.emit_unop(ksdk.K_OP_BITCAST, fty, wb)
+                res.push(k2_emit_simd_fp_bin_scalar(fb, sub, fty, fa, fbv))
+                i += 1
+            }
+            return k2_v128_pack4(fb, scratch, res[0], res[1], res[2], res[3])
+        }
+        k2_store_two_v128(fb, scratch, a.vid, b.vid)
+        var res List[Int] = []
+        var i = 0
+        while i < 2 {
+            let pa = fb.ptr_add_off(scratch, i * 8)
+            let pb = fb.ptr_add_off(scratch, 16 + i * 8)
+            let fa = fb.load_ty(pa, fty, 8)
+            let fbv = fb.load_ty(pb, fty, 8)
+            res.push(k2_emit_simd_fp_bin_scalar(fb, sub, fty, fa, fbv))
+            i += 1
+        }
+        return k2_v128_pack2(fb, scratch, res[0], res[1])
+    }
+
+    // Float <-> Int & Float <-> Float Conversions (94, 95, 248..255, 0x101..0x104)
+    let a = pop_k2(stk)
+    if sub == 94 { // f32x4.demote_f64x2_zero
+        fb.emit_v128_store(scratch, a.vid)
+        let p8 = fb.ptr_add_off(scratch, 8)
+        let d0 = fb.load_ty(scratch, ksdk.K_TY_F64, 8)
+        let d1 = fb.load_ty(p8, ksdk.K_TY_F64, 8)
+        let f0 = fb.emit_unop(ksdk.K_OP_FTRUNC, ksdk.K_TY_F32, d0)
+        let f1 = fb.emit_unop(ksdk.K_OP_FTRUNC, ksdk.K_TY_F32, d1)
+        let zf = fb.const_float(ksdk.K_TY_F32, 0u64)
+        return k2_v128_pack4(fb, scratch, f0, f1, zf, zf)
+    }
+    if sub == 95 { // f64x2.promote_low_f32x4
+        let w0 = fb.emit_v128_extract_i32(a.vid, 0)
+        let w1 = fb.emit_v128_extract_i32(a.vid, 1)
+        let f0 = fb.emit_unop(ksdk.K_OP_BITCAST, ksdk.K_TY_F32, w0)
+        let f1 = fb.emit_unop(ksdk.K_OP_BITCAST, ksdk.K_TY_F32, w1)
+        let d0 = fb.emit_unop(ksdk.K_OP_FEXT, ksdk.K_TY_F64, f0)
+        let d1 = fb.emit_unop(ksdk.K_OP_FEXT, ksdk.K_TY_F64, f1)
+        return k2_v128_pack2(fb, scratch, d0, d1)
+    }
+    if sub.match(248 | 249 | 0x101 | 0x102) { // i32x4.trunc_sat_f32x4_{s,u}
+        let kind_u = if sub == 248 || sub == 0x101 { 0u64 } else { 1u64 }
+        var res List[Int] = []
+        var i = 0
+        while i < 4 {
+            let wi = fb.emit_v128_extract_i32(a.vid, i)
+            let f = fb.emit_unop(ksdk.K_OP_BITCAST, ksdk.K_TY_F32, wi)
+            let (iv, _) = k2_emit_trunc_sat_inline(fb, kind_u, f, ksdk.K_TY_F32, is_aarch64)
+            res.push(iv)
+            i += 1
+        }
+        return k2_v128_pack4(fb, scratch, res[0], res[1], res[2], res[3])
+    }
+    if sub == 250 || sub == 251 { // f32x4.convert_i32x4_{s,u}
+        let kop = if sub == 250 { ksdk.K_OP_SITOFP } else { ksdk.K_OP_UITOFP }
+        var res List[Int] = []
+        var i = 0
+        while i < 4 {
+            let wi = fb.emit_v128_extract_i32(a.vid, i)
+            res.push(fb.emit_unop(kop, ksdk.K_TY_F32, wi))
+            i += 1
+        }
+        return k2_v128_pack4(fb, scratch, res[0], res[1], res[2], res[3])
+    }
+    if sub.match(252 | 253 | 0x103 | 0x104) { // i32x4.trunc_sat_f64x2_{s,u}_zero
+        let kind_u = if sub == 252 || sub == 0x103 { 2u64 } else { 3u64 }
+        fb.emit_v128_store(scratch, a.vid)
+        let p8 = fb.ptr_add_off(scratch, 8)
+        let d0 = fb.load_ty(scratch, ksdk.K_TY_F64, 8)
+        let d1 = fb.load_ty(p8, ksdk.K_TY_F64, 8)
+        let (r0, _) = k2_emit_trunc_sat_inline(fb, kind_u, d0, ksdk.K_TY_F64, is_aarch64)
+        let (r1, _) = k2_emit_trunc_sat_inline(fb, kind_u, d1, ksdk.K_TY_F64, is_aarch64)
+        let z32 = fb.const_int(ksdk.K_TY_I32, 0u64)
+        return k2_v128_pack4(fb, scratch, r0, r1, z32, z32)
+    }
+    // f64x2.convert_low_i32x4_{s,u} (254, 255)
+    let kop = if sub == 254 { ksdk.K_OP_SITOFP } else { ksdk.K_OP_UITOFP }
+    let w0 = fb.emit_v128_extract_i32(a.vid, 0)
+    let w1 = fb.emit_v128_extract_i32(a.vid, 1)
+    let d0 = fb.emit_unop(kop, ksdk.K_TY_F64, w0)
+    let d1 = fb.emit_unop(kop, ksdk.K_TY_F64, w1)
+    k2_v128_pack2(fb, scratch, d0, d1)
+}
+
+// --- Master Dispatch for Remaining SIMD Ops ---
+
+pure fn k2_emit_simd_lanes_op(
+    inout fb ksdk.KbcBuilder,
+    vf ValidatedFunc,
+    sub Int,
+    imm_a Int64,
+    scratch Int,
+    is_aarch64 Bool,
+    inout stk List[K2Val],
+) Result[Int, WasmError] {
+    // 1. Shuffle (13) & Swizzle (14, 0x100)
+    if sub == 13 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        let rv = k2_emit_simd_shuffle(fb, vf, imm_a.as(Int), scratch, a.vid, b.vid)?
+        stk.push(K2Val { vid = rv, ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 14 || sub == 0x100 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        let rv = k2_emit_simd_swizzle(fb, scratch, a.vid, b.vid)
+        stk.push(K2Val { vid = rv, ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+
+    // 2. Integer & Float Comparisons (35..54, 65..76, 214..219)
+    if (sub >= 35 && sub <= 54) || (sub >= 214 && sub <= 219) {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        let rv = k2_emit_simd_int_cmp_lanes(fb, sub, scratch, a.vid, b.vid)
+        stk.push(K2Val { vid = rv, ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub >= 65 && sub <= 76 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        let rv = k2_emit_simd_fp_cmp_lanes(fb, sub, scratch, a.vid, b.vid)
+        stk.push(K2Val { vid = rv, ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+
+    // 3. Zero-Stack SWAR Boolean Reductions (`i8x16`/`i16x8` `all_true` & `bitmask`: 99, 100, 131, 132)
+    if sub == 99 || sub == 131 {
+        let a = pop_k2(stk)
+        let is_16 = sub == 131
+        let lo = k2_v128_extract_i64(fb, a.vid, 0)
+        let hi = k2_v128_extract_i64(fb, a.vid, 1)
+        let ones = fb.const_int(ksdk.K_TY_I64, if is_16 { 0x0001000100010001u64 } else { 0x0101010101010101u64 })
+        let high = fb.const_int(ksdk.K_TY_I64, if is_16 { 0x8000800080008000u64 } else { 0x8080808080808080u64 })
+        let all1 = fb.const_int(ksdk.K_TY_I64, 0xFFFFFFFFFFFFFFFFu64)
+        let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+        let lo_m1 = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, lo, ones)
+        let nlo = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, lo, all1)
+        let z0 = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, lo_m1, nlo)
+        let hi_m1 = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, hi, ones)
+        let nhi = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, hi, all1)
+        let z1 = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, hi_m1, nhi)
+        let z_or = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, z0, z1)
+        let any_z = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, z_or, high)
+        let c1 = fb.emit_icmp(ksdk.K_ICMP_EQ, any_z, z64)
+        stk.push(K2Val { vid = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I32, c1), ty = ksdk.K_TY_I32 })
+        return Ok(1)
+    }
+    if sub == 100 || sub == 132 {
+        let a = pop_k2(stk)
+        let is_16 = sub == 132
+        let lo = k2_v128_extract_i64(fb, a.vid, 0)
+        let hi = k2_v128_extract_i64(fb, a.vid, 1)
+        let msb = fb.const_int(ksdk.K_TY_I64, if is_16 { 0x8000800080008000u64 } else { 0x8080808080808080u64 })
+        let mul_c = fb.const_int(ksdk.K_TY_I64, if is_16 { 0x0000200040008001u64 } else { 0x0002040810204081u64 })
+        let sh_r = fb.const_int(ksdk.K_TY_I64, if is_16 { 60u64 } else { 56u64 })
+        let sh_hi = fb.const_int(ksdk.K_TY_I64, if is_16 { 4u64 } else { 8u64 })
+        let lo_m = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, lo, msb)
+        let lo_p = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, lo_m, mul_c)
+        let m0 = fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, lo_p, sh_r)
+        let hi_m = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, hi, msb)
+        let hi_p = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, hi_m, mul_c)
+        let m1 = fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, hi_p, sh_r)
+        let m1_sh = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, m1, sh_hi)
+        let comb = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, m0, m1_sh)
+        stk.push(K2Val { vid = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, comb), ty = ksdk.K_TY_I32 })
+        return Ok(1)
+    }
+
+    // 4. SWAR 64-bit Arithmetic: popcnt (98), neg (97,129), add/sub (110,113,142,145), avgr_u (123,155)
+    if sub == 98 {
+        let a = pop_k2(stk)
+        let a0 = k2_v128_extract_i64(fb, a.vid, 0)
+        let a1 = k2_v128_extract_i64(fb, a.vid, 1)
+        let r0 = k2_swar_popcnt_u8x8(fb, a0)
+        let r1 = k2_swar_popcnt_u8x8(fb, a1)
+        stk.push(K2Val { vid = k2_v128_pack2(fb, scratch, r0, r1), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 97 || sub == 129 {
+        let a = pop_k2(stk)
+        let is_16 = sub == 129
+        let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+        let a0 = k2_v128_extract_i64(fb, a.vid, 0)
+        let a1 = k2_v128_extract_i64(fb, a.vid, 1)
+        let r0 = k2_swar_add_sub_lane64(fb, z64, a0, is_16, true)
+        let r1 = k2_swar_add_sub_lane64(fb, z64, a1, is_16, true)
+        stk.push(K2Val { vid = k2_v128_pack2(fb, scratch, r0, r1), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub.match(110 | 113 | 142 | 145) {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        let is_16 = sub >= 142
+        let is_sub = sub == 113 || sub == 145
+        let a0 = k2_v128_extract_i64(fb, a.vid, 0); let b0 = k2_v128_extract_i64(fb, b.vid, 0)
+        let a1 = k2_v128_extract_i64(fb, a.vid, 1); let b1 = k2_v128_extract_i64(fb, b.vid, 1)
+        let r0 = k2_swar_add_sub_lane64(fb, a0, b0, is_16, is_sub)
+        let r1 = k2_swar_add_sub_lane64(fb, a1, b1, is_16, is_sub)
+        stk.push(K2Val { vid = k2_v128_pack2(fb, scratch, r0, r1), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 123 || sub == 155 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        let is_16 = sub == 155
+        let a0 = k2_v128_extract_i64(fb, a.vid, 0); let b0 = k2_v128_extract_i64(fb, b.vid, 0)
+        let a1 = k2_v128_extract_i64(fb, a.vid, 1); let b1 = k2_v128_extract_i64(fb, b.vid, 1)
+        let r0 = k2_swar_avgr_u64(fb, a0, b0, is_16)
+        let r1 = k2_swar_avgr_u64(fb, a1, b1, is_16)
+        stk.push(K2Val { vid = k2_v128_pack2(fb, scratch, r0, r1), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+
+    // 5. All Vector Shifts (107..109, 139..141, 171..173, 203..205)
+    if (sub >= 107 && sub <= 109) || (sub >= 139 && sub <= 141) || (sub >= 171 && sub <= 173)
+        || (sub >= 203 && sub <= 205) {
+        let sh = pop_k2(stk); let a = pop_k2(stk)
+        let rv = k2_emit_simd_shift(fb, sub, scratch, a.vid, sh.vid)
+        stk.push(K2Val { vid = rv, ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+
+    // 6. Narrowing (101,102,133,134), Pairwise/Widening (124..127,135..138,167..170,199..202), Extmul/Dot
+    if sub.match(101 | 102 | 133 | 134) {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        let rv = k2_emit_simd_narrow(fb, sub, scratch, a.vid, b.vid)
+        stk.push(K2Val { vid = rv, ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if (sub >= 124 && sub <= 127) || (sub >= 135 && sub <= 138) || (sub >= 167 && sub <= 170)
+        || (sub >= 199 && sub <= 202) {
+        let a = pop_k2(stk)
+        let rv = k2_emit_simd_widen_pairwise(fb, sub, scratch, a.vid)
+        stk.push(K2Val { vid = rv, ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if (sub >= 156 && sub <= 159) || sub == 186 || (sub >= 188 && sub <= 191)
+        || (sub >= 220 && sub <= 223) || sub == 0x112 {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        let rv = k2_emit_simd_extmul_dot(fb, sub, scratch, a.vid, b.vid)
+        stk.push(K2Val { vid = rv, ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+
+    // 7. i8x16/i16x8/i64x2 Abs (96, 128, 192) & i64x2.mul (213)
+    if sub == 192 { // i64x2.abs
+        let a = pop_k2(stk)
+        let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+        let a0 = k2_v128_extract_i64(fb, a.vid, 0)
+        let a1 = k2_v128_extract_i64(fb, a.vid, 1)
+        let c0 = fb.emit_icmp(ksdk.K_ICMP_SLT, a0, z64)
+        let na0 = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, z64, a0)
+        let r0 = fb.emit_select(ksdk.K_TY_I64, c0, na0, a0)
+        let c1 = fb.emit_icmp(ksdk.K_ICMP_SLT, a1, z64)
+        let na1 = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, z64, a1)
+        let r1 = fb.emit_select(ksdk.K_TY_I64, c1, na1, a1)
+        stk.push(K2Val { vid = k2_v128_pack2(fb, scratch, r0, r1), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 213 { // i64x2.mul
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        let a0 = k2_v128_extract_i64(fb, a.vid, 0); let b0 = k2_v128_extract_i64(fb, b.vid, 0)
+        let a1 = k2_v128_extract_i64(fb, a.vid, 1); let b1 = k2_v128_extract_i64(fb, b.vid, 1)
+        let r0 = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, a0, b0)
+        let r1 = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, a1, b1)
+        stk.push(K2Val { vid = k2_v128_pack2(fb, scratch, r0, r1), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+    if sub == 96 || sub == 128 { // i8x16.abs / i16x8.abs
+        let a = pop_k2(stk)
+        let is_16 = sub == 128
+        let nlanes = if is_16 { 8 } else { 16 }
+        let lw = if is_16 { 2 } else { 1 }
+        let z32 = fb.const_int(ksdk.K_TY_I32, 0u64)
+        fb.emit_v128_store(scratch, a.vid)
+        var outs List[Int] = []
+        var i = 0
+        while i < nlanes {
+            let s = k2_load_lane_ext_i32(fb, scratch, i * lw, is_16, true)
+            let neg_s = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, z32, s)
+            let lt = fb.emit_icmp(ksdk.K_ICMP_SLT, s, z32)
+            outs.push(fb.emit_select(ksdk.K_TY_I32, lt, neg_s, s))
+            i += 1
+        }
+        i = 0
+        while i < nlanes {
+            k2_store_i32_trunc_lane(fb, scratch, i * lw, outs[i], is_16)
+            i += 1
+        }
+        stk.push(K2Val { vid = fb.emit_v128_load(scratch), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+
+    // 8. i8x16/i16x8 Saturating Add/Sub, Min/Max, i16x8.mul & q15mulr_sat_s
+    if sub.match(111 | 112 | 114 | 115 | 118 | 119 | 120 | 121 | 130 | 0x111 | 143 | 144 | 146 | 147 | 149 | 150 | 151 |
+        152 | 153) {
+        let b = pop_k2(stk); let a = pop_k2(stk)
+        let is_16 = sub >= 130
+        let nlanes = if is_16 { 8 } else { 16 }
+        let lw = if is_16 { 2 } else { 1 }
+        let is_s = sub.match(111 | 114 | 118 | 120 | 130 | 0x111 | 143 | 146 | 150 | 152)
+        let s_lo = if is_16 { 0xFFFF8000u64 } else { 0xFFFFFF80u64 }
+        let s_hi = if is_16 { 32767u64 } else { 127u64 }
+        let u_hi = if is_16 { 65535u64 } else { 255u64 }
+        let c4000 = fb.const_int(ksdk.K_TY_I32, 0x4000u64)
+        let s15 = fb.const_int(ksdk.K_TY_I32, 15u64)
+        k2_store_two_v128(fb, scratch, a.vid, b.vid)
+        var outs List[Int] = []
+        var i = 0
+        while i < nlanes {
+            let la = k2_load_lane_ext_i32(fb, scratch, i * lw, is_16, is_s)
+            let lb = k2_load_lane_ext_i32(fb, scratch, 16 + i * lw, is_16, is_s)
+            let r = if sub == 111 || sub == 143 {
+                let s = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, la, lb)
+                k2_clamp_i32(fb, s, s_lo, s_hi)
+            } else if sub == 112 || sub == 144 {
+                let s = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, la, lb)
+                k2_clamp_i32(fb, s, 0u64, u_hi)
+            } else if sub == 114 || sub == 146 {
+                let d = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, la, lb)
+                k2_clamp_i32(fb, d, s_lo, s_hi)
+            } else if sub == 115 || sub == 147 {
+                let d = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, la, lb)
+                k2_clamp_i32(fb, d, 0u64, u_hi)
+            } else if sub == 149 {
+                fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, la, lb)
+            } else if sub == 130 || sub == 0x111 {
+                let prod = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, la, lb)
+                let rnd = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, prod, c4000)
+                let shr = fb.emit_binop(ksdk.K_OP_ASHR, ksdk.K_TY_I32, rnd, s15)
+                k2_clamp_i32(fb, shr, s_lo, s_hi)
+            } else if sub.match(118 | 119 | 150 | 151) {
+                let c = fb.emit_icmp(ksdk.K_ICMP_SLT, la, lb)
+                fb.emit_select(ksdk.K_TY_I32, c, la, lb)
+            } else {
+                let c = fb.emit_icmp(ksdk.K_ICMP_SGT, la, lb)
+                fb.emit_select(ksdk.K_TY_I32, c, la, lb)
+            }
+            outs.push(r)
+            i += 1
+        }
+        i = 0
+        while i < nlanes {
+            k2_store_i32_trunc_lane(fb, scratch, i * lw, outs[i], is_16)
+            i += 1
+        }
+        stk.push(K2Val { vid = fb.emit_v128_load(scratch), ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+
+    // 9. Float Rounding, Div, Sqrt, Min/Max/Pmin/Pmax & Conversions
+    if sub.match(
+        94 | 95 | 103 | 104 | 105 | 106 | 116 | 117 | 122 | 148 | 227 | 231 | 232 | 233 | 234 | 235
+        | 239 | 243 | 244 | 245 | 246 | 247 | 248 | 249 | 250 | 251 | 252 | 253 | 254 | 255
+        | 0x101 | 0x102 | 0x103 | 0x104 | 0x10D | 0x10E | 0x10F | 0x110
+    ) {
+        let rv = k2_emit_simd_fp_lanes(fb, sub, scratch, is_aarch64, stk)
+        stk.push(K2Val { vid = rv, ty = ksdk.K_TY_V128 })
+        return Ok(1)
+    }
+
+    Err(WasmError.native_unavailable(f"Kova Tier-2 unsupported SIMD opcode 0xFD:{sub}"))
+}

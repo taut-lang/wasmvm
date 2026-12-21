@@ -327,10 +327,35 @@ pub fn init_native_globals(vm ValidatedModule, inout ctx NativeCtx) Result[List[
     Ok(lo_list)
 }
 
-// Initialize table 0 (`TableDecl.init_expr` first, then active element segments) for WASI/Component native JIT.
-pub fn init_native_table0_wasi(
+// Helper: resolve a single `FuncIdx` into `(code_off, canon_type_id)` for either WASI or standalone native tables.
+pure fn resolve_table0_func(
+    fidx FuncIdx,
     vm ValidatedModule,
+    n_imps Int,
+    use_local_idx Bool,
     func_code_offs List[Int],
+    supported List[Bool],
+    check_supported Bool,
+    canon_type_ids List[Int],
+) Result[(Int, Int), WasmError] {
+    let idx = if use_local_idx { fidx.local_offset(n_imps) } else { fidx.raw() }
+    if idx < 0 || idx >= func_code_offs.len()
+        || (check_supported && (idx >= supported.len() || !supported[idx])) {
+        return Err(WasmError.native_unavailable("table/elem func unavailable in native backend"))
+    }
+    let tidx = vm.func_type_index(fidx).raw()
+    let cid = if tidx >= 0 && tidx < canon_type_ids.len() { canon_type_ids[tidx] } else { 0 }
+    Ok((func_code_offs[idx], cid))
+}
+
+// Unified table 0 initializer (`TableDecl.init_expr` first per P1-04, then active element segments).
+// Shared single source of truth for standalone `NativeInstance`, WASI P1 JIT, and WASI P2/P3 Component JIT!
+pub fn init_native_table0_ex(
+    vm ValidatedModule,
+    use_local_idx Bool,
+    func_code_offs List[Int],
+    supported List[Bool],
+    check_supported Bool,
     canon_type_ids List[Int],
     base_addr CodePtr,
     inout ctx NativeCtx,
@@ -348,17 +373,13 @@ pub fn init_native_table0_wasi(
     if tlen > 0 {
         ctx.table0_init(tlen)
     }
-    // P1-04: Evaluate & populate EVERY initial slot from `TableDecl.init_expr` before applying active elems!
+    let n_imps = raw.num_imported_funcs
     if td.has_init {
         match eval_native_funcref_const(td.init_expr, vm, ctx)? {
             Some(init_fidx) => {
-                let fi_i = init_fidx.raw()
-                if fi_i < 0 || fi_i >= func_code_offs.len() {
-                    return Err(WasmError.native_unavailable("table init_expr func unavailable in native backend"))
-                }
-                let tidx = vm.func_type_index(init_fidx).raw()
-                let cid = if tidx >= 0 && tidx < canon_type_ids.len() { canon_type_ids[tidx] } else { 0 }
-                let coff = func_code_offs[fi_i]
+                let (coff, cid) = resolve_table0_func(
+                    init_fidx, vm, n_imps, use_local_idx, func_code_offs, supported, check_supported, canon_type_ids
+                )?
                 let ptr = base_addr.offset_by(coff)
                 var slot = 0
                 while slot < tlen {
@@ -390,60 +411,85 @@ pub fn init_native_table0_wasi(
                 return Err(WasmError.trap_err(TrapCode.OutOfBoundsTableAccess, -1, "out of bounds table access"))
             }
             let toff = toff_u64.as(Int)
-            if es.uses_exprs {
-                var k = 0
-                while k < seg_len {
-                    match eval_native_funcref_const(es.init_exprs[k], vm, ctx)? {
-                        Some(fidx) => {
-                            let fi_i = fidx.raw()
-                            if fi_i < 0 || fi_i >= func_code_offs.len() {
-                                return Err(WasmError.native_unavailable("elem func unavailable in native backend"))
-                            }
-                            let tidx = vm.func_type_index(fidx).raw()
-                            let cid = if tidx >= 0 && tidx < canon_type_ids.len() { canon_type_ids[tidx] } else { 0 }
-                            let coff = func_code_offs[fi_i]
-                            ctx.table0_set(toff + k, base_addr.offset_by(coff), cid)
-                            if want_record {
-                                tab_slots.push(toff + k)
-                                tab_code_offs.push(coff)
-                                tab_cids.push(cid)
-                            }
-                        }
-                        None => {
-                            ctx.table0_set(toff + k, NULL_CODE, -1)
-                            if want_record {
-                                tab_slots.push(toff + k)
-                                tab_code_offs.push(0)
-                                tab_cids.push(-1)
-                            }
+            var k = 0
+            while k < seg_len {
+                let fopt = if es.uses_exprs {
+                    eval_native_funcref_const(es.init_exprs[k], vm, ctx)?
+                } else {
+                    Some(es.func_indices[k])
+                }
+                match fopt {
+                    Some(fidx) => {
+                        let (coff, cid) = resolve_table0_func(
+                            fidx, vm, n_imps, use_local_idx, func_code_offs, supported, check_supported, canon_type_ids
+                        )?
+                        ctx.table0_set(toff + k, base_addr.offset_by(coff), cid)
+                        if want_record {
+                            tab_slots.push(toff + k)
+                            tab_code_offs.push(coff)
+                            tab_cids.push(cid)
                         }
                     }
-                    k += 1
-                }
-            } else {
-                var k = 0
-                while k < seg_len {
-                    let fidx = es.func_indices[k]
-                    let fi_i = fidx.raw()
-                    if fi_i < 0 || fi_i >= func_code_offs.len() {
-                        return Err(WasmError.native_unavailable("elem func unavailable in native backend"))
+                    None => {
+                        ctx.table0_set(toff + k, NULL_CODE, -1)
+                        if want_record {
+                            tab_slots.push(toff + k)
+                            tab_code_offs.push(0)
+                            tab_cids.push(-1)
+                        }
                     }
-                    let tidx = vm.func_type_index(fidx).raw()
-                    let cid = if tidx >= 0 && tidx < canon_type_ids.len() { canon_type_ids[tidx] } else { 0 }
-                    let coff = func_code_offs[fi_i]
-                    ctx.table0_set(toff + k, base_addr.offset_by(coff), cid)
-                    if want_record {
-                        tab_slots.push(toff + k)
-                        tab_code_offs.push(coff)
-                        tab_cids.push(cid)
-                    }
-                    k += 1
                 }
+                k += 1
             }
         }
         eli += 1
     }
     Ok(tlen)
+}
+
+// Initialize table 0 for WASI/Component native JIT (with optional `.twc` cache recording).
+pub fn init_native_table0_wasi(
+    vm ValidatedModule,
+    func_code_offs List[Int],
+    canon_type_ids List[Int],
+    base_addr CodePtr,
+    inout ctx NativeCtx,
+    want_record Bool,
+    inout tab_slots List[Int],
+    inout tab_code_offs List[Int],
+    inout tab_cids List[Int],
+) Result[Int, WasmError] {
+    init_native_table0_ex(
+        vm, false, func_code_offs, [], false, canon_type_ids, base_addr, ctx,
+        want_record, tab_slots, tab_code_offs, tab_cids
+    )
+}
+
+// Unrecorded table 0 initializer for WASI P2/P3 components (zero dummy-list boilerplate).
+pub fn init_native_table0_wasi_plain(
+    vm ValidatedModule,
+    func_code_offs List[Int],
+    canon_type_ids List[Int],
+    base_addr CodePtr,
+    inout ctx NativeCtx,
+) Result[Int, WasmError] {
+    var ts List[Int] = []
+    var tc List[Int] = []
+    var tid List[Int] = []
+    init_native_table0_ex(vm, false, func_code_offs, [], false, canon_type_ids, base_addr, ctx, false, ts, tc, tid)
+}
+
+// Unrecorded active data initializer for callers that don't persist `.twc` cache records.
+pub fn init_native_active_data_plain(
+    vm ValidatedModule,
+    wasm_bytes Bytes,
+    mem_bytes Int,
+    inout ctx NativeCtx,
+) Result[Int, WasmError] {
+    var dmo List[Int] = []
+    var dfo List[Int] = []
+    var dln List[Int] = []
+    init_native_active_data(vm, wasm_bytes, mem_bytes, ctx, false, dmo, dfo, dln)
 }
 
 // Initialize active data segments on memory 0 (runs AFTER globals are initialized!).
