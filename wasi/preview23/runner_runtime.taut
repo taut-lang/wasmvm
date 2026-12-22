@@ -36,7 +36,6 @@ const CM_EVENT_STREAM_READ UInt32 = 2u32
 const CM_EVENT_STREAM_WRITE UInt32 = 3u32
 const CM_EVENT_FUTURE_READ UInt32 = 4u32
 const CM_EVENT_FUTURE_WRITE UInt32 = 5u32
-const HK_SUBTASK Int = 29
 
 pub record ComponentRunConfig {
     args List[Text]
@@ -85,7 +84,7 @@ record CmStream {
     write_handle Int
     read_open Bool
     write_open Bool
-    sink Int // 0=pipe, 1=stdout, 2=stderr, 3=p3_fs_write, 4=p3_dir_entries, 5=p3_tcp_listen, 6=p3_tcp_send, 7=p3_tcp_recv, 8=p3_fs_read
+    sink StreamSinkKind = StreamSinkKind.Pipe
     buf Bytes
     read_pos Int = 0
     linked_future_idx Int // >= 0 when host stream owns completion future
@@ -152,13 +151,8 @@ pub record ComponentRuntime {
     http_resp_handle Int = -1
     native_ctx_addr CtxAddr = NULL_CTX
     native_realloc_addr CodePtr = NULL_CODE
-    // Handle table: index 0 unused; handles 1..
-    // kind: 1=stream_r, 2=stream_w, 3=future_r, 4=future_w, 5=pollable, 6=p2_stdin, 7=p2_stdout, 8=p2_stderr, 9..28=fs/http/sockets
-    h_kind List[Int]
-    h_idx List[Int]
-    h_alive List[Bool]
-    h_parent List[Int]
-    h_extra List[Int64]
+    // Cohesive handle table: index 0 unused; handles 1..
+    handles List[HandleEntry]
     live_handles Int
     pollable_deadlines List[Int]
     streams List[CmStream]
@@ -281,11 +275,12 @@ impl ComponentRuntime {
             http_resp_handle = -1,
             native_ctx_addr = NULL_CTX,
             native_realloc_addr = NULL_CODE,
-            h_kind = [0, 6, 7, 8],
-            h_idx = [0, 0, 0, 0],
-            h_alive = [false, true, true, true],
-            h_parent = [0, 0, 0, 0],
-            h_extra = [0i64, 0i64, 0i64, 0i64],
+            handles = [
+                HandleEntry { kind = HandleKind.Unused, idx = 0, alive = false, parent = None, extra = 0i64 },
+                HandleEntry { kind = HandleKind.P2Stdin, idx = 0, alive = true, parent = None, extra = 0i64 },
+                HandleEntry { kind = HandleKind.P2Stdout, idx = 0, alive = true, parent = None, extra = 0i64 },
+                HandleEntry { kind = HandleKind.P2Stderr, idx = 0, alive = true, parent = None, extra = 0i64 },
+            ],
             live_handles = 3,
             pollable_deadlines = [0],
             streams = [],
@@ -339,17 +334,50 @@ impl ComponentRuntime {
         }
     }
 
-    fn alloc_handle(inout self, kind Int, idx Int) Result[Int, WasmError] {
+    pure fn handle_entry(self, h Int) Option[HandleEntry] {
+        if h > 0 && h < self.handles.len() { Some(self.handles[h]) } else { None }
+    }
+
+    pure fn handle_idx_of(self, h Int, expected HandleKind) Option[Int] {
+        if h > 0 && h < self.handles.len() && self.handles[h].kind == expected {
+            Some(self.handles[h].idx)
+        } else {
+            None
+        }
+    }
+
+    pure fn live_handle_idx_of(self, h Int, expected HandleKind) Option[Int] {
+        if h > 0 && h < self.handles.len() && self.handles[h].alive && self.handles[h].kind == expected {
+            Some(self.handles[h].idx)
+        } else {
+            None
+        }
+    }
+
+    pure fn is_handle_live(self, h Int) Bool {
+        h > 0 && h < self.handles.len() && self.handles[h].alive
+    }
+
+    fn mark_handle_dead(inout self, h Int) {
+        if h > 0 && h < self.handles.len() && self.handles[h].alive {
+            self.handles[h] = HandleEntry { ..self.handles[h], alive = false }
+            self.live_handles -= 1
+        }
+    }
+
+    fn set_handle_extra(inout self, h Int, extra Int64) {
+        if h > 0 && h < self.handles.len() {
+            self.handles[h] = HandleEntry { ..self.handles[h], extra = extra }
+        }
+    }
+
+    fn alloc_handle(inout self, kind HandleKind, idx Int) Result[Int, WasmError] {
         let cap = if self.config.max_handles > 0 { self.config.max_handles } else { 16384 }
         if self.live_handles >= cap {
             return Err(WasmError.resource_limit("component resource table limit exceeded"))
         }
-        let h = self.h_kind.len()
-        self.h_kind.push(kind)
-        self.h_idx.push(idx)
-        self.h_alive.push(true)
-        self.h_parent.push(0)
-        self.h_extra.push(0i64)
+        let h = self.handles.len()
+        self.handles.push(HandleEntry { kind = kind, idx = idx, alive = true, parent = None, extra = 0i64 })
         self.live_handles += 1
         Ok(h)
     }
@@ -357,8 +385,9 @@ impl ComponentRuntime {
     fn alloc_child_pollable(inout self, parent_h Int, deadline_ns Int) Result[Int, WasmError] {
         let pidx = self.pollable_deadlines.len()
         self.pollable_deadlines.push(deadline_ns)
-        let ph = self.alloc_handle(5, pidx)?
-        self.h_parent[ph] = parent_h
+        let ph = self.alloc_handle(HandleKind.Pollable, pidx)?
+        let p = if parent_h > 0 { Some(parent_h) } else { None }
+        self.handles[ph] = HandleEntry { ..self.handles[ph], parent = p }
         Ok(ph)
     }
 
@@ -367,7 +396,7 @@ impl ComponentRuntime {
             var evs = self.wait_sets[ws].events
             evs.push(CmEvent { code = code, waitable = waitable.wrapping_as(UInt32), payload = payload })
             self.wait_sets[ws] = CmWaitSet { active = true, events = evs }
-        } else if ws == 0 && waitable > 0 && waitable < self.h_alive.len() && self.h_alive[waitable] {
+        } else if ws == 0 && self.is_handle_live(waitable) {
             // Item 15: Preserve completion events generated while waitable is detached (ws == 0).
             self.detached_events.push(CmEvent { code = code, waitable = waitable.wrapping_as(UInt32), payload = payload })
         }
@@ -466,14 +495,12 @@ impl ComponentRuntime {
     // P2-02 / Item 20: Retire transferred guest readable-stream handle per Canonical ABI ownership transfer
     // while retaining the internal `CmStream` state for the host sink!
     fn retire_transferred_stream_read_handle(inout self, h Int) {
-        if h > 0 && h < self.h_alive.len() && self.h_alive[h] && self.h_kind[h] == 1 {
-            let sidx = self.h_idx[h]
+        if let Some(sidx) = self.live_handle_idx_of(h, HandleKind.StreamRead) {
             self.purge_all_waitset_events(h)
             if sidx >= 0 && sidx < self.streams.len() {
                 self.streams[sidx] = CmStream { ..self.streams[sidx], read_handle = 0, read_ws = 0, has_pending_read = false }
             }
-            self.h_alive[h] = false
-            self.live_handles -= 1
+            self.mark_handle_dead(h)
         }
     }
 
@@ -528,7 +555,7 @@ impl ComponentRuntime {
         var i = 0
         while i < self.streams.len() {
             let st = self.streams[i]
-            if st.has_pending_read && st.sink == 5 && st.tcp_sock_idx >= 0 {
+            if st.has_pending_read && st.sink == StreamSinkKind.P3TcpListen && st.tcp_sock_idx >= 0 {
                 let ls = self.sockets_tcp[st.tcp_sock_idx]
                 if ls.fd < 0 || ls.state != TCP_ST_LISTENING {
                     self.streams[i] = CmStream { ..st, has_pending_read = false }
@@ -538,7 +565,7 @@ impl ComponentRuntime {
                     let cfd = net.raw_tcp_accept(ls.fd)
                     if cfd >= 0 {
                         let cidx = self.register_accepted_tcp(st.tcp_sock_idx, cfd)
-                        let ch = self.alloc_handle(HK_TCP_SOCK, cidx)?
+                        let ch = self.alloc_handle(HandleKind.TcpSock, cidx)?
                         discard inst.memories[0].store_u32(
                             st.pending_read_ptr.as(UInt64),
                             0u64,
@@ -555,7 +582,7 @@ impl ComponentRuntime {
                         woke = true
                     }
                 }
-            } else if st.has_pending_read && st.sink == 7 && st.tcp_sock_idx >= 0 {
+            } else if st.has_pending_read && st.sink == StreamSinkKind.P3TcpRecv && st.tcp_sock_idx >= 0 {
                 let ts = self.sockets_tcp[st.tcp_sock_idx]
                 if ts.fd < 0 {
                     self.streams[i] = CmStream { ..st, has_pending_read = false }
@@ -600,7 +627,7 @@ impl ComponentRuntime {
                         }
                     }
                 }
-            } else if st.has_pending_write && st.sink == 6 && st.tcp_sock_idx >= 0 {
+            } else if st.has_pending_write && st.sink == StreamSinkKind.P3TcpSend && st.tcp_sock_idx >= 0 {
                 let ts = self.sockets_tcp[st.tcp_sock_idx]
                 let peer_dead = ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len()
                     && self.sockets_tcp[ts.peer_idx].fd < 0
@@ -793,14 +820,14 @@ impl ComponentRuntime {
 
     fn new_stream_pair(inout self) Result[UInt64, WasmError] {
         let sidx = self.streams.len()
-        let rh = self.alloc_handle(1, sidx)?
-        let wh = self.alloc_handle(2, sidx)?
+        let rh = self.alloc_handle(HandleKind.StreamRead, sidx)?
+        let wh = self.alloc_handle(HandleKind.StreamWrite, sidx)?
         self.streams.push(CmStream {
                 read_handle = rh,
                 write_handle = wh,
                 read_open = true,
                 write_open = true,
-                sink = 0,
+                sink = StreamSinkKind.Pipe,
                 buf = Bytes.new(0),
                 read_pos = 0,
                 linked_future_idx = -1,
@@ -824,13 +851,13 @@ impl ComponentRuntime {
     // P2-02: Single-ended host-produced readable stream (allocates ONLY `rh` — zero leaked internal `wh` handle!).
     fn new_host_readable_stream(inout self, init_buf Bytes, write_open Bool) Result[Int, WasmError] {
         let sidx = self.streams.len()
-        let rh = self.alloc_handle(1, sidx)?
+        let rh = self.alloc_handle(HandleKind.StreamRead, sidx)?
         self.streams.push(CmStream {
                 read_handle = rh,
                 write_handle = 0,
                 read_open = true,
                 write_open = write_open,
-                sink = 0,
+                sink = StreamSinkKind.Pipe,
                 buf = init_buf,
                 read_pos = 0,
                 linked_future_idx = -1,
@@ -853,8 +880,8 @@ impl ComponentRuntime {
 
     fn new_future_pair(inout self) Result[UInt64, WasmError] {
         let fidx = self.futures.len()
-        let rh = self.alloc_handle(3, fidx)?
-        let wh = self.alloc_handle(4, fidx)?
+        let rh = self.alloc_handle(HandleKind.FutureRead, fidx)?
+        let wh = self.alloc_handle(HandleKind.FutureWrite, fidx)?
         self.futures.push(CmFuture {
                 read_handle = rh,
                 write_handle = wh,
@@ -875,7 +902,7 @@ impl ComponentRuntime {
     // P2-02: Single-ended host-produced readable future (allocates ONLY `rh` — zero leaked internal `wh` handle!).
     fn new_host_readable_future(inout self) Result[Int, WasmError] {
         let fidx = self.futures.len()
-        let rh = self.alloc_handle(3, fidx)?
+        let rh = self.alloc_handle(HandleKind.FutureRead, fidx)?
         self.futures.push(CmFuture {
                 read_handle = rh,
                 write_handle = 0,
@@ -936,8 +963,8 @@ impl ComponentRuntime {
                 discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
                 return Ok(Some([]))
             }
-            if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_TCP_OUT_STREAM {
-                let ts = self.sockets_tcp[self.h_idx[h]]
+            if let Some(tidx) = self.handle_idx_of(h, HandleKind.TcpOutStream) {
+                let ts = self.sockets_tcp[tidx]
                 if ts.fd < 0 || ts.tx_shutdown {
                     discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
                     return Ok(Some([]))
@@ -953,12 +980,11 @@ impl ComponentRuntime {
             let n = (args[2].lo.wrapping_as(UInt32)).as(Int)
             let retptr = args[3].lo.wrapping_as(UInt32)
             let chunk = if n > 0 { inst.memories[0].read_slice(ptr.as(UInt64), n, -1)? } else { Bytes.new(0) }
-            if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_FS_OUT_STREAM {
-                let fsi = self.h_idx[h]
+            if let Some(fsi) = self.handle_idx_of(h, HandleKind.FsOutStream) {
                 let fst = self.file_streams[fsi]
                 let fdesc = self.fs_descs[fst.desc_idx]
                 if fdesc.is_dir {
-                    let eh = self.alloc_handle(HK_IO_ERR, FS_ERR_IS_DIR.as(Int))?
+                    let eh = self.alloc_handle(HandleKind.IoErr, FS_ERR_IS_DIR.as(Int))?
                     discard cm_write_stream_op_failed(inst, retptr, eh)?
                     return Ok(Some([]))
                 }
@@ -975,15 +1001,15 @@ impl ComponentRuntime {
                     }
                 }
                 if wr_err >= 0 {
-                    let eh = self.alloc_handle(HK_IO_ERR, wr_err)?
+                    let eh = self.alloc_handle(HandleKind.IoErr, wr_err)?
                     discard cm_write_stream_op_failed(inst, retptr, eh)?
                 } else {
                     discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 0u8, -1)?
                 }
                 return Ok(Some([]))
             }
-            if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_TCP_OUT_STREAM {
-                let ts = self.sockets_tcp[self.h_idx[h]]
+            if let Some(tidx) = self.handle_idx_of(h, HandleKind.TcpOutStream) {
+                let ts = self.sockets_tcp[tidx]
                 if ts.fd < 0 || ts.tx_shutdown {
                     discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
                     return Ok(Some([]))
@@ -993,7 +1019,7 @@ impl ComponentRuntime {
                     match write_all_tcp_fd(ts.fd, chunk, max_tries) {
                         Ok(_) => {}
                         Err(ec) => {
-                            let eh = self.alloc_handle(HK_IO_ERR, ec)?
+                            let eh = self.alloc_handle(HandleKind.IoErr, ec)?
                             discard cm_write_stream_op_failed(inst, retptr, eh)?
                             return Ok(Some([]))
                         }
@@ -1002,14 +1028,13 @@ impl ComponentRuntime {
                 discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 0u8, -1)?
                 return Ok(Some([]))
             }
-            if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_HTTP_OUT_STREAM {
-                let bidx = self.h_idx[h]
+            if let Some(bidx) = self.handle_idx_of(h, HandleKind.HttpOutStream) {
                 var b = self.http_bodies[bidx]
                 let next_w = b.written + (len(chunk).as(Int64))
                 if b.has_content_len && next_w > b.expected_len {
                     self.http_bodies[bidx] = CmHttpBody { ..b, written = next_w }
-                    let eh = self.alloc_handle(HK_IO_ERR, 1017)?
-                    self.h_extra[eh] = next_w
+                    let eh = self.alloc_handle(HandleKind.IoErr, 1017)?
+                    self.set_handle_extra(eh, next_w)
                     discard cm_write_stream_op_failed(inst, retptr, eh)?
                     return Ok(Some([]))
                 }
@@ -1043,8 +1068,8 @@ impl ComponentRuntime {
             while rem > 0 {
                 let n = if rem > 65536 { 65536 } else { rem }
                 let zb = Bytes.zeroed(n)
-                if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_TCP_OUT_STREAM {
-                    let ts = self.sockets_tcp[self.h_idx[h]]
+                if let Some(tidx) = self.handle_idx_of(h, HandleKind.TcpOutStream) {
+                    let ts = self.sockets_tcp[tidx]
                     if ts.fd < 0 || ts.tx_shutdown {
                         closed = true
                         break
@@ -1054,8 +1079,7 @@ impl ComponentRuntime {
                         op_err = ec
                         break
                     }
-                } else if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_FS_OUT_STREAM {
-                    let fsi = self.h_idx[h]
+                } else if let Some(fsi) = self.handle_idx_of(h, HandleKind.FsOutStream) {
                     let fst = self.file_streams[fsi]
                     let fdesc = self.fs_descs[fst.desc_idx]
                     if !fdesc.open {
@@ -1085,7 +1109,7 @@ impl ComponentRuntime {
                 rem -= n
             }
             if op_err >= 0 {
-                let eh = self.alloc_handle(HK_IO_ERR, op_err)?
+                let eh = self.alloc_handle(HandleKind.IoErr, op_err)?
                 discard cm_write_stream_op_failed(inst, retptr, eh)?
             } else if closed { discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)? }
             else { discard inst.memories[0].fill(retptr.as(UInt64), 0u8, 12u64, -1)? }
@@ -1106,8 +1130,7 @@ impl ComponentRuntime {
                     data = cm_bytes_slice(self.config.stdin_buf, self.stdin_pos, self.stdin_pos + take)
                     self.stdin_pos += take
                 }
-            } else if in_h > 0 && in_h < self.h_kind.len() && self.h_kind[in_h] == HK_FS_IN_STREAM {
-                let fsi = self.h_idx[in_h]
+            } else if let Some(fsi) = self.handle_idx_of(in_h, HandleKind.FsInStream) {
                 let fst = self.file_streams[fsi]
                 discard fs.lseek_fd(self.fs_descs[fst.desc_idx].host_fd.raw(), fst.offset, fs.SEEK_START)
                 match fs.read_fd(self.fs_descs[fst.desc_idx].host_fd.raw(), want) {
@@ -1119,8 +1142,7 @@ impl ComponentRuntime {
                     }
                     Err(_) => { is_closed = true }
                 }
-            } else if in_h > 0 && in_h < self.h_kind.len() && self.h_kind[in_h] == HK_HTTP_IN_STREAM {
-                let bidx = self.h_idx[in_h]
+            } else if let Some(bidx) = self.handle_idx_of(in_h, HandleKind.HttpInStream) {
                 let b = self.http_bodies[bidx]
                 let rem = len(b.buf) - b.read_pos
                 if rem <= 0 { is_closed = true } else {
@@ -1128,8 +1150,8 @@ impl ComponentRuntime {
                     data = cm_bytes_slice(b.buf, b.read_pos, b.read_pos + take)
                     self.http_bodies[bidx] = CmHttpBody { ..b, read_pos = b.read_pos + take }
                 }
-            } else if in_h > 0 && in_h < self.h_kind.len() && self.h_kind[in_h] == HK_TCP_IN_STREAM {
-                let ts = self.sockets_tcp[self.h_idx[in_h]]
+            } else if let Some(tidx) = self.handle_idx_of(in_h, HandleKind.TcpInStream) {
+                let ts = self.sockets_tcp[tidx]
                 if ts.fd < 0 || ts.rx_shutdown { is_closed = true } else {
                     data = net.raw_read(ts.fd, want)
                     if len(data) == 0 && !net.last_would_block() { is_closed = true }
@@ -1153,12 +1175,11 @@ impl ComponentRuntime {
                         return Ok(Some([]))
                     }
                     actual_written = len(data)
-                } else if out_h > 0 && out_h < self.h_kind.len() && self.h_kind[out_h] == HK_FS_OUT_STREAM {
-                    let fsi = self.h_idx[out_h]
+                } else if let Some(fsi) = self.handle_idx_of(out_h, HandleKind.FsOutStream) {
                     let fst = self.file_streams[fsi]
                     let fdesc = self.fs_descs[fst.desc_idx]
                     if !fdesc.open || fdesc.is_dir {
-                        let eh = self.alloc_handle(HK_IO_ERR, if fdesc.is_dir { FS_ERR_IS_DIR.as(Int) } else { FS_ERR_BAD_DESC.as(Int) })?
+                        let eh = self.alloc_handle(HandleKind.IoErr, if fdesc.is_dir { FS_ERR_IS_DIR.as(Int) } else { FS_ERR_BAD_DESC.as(Int) })?
                         discard cm_write_stream_op_failed_at(inst, retptr, 16u64, 8u64, eh)?
                         return Ok(Some([]))
                     }
@@ -1170,13 +1191,13 @@ impl ComponentRuntime {
                             actual_written = wn
                         }
                         Err(ec) => {
-                            let eh = self.alloc_handle(HK_IO_ERR, ec)?
+                            let eh = self.alloc_handle(HandleKind.IoErr, ec)?
                             discard cm_write_stream_op_failed_at(inst, retptr, 16u64, 8u64, eh)?
                             return Ok(Some([]))
                         }
                     }
-                } else if out_h > 0 && out_h < self.h_kind.len() && self.h_kind[out_h] == HK_TCP_OUT_STREAM {
-                    let ts = self.sockets_tcp[self.h_idx[out_h]]
+                } else if let Some(tidx) = self.handle_idx_of(out_h, HandleKind.TcpOutStream) {
+                    let ts = self.sockets_tcp[tidx]
                     if ts.fd < 0 || ts.tx_shutdown {
                         discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
                         return Ok(Some([]))
@@ -1185,7 +1206,7 @@ impl ComponentRuntime {
                     match write_all_tcp_fd(ts.fd, data, max_tries) {
                         Ok(wn) => { actual_written = wn }
                         Err(ec) => {
-                            let eh = self.alloc_handle(HK_IO_ERR, ec)?
+                            let eh = self.alloc_handle(HandleKind.IoErr, ec)?
                             discard cm_write_stream_op_failed_at(inst, retptr, 16u64, 8u64, eh)?
                             return Ok(Some([]))
                         }
@@ -1214,8 +1235,8 @@ impl ComponentRuntime {
                 discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
                 return Ok(Some([]))
             }
-            if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_TCP_OUT_STREAM {
-                let ts = self.sockets_tcp[self.h_idx[h]]
+            if let Some(tidx) = self.handle_idx_of(h, HandleKind.TcpOutStream) {
+                let ts = self.sockets_tcp[tidx]
                 if ts.fd < 0 || ts.tx_shutdown {
                     discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
                     return Ok(Some([]))
@@ -1243,12 +1264,11 @@ impl ComponentRuntime {
         let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
         let max_n = args[1].lo.wrapping_as(Int)
         let retptr = args[2].lo.wrapping_as(UInt32)
-        if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_FS_IN_STREAM {
-            let fsi = self.h_idx[h]
+        if let Some(fsi) = self.handle_idx_of(h, HandleKind.FsInStream) {
             let fst = self.file_streams[fsi]
             let fdesc = self.fs_descs[fst.desc_idx]
             if fdesc.is_dir {
-                let eh = self.alloc_handle(HK_IO_ERR, FS_ERR_IS_DIR.as(Int))?
+                let eh = self.alloc_handle(HandleKind.IoErr, FS_ERR_IS_DIR.as(Int))?
                 discard cm_write_stream_op_failed(inst, retptr, eh)?
                 return Ok(Some([]))
             }
@@ -1273,14 +1293,13 @@ impl ComponentRuntime {
                     discard inst.memories[0].store_u32((retptr.as(UInt64)) + 8u64, 0u64, got.wrapping_as(UInt32), -1)?
                 }
                 Err(e) => {
-                    let eh = self.alloc_handle(HK_IO_ERR, cm_posix_err_to_fs(e).as(Int))?
+                    let eh = self.alloc_handle(HandleKind.IoErr, cm_posix_err_to_fs(e).as(Int))?
                     discard cm_write_stream_op_failed(inst, retptr, eh)?
                 }
             }
             return Ok(Some([]))
         }
-        if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_HTTP_IN_STREAM {
-            let bidx = self.h_idx[h]
+        if let Some(bidx) = self.handle_idx_of(h, HandleKind.HttpInStream) {
             let b = self.http_bodies[bidx]
             let rem = len(b.buf) - b.read_pos
             if rem <= 0 {
@@ -1297,8 +1316,8 @@ impl ComponentRuntime {
             discard inst.memories[0].store_u32((retptr.as(UInt64)) + 8u64, 0u64, take.as(UInt32), -1)?
             return Ok(Some([]))
         }
-        if h > 0 && h < self.h_kind.len() && self.h_kind[h] == HK_TCP_IN_STREAM {
-            let ts = self.sockets_tcp[self.h_idx[h]]
+        if let Some(tidx) = self.handle_idx_of(h, HandleKind.TcpInStream) {
+            let ts = self.sockets_tcp[tidx]
             if ts.fd < 0 || ts.local_rx_shutdown {
                 discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
                 return Ok(Some([]))
@@ -1338,7 +1357,7 @@ impl ComponentRuntime {
             return Ok(Some([]))
         }
         if h == 1 && self.config.stdin_is_dir {
-            let eh = self.alloc_handle(HK_IO_ERR, FS_ERR_IS_DIR.as(Int))?
+            let eh = self.alloc_handle(HandleKind.IoErr, FS_ERR_IS_DIR.as(Int))?
             discard cm_write_stream_op_failed(inst, retptr, eh)?
             return Ok(Some([]))
         }
