@@ -3,6 +3,7 @@
 
 import std.collections
 import std.os.fs
+import std.text as text
 import wasmvm.wasm.{WasmError, Value, HostFd}
 import wasmvm.platform.native.{host_fsync_fd, host_fdatasync_fd}
 import wasmvm.engine.state.{Instance}
@@ -209,9 +210,14 @@ fn cm_resolve_at_sandboxed(base_fd HostFd, rel Bytes, follow_final Bool) Result[
                             cm_close_dir_stack(dir_stack, false)
                             return Err(FS_ERR_NOT_PERMITTED)
                         }
-                        var nw = target
-                        if trailing_slash && (len(nw) == 0 || nw.byte_at(len(nw) - 1) != 47) { nw = nw ++ "/" }
-                        work = nw
+                        if trailing_slash && (len(target) == 0 || target.byte_at(len(target) - 1) != 47) {
+                            var wb = text.TextBuilder.new()
+                            wb.push(target)
+                            wb.push_byte(47)
+                            work = wb.finish()
+                        } else {
+                            work = target
+                        }
                         pos = 0
                         continue
                     }
@@ -246,7 +252,11 @@ fn cm_resolve_at_sandboxed(base_fd HostFd, rel Bytes, follow_final Bool) Result[
                 cm_close_dir_stack(dir_stack, false)
                 return Err(FS_ERR_NOT_PERMITTED)
             }
-            work = target ++ "/" ++ work[rest_p..]
+            var wb = text.TextBuilder.new()
+            wb.push(target)
+            wb.push_byte(47)
+            wb.push(work[rest_p..])
+            work = wb.finish()
             pos = 0
             continue
         }
@@ -538,11 +548,12 @@ impl ComponentRuntime {
         if fn_name == "[method]descriptor.is-same-object" {
             let other_h = (args[1].lo.wrapping_as(UInt32)).as(Int)
             var same = false
-            if valid_d && other_h > 0 && other_h < self.h_kind.len() && self.h_kind[other_h] == HK_FS_DESC {
-                let odidx = self.h_idx[other_h]
-                if let Ok(s1) = fs.fstat(self.fs_descs[didx].host_fd.raw()) {
-                    if let Ok(s2) = fs.fstat(self.fs_descs[odidx].host_fd.raw()) {
-                        same = s1.dev == s2.dev && s1.ino == s2.ino
+            if valid_d {
+                if let Some(odidx) = self.handle_idx_of(other_h, HandleKind.FsDesc) {
+                    if let Ok(s1) = fs.fstat(self.fs_descs[didx].host_fd.raw()) {
+                        if let Ok(s2) = fs.fstat(self.fs_descs[odidx].host_fd.raw()) {
+                            same = s1.dev == s2.dev && s1.ino == s2.ino
+                        }
                     }
                 }
             }
@@ -658,7 +669,7 @@ impl ComponentRuntime {
                 Ok(hfd) => {
                     let new_didx = self.fs_descs.len()
                     self.fs_descs.push(CmFsDesc { open = true, host_fd = HostFd.from(hfd), is_dir = open_is_dir, read_only = parent_d.read_only || (!open_is_dir && !want_write), guest_path = rel.to_text(), host_path = "" })
-                    let nh = self.alloc_handle(HK_FS_DESC, new_didx)?
+                    let nh = self.alloc_handle(HandleKind.FsDesc, new_didx)?
                     discard cm_write_ok_u32(inst, retptr, fill16, 4u64, nh.wrapping_as(UInt32))?
                 }
                 Err(e) => { discard cm_write_err_u8(inst, retptr, fill16, 4u64, cm_fs_err_for(cm_posix_err_to_fs(e), is_p3))? }
@@ -670,9 +681,9 @@ impl ComponentRuntime {
             let retptr = args[1].lo.wrapping_as(UInt32)
             if is_p3 {
                 let s_rh = self.new_host_readable_stream(Bytes.new(0), true)?
-                let st_idx = self.h_idx[s_rh]
+                let st_idx = self.handles[s_rh].idx
                 let f_rh = self.new_host_readable_future()?
-                let fidx = self.h_idx[f_rh]
+                let fidx = self.handles[f_rh].idx
                 if !valid_d || !self.fs_descs[didx].open || !self.fs_descs[didx].is_dir {
                     self.streams[st_idx] = CmStream { ..self.streams[st_idx], write_open = false }
                     discard self.resolve_future_bytes(
@@ -685,7 +696,7 @@ impl ComponentRuntime {
                         Ok(ds) => {
                             let ds_idx = self.dir_streams.len()
                             self.dir_streams.push(ds)
-                            self.streams[st_idx] = CmStream { ..self.streams[st_idx], sink = 4, dir_stream_idx = ds_idx, write_open = false, linked_future_idx = fidx }
+                            self.streams[st_idx] = CmStream { ..self.streams[st_idx], sink = StreamSinkKind.P3DirEntries, dir_stream_idx = ds_idx, write_open = false, linked_future_idx = fidx }
                             discard self.resolve_future_bytes(fidx, Bytes.zeroed(16), inst)?
                         }
                         Err(ec) => {
@@ -712,7 +723,7 @@ impl ComponentRuntime {
                 Ok(ds) => {
                     let ds_idx = self.dir_streams.len()
                     self.dir_streams.push(ds)
-                    let sh = self.alloc_handle(HK_FS_DIR_STREAM, ds_idx)?
+                    let sh = self.alloc_handle(HandleKind.FsDirStream, ds_idx)?
                     discard cm_write_ok_u32(inst, retptr, 0u64, 4u64, sh.wrapping_as(UInt32))?
                 }
                 Err(ec) => { discard cm_write_err_u8(inst, retptr, 0u64, 4u64, ec)? }
@@ -779,11 +790,10 @@ impl ComponentRuntime {
                 retptr = args[6 + bi].lo.wrapping_as(UInt32)
             }
             var ec = -1
-            let valid_nd = ndh > 0 && ndh < self.h_kind.len() && self.h_kind[ndh] == HK_FS_DESC
-            if !valid_d || !valid_nd || !self.fs_descs[didx].open || !self.fs_descs[self.h_idx[ndh]].open {
+            let ndidx = self.handle_idx_of(ndh, HandleKind.FsDesc) ?? -1
+            if !valid_d || ndidx < 0 || !self.fs_descs[didx].open || !self.fs_descs[ndidx].open {
                 ec = FS_ERR_BAD_DESC.as(Int)
             } else {
-                let ndidx = self.h_idx[ndh]
                 if self.fs_descs[didx].read_only || self.fs_descs[ndidx].read_only {
                     ec = FS_ERR_NOT_PERMITTED.as(Int)
                 } else {
@@ -876,9 +886,9 @@ impl ComponentRuntime {
                     let off = args[1].lo.wrapping_as(Int)
                     let retptr = args[2].lo.wrapping_as(UInt32)
                     let s_rh = self.new_host_readable_stream(Bytes.new(0), true)?
-                    let st_idx = self.h_idx[s_rh]
+                    let st_idx = self.handles[s_rh].idx
                     let f_rh = self.new_host_readable_future()?
-                    let fidx = self.h_idx[f_rh]
+                    let fidx = self.handles[f_rh].idx
                     if !valid_d || !self.fs_descs[didx].open {
                         self.streams[st_idx] = CmStream { ..self.streams[st_idx], write_open = false }
                         discard self.resolve_future_bytes(fidx, cm_make_p3_fs_err_bytes(FS_ERR_BAD_DESC), inst)?
@@ -886,7 +896,7 @@ impl ComponentRuntime {
                         self.streams[st_idx] = CmStream { ..self.streams[st_idx], write_open = false }
                         discard self.resolve_future_bytes(fidx, cm_make_p3_fs_err_bytes(FS_ERR_IS_DIR), inst)?
                     } else {
-                        self.streams[st_idx] = CmStream { ..self.streams[st_idx], sink = 8, fs_desc_idx = didx, fs_offset = off, linked_future_idx = fidx }
+                        self.streams[st_idx] = CmStream { ..self.streams[st_idx], sink = StreamSinkKind.P3FsRead, fs_desc_idx = didx, fs_offset = off, linked_future_idx = fidx }
                     }
                     discard inst.memories[0].store_u32(retptr.as(UInt64), 0u64, s_rh.wrapping_as(UInt32), -1)?
                     discard inst.memories[0].store_u32((retptr.as(UInt64)) + 4u64, 0u64, f_rh.wrapping_as(UInt32), -1)?
@@ -895,22 +905,20 @@ impl ComponentRuntime {
                 let s_rh = (args[1].lo.wrapping_as(UInt32)).as(Int)
                 let off = if is_append { 0 } else { args[2].lo.wrapping_as(Int) }
                 let f_rh = self.new_host_readable_future()?
-                let fidx = self.h_idx[f_rh]
+                let fidx = self.handles[f_rh].idx
                 var perm_err = -1
                 if !valid_d || !self.fs_descs[didx].open { perm_err = FS_ERR_BAD_DESC.as(Int) }
                 else if self.fs_descs[didx].is_dir { perm_err = FS_ERR_IS_DIR.as(Int) }
                 else if self.fs_descs[didx].read_only { perm_err = FS_ERR_NOT_PERMITTED.as(Int) }
                 if perm_err >= 0 {
-                    if s_rh > 0 && s_rh < self.h_kind.len() && self.h_alive[s_rh] && self.h_kind[s_rh] == 1 {
-                        let st_idx = self.h_idx[s_rh]
+                    if let Some(st_idx) = self.live_handle_idx_of(s_rh, HandleKind.StreamRead) {
                         self.retire_transferred_stream_read_handle(s_rh)
                         discard self.abort_host_stream_source(st_idx, inst)?
                     }
                     discard self.resolve_future_bytes(fidx, cm_make_p3_fs_err_bytes(perm_err.as(UInt8)), inst)?
                     return Ok(Some([Value.i32(f_rh.wrapping_as(Int32))]))
                 }
-                if s_rh > 0 && s_rh < self.h_kind.len() && self.h_alive[s_rh] && self.h_kind[s_rh] == 1 {
-                    let st_idx = self.h_idx[s_rh]
+                if let Some(st_idx) = self.live_handle_idx_of(s_rh, HandleKind.StreamRead) {
                     let st = self.streams[st_idx]
                     var cur_off = off
                     var err_b = Bytes.zeroed(16)
@@ -927,10 +935,10 @@ impl ComponentRuntime {
                     self.retire_transferred_stream_read_handle(s_rh)
                     if err_b[0] != 0u8 {
                         discard self.abort_host_stream_source(st_idx, inst)?
-                        self.streams[st_idx] = CmStream { ..self.streams[st_idx], sink = 0, read_open = false, buf = Bytes.new(0), read_pos = 0, linked_future_idx = -1 }
+                        self.streams[st_idx] = CmStream { ..self.streams[st_idx], sink = StreamSinkKind.Pipe, read_open = false, buf = Bytes.new(0), read_pos = 0, linked_future_idx = -1 }
                         discard self.resolve_future_bytes(fidx, err_b, inst)?
-                    } else if !self.start_host_stream_pump(st_idx, 3, didx, cur_off, is_append, -1, fidx, inst)? {
-                        self.streams[st_idx] = CmStream { ..self.streams[st_idx], sink = 3, buf = Bytes.new(0), read_pos = 0, fs_desc_idx = didx, fs_offset = cur_off, fs_append = is_append, linked_future_idx = fidx }
+                    } else if !self.start_host_stream_pump(st_idx, StreamSinkKind.P3FsWrite, didx, cur_off, is_append, -1, fidx, inst)? {
+                        self.streams[st_idx] = CmStream { ..self.streams[st_idx], sink = StreamSinkKind.P3FsWrite, buf = Bytes.new(0), read_pos = 0, fs_desc_idx = didx, fs_offset = cur_off, fs_append = is_append, linked_future_idx = fidx }
                         if !st.write_open {
                             discard self.resolve_future_bytes(fidx, err_b, inst)?
                         }
@@ -952,7 +960,7 @@ impl ComponentRuntime {
             }
             let fs_idx = self.file_streams.len()
             self.file_streams.push(CmFileStream { desc_idx = didx, offset = off, append = is_append, is_write = is_write, closed = false })
-            let sh = self.alloc_handle(if is_write { HK_FS_OUT_STREAM } else { HK_FS_IN_STREAM }, fs_idx)?
+            let sh = self.alloc_handle(if is_write { HandleKind.FsOutStream } else { HandleKind.FsInStream }, fs_idx)?
             discard cm_write_ok_u32(inst, retptr, 0u64, 4u64, sh.wrapping_as(UInt32))?
             return Ok(Some([]))
         }
@@ -1044,7 +1052,7 @@ impl ComponentRuntime {
                 if let Ok(hfd) = fs.openat(fs.AT_FDCWD, hp, fs.O_RDONLY | fs.O_DIRECTORY, 0) {
                     let didx = self.fs_descs.len()
                     self.fs_descs.push(CmFsDesc { open = true, host_fd = HostFd.from(hfd), is_dir = true, read_only = ro, guest_path = gp, host_path = hp })
-                    let dh = self.alloc_handle(HK_FS_DESC, didx)?
+                    let dh = self.alloc_handle(HandleKind.FsDesc, didx)?
                     handles.push(dh)
                     paths.push(gp)
                 }
@@ -1073,12 +1081,12 @@ impl ComponentRuntime {
         if fn_name == "filesystem-error-code" {
             let err_h = (args[0].lo.wrapping_as(UInt32)).as(Int)
             let retptr = args[1].lo.wrapping_as(UInt32)
-            if err_h > 0 && err_h < self.h_kind.len() && self.h_kind[err_h] == HK_IO_ERR {
+            if let Some(code) = self.handle_idx_of(err_h, HandleKind.IoErr) {
                 discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 1u8, -1)?
                 discard inst.memories[0].store_u8(
                     (retptr.as(UInt64)) + 1u64,
                     0u64,
-                    self.h_idx[err_h].wrapping_as(UInt8),
+                    code.wrapping_as(UInt8),
                     -1
                 )?
             } else {
@@ -1090,11 +1098,13 @@ impl ComponentRuntime {
         if fn_name == "[method]directory-entry-stream.read-directory-entry" {
             let sh = (args[0].lo.wrapping_as(UInt32)).as(Int)
             let retptr = args[1].lo.wrapping_as(UInt32)
-            if sh <= 0 || sh >= self.h_kind.len() || self.h_kind[sh] != HK_FS_DIR_STREAM {
-                discard cm_write_err_u8(inst, retptr, 20u64, 4u64, FS_ERR_BAD_DESC)?
-                return Ok(Some([]))
+            let ds_idx = match self.handle_idx_of(sh, HandleKind.FsDirStream) {
+                Some(v) => v
+                None => {
+                    discard cm_write_err_u8(inst, retptr, 20u64, 4u64, FS_ERR_BAD_DESC)?
+                    return Ok(Some([]))
+                }
             }
-            let ds_idx = self.h_idx[sh]
             let ds = self.dir_streams[ds_idx]
             if ds.pos >= ds.types.len() {
                 discard inst.memories[0].fill(retptr.as(UInt64), 0u8, 20u64, -1)?
@@ -1123,8 +1133,8 @@ impl ComponentRuntime {
         } else {
             (args[0].lo.wrapping_as(UInt32)).as(Int)
         }
-        let valid_d = dh > 0 && dh < self.h_kind.len() && self.h_kind[dh] == HK_FS_DESC
-        let didx = if valid_d { self.h_idx[dh] } else { -1 }
+        let didx = self.handle_idx_of(dh, HandleKind.FsDesc) ?? -1
+        let valid_d = didx >= 0
 
         if let Some(r) = self.dispatch_fs_metadata(fn_name, args, inst, valid_d, didx, packed_params, is_p3, is_async)? {
             return Ok(Some(r))

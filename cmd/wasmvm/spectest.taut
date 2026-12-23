@@ -9,15 +9,14 @@ import std.mem
 import std.os.fs
 import std.os.io.{println}
 import std.sync
+import std.text as text
 import wasmvm.wasm.{
     WasmError, ErrorKind, TrapCode, FeatureSet, Value, ValKind, ValType, RefType, HeapType, HeapKind, CompKind, Limits, FuncIdx, TypeIdx,
 }
 import wasmvm.core.module.{ValidatedModule, ExternalKind}
 import wasmvm.core.decode.{decode_module, DecodeLimits}
 import wasmvm.core.validate.{validate_module}
-import wasmvm.engine.memory.{
-    LinearMemory, shm_create, shm_free, shm_try_spawn, shm_thread_done, shm_wait_all_workers, shm_copy_module_bytes,
-}
+import wasmvm.engine.memory.{LinearMemory, SharedMemHandle, NULL_SHARED_MEM_HANDLE}
 import wasmvm.engine.state.{Instance, TableInst, GlobalInst, StoreConfig}
 import wasmvm.engine.heap.{handle_tag, TAG_NULL, TAG_FUNC, TAG_I31, TAG_STRUCT, TAG_ARRAY, TAG_EXTERN, TAG_EXN}
 import wasmvm.engine.execute.{
@@ -841,12 +840,14 @@ fn exec_spec_common_cmd(
     false
 }
 
-fn spectest_thread_worker(res_shm Int, cmd_idx Int, shared_shm Int, feats_bits Int) Int {
+fn spectest_thread_worker(res_shm_raw Int, cmd_idx Int, shared_shm_raw Int, feats_bits Int) Int {
+    let res_shm = SharedMemHandle.from_int(res_shm_raw)
+    let shared_shm = SharedMemHandle.from_int(shared_shm_raw)
     if cmd_idx < 0 {
-        shm_thread_done(res_shm)
+        res_shm.thread_done()
         return 1
     }
-    let script_path = shm_copy_module_bytes(res_shm).to_text()
+    let script_path = res_shm.copy_module_bytes().to_text()
     var t_passed = 0
     var t_failed = 0
     var t_skipped = 0
@@ -863,7 +864,7 @@ fn spectest_thread_worker(res_shm Int, cmd_idx Int, shared_shm Int, feats_bits I
                         var reg List[NamedInst] = []
                         var tdefs List[NamedDef] = []
                         let shared_mod = cmd_v.get_str("shared_module") ?? ""
-                        if shared_mod != "" && shared_shm != 0 {
+                        if shared_mod != "" && shared_shm.is_valid() {
                             var si = cmd_idx - 1
                             while si >= 0 {
                                 if let Some(sc) = cmds.at(si) {
@@ -917,8 +918,10 @@ fn spectest_thread_worker(res_shm Int, cmd_idx Int, shared_shm Int, feats_bits I
                 }
                 None => false
             }
+            // @allow(silent_err_swallow: worker records ok_run=false and increments t_failed fail-closed below)
             Err(_) => false
         }
+        // @allow(silent_err_swallow: worker records ok_run=false and increments t_failed fail-closed below)
         Err(_) => false
     }
     if !ok_run { t_failed += 1 }
@@ -927,7 +930,7 @@ fn spectest_thread_worker(res_shm Int, cmd_idx Int, shared_shm Int, feats_bits I
         discard rmem.store_u32(0u64, 0u64, t_passed.wrapping_as(UInt32), -1)
         discard rmem.store_u32(4u64, 0u64, t_failed.wrapping_as(UInt32), -1)
     }
-    shm_thread_done(res_shm)
+    res_shm.thread_done()
     0
 }
 
@@ -959,8 +962,8 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
 
     var registry List[NamedInst] = []
     var defs List[NamedDef] = []
-    var active_threads List[(Text, Int, sync.Thread)] = []
-    var owned_shms List[Int] = []
+    var active_threads List[(Text, SharedMemHandle, sync.Thread)] = []
+    var owned_shms List[SharedMemHandle] = []
     var passed = 0
     var failed = 0
     var skipped = 0
@@ -983,19 +986,19 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
             // Spawn genuine concurrent OS thread sharing C11 atomic memory + POSIX futex wait/notify!
             let tname = cmd_v.get_str("name") ?? ""
             let shared_mod = cmd_v.get_str("shared_module") ?? ""
-            var shared_shm = 0
+            var shared_shm = NULL_SHARED_MEM_HANDLE
             if shared_mod != "" {
                 let ridx = find_target_inst(registry, Some(shared_mod))
                 if ridx >= 0 && ridx < registry.len() {
                     if registry[ridx].inst.memories.len() > 0 && registry[ridx].inst.memories[0].limits.is_shared {
-                        if registry[ridx].inst.memories[0].shared_handle == 0 {
+                        if registry[ridx].inst.memories[0].shared_handle.is_null() {
                             let om = registry[ridx].inst.memories[0]
                             let page_b = om.limits.page_bytes()
                             let init_b = om.byte_len()
                             let max_pages = if om.limits.has_max { om.limits.max } else { 65536 }
                             let max_b = max_pages * page_b
-                            let sh = shm_create(init_b, max_b, page_b, Bytes.new(0), 16)
-                            if sh != 0 {
+                            let sh = SharedMemHandle.create(init_b, max_b, page_b, Bytes.new(0), 16)
+                            if sh.is_valid() {
                                 let mhb = if store_cfg.max_memory_bytes >= 0 { store_cfg.max_memory_bytes } else { 0 }
                                 var smem = LinearMemory.from_shared(sh, om.limits, mhb)
                                 if len(om.data) > 0 {
@@ -1009,12 +1012,12 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
                     }
                 }
             }
-            let res_shm = shm_create(4096, 4096, 4096, text_to_bytes_spec(script_path), 4)
-            if res_shm != 0 {
-                discard shm_try_spawn(res_shm)
-                let r_cap = res_shm
+            let res_shm = SharedMemHandle.create(4096, 4096, 4096, text_to_bytes_spec(script_path), 4)
+            if res_shm.is_valid() {
+                discard res_shm.try_spawn()
+                let r_cap = res_shm.as_int()
                 let c_cap = ci
-                let s_cap = shared_shm
+                let s_cap = shared_shm.as_int()
                 let f_cap = feats.bits
                 let th = sync.thread_start(|| spectest_thread_worker(r_cap, c_cap, s_cap, f_cap))
                 active_threads.push((tname, res_shm, th))
@@ -1024,8 +1027,8 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
             var wi = 0
             while wi < active_threads.len() {
                 let (aname, rshm, th) = active_threads[wi]
-                if aname == tname && rshm != 0 {
-                    shm_wait_all_workers(rshm)
+                if aname == tname && rshm.is_valid() {
+                    rshm.wait_all_workers()
                     discard th.join()
                     if let Ok(rlim) = Limits.new(1, 1, true, false, true, 16) {
                         let rmem = LinearMemory.from_shared(rshm, rlim, 65536)
@@ -1037,8 +1040,8 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
                             }
                         }
                     }
-                    shm_free(rshm)
-                    active_threads[wi] = (aname, 0, th)
+                    rshm.free()
+                    active_threads[wi] = (aname, NULL_SHARED_MEM_HANDLE, th)
                     break
                 }
                 wi += 1
@@ -1056,8 +1059,8 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
     var twi = 0
     while twi < active_threads.len() {
         let (aname, rshm, th) = active_threads[twi]
-        if rshm != 0 {
-            shm_wait_all_workers(rshm)
+        if rshm.is_valid() {
+            rshm.wait_all_workers()
             discard th.join()
             if let Ok(rlim) = Limits.new(1, 1, true, false, true, 16) {
                 let rmem = LinearMemory.from_shared(rshm, rlim, 65536)
@@ -1069,24 +1072,28 @@ pub fn run_spectest_script(script_path Text, feats FeatureSet, max_fail_log Int)
                     }
                 }
             }
-            shm_free(rshm)
+            rshm.free()
         }
         twi += 1
     }
     var osi = 0
     while osi < owned_shms.len() {
-        shm_free(owned_shms[osi])
+        owned_shms[osi].free()
         osi += 1
     }
 
-    var fj = "["
+    let fjb = text.TextBuilder.new()
+    fjb.push("[")
     var fi = 0
     while fi < fail_msgs.len() {
-        if fi > 0 { fj = fj ++ "," }
-        fj = fj ++ "\"" ++ fail_msgs[fi] ++ "\""
+        if fi > 0 { fjb.push(",") }
+        fjb.push("\"")
+        fjb.push(fail_msgs[fi])
+        fjb.push("\"")
         fi += 1
     }
-    fj = fj ++ "]"
+    fjb.push("]")
+    let fj = fjb.finish()
     println(f"{{\"script\":\"{script_path}\",\"passed\":{passed},\"failed\":{failed},\"skipped\":{skipped},\"failures\":{fj}}}")
     if failed == 0 { 0 } else { 1 }
 }

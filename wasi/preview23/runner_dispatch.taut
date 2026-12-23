@@ -26,12 +26,15 @@ import wasmvm.wasi.preview1.{WasiP1Process, WasiP1Config, PreopenDir}
 
 impl ComponentRuntime {
     fn pollable_tcp_in_fd(self, ph Int) Int {
-        if ph > 0 && ph < self.h_kind.len() && self.h_kind[ph] == 5 {
-            let parent = self.h_parent[ph]
-            if parent > 0 && parent < self.h_kind.len() && self.h_kind[parent] == HK_TCP_IN_STREAM {
-                let ts = self.sockets_tcp[self.h_idx[parent]]
-                if ts.fd >= 0 && !ts.rx_shutdown && !ts.local_rx_shutdown {
-                    return ts.fd
+        if let Some(he) = self.handle_entry(ph) {
+            if he.kind == HandleKind.Pollable {
+                if let Some(parent) = he.parent {
+                    if let Some(tidx) = self.handle_idx_of(parent, HandleKind.TcpInStream) {
+                        let ts = self.sockets_tcp[tidx]
+                        if ts.fd >= 0 && !ts.rx_shutdown && !ts.local_rx_shutdown {
+                            return ts.fd
+                        }
+                    }
                 }
             }
         }
@@ -39,8 +42,7 @@ impl ComponentRuntime {
     }
 
     fn pollable_is_ready(self, ph Int) Bool {
-        if ph > 0 && ph < self.h_kind.len() && self.h_kind[ph] == 5 {
-            let pidx = self.h_idx[ph]
+        if let Some(pidx) = self.handle_idx_of(ph, HandleKind.Pollable) {
             if pidx > 0 && pidx < self.pollable_deadlines.len() {
                 let dl = self.pollable_deadlines[pidx]
                 if dl > 0 && time.monotonic_ns() < dl { return false }
@@ -63,8 +65,7 @@ impl ComponentRuntime {
         if base_mod == "wasi:io/poll" {
             if fn_name == "[method]pollable.block" {
                 let ph = (args[0].lo.wrapping_as(UInt32)).as(Int)
-                if ph > 0 && ph < self.h_kind.len() && self.h_kind[ph] == 5 {
-                    let pidx = self.h_idx[ph]
+                if let Some(pidx) = self.handle_idx_of(ph, HandleKind.Pollable) {
                     if pidx > 0 && pidx < self.pollable_deadlines.len() {
                         let dl = self.pollable_deadlines[pidx]
                         if dl > 0 {
@@ -192,7 +193,7 @@ impl ComponentRuntime {
                 if fn_name == "[async-lower]wait-for" {
                     // Item 16: Track real async timer subtask with overflow-safe duration & completion event!
                     let tidx = self.timers.len()
-                    let sh = self.alloc_handle(HK_SUBTASK, -1 - tidx)?
+                    let sh = self.alloc_handle(HandleKind.Subtask, -1 - tidx)?
                     self.timers.push(CmTimerSubtask {
                             handle = sh,
                             start_ns = time.monotonic_ns(),
@@ -222,7 +223,7 @@ impl ComponentRuntime {
                 let dur_u = target_u - now_u
                 if fn_name == "[async-lower]wait-until" {
                     let tidx = self.timers.len()
-                    let sh = self.alloc_handle(HK_SUBTASK, -1 - tidx)?
+                    let sh = self.alloc_handle(HandleKind.Subtask, -1 - tidx)?
                     self.timers.push(CmTimerSubtask {
                             handle = sh,
                             start_ns = now_ns,
@@ -279,22 +280,24 @@ impl ComponentRuntime {
             let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
             let ptr = args[1].lo.wrapping_as(UInt32)
             let cnt = (args[2].lo.wrapping_as(UInt32)).as(Int)
-            if h <= 0 || h >= self.h_kind.len() || !self.h_alive[h] || self.h_kind[h] != 2 {
+            let sidx = match self.live_handle_idx_of(h, HandleKind.StreamWrite) {
+                Some(v) => v
+                None => return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+            }
+            var st = self.streams[sidx]
+            if !st.read_open && st.sink == StreamSinkKind.Pipe {
                 return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
             }
-            let sidx = self.h_idx[h]
-            var st = self.streams[sidx]
-            if !st.read_open && st.sink == 0 { return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))])) }
             let is_unit = str_contains(fn_name, "-unit]")
-            if st.sink == 1 || st.sink == 2 {
+            if st.sink == StreamSinkKind.Stdout || st.sink == StreamSinkKind.Stderr {
                 if cnt > 0 && !is_unit {
                     let chunk = inst.memories[0].read_slice(ptr.as(UInt64), cnt, -1)?
-                    let ok_w = if st.sink == 1 { self.emit_stdout(chunk) } else { self.emit_stderr(chunk) }
+                    let ok_w = if st.sink == StreamSinkKind.Stdout { self.emit_stdout(chunk) } else { self.emit_stderr(chunk) }
                     if !ok_w { return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))])) }
                 }
                 return Ok(Some([Value.i32((((cnt.as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
             }
-            if st.sink == 3 {
+            if st.sink == StreamSinkKind.P3FsWrite {
                 let take = if cnt > 65536 { 65536 } else { cnt }
                 if take > 0 && !is_unit && st.fs_desc_idx >= 0 && st.fs_desc_idx < self.fs_descs.len() {
                     let chunk = inst.memories[0].read_slice(ptr.as(UInt64), take, -1)?
@@ -319,7 +322,7 @@ impl ComponentRuntime {
                 }
                 return Ok(Some([Value.i32((((take.as(UInt32)) << 4) | CM_STATUS_COMPLETED).as(Int32))]))
             }
-            if st.sink == 6 {
+            if st.sink == StreamSinkKind.P3TcpSend {
                 if st.tcp_sock_idx >= 0 && st.tcp_sock_idx < self.sockets_tcp.len() {
                     let ts = self.sockets_tcp[st.tcp_sock_idx]
                     let peer_dead = ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len()
@@ -408,12 +411,12 @@ impl ComponentRuntime {
             let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
             let ptr = args[1].lo.wrapping_as(UInt32)
             let cap = (args[2].lo.wrapping_as(UInt32)).as(Int)
-            if h <= 0 || h >= self.h_kind.len() || !self.h_alive[h] || self.h_kind[h] != 1 {
-                return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+            let sidx = match self.live_handle_idx_of(h, HandleKind.StreamRead) {
+                Some(v) => v
+                None => return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
             }
-            let sidx = self.h_idx[h]
             var st = self.streams[sidx]
-            if st.sink == 4 && st.dir_stream_idx >= 0 {
+            if st.sink == StreamSinkKind.P3DirEntries && st.dir_stream_idx >= 0 {
                 let ds = self.dir_streams[st.dir_stream_idx]
                 let rem = ds.types.len() - ds.pos
                 if rem <= 0 { return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))])) }
@@ -437,7 +440,7 @@ impl ComponentRuntime {
                 self.dir_streams[st.dir_stream_idx] = CmDirStream { ..ds, pos = ds.pos + take }
                 return Ok(Some([Value.i32((((take.as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
             }
-            if st.sink == 5 && st.tcp_sock_idx >= 0 {
+            if st.sink == StreamSinkKind.P3TcpListen && st.tcp_sock_idx >= 0 {
                 let ls = self.sockets_tcp[st.tcp_sock_idx]
                 if ls.fd < 0 || ls.state != TCP_ST_LISTENING {
                     return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
@@ -451,11 +454,11 @@ impl ComponentRuntime {
                     return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
                 }
                 let cidx = self.register_accepted_tcp(st.tcp_sock_idx, cfd)
-                let ch = self.alloc_handle(HK_TCP_SOCK, cidx)?
+                let ch = self.alloc_handle(HandleKind.TcpSock, cidx)?
                 discard inst.memories[0].store_u32(ptr.as(UInt64), 0u64, ch.wrapping_as(UInt32), -1)?
                 return Ok(Some([Value.i32(((1u32 << 4) | CM_STATUS_COMPLETED).as(Int32))]))
             }
-            if st.sink == 7 && st.tcp_sock_idx >= 0 {
+            if st.sink == StreamSinkKind.P3TcpRecv && st.tcp_sock_idx >= 0 {
                 let ts = self.sockets_tcp[st.tcp_sock_idx]
                 if ts.fd < 0 {
                     if st.linked_future_idx >= 0 {
@@ -485,7 +488,7 @@ impl ComponentRuntime {
                 discard inst.memories[0].write_bytes_at(ptr.as(UInt64), chunk, 0, len(chunk), -1)?
                 return Ok(Some([Value.i32((((len(chunk).wrapping_as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
             }
-            if st.sink == 8 && st.fs_desc_idx >= 0 {
+            if st.sink == StreamSinkKind.P3FsRead && st.fs_desc_idx >= 0 {
                 let fd_rec = self.fs_descs[st.fs_desc_idx]
                 if !fd_rec.open || !fd_rec.host_fd.is_valid() {
                     if st.linked_future_idx >= 0 {
@@ -547,14 +550,14 @@ impl ComponentRuntime {
         }
         if str_contains(fn_name, "[stream-cancel-read-") || str_contains(fn_name, "[stream-cancel-write-") {
             let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            if h > 0 && h < self.h_kind.len() {
-                let sidx = self.h_idx[h]
-                if self.h_kind[h] == 1 {
+            if let Some(he) = self.handle_entry(h) {
+                let sidx = he.idx
+                if he.kind == HandleKind.StreamRead {
                     let st = self.streams[sidx]
                     self.streams[sidx] = CmStream { ..st, has_pending_read = false }
                     self.purge_waitset_events(st.read_ws, h)
                 }
-                else if self.h_kind[h] == 2 {
+                else if he.kind == HandleKind.StreamWrite {
                     let st = self.streams[sidx]
                     self.streams[sidx] = CmStream { ..st, has_pending_write = false }
                     self.purge_waitset_events(st.write_ws, h)
@@ -564,8 +567,7 @@ impl ComponentRuntime {
         }
         if str_contains(fn_name, "[stream-drop-writable-") {
             let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            if h > 0 && h < self.h_kind.len() && self.h_alive[h] && self.h_kind[h] == 2 {
-                let sidx = self.h_idx[h]
+            if let Some(sidx) = self.live_handle_idx_of(h, HandleKind.StreamWrite) {
                 let st = self.streams[sidx]
                 self.purge_all_waitset_events(h)
                 self.streams[sidx] = CmStream { ..st, write_open = false }
@@ -573,7 +575,8 @@ impl ComponentRuntime {
                     self.streams[sidx] = CmStream { ..self.streams[sidx], has_pending_read = false }
                     self.push_event(st.read_ws, CM_EVENT_STREAM_READ, st.read_handle, CM_STATUS_DROPPED)
                 }
-                if st.sink == 6 && st.tcp_sock_idx >= 0 && st.tcp_sock_idx < self.sockets_tcp.len() {
+                if st.sink == StreamSinkKind.P3TcpSend && st.tcp_sock_idx >= 0
+                    && st.tcp_sock_idx < self.sockets_tcp.len() {
                     let ts = self.sockets_tcp[st.tcp_sock_idx]
                     self.sockets_tcp[st.tcp_sock_idx] = CmTcpSocket { ..ts, tx_shutdown = true }
                     if ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len() {
@@ -588,7 +591,9 @@ impl ComponentRuntime {
                     let rb = if got_n != st.http_expected_len { cm_make_http_body_size_err_bytes(got_n.wrapping_as(UInt64)) } else { Bytes.zeroed(40) }
                     discard self.resolve_future_bytes(st.linked_future_idx, rb, inst)?
                 } else if st.linked_future_idx >= 0 {
-                    if st.sink == 3 { discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)? }
+                    if st.sink == StreamSinkKind.P3FsWrite {
+                        discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)?
+                    }
                     else { discard self.resolve_future(st.linked_future_idx, 0u8, inst)? }
                 }
                 if st.pending_http_subtask > 0 && !st.pending_http_done {
@@ -602,24 +607,17 @@ impl ComponentRuntime {
                         self.streams[sidx] = CmStream { ..self.streams[sidx], pending_http_done = true }
                     }
                 }
-                if self.h_alive[h] {
-                    self.h_alive[h] = false
-                    self.live_handles -= 1
-                }
+                self.mark_handle_dead(h)
             }
             return Ok(Some([]))
         }
         if str_contains(fn_name, "[stream-drop-readable-") {
             let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            if h > 0 && h < self.h_kind.len() && self.h_alive[h] && self.h_kind[h] == 1 {
-                let sidx = self.h_idx[h]
+            if let Some(sidx) = self.live_handle_idx_of(h, HandleKind.StreamRead) {
                 self.purge_all_waitset_events(h)
                 self.streams[sidx] = CmStream { ..self.streams[sidx], has_pending_read = false }
                 discard self.abort_host_stream_source(sidx, inst)?
-                if self.h_alive[h] {
-                    self.h_alive[h] = false
-                    self.live_handles -= 1
-                }
+                self.mark_handle_dead(h)
             }
             return Ok(Some([]))
         }
@@ -672,49 +670,51 @@ impl ComponentRuntime {
         if fn_name == "[waitable-join]" {
             let wh = (args[0].lo.wrapping_as(UInt32)).as(Int)
             let ws = (args[1].lo.wrapping_as(UInt32)).as(Int)
-            if wh > 0 && wh < self.h_kind.len() && self.h_alive[wh] {
-                let k = self.h_kind[wh]
-                let idx = self.h_idx[wh]
-                if k == 1 {
-                    let old_ws = self.streams[idx].read_ws
-                    self.streams[idx] = CmStream { ..self.streams[idx], read_ws = ws }
-                    self.migrate_waitset_events(old_ws, ws, wh)
-                } else if k == 2 {
-                    let old_ws = self.streams[idx].write_ws
-                    self.streams[idx] = CmStream { ..self.streams[idx], write_ws = ws }
-                    self.migrate_waitset_events(old_ws, ws, wh)
-                } else if k == 3 {
-                    let old_ws = self.futures[idx].read_ws
-                    self.futures[idx] = CmFuture { ..self.futures[idx], read_ws = ws }
-                    self.migrate_waitset_events(old_ws, ws, wh)
-                } else if k == 4 {
-                    let old_ws = self.futures[idx].write_ws
-                    self.futures[idx] = CmFuture { ..self.futures[idx], write_ws = ws }
-                    self.migrate_waitset_events(old_ws, ws, wh)
-                } else if k == HK_SUBTASK {
-                    let old_ws = self.h_extra[wh].as(Int)
-                    self.h_extra[wh] = ws.as(Int64)
-                    self.migrate_waitset_events(old_ws, ws, wh)
-                    if idx < 0 {
-                        let tidx = -1 - idx
-                        if tidx >= 0 && tidx < self.timers.len() {
-                            let tm = self.timers[tidx]
-                            let due = tm.fired
-                                || ((time.monotonic_ns().wrapping_sub(tm.start_ns)).wrapping_as(UInt64)) >= tm.dur_u64
-                            if tm.active && due && ws > 0 {
-                                self.timers[tidx] = CmTimerSubtask { ..tm, ws = ws, active = false, fired = true }
+            if let Some(he) = self.handle_entry(wh) {
+                if he.alive {
+                    let k = he.kind
+                    let idx = he.idx
+                    if k == HandleKind.StreamRead {
+                        let old_ws = self.streams[idx].read_ws
+                        self.streams[idx] = CmStream { ..self.streams[idx], read_ws = ws }
+                        self.migrate_waitset_events(old_ws, ws, wh)
+                    } else if k == HandleKind.StreamWrite {
+                        let old_ws = self.streams[idx].write_ws
+                        self.streams[idx] = CmStream { ..self.streams[idx], write_ws = ws }
+                        self.migrate_waitset_events(old_ws, ws, wh)
+                    } else if k == HandleKind.FutureRead {
+                        let old_ws = self.futures[idx].read_ws
+                        self.futures[idx] = CmFuture { ..self.futures[idx], read_ws = ws }
+                        self.migrate_waitset_events(old_ws, ws, wh)
+                    } else if k == HandleKind.FutureWrite {
+                        let old_ws = self.futures[idx].write_ws
+                        self.futures[idx] = CmFuture { ..self.futures[idx], write_ws = ws }
+                        self.migrate_waitset_events(old_ws, ws, wh)
+                    } else if k == HandleKind.Subtask {
+                        let old_ws = he.extra.as(Int)
+                        self.set_handle_extra(wh, ws.as(Int64))
+                        self.migrate_waitset_events(old_ws, ws, wh)
+                        if idx < 0 {
+                            let tidx = -1 - idx
+                            if tidx >= 0 && tidx < self.timers.len() {
+                                let tm = self.timers[tidx]
+                                let due = tm.fired
+                                    || ((time.monotonic_ns().wrapping_sub(tm.start_ns)).wrapping_as(UInt64)) >= tm.dur_u64
+                                if tm.active && due && ws > 0 {
+                                    self.timers[tidx] = CmTimerSubtask { ..tm, ws = ws, active = false, fired = true }
+                                    self.push_event(ws, CM_EVENT_SUBTASK, wh, 2u32)
+                                } else {
+                                    self.timers[tidx] = CmTimerSubtask { ..tm, ws = ws, fired = due }
+                                }
+                            }
+                        } else if idx >= 0 && idx < self.streams.len() && self.streams[idx].pending_http_subtask == wh {
+                            let st = self.streams[idx]
+                            if st.pending_http_done && ws > 0 {
+                                self.streams[idx] = CmStream { ..st, pending_http_ws = ws, pending_http_subtask = 0, pending_http_done = false }
                                 self.push_event(ws, CM_EVENT_SUBTASK, wh, 2u32)
                             } else {
-                                self.timers[tidx] = CmTimerSubtask { ..tm, ws = ws, fired = due }
+                                self.streams[idx] = CmStream { ..st, pending_http_ws = ws }
                             }
-                        }
-                    } else if idx >= 0 && idx < self.streams.len() && self.streams[idx].pending_http_subtask == wh {
-                        let st = self.streams[idx]
-                        if st.pending_http_done && ws > 0 {
-                            self.streams[idx] = CmStream { ..st, pending_http_ws = ws, pending_http_subtask = 0, pending_http_done = false }
-                            self.push_event(ws, CM_EVENT_SUBTASK, wh, 2u32)
-                        } else {
-                            self.streams[idx] = CmStream { ..st, pending_http_ws = ws }
                         }
                     }
                 }
@@ -745,10 +745,10 @@ impl ComponentRuntime {
         if str_contains(fn_name, "[future-read-") {
             let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
             let ptr = args[1].lo.wrapping_as(UInt32)
-            if h <= 0 || h >= self.h_kind.len() || !self.h_alive[h] || self.h_kind[h] != 3 {
-                return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+            let fidx = match self.live_handle_idx_of(h, HandleKind.FutureRead) {
+                Some(v) => v
+                None => return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
             }
-            let fidx = self.h_idx[h]
             let f = self.futures[fidx]
             if f.ready {
                 if len(f.val_bytes) > 0 {
@@ -763,24 +763,25 @@ impl ComponentRuntime {
         }
         if str_contains(fn_name, "[future-write-") {
             let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            if h <= 0 || h >= self.h_kind.len() || !self.h_alive[h] || self.h_kind[h] != 4 {
-                return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+            let fidx = match self.live_handle_idx_of(h, HandleKind.FutureWrite) {
+                Some(v) => v
+                None => return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
             }
             let v = inst.memories[0].load_u8((args[1].lo.wrapping_as(UInt32)).as(UInt64), 0u64, -1)?
-            discard self.resolve_future(self.h_idx[h], v, inst)?
+            discard self.resolve_future(fidx, v, inst)?
             return Ok(Some([Value.i32(CM_STATUS_COMPLETED.as(Int32))]))
         }
         // P1-11: Terminal state transition on future cancellation (clears pending read & purges queued events!).
         if str_contains(fn_name, "[future-cancel-") {
             let h = if args.len() > 0 { (args[0].lo.wrapping_as(UInt32)).as(Int) } else { 0 }
-            if h > 0 && h < self.h_kind.len() {
-                let k = self.h_kind[h]
-                let fidx = self.h_idx[h]
-                if k == 3 && fidx >= 0 && fidx < self.futures.len() {
+            if let Some(he) = self.handle_entry(h) {
+                let k = he.kind
+                let fidx = he.idx
+                if k == HandleKind.FutureRead && fidx >= 0 && fidx < self.futures.len() {
                     let f = self.futures[fidx]
                     self.futures[fidx] = CmFuture { ..f, has_pending_read = false, read_cancelled = true }
                     self.purge_waitset_events(f.read_ws, h)
-                } else if k == 4 && fidx >= 0 && fidx < self.futures.len() {
+                } else if k == HandleKind.FutureWrite && fidx >= 0 && fidx < self.futures.len() {
                     let f = self.futures[fidx]
                     self.futures[fidx] = CmFuture { ..f, write_open = false }
                     self.purge_waitset_events(f.write_ws, h)
@@ -790,70 +791,76 @@ impl ComponentRuntime {
         }
         if str_contains(fn_name, "[future-drop-") {
             let h = if args.len() > 0 { (args[0].lo.wrapping_as(UInt32)).as(Int) } else { 0 }
-            if h > 0 && h < self.h_alive.len() && self.h_alive[h] {
-                let k = self.h_kind[h]
-                let fidx = self.h_idx[h]
-                if k == 3 && fidx >= 0 && fidx < self.futures.len() {
-                    let f = self.futures[fidx]
-                    self.futures[fidx] = CmFuture { ..f, read_open = false, has_pending_read = false }
-                    self.purge_waitset_events(f.read_ws, h)
-                } else if k == 4 && fidx >= 0 && fidx < self.futures.len() {
-                    let f = self.futures[fidx]
-                    self.futures[fidx] = CmFuture { ..f, write_open = false, has_pending_read = false }
-                    if f.has_pending_read && !f.ready && !f.read_cancelled && f.read_open {
-                        self.push_event(f.read_ws, CM_EVENT_FUTURE_READ, f.read_handle, CM_STATUS_DROPPED)
+            if let Some(he) = self.handle_entry(h) {
+                if he.alive {
+                    let k = he.kind
+                    let fidx = he.idx
+                    if k == HandleKind.FutureRead && fidx >= 0 && fidx < self.futures.len() {
+                        let f = self.futures[fidx]
+                        self.futures[fidx] = CmFuture { ..f, read_open = false, has_pending_read = false }
+                        self.purge_waitset_events(f.read_ws, h)
+                    } else if k == HandleKind.FutureWrite && fidx >= 0 && fidx < self.futures.len() {
+                        let f = self.futures[fidx]
+                        self.futures[fidx] = CmFuture { ..f, write_open = false, has_pending_read = false }
+                        if f.has_pending_read && !f.ready && !f.read_cancelled && f.read_open {
+                            self.push_event(f.read_ws, CM_EVENT_FUTURE_READ, f.read_handle, CM_STATUS_DROPPED)
+                        }
                     }
+                    self.mark_handle_dead(h)
                 }
-                self.h_alive[h] = false
-                self.live_handles -= 1
             }
             return Ok(Some([]))
         }
         if str_contains(fn_name, "[resource-drop]") {
             let h = if args.len() > 0 { (args[0].lo.wrapping_as(UInt32)).as(Int) } else { 0 }
-            if h > 0 && h < self.h_alive.len() && self.h_alive[h] {
-                var ci = 1
-                while ci < self.h_alive.len() {
-                    if self.h_alive[ci] && self.h_parent[ci] == h {
-                        return Err(WasmError.component_err("cannot drop resource while child handle is still alive"))
+            if let Some(he) = self.handle_entry(h) {
+                if he.alive {
+                    var ci = 1
+                    while ci < self.handles.len() {
+                        if self.handles[ci].alive {
+                            if let Some(p) = self.handles[ci].parent {
+                                if p == h {
+                                    return Err(WasmError.component_err("cannot drop resource while child handle is still alive"))
+                                }
+                            }
+                        }
+                        ci += 1
                     }
-                    ci += 1
-                }
-                self.h_alive[h] = false
-                self.live_handles -= 1
-                let k = self.h_kind[h]
-                let idx = self.h_idx[h]
-                if k == HK_TCP_SOCK && idx >= 0 && idx < self.sockets_tcp.len() { self.release_tcp_ref(idx) }
-                else if k == HK_UDP_SOCK && idx >= 0 && idx < self.sockets_udp.len() && self.sockets_udp[idx].has_sock {
-                    let um = self.sockets_udp[idx]
-                    self.udp_socks[um.sock_idx].close()
-                    self.sockets_udp[idx] = CmUdpMeta { ..um, has_sock = false }
-                } else if k == HK_HTTP_REQ && idx >= 0 && idx < self.http_reqs.len() {
-                    let req = self.http_reqs[idx]
-                    if !req.body_taken && req.p3_body_stream_h > 0 && req.p3_body_stream_h < self.h_kind.len()
-                        && self.h_kind[req.p3_body_stream_h] == 1 {
-                        let st_idx = self.h_idx[req.p3_body_stream_h]
-                        self.streams[st_idx] = CmStream { ..self.streams[st_idx], read_open = false }
+                    self.mark_handle_dead(h)
+                    let k = he.kind
+                    let idx = he.idx
+                    if k == HandleKind.TcpSock && idx >= 0 && idx < self.sockets_tcp.len() { self.release_tcp_ref(idx) }
+                    else if k == HandleKind.UdpSock && idx >= 0 && idx < self.sockets_udp.len()
+                        && self.sockets_udp[idx].has_sock {
+                        let um = self.sockets_udp[idx]
+                        self.udp_socks[um.sock_idx].close()
+                        self.sockets_udp[idx] = CmUdpMeta { ..um, has_sock = false }
+                    } else if k == HandleKind.HttpReq && idx >= 0 && idx < self.http_reqs.len() {
+                        let req = self.http_reqs[idx]
+                        if !req.body_taken {
+                            if let Some(st_idx) = self.handle_idx_of(req.p3_body_stream_h, HandleKind.StreamRead) {
+                                self.streams[st_idx] = CmStream { ..self.streams[st_idx], read_open = false }
+                            }
+                        }
+                    } else if k == HandleKind.HttpResp && idx >= 0 && idx < self.http_resps.len() {
+                        let resp = self.http_resps[idx]
+                        if !resp.body_taken {
+                            if let Some(st_idx) = self.handle_idx_of(resp.p3_body_stream_h, HandleKind.StreamRead) {
+                                self.streams[st_idx] = CmStream { ..self.streams[st_idx], read_open = false }
+                            }
+                        }
+                    } else if k == HandleKind.FsDesc && idx >= 0 && idx < self.fs_descs.len() && self.fs_descs[idx].open
+                        && self.fs_descs[idx].host_fd.is_valid() {
+                        discard fs.close_fd(self.fs_descs[idx].host_fd.raw())
+                        self.fs_descs[idx] = CmFsDesc { ..self.fs_descs[idx], open = false, host_fd = INVALID_FD }
                     }
-                } else if k == HK_HTTP_RESP && idx >= 0 && idx < self.http_resps.len() {
-                    let resp = self.http_resps[idx]
-                    if !resp.body_taken && resp.p3_body_stream_h > 0 && resp.p3_body_stream_h < self.h_kind.len()
-                        && self.h_kind[resp.p3_body_stream_h] == 1 {
-                        let st_idx = self.h_idx[resp.p3_body_stream_h]
-                        self.streams[st_idx] = CmStream { ..self.streams[st_idx], read_open = false }
-                    }
-                } else if k == HK_FS_DESC && idx >= 0 && idx < self.fs_descs.len() && self.fs_descs[idx].open
-                    && self.fs_descs[idx].host_fd.is_valid() {
-                    discard fs.close_fd(self.fs_descs[idx].host_fd.raw())
-                    self.fs_descs[idx] = CmFsDesc { ..self.fs_descs[idx], open = false, host_fd = INVALID_FD }
                 }
             }
             return Ok(Some([]))
         }
         if fn_name == "[subtask-drop]" || fn_name == "[subtask-cancel]" {
             let h = if args.len() > 0 { (args[0].lo.wrapping_as(UInt32)).as(Int) } else { 0 }
-            if h > 0 && h < self.h_alive.len() && self.h_kind[h] == HK_SUBTASK {
-                let idx = self.h_idx[h]
+            if let Some(idx) = self.handle_idx_of(h, HandleKind.Subtask) {
                 if idx < 0 {
                     let tidx = -1 - idx
                     if tidx >= 0 && tidx < self.timers.len() {
@@ -871,9 +878,8 @@ impl ComponentRuntime {
                     }
                 }
                 self.purge_all_waitset_events(h)
-                if fn_name == "[subtask-drop]" && self.h_alive[h] {
-                    self.h_alive[h] = false
-                    self.live_handles -= 1
+                if fn_name == "[subtask-drop]" {
+                    self.mark_handle_dead(h)
                 }
             }
             return Ok(Some(if fn_name == "[subtask-cancel]" { [Value.i32(0i32)] } else { [] }))
@@ -894,7 +900,7 @@ impl ComponentRuntime {
             let in_buf = self.config.stdin_buf
             let s_rh = self.new_host_readable_stream(in_buf, false)?
             let f_rh = self.new_host_readable_future()?
-            discard self.resolve_future_bytes(self.h_idx[f_rh], Bytes.zeroed(16), inst)?
+            discard self.resolve_future_bytes(self.handles[f_rh].idx, Bytes.zeroed(16), inst)?
             discard inst.memories[0].store_u32(retptr.as(UInt64), 0u64, s_rh.wrapping_as(UInt32), -1)?
             discard inst.memories[0].store_u32((retptr.as(UInt64)) + 4u64, 0u64, f_rh.wrapping_as(UInt32), -1)?
             return Ok(Some([]))
@@ -903,16 +909,15 @@ impl ComponentRuntime {
             let is_err = base_mod == "wasi:cli/stderr"
             let rh = (args[0].lo.wrapping_as(UInt32)).as(Int)
             let f_rh = self.new_host_readable_future()?
-            let fidx = self.h_idx[f_rh]
-            if rh > 0 && rh < self.h_kind.len() && self.h_alive[rh] && self.h_kind[rh] == 1 {
-                let sidx = self.h_idx[rh]
+            let fidx = self.handles[f_rh].idx
+            if let Some(sidx) = self.live_handle_idx_of(rh, HandleKind.StreamRead) {
                 let st = self.streams[sidx]
                 let rem = st.unread()
                 if len(rem) > 0 {
                     if is_err { discard self.emit_stderr(rem) } else { discard self.emit_stdout(rem) }
                 }
                 self.retire_transferred_stream_read_handle(rh)
-                let dst_s = if is_err { 2 } else { 1 }
+                let dst_s = if is_err { StreamSinkKind.Stderr } else { StreamSinkKind.Stdout }
                 if !self.start_host_stream_pump(sidx, dst_s, -1, 0, false, -1, fidx, inst)? {
                     self.streams[sidx] = CmStream { ..self.streams[sidx], sink = dst_s, buf = Bytes.new(0), read_pos = 0, linked_future_idx = fidx }
                     if !st.write_open { discard self.resolve_future(fidx, 0u8, inst)? }

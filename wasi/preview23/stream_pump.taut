@@ -13,12 +13,12 @@ import wasmvm.engine.state.{Instance}
 
 record CmStreamPump {
     active Bool
-    src_kind Int         // 7=p3_tcp_recv, 8=p3_fs_read
+    src_kind StreamSinkKind
     src_tcp_idx Int
     src_fs_desc_idx Int
     src_fs_offset Int
     src_future_idx Int
-    dst_sink Int         // 1=stdout, 2=stderr, 3=p3_fs_write, 6=p3_tcp_send
+    dst_sink StreamSinkKind
     dst_fs_desc_idx Int
     dst_fs_offset Int
     dst_fs_append Bool
@@ -35,12 +35,12 @@ impl ComponentRuntime {
     fn abort_host_stream_source(inout self, sidx Int, inout inst Instance) Result[Int, WasmError] {
         if sidx < 0 || sidx >= self.streams.len() { return Ok(0) }
         let st = self.streams[sidx]
-        if st.sink == 7 && st.tcp_sock_idx >= 0 {
+        if st.sink == StreamSinkKind.P3TcpRecv && st.tcp_sock_idx >= 0 {
             let src_tcp = st.tcp_sock_idx
             let src_fut = st.linked_future_idx
             self.streams[sidx] = CmStream {
                 ..st,
-                sink = 0,
+                sink = StreamSinkKind.Pipe,
                 read_open = false,
                 write_open = false,
                 buf = Bytes.new(0),
@@ -54,11 +54,11 @@ impl ComponentRuntime {
             self.release_tcp_ref(src_tcp)
             return Ok(1)
         }
-        if st.sink == 8 {
+        if st.sink == StreamSinkKind.P3FsRead {
             let src_fut = st.linked_future_idx
             self.streams[sidx] = CmStream {
                 ..st,
-                sink = 0,
+                sink = StreamSinkKind.Pipe,
                 read_open = false,
                 write_open = false,
                 buf = Bytes.new(0),
@@ -97,24 +97,24 @@ impl ComponentRuntime {
             let sf_b = if len(src_err) > 0 { src_err } else { Bytes.zeroed(16) }
             discard self.resolve_future_bytes(p.src_future_idx, sf_b, inst)?
         }
-        if p.src_kind == 7 && p.src_tcp_idx >= 0 {
+        if p.src_kind == StreamSinkKind.P3TcpRecv && p.src_tcp_idx >= 0 {
             self.release_tcp_ref(p.src_tcp_idx)
         }
         if dst_failed {
-            if p.dst_sink == 1 || p.dst_sink == 2 {
+            if p.dst_sink == StreamSinkKind.Stdout || p.dst_sink == StreamSinkKind.Stderr {
                 discard self.resolve_future(p.dst_future_idx, 1u8, inst)?
             } else {
                 discard self.resolve_future_bytes(p.dst_future_idx, dst_err, inst)?
             }
-            if p.dst_sink == 6 && p.dst_tcp_idx >= 0 {
+            if p.dst_sink == StreamSinkKind.P3TcpSend && p.dst_tcp_idx >= 0 {
                 self.release_tcp_ref(p.dst_tcp_idx)
             }
         } else {
-            if p.dst_sink == 1 || p.dst_sink == 2 {
+            if p.dst_sink == StreamSinkKind.Stdout || p.dst_sink == StreamSinkKind.Stderr {
                 discard self.resolve_future(p.dst_future_idx, 0u8, inst)?
-            } else if p.dst_sink == 3 {
+            } else if p.dst_sink == StreamSinkKind.P3FsWrite {
                 discard self.resolve_future_bytes(p.dst_future_idx, Bytes.zeroed(16), inst)?
-            } else if p.dst_sink == 6 {
+            } else if p.dst_sink == StreamSinkKind.P3TcpSend {
                 if p.dst_tcp_idx >= 0 && p.dst_tcp_idx < self.sockets_tcp.len() {
                     let ds = self.sockets_tcp[p.dst_tcp_idx]
                     self.sockets_tcp[p.dst_tcp_idx] = CmTcpSocket { ..ds, tx_shutdown = true }
@@ -136,33 +136,34 @@ impl ComponentRuntime {
 // Returns `(is_dead, dst_err_bytes)`.
 impl ComponentRuntime {
     fn pump_check_dst_dead(self, p CmStreamPump) (Bool, Bytes) {
-        if p.dst_sink == 1 {
-            return (self.stdout_closed, Bytes.new(0))
-        }
-        if p.dst_sink == 2 {
-            return (self.stderr_closed, Bytes.new(0))
-        }
-        if p.dst_sink == 3 {
-            if p.dst_fs_desc_idx < 0 || p.dst_fs_desc_idx >= self.fs_descs.len()
-                || !self.fs_descs[p.dst_fs_desc_idx].open
-                || !self.fs_descs[p.dst_fs_desc_idx].host_fd.is_valid() {
-                return (true, cm_make_p3_fs_err_bytes(FS_ERR_BAD_DESC))
+        match p.dst_sink {
+            .Stdout => (self.stdout_closed, Bytes.new(0))
+            .Stderr => (self.stderr_closed, Bytes.new(0))
+            .P3FsWrite => {
+                if p.dst_fs_desc_idx < 0 || p.dst_fs_desc_idx >= self.fs_descs.len()
+                    || !self.fs_descs[p.dst_fs_desc_idx].open
+                    || !self.fs_descs[p.dst_fs_desc_idx].host_fd.is_valid() {
+                    (true, cm_make_p3_fs_err_bytes(FS_ERR_BAD_DESC))
+                } else {
+                    (false, Bytes.new(0))
+                }
             }
-            return (false, Bytes.new(0))
-        }
-        if p.dst_sink == 6 {
-            if p.dst_tcp_idx < 0 || p.dst_tcp_idx >= self.sockets_tcp.len() {
-                return (true, cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET))
+            .P3TcpSend => {
+                if p.dst_tcp_idx < 0 || p.dst_tcp_idx >= self.sockets_tcp.len() {
+                    (true, cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET))
+                } else {
+                    let ds = self.sockets_tcp[p.dst_tcp_idx]
+                    let peer_dead = ds.peer_idx >= 0 && ds.peer_idx < self.sockets_tcp.len()
+                        && self.sockets_tcp[ds.peer_idx].fd < 0
+                    if ds.fd < 0 || ds.tx_shutdown || peer_dead || host_tcp_write_dead(ds.fd) {
+                        (true, cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET))
+                    } else {
+                        (false, Bytes.new(0))
+                    }
+                }
             }
-            let ds = self.sockets_tcp[p.dst_tcp_idx]
-            let peer_dead = ds.peer_idx >= 0 && ds.peer_idx < self.sockets_tcp.len()
-                && self.sockets_tcp[ds.peer_idx].fd < 0
-            if ds.fd < 0 || ds.tx_shutdown || peer_dead || host_tcp_write_dead(ds.fd) {
-                return (true, cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET))
-            }
-            return (false, Bytes.new(0))
+            .Pipe | .P3DirEntries | .P3TcpListen | .P3TcpRecv | .P3FsRead => (false, Bytes.new(0))
         }
-        (false, Bytes.new(0))
     }
 }
 
@@ -188,7 +189,7 @@ impl ComponentRuntime {
             if p.pending_pos < len(p.pending_buf) {
                 let total = len(p.pending_buf)
                 let part = if p.pending_pos == 0 { p.pending_buf } else { cm_bytes_slice(p.pending_buf, p.pending_pos, total) }
-                if p.dst_sink == 1 {
+                if p.dst_sink == StreamSinkKind.Stdout {
                     if !self.emit_stdout(part) {
                         discard self.finish_stream_pump(pidx, Bytes.new(0), true, Bytes.new(0), inst)?
                         return Ok(true)
@@ -196,7 +197,7 @@ impl ComponentRuntime {
                     self.stream_pumps[pidx] = CmStreamPump { ..p, pending_buf = Bytes.new(0), pending_pos = 0 }
                     progressed = true
                     continue
-                } else if p.dst_sink == 2 {
+                } else if p.dst_sink == StreamSinkKind.Stderr {
                     if !self.emit_stderr(part) {
                         discard self.finish_stream_pump(pidx, Bytes.new(0), true, Bytes.new(0), inst)?
                         return Ok(true)
@@ -204,7 +205,7 @@ impl ComponentRuntime {
                     self.stream_pumps[pidx] = CmStreamPump { ..p, pending_buf = Bytes.new(0), pending_pos = 0 }
                     progressed = true
                     continue
-                } else if p.dst_sink == 3 {
+                } else if p.dst_sink == StreamSinkKind.P3FsWrite {
                     let hfd = self.fs_descs[p.dst_fs_desc_idx].host_fd.raw()
                     if p.dst_fs_append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) }
                     else { discard fs.lseek_fd(hfd, p.dst_fs_offset, fs.SEEK_START) }
@@ -229,7 +230,7 @@ impl ComponentRuntime {
                             return Ok(true)
                         }
                     }
-                } else if p.dst_sink == 6 {
+                } else if p.dst_sink == StreamSinkKind.P3TcpSend {
                     let ds = self.sockets_tcp[p.dst_tcp_idx]
                     let wn = net.raw_write(ds.fd, part)
                     if wn > 0 {
@@ -270,7 +271,7 @@ impl ComponentRuntime {
             var chunk = Bytes.new(0)
             var src_eof = false
             var src_err = Bytes.new(0)
-            if p.src_kind == 7 {
+            if p.src_kind == StreamSinkKind.P3TcpRecv {
                 if p.src_tcp_idx < 0 || p.src_tcp_idx >= self.sockets_tcp.len() {
                     src_eof = true
                 } else {
@@ -295,7 +296,7 @@ impl ComponentRuntime {
                         }
                     }
                 }
-            } else if p.src_kind == 8 {
+            } else if p.src_kind == StreamSinkKind.P3FsRead {
                 if p.src_fs_desc_idx < 0 || p.src_fs_desc_idx >= self.fs_descs.len() {
                     src_eof = true
                     src_err = cm_make_p3_fs_err_bytes(FS_ERR_BAD_DESC)
@@ -344,12 +345,12 @@ impl ComponentRuntime {
     }
 }
 
-// Start a host-to-host pump if `streams[sidx]` is a host-produced readable stream (sink 7 or 8).
+// Start a host-to-host pump if `streams[sidx]` is a host-produced readable stream (`P3TcpRecv` or `P3FsRead`).
 // Returns `Ok(true)` if handled by a pump; `Ok(false)` if `streams[sidx]` is a normal guest pipe.
 impl ComponentRuntime {
     fn start_host_stream_pump(inout self,
         sidx Int,
-        dst_sink Int,
+        dst_sink StreamSinkKind,
         dst_fs_desc_idx Int,
         dst_fs_offset Int,
         dst_fs_append Bool,
@@ -359,7 +360,7 @@ impl ComponentRuntime {
     ) Result[Bool, WasmError] {
         if sidx < 0 || sidx >= self.streams.len() { return Ok(false) }
         let st = self.streams[sidx]
-        if st.sink != 7 && st.sink != 8 { return Ok(false) }
+        if st.sink != StreamSinkKind.P3TcpRecv && st.sink != StreamSinkKind.P3FsRead { return Ok(false) }
         let src_kind = st.sink
         let src_tcp = st.tcp_sock_idx
         let src_fs = st.fs_desc_idx
@@ -367,7 +368,7 @@ impl ComponentRuntime {
         let src_fut = st.linked_future_idx
         self.streams[sidx] = CmStream {
             ..st,
-            sink = 0,
+            sink = StreamSinkKind.Pipe,
             read_open = false,
             write_open = false,
             buf = Bytes.new(0),

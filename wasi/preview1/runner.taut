@@ -15,11 +15,7 @@ import wasmvm.compiler.codegen.{
 import wasmvm.engine.nativeexec.{
     check_native_module_eligibility, init_native_globals, init_native_table0_wasi, init_native_active_data,
 }
-import wasmvm.engine.memory.{
-    LinearMemory, shm_create, shm_free, shm_try_spawn, shm_thread_done,
-    shm_request_exit, shm_is_cancelled, shm_exit_code, shm_wait_cancel, shm_wait_all_workers,
-    shm_copy_module_bytes,
-}
+import wasmvm.engine.memory.{LinearMemory, SharedMemHandle, NULL_SHARED_MEM_HANDLE}
 import wasmvm.engine.state.{Instance, StoreConfig}
 import wasmvm.engine.execute.{ExecSession, StepOutcome, LinkImports, instantiate_with_imports_no_start, resume_session}
 
@@ -37,7 +33,7 @@ fn find_func_export_idx(inst Instance, export_name Text) FuncIdx {
 }
 
 fn wasi_thread_worker_entry(
-    shm_handle Int,
+    shm_raw Int,
     tid Int,
     arg_i32 Int,
     mem_min Int,
@@ -45,27 +41,28 @@ fn wasi_thread_worker_entry(
     mem_has_max Int,
     mem_page_log2 Int,
 ) Int {
-    let mod_bytes = shm_copy_module_bytes(shm_handle)
+    let shm_handle = SharedMemHandle.from_int(shm_raw)
+    let mod_bytes = shm_handle.copy_module_bytes()
     let feats = FeatureSet.core3().with(FEAT_THREADS)
     let unval_r = decode_module(mod_bytes, feats, DecodeLimits.standard())
     let unval = match unval_r {
         Ok(u) => u
         Err(_) => {
-            shm_thread_done(shm_handle)
+            shm_handle.thread_done()
             return 1
         }
     }
     let vm = match validate_module(unval, feats) {
         Ok(v) => v
         Err(_) => {
-            shm_thread_done(shm_handle)
+            shm_handle.thread_done()
             return 1
         }
     }
     var lim = match Limits.new(1, 256, true, false, true, 16) {
         Ok(l) => l
         Err(_) => {
-            shm_thread_done(shm_handle)
+            shm_handle.thread_done()
             return 1
         }
     }
@@ -101,7 +98,7 @@ fn wasi_thread_worker_entry(
     var inst = match instantiate_with_imports_no_start(vm, StoreConfig.standard(), imps) {
         Ok(i) => i
         Err(_) => {
-            shm_thread_done(shm_handle)
+            shm_handle.thread_done()
             return 1
         }
     }
@@ -112,7 +109,7 @@ fn wasi_thread_worker_entry(
         shm_handle, mem_min, mem_max, mem_has_max, mem_page_log2,
     )
     proc.close_all_fds()
-    shm_thread_done(shm_handle)
+    shm_handle.thread_done()
     0
 }
 
@@ -122,7 +119,7 @@ impl WasiP1Process {
         inout inst Instance,
         func_idx FuncIdx,
         args List[Value],
-        shm_handle Int,
+        shm_handle SharedMemHandle,
         mem_min Int,
         mem_max Int,
         mem_has_max Int,
@@ -132,9 +129,9 @@ impl WasiP1Process {
         var session = ExecSession.start(inst, func_idx, args)?
         var host_res List[Value] = []
         while true {
-            if shm_handle != 0 && shm_is_cancelled(shm_handle) {
+            if shm_handle.is_valid() && shm_handle.is_cancelled() {
                 self.close_all_fds()
-                return Ok((true, shm_exit_code(shm_handle)))
+                return Ok((true, shm_handle.exit_code()))
             }
             let step_r = resume_session(inst, session, host_res)
             match step_r {
@@ -151,18 +148,18 @@ impl WasiP1Process {
                 }
                 Ok(StepOutcome.HostCall(_, mod_name, fn_name, call_args)) => {
                     if mod_name == "wasi" && fn_name == "thread-spawn" {
-                        if shm_handle == 0 {
+                        if shm_handle.is_null() {
                             host_res = [Value.i32(-1i32)]
                             continue
                         }
-                        let tid = shm_try_spawn(shm_handle)
+                        let tid = shm_handle.try_spawn()
                         if tid < 0 {
                             host_res = [Value.i32(-1i32)]
                             continue
                         }
                         let arg_v = if call_args.len() > 0 { (call_args[0].lo.wrapping_as(UInt32)).as(Int) } else { 0 }
                         // Spawn genuine concurrent OS thread sharing `shm_handle` (captures ONLY plain Ints -> zero shared Perceus RC!)
-                        let h_cap = shm_handle
+                        let h_cap = shm_handle.as_int()
                         let t_cap = tid
                         let a_cap = arg_v
                         let mn_cap = mem_min
@@ -191,7 +188,7 @@ impl WasiP1Process {
                         u64_args.push(call_args[ai].lo)
                         ai += 1
                     }
-                    if shm_handle != 0 && fn_name == "poll_oneoff" && u64_args.len() >= 4 {
+                    if shm_handle.is_valid() && fn_name == "poll_oneoff" && u64_args.len() >= 4 {
                         let in_ptr = u64_args[0].wrapping_as(UInt32)
                         let nsubs = (u64_args[2].wrapping_as(UInt32)).as(Int)
                         if nsubs > 0 {
@@ -203,20 +200,20 @@ impl WasiP1Process {
                                     -1
                                 )?.wrapping_as(Int)
                                 let wait_ns = if dur > 0 && dur < 5000000000 { dur } else { 5000000000 }
-                                if shm_wait_cancel(shm_handle, wait_ns) {
+                                if shm_handle.wait_cancel(wait_ns) {
                                     self.close_all_fds()
-                                    return Ok((true, shm_exit_code(shm_handle)))
+                                    return Ok((true, shm_handle.exit_code()))
                                 }
                             }
                         }
                     }
-                    if shm_handle != 0 && fn_name == "fd_read" && u64_args.len() >= 4 {
+                    if shm_handle.is_valid() && fn_name == "fd_read" && u64_args.len() >= 4 {
                         let rfd = (u64_args[0].wrapping_as(UInt32)).as(Int)
                         if rfd >= 0 && rfd < self.fds.len() && self.fds[rfd].open
                             && self.fds[rfd].kind.match(.StdIn) && len(self.fds[rfd].data) == 0 {
-                            if shm_wait_cancel(shm_handle, 5000000000) {
+                            if shm_handle.wait_cancel(5000000000) {
                                 self.close_all_fds()
-                                return Ok((true, shm_exit_code(shm_handle)))
+                                return Ok((true, shm_handle.exit_code()))
                             }
                         }
                     }
@@ -224,7 +221,7 @@ impl WasiP1Process {
                     match call_out {
                         Ok(errno) => {
                             if fn_name == "proc_exit" {
-                                if shm_handle != 0 { shm_request_exit(shm_handle, self.exit_code) }
+                                if shm_handle.is_valid() { shm_handle.request_exit(self.exit_code) }
                                 self.close_all_fds()
                                 return Ok((true, self.exit_code))
                             }
@@ -232,7 +229,7 @@ impl WasiP1Process {
                         }
                         Err(e) => {
                             if e.kind.match(.Exit) {
-                                if shm_handle != 0 { shm_request_exit(shm_handle, e.exit_code) }
+                                if shm_handle.is_valid() { shm_handle.request_exit(e.exit_code) }
                                 self.close_all_fds()
                                 return Ok((true, e.exit_code))
                             }
@@ -251,7 +248,7 @@ impl WasiP1Process {
         inout inst Instance,
         export_name Text,
         args List[Value],
-        shm_handle Int,
+        shm_handle SharedMemHandle,
         mem_min Int,
         mem_max Int,
         mem_has_max Int,
@@ -301,7 +298,7 @@ impl WasiP1Process {
         export_name Text,
         args List[Value]
     ) Result[Int, WasmError] {
-        self.run_export_shared(inst, export_name, args, 0, 0, 0, 0, 16)
+        self.run_export_shared(inst, export_name, args, NULL_SHARED_MEM_HANDLE, 0, 0, 0, 16)
     }
 
     pub fn run_start(inout self, inout inst Instance) Result[Int, WasmError] {
@@ -662,11 +659,11 @@ pub fn run_wasi_threads(
     let max_bytes = max_pages * page_sz
     let mt = if max_threads > 0 { max_threads } else { 256 }
 
-    let shm_h = shm_create(init_bytes, max_bytes, page_sz, wasm_bytes, mt)
-    if shm_h == 0 {
+    let shm_h = SharedMemHandle.create(init_bytes, max_bytes, page_sz, wasm_bytes, mt)
+    if shm_h.is_null() {
         return Err(WasmError.resource_limit("failed to allocate shared linear memory"))
     }
-    let smem = LinearMemory.from_shared(shm_h, mem_lim, if max_bytes > 0 { max_bytes } else { 65536 })
+    let smem = LinearMemory.from_owned_shared(shm_h, mem_lim, if max_bytes > 0 { max_bytes } else { 65536 })
     let imps = LinkImports {
         memories = [smem],
         tables = [],
@@ -680,13 +677,7 @@ pub fn run_wasi_threads(
         table_aliases = [],
         global_aliases = [],
     }
-    var inst = match instantiate_with_imports_no_start(vm, StoreConfig.standard(), imps) {
-        Ok(i) => i
-        Err(e) => {
-            shm_free(shm_h)
-            return Err(e)
-        }
-    }
+    var inst = instantiate_with_imports_no_start(vm, StoreConfig.standard(), imps)?
     var proc = WasiP1Process.new(wasi_cfg)
     let hm_int = if mem_lim.has_max { 1 } else { 0 }
     let res = proc.run_export_shared(
@@ -699,15 +690,15 @@ pub fn run_wasi_threads(
         hm_int,
         mem_lim.page_size_log2
     )
-    // Main thread finished or exited -> signal all workers to stop, wait for clean join, then free shared memory!
+    // Main thread finished or exited -> signal all workers to stop, wait for clean join, then close owned memory!
     let main_code = match res {
         Ok(c) => c
         Err(_) => 1
     }
-    shm_request_exit(shm_h, main_code)
-    shm_wait_all_workers(shm_h)
-    let final_code = shm_exit_code(shm_h)
-    shm_free(shm_h)
+    shm_h.request_exit(main_code)
+    shm_h.wait_all_workers()
+    let final_code = shm_h.exit_code()
+    inst.memories[0].close()
     match res {
         Ok(_) => Ok((final_code, proc.stdout_captured, proc.stderr_captured))
         Err(e) => Err(e)

@@ -1,9 +1,11 @@
 // Formally Verified WebAssembly Linear Memory (Private, Shared OS-Thread Atomic, Memory64, Custom Page Sizes).
 // Enforces exact u65 effective address overflow checks (zero silent wraparound) and bounded host quotas.
-// When `shared_handle == 0`: pure Perceus `Bytes` fast path (zero overhead).
-// When `shared_handle != 0`: pure-Taut `std.sync` hardware atomics + address-level futex shared memory!
+// When `shared_handle.is_null()`: pure Perceus `Bytes` fast path (zero overhead).
+// When `shared_handle.is_valid()`: pure-Taut `std.sync` hardware atomics + address-level futex shared memory!
+// Owned shared linear memories (`new_shared` / `from_owned_shared`) enforce idempotent RAII `ops.Drop` cleanup.
 
 import std.collections
+import std.core as ops
 import std.ffi
 import std.sync
 import std.time
@@ -18,7 +20,8 @@ pub record LinearMemory {
     pub data Bytes
     pub limits Limits
     max_host_bytes Int
-    pub shared_handle Int
+    pub shared_handle SharedMemHandle = NULL_SHARED_MEM_HANDLE
+    shared_owner Option[AtomicInt] = None
     native_ctx CtxAddr = NULL_CTX
 } where max_host_bytes >= 0
 
@@ -33,19 +36,131 @@ impl LinearMemory {
         }
         let init_bytes = limits.min * page_sz
         let buf = Bytes.zeroed(init_bytes)
-        Ok(LinearMemory { data = buf, limits = limits, max_host_bytes = max_host_bytes, shared_handle = 0, native_ctx = NULL_CTX })
+        Ok(LinearMemory {
+                data = buf,
+                limits = limits,
+                max_host_bytes = max_host_bytes,
+                shared_handle = NULL_SHARED_MEM_HANDLE,
+                shared_owner = None,
+                native_ctx = NULL_CTX,
+        })
     }
 
-    pub pure fn from_shared(handle Int, limits Limits, max_host_bytes Int) LinearMemory
+    /// Creates a non-owning shared linear-memory view backed by an externally managed `SharedMemHandle`.
+    /// Dropping this view NEVER frees the underlying OS shared memory.
+    pub pure fn from_shared(handle SharedMemHandle, limits Limits, max_host_bytes Int) LinearMemory
         requires max_host_bytes >= 0
     {
-        LinearMemory { data = Bytes.new(0), limits = limits, max_host_bytes = max_host_bytes, shared_handle = handle, native_ctx = NULL_CTX }
+        LinearMemory {
+            data = Bytes.new(0),
+            limits = limits,
+            max_host_bytes = max_host_bytes,
+            shared_handle = handle,
+            shared_owner = None,
+            native_ctx = NULL_CTX,
+        }
+    }
+
+    /// Takes ownership of an existing `SharedMemHandle` with idempotent RAII `ops.Drop` cleanup.
+    pub fn from_owned_shared(handle SharedMemHandle, limits Limits, max_host_bytes Int) LinearMemory
+        requires max_host_bytes >= 0
+    {
+        let owner = if handle.is_valid() { Some(AtomicInt.new(1)) } else { None }
+        LinearMemory {
+            data = Bytes.new(0),
+            limits = limits,
+            max_host_bytes = max_host_bytes,
+            shared_handle = handle,
+            shared_owner = owner,
+            native_ctx = NULL_CTX,
+        }
+    }
+
+    /// Allocates and owns a fresh OS-backed shared linear memory with deterministic RAII `ops.Drop` cleanup.
+    pub fn new_shared(
+        limits Limits,
+        max_host_bytes Int,
+        mod_bytes Bytes,
+        max_threads Int
+    ) Result[LinearMemory, WasmError] {
+        if max_host_bytes < 0 {
+            return Err(WasmError.resource_limit("invalid max_host_bytes"))
+        }
+        let page_sz = limits.page_bytes()
+        if page_sz <= 0 {
+            return Err(WasmError.resource_limit("invalid shared memory page size"))
+        }
+        if limits.min > 0 && limits.min > max_host_bytes / page_sz {
+            return Err(WasmError.resource_limit("initial shared memory size exceeds host quota"))
+        }
+        let init_bytes = limits.min * page_sz
+        let max_pages = if limits.has_max {
+            limits.max
+        } else if limits.min > 256 {
+            limits.min
+        } else {
+            256
+        }
+        let capped_max_bytes = if max_pages > max_host_bytes / page_sz {
+            max_host_bytes
+        } else {
+            max_pages * page_sz
+        }
+        let max_bytes = if capped_max_bytes < init_bytes { init_bytes } else { capped_max_bytes }
+        let h = SharedMemHandle.create(init_bytes, max_bytes, page_sz, mod_bytes, max_threads)
+        if h.is_null() {
+            return Err(WasmError.resource_limit("failed to allocate shared linear memory"))
+        }
+        Ok(LinearMemory.from_owned_shared(h, limits, max_host_bytes))
     }
 
     pub pure fn from_native_ctx(ctx_addr CtxAddr, limits Limits, max_host_bytes Int) LinearMemory
         requires max_host_bytes >= 0
     {
-        LinearMemory { data = Bytes.new(0), limits = limits, max_host_bytes = max_host_bytes, shared_handle = 0, native_ctx = ctx_addr }
+        LinearMemory {
+            data = Bytes.new(0),
+            limits = limits,
+            max_host_bytes = max_host_bytes,
+            shared_handle = NULL_SHARED_MEM_HANDLE,
+            shared_owner = None,
+            native_ctx = ctx_addr,
+        }
+    }
+
+    /// Returns `true` unless this `LinearMemory` owns a shared memory handle that has already been closed.
+    pub fn is_open(self) Bool {
+        if self.shared_handle.is_valid() {
+            match self.shared_owner {
+                Some(st) => st.load(sync.ORDER_ACQUIRE) != 0
+                None => true
+            }
+        } else {
+            true
+        }
+    }
+
+    fn active_shared_handle(self) SharedMemHandle {
+        if self.shared_handle.is_valid() {
+            match self.shared_owner {
+                Some(st) => if st.load(sync.ORDER_ACQUIRE) != 0 { self.shared_handle } else { NULL_SHARED_MEM_HANDLE }
+                None => self.shared_handle
+            }
+        } else {
+            NULL_SHARED_MEM_HANDLE
+        }
+    }
+
+    /// Idempotently releases owned OS shared memory (safe to call repeatedly and before automatic `ops.Drop`).
+    /// No-op for private `Bytes` memories, native-ctx views, and borrowed `from_shared` views.
+    pub fn close(self) {
+        if self.shared_handle.is_valid() {
+            if let Some(st) = self.shared_owner {
+                if st.swap(0, sync.ORDER_ACQ_REL) != 0 {
+                    self.shared_handle.wait_all_workers()
+                    self.shared_handle.free()
+                }
+            }
+        }
     }
 
     pub fn byte_len(self) Int
@@ -54,8 +169,10 @@ impl LinearMemory {
         if !self.native_ctx.is_null() {
             let n = native_mem_len(self.native_ctx)
             if n < 0 { 0 } else { n }
-        } else if self.shared_handle != 0 {
-            let n = shm_byte_len(self.shared_handle)
+        } else if self.shared_handle.is_valid() {
+            let sh = self.active_shared_handle()
+            if sh.is_null() { return 0 }
+            let n = sh.byte_len()
             if n < 0 { 0 } else { n }
         } else {
             len(self.data)
@@ -84,8 +201,9 @@ impl LinearMemory {
     pub fn load_u8(self, addr UInt64, offset UInt64, off Int) Result[UInt8, WasmError] {
         let idx = self.check_range(addr, offset, 1, off)?
         if !self.native_ctx.is_null() { return Ok(native_mem_load_u8(self.native_ctx, idx)) }
-        if self.shared_handle != 0 {
-            return Ok(shm_load_u8(self.shared_handle, idx))
+        let sh = self.active_shared_handle()
+        if sh.is_valid() {
+            return Ok(sh.load_u8(idx))
         }
         Ok(self.data[idx])
     }
@@ -93,8 +211,9 @@ impl LinearMemory {
     pub fn load_u16(self, addr UInt64, offset UInt64, off Int) Result[UInt16, WasmError] {
         let idx = self.check_range(addr, offset, 2, off)?
         if !self.native_ctx.is_null() { return Ok(native_mem_load_u16(self.native_ctx, idx)) }
-        if self.shared_handle != 0 {
-            return Ok(shm_load_u16(self.shared_handle, idx))
+        let sh = self.active_shared_handle()
+        if sh.is_valid() {
+            return Ok(sh.load_u16(idx))
         }
         Ok(self.data.read_u16_le(idx))
     }
@@ -102,8 +221,9 @@ impl LinearMemory {
     pub fn load_u32(self, addr UInt64, offset UInt64, off Int) Result[UInt32, WasmError] {
         let idx = self.check_range(addr, offset, 4, off)?
         if !self.native_ctx.is_null() { return Ok(native_mem_load_u32(self.native_ctx, idx)) }
-        if self.shared_handle != 0 {
-            return Ok(shm_load_u32(self.shared_handle, idx))
+        let sh = self.active_shared_handle()
+        if sh.is_valid() {
+            return Ok(sh.load_u32(idx))
         }
         Ok(self.data.read_u32_le(idx))
     }
@@ -111,8 +231,9 @@ impl LinearMemory {
     pub fn load_u64(self, addr UInt64, offset UInt64, off Int) Result[UInt64, WasmError] {
         let idx = self.check_range(addr, offset, 8, off)?
         if !self.native_ctx.is_null() { return Ok(native_mem_load_u64(self.native_ctx, idx)) }
-        if self.shared_handle != 0 {
-            return Ok(shm_load_u64(self.shared_handle, idx))
+        let sh = self.active_shared_handle()
+        if sh.is_valid() {
+            return Ok(sh.load_u64(idx))
         }
         Ok(self.data.read_u64_le(idx))
     }
@@ -123,8 +244,9 @@ impl LinearMemory {
             native_mem_store_u8(self.native_ctx, idx, val)
             return Ok(0)
         }
-        if self.shared_handle != 0 {
-            shm_store_u8(self.shared_handle, idx, val)
+        let sh = self.active_shared_handle()
+        if sh.is_valid() {
+            sh.store_u8(idx, val)
             return Ok(0)
         }
         self.data.set(idx, val)
@@ -137,8 +259,9 @@ impl LinearMemory {
             native_mem_store_u16(self.native_ctx, idx, val)
             return Ok(0)
         }
-        if self.shared_handle != 0 {
-            shm_store_u16(self.shared_handle, idx, val)
+        let sh = self.active_shared_handle()
+        if sh.is_valid() {
+            sh.store_u16(idx, val)
             return Ok(0)
         }
         self.data.write_u16_le(idx, val)
@@ -151,8 +274,9 @@ impl LinearMemory {
             native_mem_store_u32(self.native_ctx, idx, val)
             return Ok(0)
         }
-        if self.shared_handle != 0 {
-            shm_store_u32(self.shared_handle, idx, val)
+        let sh = self.active_shared_handle()
+        if sh.is_valid() {
+            sh.store_u32(idx, val)
             return Ok(0)
         }
         self.data.write_u32_le(idx, val)
@@ -165,8 +289,9 @@ impl LinearMemory {
             native_mem_store_u64(self.native_ctx, idx, val)
             return Ok(0)
         }
-        if self.shared_handle != 0 {
-            shm_store_u64(self.shared_handle, idx, val)
+        let sh = self.active_shared_handle()
+        if sh.is_valid() {
+            sh.store_u64(idx, val)
             return Ok(0)
         }
         self.data.write_u64_le(idx, val)
@@ -178,9 +303,10 @@ impl LinearMemory {
             if delta_pages > 2147483647u64 { return -1i64 }
             return (native_mem_grow(self.native_ctx, delta_pages.as(Int))).as(Int64)
         }
-        if self.shared_handle != 0 {
-            if delta_pages > 2147483647u64 { return -1i64 }
-            return (shm_grow(self.shared_handle, delta_pages.as(Int))).as(Int64)
+        if self.shared_handle.is_valid() {
+            let sh = self.active_shared_handle()
+            if sh.is_null() || delta_pages > 2147483647u64 { return -1i64 }
+            return (sh.grow(delta_pages.as(Int))).as(Int64)
         }
         let cur_pages = self.page_count()
         let page_sz = if self.limits.page_size_log2 == 0 { 1 } else { 65536 }
@@ -218,8 +344,12 @@ impl LinearMemory {
             native_mem_fill(self.native_ctx, start, val, n.as(Int))
             return Ok(0)
         }
-        if self.shared_handle != 0 {
-            shm_fill(self.shared_handle, start, val, n.as(Int))
+        if self.shared_handle.is_valid() {
+            let sh = self.active_shared_handle()
+            if sh.is_null() {
+                return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "shared linear memory closed"))
+            }
+            sh.fill(start, val, n.as(Int))
             return Ok(0)
         }
         var i = 0
@@ -250,8 +380,12 @@ impl LinearMemory {
             native_mem_copy(self.native_ctx, d, s, cnt)
             return Ok(0)
         }
-        if self.shared_handle != 0 {
-            shm_copy_within(self.shared_handle, d, s, cnt)
+        if self.shared_handle.is_valid() {
+            let sh = self.active_shared_handle()
+            if sh.is_null() {
+                return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "shared linear memory closed"))
+            }
+            sh.copy_within(d, s, cnt)
             return Ok(0)
         }
         if d <= s {
@@ -295,13 +429,16 @@ impl LinearMemory {
             native_mem_write_slice(self.native_ctx, d, src, src_off, cnt)
             return Ok(0)
         }
-        let sh = self.shared_handle
-        if sh != 0 {
+        if self.shared_handle.is_valid() {
+            let sh = self.active_shared_handle()
+            if sh.is_null() {
+                return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "shared linear memory closed"))
+            }
             if cnt > 0 {
                 var slice = Bytes.with_capacity(cnt)
                 slice.append_range(src, src_off, cnt)
                 discard ffi.with_bytes_slice(slice, |ptr, n| {
-                        shm_write_slice(sh, d, ptr, n)
+                        sh.write_slice(d, ptr, n)
                         0
                 })
             }
@@ -330,12 +467,15 @@ impl LinearMemory {
         if !self.native_ctx.is_null() {
             return Ok(native_mem_read_slice(self.native_ctx, s, cnt))
         }
-        let sh = self.shared_handle
-        if sh != 0 {
+        if self.shared_handle.is_valid() {
+            let sh = self.active_shared_handle()
+            if sh.is_null() {
+                return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "shared linear memory closed"))
+            }
             var out = Bytes.zeroed(cnt)
             if cnt > 0 {
                 discard ffi.with_bytes_slice(out, |ptr, n| {
-                        shm_read_slice(sh, s, ptr.as(MutPtr[UInt8]), n)
+                        sh.read_slice(s, ptr.as(MutPtr[UInt8]), n)
                         0
                 })
             }
@@ -366,8 +506,12 @@ impl LinearMemory {
         off Int
     ) Result[UInt64, WasmError] {
         let idx = self.check_atomic_range(addr, offset, width, off)?
-        if self.shared_handle != 0 {
-            return Ok(shm_rmw(self.shared_handle, idx, width, kind, rhs))
+        if self.shared_handle.is_valid() {
+            let sh = self.active_shared_handle()
+            if sh.is_null() {
+                return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "shared linear memory closed"))
+            }
+            return Ok(sh.rmw(idx, width, kind, rhs))
         }
         let old = if width == 1 { (self.load_u8(addr, offset, off)?).as(UInt64) }
         else if width == 2 { (self.load_u16(addr, offset, off)?).as(UInt64) }
@@ -398,8 +542,12 @@ impl LinearMemory {
         off Int
     ) Result[UInt64, WasmError] {
         let idx = self.check_atomic_range(addr, offset, width, off)?
-        if self.shared_handle != 0 {
-            return Ok(shm_cmpxchg(self.shared_handle, idx, width, expected, repl))
+        if self.shared_handle.is_valid() {
+            let sh = self.active_shared_handle()
+            if sh.is_null() {
+                return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "shared linear memory closed"))
+            }
+            return Ok(sh.cmpxchg(idx, width, expected, repl))
         }
         let old = if width == 1 { (self.load_u8(addr, offset, off)?).as(UInt64) }
         else if width == 2 { (self.load_u16(addr, offset, off)?).as(UInt64) }
@@ -442,10 +590,14 @@ impl LinearMemory {
         }
         let width = if is64 { 8 } else { 4 }
         let idx = self.check_atomic_range(addr, offset, width, off)?
-        if self.shared_handle != 0 {
-            let r = shm_wait(self.shared_handle, idx, is64, expected, timeout_ns.as(Int))
+        if self.shared_handle.is_valid() {
+            let sh = self.active_shared_handle()
+            if sh.is_null() {
+                return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "shared linear memory closed"))
+            }
+            let r = sh.wait(idx, is64, expected, timeout_ns.as(Int))
             if r < 0 {
-                return Err(WasmError.exit_err(shm_exit_code(self.shared_handle)))
+                return Err(WasmError.exit_err(sh.exit_code()))
             }
             return Ok(r.as(UInt64))
         }
@@ -489,10 +641,20 @@ impl LinearMemory {
 
     pub fn atomic_notify(self, addr UInt64, offset UInt64, count UInt32, off Int) Result[UInt64, WasmError] {
         let idx = self.check_atomic_range(addr, offset, 4, off)?
-        if self.shared_handle != 0 {
-            let woken = shm_notify(self.shared_handle, idx, count)
+        if self.shared_handle.is_valid() {
+            let sh = self.active_shared_handle()
+            if sh.is_null() {
+                return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "shared linear memory closed"))
+            }
+            let woken = sh.notify(idx, count)
             return Ok(woken.wrapping_as(UInt64))
         }
         Ok(0u64)
+    }
+}
+
+impl ops.Drop for LinearMemory {
+    fn drop(inout self) {
+        self.close()
     }
 }
