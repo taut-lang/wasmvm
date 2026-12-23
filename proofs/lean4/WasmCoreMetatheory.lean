@@ -12,6 +12,9 @@
        `protocols/protocols.taut`          — Unbounded Component Model resource-borrow drop safety
     5. `compiler/codegen/kova_tier2_ext.taut` — Kova Tier-2 ABI return-register capacity bound,
                                              `call_ref` null guard, & overlap-safe `table.copy`
+    6. `compiler/codegen/kova_tier2_gc.taut`  — Kova Tier-2 Core 3.0 WasmGC tagged handle
+                                             disjointness, `ref.i31 -> i31.get_u` bit-exact
+                                             strength reduction, & static array bounds elision
 -/
 
 namespace WasmCoreMetatheory
@@ -1059,6 +1062,85 @@ theorem neg_ctrl_table_copy_forward_overlap_clobbers :
   have h3 : tableCopySpec [10, 20, 30] 1 0 2 = [10, 10, 20] := by decide
   refine ⟨h1, h2, ?_⟩
   rw [h2, h3]
+  decide
+
+-- =========================================================================
+-- 6. Kova Tier-2 Core 3.0 WasmGC ABI & Optimization Soundness
+--    (`compiler/codegen/kova_tier2_gc.taut`, `kova_tier2_ext.taut`)
+-- =========================================================================
+
+/-- Tagged 64-bit WasmGC handle domain classification matching `kova_tier2_gc.taut`:
+    - `0`           : null reference
+    - `2 * k + 1`   : `i31ref` (low bit = 1)
+    - `8 * m` (m>0) : 8-byte aligned GC struct/array heap pointer -/
+def isGcNull (h : Nat) : Prop := h = 0
+def isGcI31 (h : Nat) : Prop := ∃ k, h = 2 * k + 1
+def isGcHeapPtr (h : Nat) : Prop := ∃ m, m > 0 ∧ h = 8 * m
+
+/-- **Theorem 20 (`k2_gc_emit_ref_test_i1` Handle Disjointness)**:
+    Null (`0`), odd `i31ref` (`2k + 1`), and non-null 8-byte-aligned GC heap pointers (`8m, m > 0`)
+    are pairwise disjoint, and the 2-bit runtime tag test (`h = 0` vs `h % 2 = 1` vs `h ≠ 0 ∧ h % 2 = 0`)
+    uniquely classifies every valid WasmGC value. -/
+theorem k2_gc_tagged_handle_disjoint (h : Nat) :
+    (isGcNull h → ¬ isGcI31 h ∧ ¬ isGcHeapPtr h) ∧
+    (isGcI31 h → h ≠ 0 ∧ h % 2 = 1 ∧ ¬ isGcHeapPtr h) ∧
+    (isGcHeapPtr h → h ≠ 0 ∧ h % 2 = 0 ∧ ¬ isGcI31 h) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro h0
+    unfold isGcNull at h0
+    refine ⟨?_, ?_⟩
+    · rintro ⟨k, hk⟩; omega
+    · rintro ⟨m, hm, h8⟩; omega
+  · rintro ⟨k, hk⟩
+    refine ⟨by omega, by omega, ?_⟩
+    rintro ⟨m, hm, h8⟩; omega
+  · rintro ⟨m, hm, h8⟩
+    refine ⟨by omega, by omega, ?_⟩
+    rintro ⟨k, hk⟩; omega
+
+/-- **Theorem 21 (`k2_emit_i31_op` Roundtrip Strength Reduction)**:
+    For ANY 32-bit unsigned operand `x`, tagging via `ref.i31` (`((x << 1) | 1) mod 2^32`)
+    followed by `i31.get_u` (`>>u 1`) is bit-exact with `x & 0x7FFFFFFF` (`x % 2^31`),
+    and the tagged handle is guaranteed non-zero (`nonnull = true`, eliding the null trap). -/
+theorem k2_gc_i31_roundtrip_u_exact (x : Nat) :
+    let tagged32 := ((x % 2 ^ 32) * 2 + 1) % 2 ^ 32
+    tagged32 ≠ 0 ∧ tagged32 / 2 = x % 2 ^ 31 := by
+  have h1 : x % 2 ^ 32 = (x % 2 ^ 32) / 2 ^ 31 * 2 ^ 31 + x % 2 ^ 31 := by
+    have hd : 2 ^ 31 ∣ 2 ^ 32 := ⟨2, by decide⟩
+    have hm : (x % 2 ^ 32) % 2 ^ 31 = x % 2 ^ 31 := Nat.mod_mod_of_dvd x hd
+    have hdiv := Nat.div_add_mod (x % 2 ^ 32) (2 ^ 31)
+    omega
+  have hlt : x % 2 ^ 31 < 2 ^ 31 := Nat.mod_lt x (by decide)
+  have hq : (x % 2 ^ 32) / 2 ^ 31 ≤ 1 := by
+    have h32 : x % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt x (by decide)
+    have h2 : 2 ^ 32 = 2 * 2 ^ 31 := by decide
+    omega
+  dsimp only
+  have hmod : ((x % 2 ^ 32) * 2 + 1) % 2 ^ 32 = (x % 2 ^ 31) * 2 + 1 := by
+    have h2 : 2 ^ 32 = 2 * 2 ^ 31 := by decide
+    have hmul : (x % 2 ^ 32) * 2 + 1 = ((x % 2 ^ 31) * 2 + 1) + ((x % 2 ^ 32) / 2 ^ 31) * 2 ^ 32 := by
+      omega
+    rw [hmul, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt (by omega)]
+  rw [hmod]
+  exact ⟨by omega, by omega⟩
+
+/-- **Theorem 22 (`k2_emit_array_op` Static Bounds-Check Elision)**:
+    When an immutable fixed-size array has statically known length `static_len = alen` and
+    range analysis proves `idx ≤ u32_max < static_len`, the runtime bounds check `idx < alen`
+    always succeeds (never traps `OutOfBoundsArrayAccess`). -/
+theorem k2_gc_static_arr_bounds_elision_sound (idx u32_max static_len alen : Nat)
+    (hlen : static_len = alen)
+    (hrange : idx ≤ u32_max)
+    (hguard : u32_max < static_len) :
+    idx < alen ∧ 0 < alen := by
+  omega
+
+/-- **Negative Control 6 (`D-81`)**: Omitting the `0x7FFFFFFF` (`% 2^31`) mask on
+    `i31.get_u(ref.i31(x))` breaks bit-exactness at `x = 2^31` (`0x80000000`):
+    the true Wasm result is `0`, whereas unmasked `x` returns `2^31 ≠ 0`! -/
+theorem neg_ctrl_i31_unmasked_roundtrip_fails :
+    let x := 2 ^ 31
+    (((x % 2 ^ 32) * 2 + 1) % 2 ^ 32) / 2 = 0 ∧ x ≠ 0 := by
   decide
 
 end WasmCoreMetatheory

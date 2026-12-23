@@ -1,0 +1,960 @@
+// Kova Tier-2 Optimizing JIT — Core 3.0 WasmGC Codegen (`0xFB` Struct, Array, Cast & Interop Suite).
+// Implements inline bump-pointer fast-path allocation (`ctx+32/+40`, cold `ctx->gc_slow_fn` refill at `ctx+48`),
+// compile-time iso-recursive subtype resolution for `ref.test`/`ref.cast`/`br_on_cast*`, packed `i8`/`i16`
+// sign/zero-extended field & element access, and overlap-safe `array.fill`/`array.copy`.
+//
+// Native Heap Object ABI (bit-exact with `arm64_jit_ops.taut`, `native_init.taut`, `ctx_ops.taut`):
+//   - `0u64`                          : null reference
+//   - `(val & 1u64) == 1u64`          : i31ref `(((v32 << 1) | 1) as UInt64)`
+//   - 8-byte aligned non-null pointer : GC struct/array object:
+//       offset +0 : uint32_t type_idx  (low 32 bits of 64-bit header word)
+//       offset +4 : uint32_t count     (field count for struct, element len for array)
+//       offset +8 + k*8 : uint64_t slot k (bit-packed scalar or 64-bit tagged ref)
+
+import std.collections
+import taut_kit.kova_sdk as ksdk
+import wasmvm.wasm.{
+    WasmError, TrapCode, ValKind, HeapKind, HeapType, RefType,
+    SubType, CompKind, StorageKind, FieldType,
+}
+import wasmvm.core.module.{
+    ValidatedModule, ValidatedFunc,
+    OP_LOOP, OP_BASE_FB,
+    OP_STRUCT_NEW, OP_STRUCT_NEW_DEFAULT, OP_STRUCT_GET, OP_STRUCT_GET_S, OP_STRUCT_GET_U, OP_STRUCT_SET,
+    OP_ARRAY_NEW, OP_ARRAY_NEW_DEFAULT, OP_ARRAY_NEW_FIXED,
+    OP_ARRAY_GET, OP_ARRAY_GET_S, OP_ARRAY_GET_U, OP_ARRAY_SET, OP_ARRAY_LEN,
+    OP_ARRAY_FILL, OP_ARRAY_COPY,
+    OP_REF_TEST, OP_REF_TEST_NULL, OP_REF_CAST, OP_REF_CAST_NULL,
+    OP_BR_ON_CAST, OP_BR_ON_CAST_FAIL,
+    OP_ANY_CONVERT_EXTERN, OP_EXTERN_CONVERT_ANY,
+}
+
+// =========================================================================
+// 1. Compile-Time Iso-Recursive Subtype Resolution & Shared GC Helpers
+// =========================================================================
+
+// Matches `interp_ops.taut:type_is_runtime_subtype` (self + up to 64 supertype hops).
+pure fn k2_gc_type_is_subtype(
+    sub_i Int,
+    sup_i Int,
+    mod_types List[SubType],
+    canon_ids List[Int],
+) Bool {
+    if sub_i < 0 || sup_i < 0 || sub_i >= canon_ids.len() || sup_i >= canon_ids.len() {
+        return false
+    }
+    let sup_canon = canon_ids[sup_i]
+    var cur = sub_i
+    var steps = 0
+    while cur >= 0 && cur < mod_types.len() && steps <= 64
+        invariant steps >= 0 && steps <= 65
+    {
+        if cur < canon_ids.len() && canon_ids[cur] == sup_canon {
+            return true
+        }
+        let supers = mod_types[cur].supers
+        if supers.len() == 0 {
+            return false
+        }
+        cur = supers[0].raw()
+        steps += 1
+    }
+    false
+}
+
+// Collect all concrete type indices in `vm` matching a GC heap target (`Struct`, `Array`, or `Concrete`).
+pure fn k2_gc_matching_type_ids(vm ValidatedModule, ht HeapType) List[Int] {
+    let mod_types = vm.types()
+    let canon_ids = vm.canonical_type_ids()
+    var out List[Int] = []
+    var t = 0
+    while t < mod_types.len()
+        invariant t >= 0 && t <= mod_types.len()
+    {
+        let ck = mod_types[t].comp_kind
+        let matched = match ht.kind {
+            HeapKind.Struct => ck.match(.Struct)
+            HeapKind.Array => ck.match(.Array)
+            HeapKind.Concrete => {
+                let target_i = ht.type_idx.raw()
+                if target_i >= 0 && target_i < mod_types.len() {
+                    let tck = mod_types[target_i].comp_kind
+                    if (ck.match(.Struct) && tck.match(.Struct)) || (ck.match(.Array) && tck.match(.Array)) {
+                        k2_gc_type_is_subtype(t, target_i, mod_types, canon_ids)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            HeapKind.Func | HeapKind.Extern | HeapKind.Any | HeapKind.Eq | HeapKind.I31
+                | HeapKind.NoFunc | HeapKind.NoExtern | HeapKind.None | HeapKind.Exn
+                | HeapKind.NoExn | HeapKind.Cont | HeapKind.NoCont => false
+        }
+        if matched {
+            out.push(t)
+        }
+        t += 1
+    }
+    out
+}
+
+pure fn k2_gc_field_kir_ty(ft FieldType) Result[Int, WasmError] {
+    if !ft.storage.match(.Val) {
+        return Ok(ksdk.K_TY_I32)
+    }
+    let kt = wasm_valkind_to_kir(ft.val_ty.kind, false, true)
+    if kt < 0 {
+        return Err(WasmError.native_unavailable("v128 GC field unsupported in Kova Tier-2"))
+    }
+    Ok(kt)
+}
+
+// Emit inline null-reference guard trapping with `trap_code` on cold path (elided when statically non-null!).
+pure fn k2_gc_emit_null_check(
+    inout fb ksdk.KbcBuilder,
+    ref_v K2Val,
+    trap_code TrapCode,
+    entry_ctx Int,
+    ssa FuncSsaScan,
+    glob_tys List[Int],
+    cur_globals List[Int],
+    dirty_gmask UInt64,
+) {
+    if ref_v.nonnull {
+        return
+    }
+    let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+    let is_null = fb.emit_icmp(ksdk.K_ICMP_EQ, ref_v.vid, z64)
+    let trap_bb = fb.new_block()
+    let ok_bb = fb.new_block()
+    fb.emit_br_args(is_null, ksdk.K_FLAG_COLD, trap_bb, [], ok_bb, [])
+    fb.switch_to(trap_bb)
+    k2_emit_trap_yield(fb, entry_ctx, trap_code, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
+    fb.switch_to(ok_bb)
+}
+
+// Emit fast-path inline bump allocation (`ctx+32/+40`) with cold `ctx->gc_slow_fn` (`ctx+48`) slab refill.
+// Returns non-null 8-byte aligned GC object handle (`K_TY_I64`) with `hdr_v` already written at offset 0.
+pure fn k2_gc_emit_alloc(
+    inout fb ksdk.KbcBuilder,
+    entry_ctx Int,
+    total_bytes_v Int,
+    hdr_v Int,
+    ssa FuncSsaScan,
+    glob_tys List[Int],
+    cur_globals List[Int],
+    dirty_gmask UInt64,
+) Int {
+    let ctx = k2_get_ctx_vid(fb, entry_ctx)
+    let bump_p = fb.ptr_add_off(ctx, 32) // ctx->gc_bump_ptr
+    let end_p = fb.ptr_add_off(ctx, 40) // ctx->gc_bump_end
+    let cur_ptr = fb.load_ty(bump_p, ksdk.K_TY_I64, 8)
+    let end_ptr = fb.load_ty(end_p, ksdk.K_TY_I64, 8)
+    let avail = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, end_ptr, cur_ptr)
+    let need_slow = fb.emit_icmp(ksdk.K_ICMP_UGT, total_bytes_v, avail)
+
+    let fast_bb = fb.new_block()
+    let slow_bb = fb.new_block()
+    let done_bb = fb.new_block_with_params([ksdk.K_TY_I64])
+    fb.emit_br_args(need_slow, ksdk.K_FLAG_COLD, slow_bb, [], fast_bb, [])
+
+    fb.switch_to(fast_bb)
+    let nxt_ptr = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, cur_ptr, total_bytes_v)
+    fb.store_ty(bump_p, nxt_ptr, 8)
+    let obj_p = fb.emit_int_to_ptr(cur_ptr)
+    fb.store_ty(obj_p, hdr_v, 8)
+    fb.emit_jmp_args(done_bb, [cur_ptr])
+
+    fb.switch_to(slow_bb)
+    let ctx_s = fb.emit_pinned_get(0, ksdk.K_TY_PTR)
+    let sfn_p = fb.ptr_add_off(ctx_s, 48) // ctx->gc_slow_fn
+    let sfn = fb.load_ty_flags(sfn_p, ksdk.K_TY_PTR, 8, ksdk.K_FLAG_INVARIANT)
+    let p_slow = fb.emit_call_ind(sfn, ksdk.K_TY_I64, [ctx_s, total_bytes_v, hdr_v])
+    let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+    let is_oom = fb.emit_icmp(ksdk.K_ICMP_EQ, p_slow, z64)
+    let oom_bb = fb.new_block()
+    fb.emit_br_args(is_oom, ksdk.K_FLAG_COLD, oom_bb, [], done_bb, [p_slow])
+    fb.switch_to(oom_bb)
+    k2_emit_trap_yield(fb, entry_ctx, TrapCode.ResourceLimit, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
+
+    fb.switch_to(done_bb)
+    fb.block_param_vid(done_bb, 0)
+}
+
+// Direct-width load of a struct field or array element slot (`LDR W/X/S/D/SB/B/SH/H`),
+// carrying static Wasm non-nullness and unsigned range bounds for packed loads.
+pure fn k2_gc_load_slot(
+    inout fb ksdk.KbcBuilder,
+    slot_p Int,
+    ft FieldType,
+    is_signed Bool,
+    is_unsigned Bool,
+) Result[K2Val, WasmError] {
+    let lfl = if ft.mutable { ksdk.K_FLAG_NONE } else { ksdk.K_FLAG_INVARIANT }
+    if is_signed {
+        let is_i8 = ft.storage.match(.I8)
+        let raw = fb.load_ty_flags(
+            slot_p,
+            if is_i8 { ksdk.K_TY_I8 } else { ksdk.K_TY_I16 },
+            if is_i8 { 1 } else { 2 },
+            lfl
+        )
+        let ext = fb.emit_unop(ksdk.K_OP_SEXT, ksdk.K_TY_I32, raw)
+        return Ok(K2Val { vid = ext, ty = ksdk.K_TY_I32 })
+    }
+    if is_unsigned {
+        let is_i8 = ft.storage.match(.I8)
+        let raw = fb.load_ty_flags(
+            slot_p,
+            if is_i8 { ksdk.K_TY_I8 } else { ksdk.K_TY_I16 },
+            if is_i8 { 1 } else { 2 },
+            lfl
+        )
+        let ext = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I32, raw)
+        let um = if is_i8 { 255u32 } else { 65535u32 }
+        return Ok(K2Val { vid = ext, ty = ksdk.K_TY_I32, u32_max = um })
+    }
+    let kty = k2_gc_field_kir_ty(ft)?
+    let align = if kty == ksdk.K_TY_I32 || kty == ksdk.K_TY_F32 { 4 } else { 8 }
+    let rv = fb.load_ty_flags(slot_p, kty, align, lfl)
+    let is_nn = ft.val_ty.kind.match(.Ref) && !ft.val_ty.ref_ty.nullable
+    Ok(K2Val { vid = rv, ty = kty, nonnull = is_nn })
+}
+
+// Direct-width store into an existing 8-byte zero-extended GC slot (`STR W/X/S/D`, zero ZEXT/BITCAST!).
+pure fn k2_gc_store_slot(inout fb ksdk.KbcBuilder, slot_p Int, val_v K2Val) {
+    let align = if val_v.ty == ksdk.K_TY_I32 || val_v.ty == ksdk.K_TY_F32 { 4 } else { 8 }
+    fb.store_ty(slot_p, val_v.vid, align)
+}
+
+// =========================================================================
+// 2. Struct Operations (`struct.{new, new_default, get, get_s, get_u, set}`)
+// =========================================================================
+
+pure fn k2_emit_struct_op(
+    inout fb ksdk.KbcBuilder,
+    vm ValidatedModule,
+    op UInt16,
+    imm_a Int64,
+    imm_b Int64,
+    entry_ctx Int,
+    ssa FuncSsaScan,
+    glob_tys List[Int],
+    cur_globals List[Int],
+    dirty_gmask UInt64,
+    inout stk List[K2Val],
+) Result[Int, WasmError] {
+    let tidx = imm_a.as(Int)
+    let mod_types = vm.types()
+    if tidx < 0 || tidx >= mod_types.len() || !mod_types[tidx].comp_kind.match(.Struct) {
+        return Err(WasmError.native_unavailable("invalid struct type index in Kova Tier-2"))
+    }
+    let fields = mod_types[tidx].fields
+    let fcnt = fields.len()
+    var check_i = 0
+    while check_i < fcnt {
+        discard k2_gc_field_kir_ty(fields[check_i])?
+        check_i += 1
+    }
+
+    if op == OP_STRUCT_NEW || op == OP_STRUCT_NEW_DEFAULT {
+        var popped List[K2Val] = []
+        if op == OP_STRUCT_NEW {
+            var pk = 0
+            while pk < fcnt {
+                popped.push(pop_k2(stk))
+                pk += 1
+            }
+        }
+        let total_bytes = ((fcnt + 1) * 8).wrapping_as(UInt64)
+        let hdr_u64 = (((fcnt.as(UInt64)) & 0xFFFFFFFFu64) << 32u64) | ((tidx.wrapping_as(UInt64)) & 0xFFFFFFFFu64)
+        let tb_v = fb.const_int(ksdk.K_TY_I64, total_bytes)
+        let hdr_v = fb.const_int(ksdk.K_TY_I64, hdr_u64)
+        let obj_i64 = k2_gc_emit_alloc(fb, entry_ctx, tb_v, hdr_v, ssa, glob_tys, cur_globals, dirty_gmask)
+        let obj_ptr = fb.emit_int_to_ptr(obj_i64)
+        let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+        var k = 0
+        while k < fcnt {
+            let slot_p = fb.ptr_add_off(obj_ptr, (k + 1) * 8)
+            if op == OP_STRUCT_NEW {
+                let fv = popped[fcnt - 1 - k]
+                k2_gc_store_slot(fb, slot_p, fv)
+            } else {
+                fb.store_ty(slot_p, z64, 8)
+            }
+            k += 1
+        }
+        stk.push(K2Val { vid = obj_i64, ty = ksdk.K_TY_I64, nonnull = true })
+        return Ok(1)
+    }
+
+    let fidx = imm_b.as(Int)
+    if fidx < 0 || fidx >= fcnt {
+        return Err(WasmError.native_unavailable("invalid struct field index in Kova Tier-2"))
+    }
+    let ft = fields[fidx]
+
+    if op.match(OP_STRUCT_GET | OP_STRUCT_GET_S | OP_STRUCT_GET_U) {
+        let obj_v = pop_k2(stk)
+        k2_gc_emit_null_check(fb, obj_v, TrapCode.NullStructRef, entry_ctx, ssa, glob_tys, cur_globals, dirty_gmask)
+        let obj_ptr = fb.emit_int_to_ptr(obj_v.vid)
+        let slot_p = fb.ptr_add_off(obj_ptr, (fidx + 1) * 8)
+        let out_v = k2_gc_load_slot(fb, slot_p, ft, op == OP_STRUCT_GET_S, op == OP_STRUCT_GET_U)?
+        stk.push(out_v)
+        return Ok(1)
+    }
+
+    if op == OP_STRUCT_SET {
+        let val_v = pop_k2(stk)
+        let obj_v = pop_k2(stk)
+        k2_gc_emit_null_check(fb, obj_v, TrapCode.NullStructRef, entry_ctx, ssa, glob_tys, cur_globals, dirty_gmask)
+        let obj_ptr = fb.emit_int_to_ptr(obj_v.vid)
+        let slot_p = fb.ptr_add_off(obj_ptr, (fidx + 1) * 8)
+        k2_gc_store_slot(fb, slot_p, val_v)
+        return Ok(1)
+    }
+
+    Err(WasmError.native_unavailable(f"Kova Tier-2 unexpected struct opcode 0x{op}"))
+}
+
+// =========================================================================
+// 3. Array Operations (`array.{new*, get*, set, len, fill, copy}`)
+// =========================================================================
+
+pure fn k2_emit_array_alloc_fill(
+    inout fb ksdk.KbcBuilder,
+    tidx Int,
+    n_vid Int,
+    init_bits_v Int,
+    entry_ctx Int,
+    ssa FuncSsaScan,
+    glob_tys List[Int],
+    cur_globals List[Int],
+    dirty_gmask UInt64,
+    inout stk List[K2Val],
+) {
+    let n64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, n_vid)
+    // Guard against 64-bit `(n + 1) * 8` overflow & excessive single-object allocations (> 2 GiB)
+    let max_n = fb.const_int(ksdk.K_TY_I64, 0x0FFFFFFFu64)
+    let too_big = fb.emit_icmp(ksdk.K_ICMP_UGT, n64, max_n)
+    let oom_bb = fb.new_block()
+    let alloc_bb = fb.new_block()
+    fb.emit_br_args(too_big, ksdk.K_FLAG_COLD, oom_bb, [], alloc_bb, [])
+    fb.switch_to(oom_bb)
+    k2_emit_trap_yield(fb, entry_ctx, TrapCode.ResourceLimit, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
+
+    fb.switch_to(alloc_bb)
+    let one64 = fb.const_int(ksdk.K_TY_I64, 1u64)
+    let sh3 = fb.const_int(ksdk.K_TY_I64, 3u64)
+    let sh32 = fb.const_int(ksdk.K_TY_I64, 32u64)
+    let words = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, n64, one64)
+    let total_bytes = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, words, sh3)
+    let n_hi = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, n64, sh32)
+    let tid_c = fb.const_int(ksdk.K_TY_I64, (tidx.wrapping_as(UInt64)) & 0xFFFFFFFFu64)
+    let hdr_v = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, n_hi, tid_c)
+    let arr_i64 = k2_gc_emit_alloc(fb, entry_ctx, total_bytes, hdr_v, ssa, glob_tys, cur_globals, dirty_gmask)
+
+    let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+    let is_z = fb.emit_icmp(ksdk.K_ICMP_EQ, n64, z64)
+    let done_bb = fb.new_block()
+    let loop_pre = fb.new_block()
+    fb.emit_br(is_z, done_bb, loop_pre)
+
+    fb.switch_to(loop_pre)
+    let arr_ptr = fb.emit_int_to_ptr(arr_i64)
+    let data_ptr = fb.ptr_add_off(arr_ptr, 8)
+    let hdr_bb = fb.new_block_with_params([ksdk.K_TY_I64])
+    fb.emit_jmp_args(hdr_bb, [z64])
+
+    fb.switch_to(hdr_bb)
+    let idx = fb.block_param_vid(hdr_bb, 0)
+    let boff = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, idx, sh3)
+    let ep = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, data_ptr, boff)
+    fb.store_ty(ep, init_bits_v, 8)
+    let nxt = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, idx, one64)
+    let more = fb.emit_icmp(ksdk.K_ICMP_ULT, nxt, n64)
+    fb.emit_br_args(more, ksdk.K_FLAG_NONE, hdr_bb, [nxt], done_bb, [])
+
+    fb.switch_to(done_bb)
+    stk.push(K2Val { vid = arr_i64, ty = ksdk.K_TY_I64, nonnull = true })
+}
+
+pure fn k2_emit_array_op(
+    inout fb ksdk.KbcBuilder,
+    vm ValidatedModule,
+    op UInt16,
+    imm_a Int64,
+    imm_b Int64,
+    entry_ctx Int,
+    ssa FuncSsaScan,
+    glob_tys List[Int],
+    cur_globals List[Int],
+    dirty_gmask UInt64,
+    inout stk List[K2Val],
+) Result[Int, WasmError] {
+    if op == OP_ARRAY_LEN {
+        let arr_v = pop_k2(stk)
+        if arr_v.nonnull && arr_v.static_arr_len >= 0 {
+            let sl = arr_v.static_arr_len.wrapping_as(UInt64) & 0xFFFFFFFFu64
+            stk.push(K2Val {
+                    vid = fb.const_int(ksdk.K_TY_I32, sl),
+                    ty = ksdk.K_TY_I32,
+                    is_const = true,
+                    const_val = sl,
+                    u32_max = sl.wrapping_as(UInt32),
+            })
+            return Ok(1)
+        }
+        k2_gc_emit_null_check(fb, arr_v, TrapCode.NullArrayRef, entry_ctx, ssa, glob_tys, cur_globals, dirty_gmask)
+        let arr_ptr = fb.emit_int_to_ptr(arr_v.vid)
+        let len_p = fb.ptr_add_off(arr_ptr, 4)
+        let alen = fb.load_ty_flags(len_p, ksdk.K_TY_I32, 4, ksdk.K_FLAG_INVARIANT)
+        stk.push(K2Val { vid = alen, ty = ksdk.K_TY_I32 })
+        return Ok(1)
+    }
+
+    let tidx = imm_a.as(Int)
+    let mod_types = vm.types()
+    if tidx < 0 || tidx >= mod_types.len() || !mod_types[tidx].comp_kind.match(.Array) {
+        return Err(WasmError.native_unavailable("invalid array type index in Kova Tier-2"))
+    }
+    let elem_ft = mod_types[tidx].elem_field
+    discard k2_gc_field_kir_ty(elem_ft)?
+
+    if op == OP_ARRAY_NEW {
+        let n_v = pop_k2(stk)
+        let init_v = pop_k2(stk)
+        let init_bits = k2_emit_val_to_u64_bits(fb, init_v.vid, init_v.ty)
+        k2_emit_array_alloc_fill(fb, tidx, n_v.vid, init_bits, entry_ctx, ssa, glob_tys, cur_globals, dirty_gmask, stk)
+        if n_v.is_const && (n_v.const_val & 0xFFFFFFFFu64) <= 0x0FFFFFFFu64 && stk.len() > 0 {
+            let top_i = stk.len() - 1
+            stk[top_i] = K2Val { ..stk[top_i], static_arr_len = (n_v.const_val & 0xFFFFFFFFu64).as(Int) }
+        }
+        return Ok(1)
+    }
+    if op == OP_ARRAY_NEW_DEFAULT {
+        let n_v = pop_k2(stk)
+        let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+        k2_emit_array_alloc_fill(fb, tidx, n_v.vid, z64, entry_ctx, ssa, glob_tys, cur_globals, dirty_gmask, stk)
+        if n_v.is_const && (n_v.const_val & 0xFFFFFFFFu64) <= 0x0FFFFFFFu64 && stk.len() > 0 {
+            let top_i = stk.len() - 1
+            stk[top_i] = K2Val { ..stk[top_i], static_arr_len = (n_v.const_val & 0xFFFFFFFFu64).as(Int) }
+        }
+        return Ok(1)
+    }
+    if op == OP_ARRAY_NEW_FIXED {
+        let cnt = imm_b.as(Int)
+        if cnt < 0 || cnt > 65536 {
+            return Err(WasmError.native_unavailable("array.new_fixed length out of Tier-2 inline bound"))
+        }
+        var popped List[K2Val] = []
+        var pk = 0
+        while pk < cnt {
+            popped.push(pop_k2(stk))
+            pk += 1
+        }
+        let total_bytes = ((cnt + 1) * 8).as(UInt64)
+        let hdr_u64 = (((cnt.as(UInt64)) & 0xFFFFFFFFu64) << 32u64) | ((tidx.wrapping_as(UInt64)) & 0xFFFFFFFFu64)
+        let tb_v = fb.const_int(ksdk.K_TY_I64, total_bytes)
+        let hdr_v = fb.const_int(ksdk.K_TY_I64, hdr_u64)
+        let arr_i64 = k2_gc_emit_alloc(fb, entry_ctx, tb_v, hdr_v, ssa, glob_tys, cur_globals, dirty_gmask)
+        let arr_ptr = fb.emit_int_to_ptr(arr_i64)
+        var k = 0
+        while k < cnt {
+            let slot_p = fb.ptr_add_off(arr_ptr, (k + 1) * 8)
+            let ev = popped[cnt - 1 - k]
+            let bits = k2_emit_val_to_u64_bits(fb, ev.vid, ev.ty)
+            fb.store_ty(slot_p, bits, 8)
+            k += 1
+        }
+        stk.push(K2Val { vid = arr_i64, ty = ksdk.K_TY_I64, nonnull = true, static_arr_len = cnt })
+        return Ok(1)
+    }
+    if op.match(OP_ARRAY_GET | OP_ARRAY_GET_S | OP_ARRAY_GET_U) {
+        let idx_v = pop_k2(stk)
+        let arr_v = pop_k2(stk)
+        k2_gc_emit_null_check(fb, arr_v, TrapCode.NullArrayRef, entry_ctx, ssa, glob_tys, cur_globals, dirty_gmask)
+        let arr_ptr = fb.emit_int_to_ptr(arr_v.vid)
+        let in_bounds_static = arr_v.static_arr_len > 0 && (idx_v.u32_max.as(Int)) < arr_v.static_arr_len
+        if !in_bounds_static {
+            let len_p = fb.ptr_add_off(arr_ptr, 4)
+            let alen = fb.load_ty_flags(len_p, ksdk.K_TY_I32, 4, ksdk.K_FLAG_INVARIANT)
+            let oob = fb.emit_icmp(ksdk.K_ICMP_UGE, idx_v.vid, alen)
+            let trap_bb = fb.new_block()
+            let ok_bb = fb.new_block()
+            fb.emit_br_args(oob, ksdk.K_FLAG_COLD, trap_bb, [], ok_bb, [])
+            fb.switch_to(trap_bb)
+            k2_emit_trap_yield(
+                fb,
+                entry_ctx,
+                TrapCode.OutOfBoundsArrayAccess,
+                ssa.gslots,
+                glob_tys,
+                cur_globals,
+                dirty_gmask
+            )
+            fb.switch_to(ok_bb)
+        }
+        let ep = if idx_v.is_const && (idx_v.const_val & 0xFFFFFFFFu64) <= 0x0FFFFFFFu64 {
+            fb.ptr_add_off(arr_ptr, ((idx_v.const_val & 0xFFFFFFFFu64).as(Int) + 1) * 8)
+        } else {
+            let idx64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, idx_v.vid)
+            let sh3 = fb.const_int(ksdk.K_TY_I64, 3u64)
+            let boff = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, idx64, sh3)
+            let data_ptr = fb.ptr_add_off(arr_ptr, 8)
+            fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, data_ptr, boff)
+        }
+        let out_v = k2_gc_load_slot(fb, ep, elem_ft, op == OP_ARRAY_GET_S, op == OP_ARRAY_GET_U)?
+        stk.push(out_v)
+        return Ok(1)
+    }
+    if op == OP_ARRAY_SET {
+        let val_v = pop_k2(stk)
+        let idx_v = pop_k2(stk)
+        let arr_v = pop_k2(stk)
+        k2_gc_emit_null_check(fb, arr_v, TrapCode.NullArrayRef, entry_ctx, ssa, glob_tys, cur_globals, dirty_gmask)
+        let arr_ptr = fb.emit_int_to_ptr(arr_v.vid)
+        let in_bounds_static = arr_v.static_arr_len > 0 && (idx_v.u32_max.as(Int)) < arr_v.static_arr_len
+        if !in_bounds_static {
+            let len_p = fb.ptr_add_off(arr_ptr, 4)
+            let alen = fb.load_ty_flags(len_p, ksdk.K_TY_I32, 4, ksdk.K_FLAG_INVARIANT)
+            let oob = fb.emit_icmp(ksdk.K_ICMP_UGE, idx_v.vid, alen)
+            let trap_bb = fb.new_block()
+            let ok_bb = fb.new_block()
+            fb.emit_br_args(oob, ksdk.K_FLAG_COLD, trap_bb, [], ok_bb, [])
+            fb.switch_to(trap_bb)
+            k2_emit_trap_yield(
+                fb,
+                entry_ctx,
+                TrapCode.OutOfBoundsArrayAccess,
+                ssa.gslots,
+                glob_tys,
+                cur_globals,
+                dirty_gmask
+            )
+            fb.switch_to(ok_bb)
+        }
+        let ep = if idx_v.is_const && (idx_v.const_val & 0xFFFFFFFFu64) <= 0x0FFFFFFFu64 {
+            fb.ptr_add_off(arr_ptr, ((idx_v.const_val & 0xFFFFFFFFu64).as(Int) + 1) * 8)
+        } else {
+            let idx64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, idx_v.vid)
+            let sh3 = fb.const_int(ksdk.K_TY_I64, 3u64)
+            let boff = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, idx64, sh3)
+            let data_ptr = fb.ptr_add_off(arr_ptr, 8)
+            fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, data_ptr, boff)
+        }
+        k2_gc_store_slot(fb, ep, val_v)
+        return Ok(1)
+    }
+    if op == OP_ARRAY_FILL {
+        let n_v = pop_k2(stk)
+        let val_v = pop_k2(stk)
+        let d_v = pop_k2(stk)
+        let arr_v = pop_k2(stk)
+        k2_gc_emit_null_check(fb, arr_v, TrapCode.NullArrayRef, entry_ctx, ssa, glob_tys, cur_globals, dirty_gmask)
+        let arr_ptr = fb.emit_int_to_ptr(arr_v.vid)
+        let len_p = fb.ptr_add_off(arr_ptr, 4)
+        let alen32 = fb.load_ty_flags(len_p, ksdk.K_TY_I32, 4, ksdk.K_FLAG_INVARIANT)
+        let alen64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, alen32)
+        let d64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, d_v.vid)
+        let n64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, n_v.vid)
+        let d_gt = fb.emit_icmp(ksdk.K_ICMP_UGT, d64, alen64)
+        let rem = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, alen64, d64)
+        let n_gt = fb.emit_icmp(ksdk.K_ICMP_UGT, n64, rem)
+        let oob = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I1, d_gt, n_gt)
+        let trap_bb = fb.new_block()
+        let inb_bb = fb.new_block()
+        fb.emit_br_args(oob, ksdk.K_FLAG_COLD, trap_bb, [], inb_bb, [])
+        fb.switch_to(trap_bb)
+        k2_emit_trap_yield(
+            fb,
+            entry_ctx,
+            TrapCode.OutOfBoundsArrayAccess,
+            ssa.gslots,
+            glob_tys,
+            cur_globals,
+            dirty_gmask
+        )
+
+        fb.switch_to(inb_bb)
+        let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+        let is_z = fb.emit_icmp(ksdk.K_ICMP_EQ, n64, z64)
+        let done_bb = fb.new_block()
+        let work_bb = fb.new_block()
+        fb.emit_br(is_z, done_bb, work_bb)
+
+        fb.switch_to(work_bb)
+        let bits = k2_emit_val_to_u64_bits(fb, val_v.vid, val_v.ty)
+        let data_ptr = fb.ptr_add_off(arr_ptr, 8)
+        let sh3 = fb.const_int(ksdk.K_TY_I64, 3u64)
+        let one64 = fb.const_int(ksdk.K_TY_I64, 1u64)
+        let hdr = fb.new_block_with_params([ksdk.K_TY_I64])
+        fb.emit_jmp_args(hdr, [z64])
+
+        fb.switch_to(hdr)
+        let k = fb.block_param_vid(hdr, 0)
+        let di = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, d64, k)
+        let boff = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, di, sh3)
+        let dp = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, data_ptr, boff)
+        fb.store_ty(dp, bits, 8)
+        let k_nxt = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, k, one64)
+        let more = fb.emit_icmp(ksdk.K_ICMP_ULT, k_nxt, n64)
+        fb.emit_br_args(more, ksdk.K_FLAG_NONE, hdr, [k_nxt], done_bb, [])
+
+        fb.switch_to(done_bb)
+        return Ok(1)
+    }
+    if op == OP_ARRAY_COPY {
+        let src_tidx = imm_b.as(Int)
+        if src_tidx < 0 || src_tidx >= mod_types.len() || !mod_types[src_tidx].comp_kind.match(.Array) {
+            return Err(WasmError.native_unavailable("invalid src array type in array.copy"))
+        }
+        discard k2_gc_field_kir_ty(mod_types[src_tidx].elem_field)?
+        let n_v = pop_k2(stk)
+        let s_v = pop_k2(stk)
+        let src_v = pop_k2(stk)
+        let d_v = pop_k2(stk)
+        let dst_v = pop_k2(stk)
+        k2_gc_emit_null_check(fb, dst_v, TrapCode.NullArrayRef, entry_ctx, ssa, glob_tys, cur_globals, dirty_gmask)
+        k2_gc_emit_null_check(fb, src_v, TrapCode.NullArrayRef, entry_ctx, ssa, glob_tys, cur_globals, dirty_gmask)
+        let dst_ptr = fb.emit_int_to_ptr(dst_v.vid)
+        let src_ptr = fb.emit_int_to_ptr(src_v.vid)
+        let dlen_p = fb.ptr_add_off(dst_ptr, 4)
+        let slen_p = fb.ptr_add_off(src_ptr, 4)
+        let dlen32 = fb.load_ty_flags(dlen_p, ksdk.K_TY_I32, 4, ksdk.K_FLAG_INVARIANT)
+        let slen32 = fb.load_ty_flags(slen_p, ksdk.K_TY_I32, 4, ksdk.K_FLAG_INVARIANT)
+        let dlen64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, dlen32)
+        let slen64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, slen32)
+        let d64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, d_v.vid)
+        let s64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, s_v.vid)
+        let n64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, n_v.vid)
+        let d_gt = fb.emit_icmp(ksdk.K_ICMP_UGT, d64, dlen64)
+        let s_gt = fb.emit_icmp(ksdk.K_ICMP_UGT, s64, slen64)
+        let rem_d = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, dlen64, d64)
+        let rem_s = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, slen64, s64)
+        let dn_gt = fb.emit_icmp(ksdk.K_ICMP_UGT, n64, rem_d)
+        let sn_gt = fb.emit_icmp(ksdk.K_ICMP_UGT, n64, rem_s)
+        let oob1 = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I1, d_gt, s_gt)
+        let oob2 = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I1, dn_gt, sn_gt)
+        let oob = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I1, oob1, oob2)
+        let trap_bb = fb.new_block()
+        let inb_bb = fb.new_block()
+        fb.emit_br_args(oob, ksdk.K_FLAG_COLD, trap_bb, [], inb_bb, [])
+        fb.switch_to(trap_bb)
+        k2_emit_trap_yield(
+            fb,
+            entry_ctx,
+            TrapCode.OutOfBoundsArrayAccess,
+            ssa.gslots,
+            glob_tys,
+            cur_globals,
+            dirty_gmask
+        )
+
+        fb.switch_to(inb_bb)
+        let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+        let is_z = fb.emit_icmp(ksdk.K_ICMP_EQ, n64, z64)
+        let done_bb = fb.new_block()
+        let work_bb = fb.new_block()
+        fb.emit_br(is_z, done_bb, work_bb)
+
+        fb.switch_to(work_bb)
+        let ddata = fb.ptr_add_off(dst_ptr, 8)
+        let sdata = fb.ptr_add_off(src_ptr, 8)
+        let sh3 = fb.const_int(ksdk.K_TY_I64, 3u64)
+        let one64 = fb.const_int(ksdk.K_TY_I64, 1u64)
+        let same_arr = fb.emit_icmp(ksdk.K_ICMP_EQ, dst_v.vid, src_v.vid)
+        let d_gt_s = fb.emit_icmp(ksdk.K_ICMP_UGT, d64, s64)
+        let need_bwd = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I1, same_arr, d_gt_s)
+        let fwd_hdr = fb.new_block_with_params([ksdk.K_TY_I64])
+        let bwd_hdr = fb.new_block_with_params([ksdk.K_TY_I64])
+        fb.emit_br_args(need_bwd, ksdk.K_FLAG_NONE, bwd_hdr, [n64], fwd_hdr, [z64])
+
+        fb.switch_to(fwd_hdr)
+        let fk = fb.block_param_vid(fwd_hdr, 0)
+        let f_si = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, s64, fk)
+        let f_di = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, d64, fk)
+        let f_soff = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, f_si, sh3)
+        let f_doff = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, f_di, sh3)
+        let f_sp = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, sdata, f_soff)
+        let f_dp = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, ddata, f_doff)
+        let f_val = fb.load_ty(f_sp, ksdk.K_TY_I64, 8)
+        fb.store_ty(f_dp, f_val, 8)
+        let fk_nxt = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, fk, one64)
+        let f_more = fb.emit_icmp(ksdk.K_ICMP_ULT, fk_nxt, n64)
+        fb.emit_br_args(f_more, ksdk.K_FLAG_NONE, fwd_hdr, [fk_nxt], done_bb, [])
+
+        fb.switch_to(bwd_hdr)
+        let bk = fb.block_param_vid(bwd_hdr, 0)
+        let bk_m1 = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, bk, one64)
+        let b_si = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, s64, bk_m1)
+        let b_di = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, d64, bk_m1)
+        let b_soff = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, b_si, sh3)
+        let b_doff = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, b_di, sh3)
+        let b_sp = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, sdata, b_soff)
+        let b_dp = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, ddata, b_doff)
+        let b_val = fb.load_ty(b_sp, ksdk.K_TY_I64, 8)
+        fb.store_ty(b_dp, b_val, 8)
+        let b_more = fb.emit_icmp(ksdk.K_ICMP_NE, bk_m1, z64)
+        fb.emit_br_args(b_more, ksdk.K_FLAG_NONE, bwd_hdr, [bk_m1], done_bb, [])
+
+        fb.switch_to(done_bb)
+        return Ok(1)
+    }
+
+    Err(WasmError.native_unavailable(f"Kova Tier-2 unsupported array opcode 0x{op}"))
+}
+
+// =========================================================================
+// 4. Runtime Casts & Branches (`ref.test*`, `ref.cast*`, `br_on_cast*`)
+// =========================================================================
+
+// Emit an inline `K_TY_I1` test checking whether 64-bit tagged ref `h_vid` matches `rt`.
+// Uses compile-time iso-recursive subtype sets (`k2_gc_matching_type_ids`) for O(1) header checks!
+pure fn k2_gc_emit_ref_test_i1(
+    inout fb ksdk.KbcBuilder,
+    vm ValidatedModule,
+    h_v K2Val,
+    rt RefType,
+) Result[Int, WasmError] {
+    let h_vid = h_v.vid
+    let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+    let hk = rt.heap.kind
+    if hk.match(.None | .NoFunc | .NoExtern | .NoExn | .NoCont) {
+        if rt.nullable && !h_v.nonnull {
+            return Ok(fb.emit_icmp(ksdk.K_ICMP_EQ, h_vid, z64))
+        }
+        return Ok(fb.const_int(ksdk.K_TY_I1, 0u64))
+    }
+    if hk.match(.Any | .Eq | .Extern | .Func | .Exn) {
+        if rt.nullable || h_v.nonnull {
+            return Ok(fb.const_int(ksdk.K_TY_I1, 1u64))
+        }
+        return Ok(fb.emit_icmp(ksdk.K_ICMP_NE, h_vid, z64))
+    }
+    if hk.match(.I31) {
+        let one64 = fb.const_int(ksdk.K_TY_I64, 1u64)
+        let bit0 = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, h_vid, one64)
+        let is_i31 = fb.emit_icmp(ksdk.K_ICMP_NE, bit0, z64)
+        if rt.nullable && !h_v.nonnull {
+            let is_null = fb.emit_icmp(ksdk.K_ICMP_EQ, h_vid, z64)
+            return Ok(fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I1, is_null, is_i31))
+        }
+        return Ok(is_i31)
+    }
+    if hk.match(.Cont) {
+        return Err(WasmError.native_unavailable("ref.test/cast cont unsupported in Kova Tier-2"))
+    }
+    if hk.match(.Concrete) {
+        let mod_types = vm.types()
+        let tid = rt.heap.type_idx.raw()
+        if tid < 0 || tid >= mod_types.len() || !mod_types[tid].comp_kind.match(.Struct | .Array) {
+            return Err(WasmError.native_unavailable("ref.test/cast concrete func/cont unsupported in Kova Tier-2"))
+        }
+    }
+
+    // `Struct`, `Array`, or `Concrete(Struct|Array)` — resolve full matching subtype ID set statically!
+    let matching = k2_gc_matching_type_ids(vm, rt.heap)
+    if matching.len() == 0 {
+        if rt.nullable && !h_v.nonnull {
+            return Ok(fb.emit_icmp(ksdk.K_ICMP_EQ, h_vid, z64))
+        }
+        return Ok(fb.const_int(ksdk.K_TY_I1, 0u64))
+    }
+
+    let false1 = fb.const_int(ksdk.K_TY_I1, 0u64)
+    let done_bb = fb.new_block_with_params([ksdk.K_TY_I1])
+    if !h_v.nonnull {
+        let null_res = fb.const_int(ksdk.K_TY_I1, if rt.nullable { 1u64 } else { 0u64 })
+        let nonnull_bb = fb.new_block()
+        let is_null = fb.emit_icmp(ksdk.K_ICMP_EQ, h_vid, z64)
+        fb.emit_br_args(is_null, ksdk.K_FLAG_NONE, done_bb, [null_res], nonnull_bb, [])
+        fb.switch_to(nonnull_bb)
+    }
+    let one64 = fb.const_int(ksdk.K_TY_I64, 1u64)
+    let bit0 = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, h_vid, one64)
+    let is_i31 = fb.emit_icmp(ksdk.K_ICMP_NE, bit0, z64)
+    let heap_bb = fb.new_block()
+    fb.emit_br_args(is_i31, ksdk.K_FLAG_NONE, done_bb, [false1], heap_bb, [])
+
+    fb.switch_to(heap_bb)
+    let hptr = fb.emit_int_to_ptr(h_vid)
+    let tidx32 = fb.load_ty_flags(hptr, ksdk.K_TY_I32, 4, ksdk.K_FLAG_INVARIANT)
+    let n_m = matching.len()
+    let first_t = matching[0]
+    let last_t = matching[n_m - 1]
+    var match_i1 = false1
+    if n_m == 1 {
+        let tc = fb.const_int(ksdk.K_TY_I32, first_t.wrapping_as(UInt64))
+        match_i1 = fb.emit_icmp(ksdk.K_ICMP_EQ, tidx32, tc)
+    } else if last_t - first_t + 1 == n_m {
+        // Contiguous range `[first_t ..= last_t]` -> single unsigned range check `(tidx - lo) <= (hi - lo)`!
+        let lo_c = fb.const_int(ksdk.K_TY_I32, first_t.wrapping_as(UInt64))
+        let span_c = fb.const_int(ksdk.K_TY_I32, (last_t - first_t).wrapping_as(UInt64))
+        let diff = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I32, tidx32, lo_c)
+        match_i1 = fb.emit_icmp(ksdk.K_ICMP_ULE, diff, span_c)
+    } else {
+        let tc0 = fb.const_int(ksdk.K_TY_I32, first_t.wrapping_as(UInt64))
+        match_i1 = fb.emit_icmp(ksdk.K_ICMP_EQ, tidx32, tc0)
+        var mi = 1
+        while mi < n_m {
+            let tci = fb.const_int(ksdk.K_TY_I32, matching[mi].wrapping_as(UInt64))
+            let eqi = fb.emit_icmp(ksdk.K_ICMP_EQ, tidx32, tci)
+            match_i1 = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I1, match_i1, eqi)
+            mi += 1
+        }
+    }
+    fb.emit_jmp_args(done_bb, [match_i1])
+
+    fb.switch_to(done_bb)
+    Ok(fb.block_param_vid(done_bb, 0))
+}
+
+pure fn k2_emit_gc_cast_op(
+    inout fb ksdk.KbcBuilder,
+    vm ValidatedModule,
+    vf ValidatedFunc,
+    op UInt16,
+    imm_a Int64,
+    imm_b Int64,
+    next_op UInt16,
+    entry_ctx Int,
+    ssa FuncSsaScan,
+    inout blocks List[K2Block],
+    cur_locals List[Int],
+    glob_tys List[Int],
+    cur_globals List[Int],
+    dirty_gmask UInt64,
+    inout stk List[K2Val],
+) Result[Int, WasmError] {
+    if op == OP_REF_TEST || op == OP_REF_TEST_NULL {
+        let ridx = imm_a.as(Int)
+        if ridx < 0 || ridx >= vf.body.ref_types.len() {
+            return Err(WasmError.native_unavailable("bad ref.test type index"))
+        }
+        let rt = vf.body.ref_types[ridx]
+        let a = pop_k2(stk)
+        let ok_i1 = k2_gc_emit_ref_test_i1(fb, vm, a, rt)?
+        k2_push_cmp(fb, stk, ok_i1, false, next_op)
+        return Ok(1)
+    }
+    if op == OP_REF_CAST || op == OP_REF_CAST_NULL {
+        let ridx = imm_a.as(Int)
+        if ridx < 0 || ridx >= vf.body.ref_types.len() {
+            return Err(WasmError.native_unavailable("bad ref.cast type index"))
+        }
+        let rt = vf.body.ref_types[ridx]
+        let a = pop_k2(stk)
+        let ok_i1 = k2_gc_emit_ref_test_i1(fb, vm, a, rt)?
+        let ok_bb = fb.new_block()
+        let trap_bb = fb.new_block()
+        let one1 = fb.const_int(ksdk.K_TY_I1, 1u64)
+        let fail_i1 = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I1, ok_i1, one1)
+        fb.emit_br_args(fail_i1, ksdk.K_FLAG_COLD, trap_bb, [], ok_bb, [])
+        fb.switch_to(trap_bb)
+        k2_emit_trap_yield(fb, entry_ctx, TrapCode.CastFailure, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
+        fb.switch_to(ok_bb)
+        stk.push(K2Val { ..a, nonnull = a.nonnull || !rt.nullable })
+        return Ok(1)
+    }
+    if op == OP_BR_ON_CAST || op == OP_BR_ON_CAST_FAIL {
+        let depth = imm_a.as(Int)
+        let ridx = imm_b.as(Int)
+        let ridx1 = ridx + 1
+        if ridx < 0 || ridx1 >= vf.body.ref_types.len() {
+            return Err(WasmError.native_unavailable("bad br_on_cast ref type index"))
+        }
+        let tidx = blocks.len() - 1 - depth
+        if tidx < 0 || tidx >= blocks.len() {
+            return Err(WasmError.native_unavailable("bad br_on_cast label depth"))
+        }
+        if stk.len() == 0 {
+            return Err(WasmError.native_unavailable("empty stack at br_on_cast"))
+        }
+        let rt2 = vf.body.ref_types[ridx1]
+        let ref_v = stk[stk.len() - 1]
+        let ok_i1 = k2_gc_emit_ref_test_i1(fb, vm, ref_v, rt2)?
+        let cond_i1 = if op == OP_BR_ON_CAST_FAIL {
+            let one1 = fb.const_int(ksdk.K_TY_I1, 1u64)
+            fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I1, ok_i1, one1)
+        } else {
+            ok_i1
+        }
+        let cont_bb = fb.new_block()
+        if blocks[tidx].opcode == OP_LOOP {
+            let bargs = peek_n_vids(stk, blocks[tidx].param_tys.len())
+            let targs = append_phi_vids_all(
+                bargs, blocks[tidx].head_phis, cur_locals, blocks[tidx].head_gphis, cur_globals
+            )
+            fb.emit_br_args(cond_i1, ksdk.K_FLAG_NONE, blocks[tidx].head_bb, targs, cont_bb, [])
+        } else if blocks[tidx].end_bb < 0 {
+            let rbb = fb.new_block()
+            let bargs = peek_n_vids(stk, blocks[tidx].result_tys.len())
+            fb.emit_br(cond_i1, rbb, cont_bb)
+            fb.switch_to(rbb)
+            k2_flush_dirty_globals_readonly(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
+            fb.emit_ret_vals(bargs)
+        } else {
+            let bargs = peek_n_vids(stk, blocks[tidx].result_tys.len())
+            let targs = append_phi_vids_all(
+                bargs, blocks[tidx].end_phis, cur_locals, blocks[tidx].end_gphis, cur_globals
+            )
+            fb.emit_br_args(cond_i1, ksdk.K_FLAG_NONE, blocks[tidx].end_bb, targs, cont_bb, [])
+            blocks[tidx].end_dirty = blocks[tidx].end_dirty | dirty_gmask
+            blocks[tidx].end_reachable = true
+        }
+        fb.switch_to(cont_bb)
+        return Ok(1)
+    }
+    Err(WasmError.native_unavailable(f"Kova Tier-2 unexpected GC cast opcode 0x{op}"))
+}
+
+// =========================================================================
+// 5. Unified WasmGC (`0xFB`) Dispatcher
+// =========================================================================
+
+pure fn k2_emit_gc_op(
+    inout fb ksdk.KbcBuilder,
+    vm ValidatedModule,
+    vf ValidatedFunc,
+    op UInt16,
+    imm_a Int64,
+    imm_b Int64,
+    next_op UInt16,
+    entry_ctx Int,
+    ssa FuncSsaScan,
+    inout blocks List[K2Block],
+    cur_locals List[Int],
+    glob_tys List[Int],
+    cur_globals List[Int],
+    dirty_gmask UInt64,
+    inout stk List[K2Val],
+) Result[Int, WasmError] {
+    if op == OP_ANY_CONVERT_EXTERN || op == OP_EXTERN_CONVERT_ANY {
+        // 64-bit tagged ref representation is uniform across `anyref` and `externref`: zero-cost pass-through!
+        return Ok(1)
+    }
+    if op >= OP_STRUCT_NEW && op <= OP_STRUCT_SET {
+        return k2_emit_struct_op(
+            fb, vm, op, imm_a, imm_b, entry_ctx, ssa, glob_tys, cur_globals, dirty_gmask, stk
+        )
+    }
+    if op.match(
+        OP_ARRAY_NEW | OP_ARRAY_NEW_DEFAULT | OP_ARRAY_NEW_FIXED
+        | OP_ARRAY_GET | OP_ARRAY_GET_S | OP_ARRAY_GET_U | OP_ARRAY_SET | OP_ARRAY_LEN
+        | OP_ARRAY_FILL | OP_ARRAY_COPY
+    ) {
+        return k2_emit_array_op(
+            fb, vm, op, imm_a, imm_b, entry_ctx, ssa, glob_tys, cur_globals, dirty_gmask, stk
+        )
+    }
+    if op >= OP_REF_TEST && op <= OP_BR_ON_CAST_FAIL {
+        return k2_emit_gc_cast_op(
+            fb, vm, vf, op, imm_a, imm_b, next_op, entry_ctx, ssa, blocks, cur_locals,
+            glob_tys, cur_globals, dirty_gmask, stk
+        )
+    }
+    Err(WasmError.native_unavailable(f"Kova Tier-2 unsupported WasmGC opcode 0x{(op.as(Int)) - (OP_BASE_FB.as(Int)):x}"))
+}

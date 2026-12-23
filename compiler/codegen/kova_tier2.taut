@@ -46,6 +46,7 @@ import wasmvm.core.module.{
     OP_I32_REINTERPRET_F32, OP_I64_REINTERPRET_F64, OP_F32_REINTERPRET_I32, OP_F64_REINTERPRET_I64,
     OP_I32_EXTEND8_S, OP_I32_EXTEND16_S, OP_I64_EXTEND8_S, OP_I64_EXTEND16_S, OP_I64_EXTEND32_S,
     OP_MEMORY_COPY, OP_MEMORY_FILL,
+    OP_ARRAY_NEW_FIXED,
     OP_BASE_FC, OP_BASE_FD, OP_BASE_FE,
 }
 import wasmvm.platform.native.{
@@ -62,6 +63,8 @@ pure fn lower_wasm_func_to_kbc(
     all_ret_tys List[List[Int]],
     glob_tys List[Int],
     glob_muts List[Bool],
+    glob_nonnull List[Bool],
+    glob_arr_lens List[Int],
     table_is_const Bool,
     is_aarch64 Bool,
     allow_v128 Bool,
@@ -82,15 +85,22 @@ pure fn lower_wasm_func_to_kbc(
     if nlocals > 256 {
         return Err(WasmError.native_unavailable("Kova Tier-2 direct SSA supports <= 256 locals"))
     }
+    let ft_cur = vm.types()[vf.body.type_idx.raw()].func_ty
     var local_tys List[Int] = []
+    var local_nonnull List[Bool] = []
     var li = 0
     while li < nparams {
         local_tys.push(ptys[li])
+        let is_nn = li < ft_cur.params.len() && ft_cur.params[li].kind.match(.Ref) && !ft_cur.params[li].ref_ty.nullable
+        local_nonnull.push(is_nn)
         li += 1
     }
     li = 0
     while li < extra_ltys.len() {
         local_tys.push(extra_ltys[li])
+        let is_nn = li < vf.body.local_types.len()
+            && vf.body.local_types[li].kind.match(.Ref) && !vf.body.local_types[li].ref_ty.nullable
+        local_nonnull.push(is_nn)
         li += 1
     }
 
@@ -695,30 +705,34 @@ pure fn lower_wasm_func_to_kbc(
                     addr_base = lm.addr_base,
                     addr_shift = lm.addr_shift,
                     addr_off = lm.addr_off,
+                    nonnull = local_nonnull[lidx] || lm.nonnull,
+                    static_arr_len = lm.static_arr_len,
             })
         } else if op == OP_LOCAL_SET {
             let lidx = imm_a.as(Int)
             let v = pop_k2(stk)
-            let rm = k2_make_range(v.ty, v.u32_max, v.addr_base, v.addr_shift, v.addr_off)
+            let rm = k2_make_range(v.ty, v.u32_max, v.addr_base, v.addr_shift, v.addr_off, v.nonnull, v.static_arr_len)
             cur_locals[lidx] = v.vid
             local_meta[lidx] = rm
         } else if op == OP_LOCAL_TEE {
             let lidx = imm_a.as(Int)
             let v = stk[stk.len() - 1]
-            let rm = k2_make_range(v.ty, v.u32_max, v.addr_base, v.addr_shift, v.addr_off)
+            let rm = k2_make_range(v.ty, v.u32_max, v.addr_base, v.addr_shift, v.addr_off, v.nonnull, v.static_arr_len)
             cur_locals[lidx] = v.vid
             local_meta[lidx] = rm
         } else if op == OP_GLOBAL_GET {
             let gidx = imm_a.as(Int)
             if gidx < 0 || gidx >= glob_tys.len() { return Err(WasmError.native_unavailable("bad global")) }
             let gty = glob_tys[gidx]
+            let gnn = glob_nonnull[gidx]
+            let galen = glob_arr_lens[gidx]
             let gslot = ssa.find_gslot(gidx)
             if gslot >= 0 {
-                stk.push(K2Val { vid = cur_globals[gslot], ty = gty })
+                stk.push(K2Val { vid = cur_globals[gslot], ty = gty, nonnull = gnn, static_arr_len = galen })
             } else {
                 let gp = k2_load_globals_ptr(fb, entry_ctx)
                 let gv = k2_emit_global_load_raw(fb, gp, gidx, gty, glob_muts[gidx])
-                stk.push(K2Val { vid = gv, ty = gty })
+                stk.push(K2Val { vid = gv, ty = gty, nonnull = gnn, static_arr_len = galen })
             }
         } else if op == OP_GLOBAL_SET {
             let gidx = imm_a.as(Int)
@@ -1131,7 +1145,7 @@ pure fn lower_wasm_func_to_kbc(
         } else {
             let next_op = if pc + 1 < clen { code[pc + 1].op } else { OP_NOP }
             discard k2_emit_core3_ext_op(
-                fb, vm, op, imm_a, imm_b, next_op, canon_ids, table_is_const, entry_ctx,
+                fb, vm, vf, op, imm_a, imm_b, next_op, canon_ids, table_is_const, entry_ctx,
                 ssa, blocks, cur_locals, glob_tys, cur_globals, dirty_gmask, stk
             )?
         }
@@ -1196,9 +1210,12 @@ pub pure fn build_wasm_module_kbc_for_target(
 
     var glob_tys List[Int] = []
     var glob_muts List[Bool] = []
+    var glob_nonnull List[Bool] = []
+    var glob_arr_lens List[Int] = []
     var gi = 0
     while gi < raw.globals.len() {
-        let gt = raw.globals[gi].ty
+        let gd = raw.globals[gi]
+        let gt = gd.ty
         if k2_global_is_funcref_unsupported(vm, gi) {
             return Err(WasmError.native_unavailable("funcref global unsupported in Tier-2"))
         }
@@ -1206,6 +1223,16 @@ pub pure fn build_wasm_module_kbc_for_target(
         if kt < 0 { return Err(WasmError.native_unavailable("unsupported global type")) }
         glob_tys.push(kt)
         glob_muts.push(gt.mutable)
+        glob_nonnull.push(gt.val_ty.kind.match(.Ref) && !gt.val_ty.ref_ty.nullable)
+        var static_len = -1
+        if !gt.mutable && gd.init_expr.len() >= 2 {
+            let last_i = gd.init_expr.len() - 1
+            if gd.init_expr[last_i].op == OP_END && gd.init_expr[last_i - 1].op == OP_ARRAY_NEW_FIXED {
+                let cnt = gd.init_expr[last_i - 1].imm_b.as(Int)
+                if cnt >= 0 { static_len = cnt }
+            }
+        }
+        glob_arr_lens.push(static_len)
         gi += 1
     }
 
@@ -1242,7 +1269,7 @@ pub pure fn build_wasm_module_kbc_for_target(
     while di < n_defs {
         let fb = lower_wasm_func_to_kbc(
             vm, di, target_id, canon_ids, all_param_tys, all_ret_tys, glob_tys, glob_muts,
-            table_is_const, is_aarch64, allow_v128
+            glob_nonnull, glob_arr_lens, table_is_const, is_aarch64, allow_v128
         )?
         discard modb.add_func(fb)
         di += 1
