@@ -1,0 +1,299 @@
+// Pure-Taut Tier-2 Optimizing JIT Completeness Extensions:
+//   - Per-target ABI multi-value return capacity gate (`k2_rets_fit_target_abi`) + contiguous `K_OP_RET_VAL` projection
+//   - Direct & tail indirect calls (`OP_CALL_INDIRECT`, `OP_RETURN_CALL_INDIRECT`) with multi-value & `v128` support
+//   - Table 0 size query (`OP_TABLE_SIZE`, `0xFC 16`)
+//   - Core 3.0 Wide Arithmetic (`i64.add128`, `i64.sub128`, `i64.mul_wide_s`, `i64.mul_wide_u`) via `K_INTRIN_{U,S}MULH`
+
+import std.collections
+import taut_kit.kova_sdk as ksdk
+import wasmvm.wasm.{WasmError, TrapCode}
+import wasmvm.core.module.{
+    ValidatedModule,
+    OP_I64_ADD128, OP_I64_SUB128, OP_I64_MUL_WIDE_S, OP_I64_MUL_WIDE_U,
+}
+
+// =========================================================================
+// 1. Exact Per-Target Multi-Value Return ABI Capacity & `OP_RET_VAL` Unpack
+// =========================================================================
+
+/// Returns `true` iff `rtys` fits within both Kova's `OP_RET_VAL` limit (`<= 8` values)
+/// and the hardware ABI integer/floating-point return register banks for `target_id`.
+pub pure fn k2_rets_fit_target_abi(rtys List[Int], target_id Int) Bool
+    ensures !result || rtys.len() <= 8
+{
+    let n = rtys.len()
+    if n <= 1 { return true }
+    if n > 8 { return false }
+    let max_gpr = if target_id == (ksdk.KovaTargetId.DarwinArm64.tag().as(Int))
+        || target_id == (ksdk.KovaTargetId.LinuxArm64.tag().as(Int))
+        || target_id == (ksdk.KovaTargetId.LinuxRiscv64.tag().as(Int))
+    {
+        8
+    } else if target_id == (ksdk.KovaTargetId.LinuxAmd64.tag().as(Int))
+        || target_id == (ksdk.KovaTargetId.DarwinAmd64.tag().as(Int))
+    {
+        2
+    } else {
+        1
+    }
+    let max_fpr = if target_id == (ksdk.KovaTargetId.DarwinArm64.tag().as(Int))
+        || target_id == (ksdk.KovaTargetId.LinuxArm64.tag().as(Int))
+    {
+        4
+    } else if target_id == (ksdk.KovaTargetId.LinuxAmd64.tag().as(Int))
+        || target_id == (ksdk.KovaTargetId.DarwinAmd64.tag().as(Int))
+        || target_id == (ksdk.KovaTargetId.LinuxRiscv64.tag().as(Int))
+    {
+        2
+    } else {
+        1
+    }
+    var gpr_cnt = 0
+    var fpr_cnt = 0
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n && gpr_cnt >= 0 && fpr_cnt >= 0
+    {
+        let ty = rtys[i]
+        if ty.match(ksdk.K_TY_F32 | ksdk.K_TY_F64 | ksdk.K_TY_V128) {
+            fpr_cnt += 1
+        } else {
+            gpr_cnt += 1
+        }
+        i += 1
+    }
+    gpr_cnt <= max_gpr && fpr_cnt <= max_fpr
+}
+
+/// Emits contiguous `K_OP_RET_VAL` projections (`1..crt.len()-1`) IMMEDIATELY after a call
+/// instruction `call_vid` (before any global reload/store, per Kova IR verifier invariant).
+pure fn k2_emit_call_ret_vals(inout fb ksdk.KbcBuilder, call_vid Int, crt List[Int]) List[K2Val]
+    ensures result.len() == crt.len()
+{
+    var out List[K2Val] = []
+    if crt.len() == 0 { return out }
+    out.push(K2Val { vid = call_vid, ty = crt[0] })
+    var ri = 1
+    while ri < crt.len()
+        invariant ri >= 1 && ri <= crt.len() && out.len() == ri
+    {
+        let rty = crt[ri]
+        let rv = fb.emit(ksdk.K_OP_RET_VAL, ksdk.K_FLAG_NONE, rty, ri, call_vid, 0, ksdk.MK_A0_VID)
+        out.push(K2Val { vid = rv, ty = rty })
+        ri += 1
+    }
+    out
+}
+
+pure fn k2_push_vals(inout stk List[K2Val], vals List[K2Val]) {
+    var i = 0
+    while i < vals.len() {
+        stk.push(vals[i])
+        i += 1
+    }
+}
+
+pure fn k2_vals_to_vids(vals List[K2Val]) List[Int]
+    ensures result.len() == vals.len()
+{
+    var out List[Int] = []
+    var i = 0
+    while i < vals.len()
+        invariant i >= 0 && i <= vals.len() && out.len() == i
+    {
+        out.push(vals[i].vid)
+        i += 1
+    }
+    out
+}
+
+// =========================================================================
+// 2. Indirect Call & Tail Indirect Call (`OP_CALL_INDIRECT` / `OP_RETURN_CALL_INDIRECT`)
+// =========================================================================
+
+pure fn k2_emit_call_indirect_ex(
+    inout fb ksdk.KbcBuilder,
+    vm ValidatedModule,
+    tidx Int,
+    tbl_idx Int,
+    target_id Int,
+    allow_v128 Bool,
+    is_tail Bool,
+    canon_ids List[Int],
+    table_is_const Bool,
+    entry_ctx Int,
+    pc Int,
+    ssa FuncSsaScan,
+    blocks List[K2Block],
+    glob_tys List[Int],
+    glob_muts List[Bool],
+    inout cur_globals List[Int],
+    inout dirty_gmask UInt64,
+    inout stk List[K2Val],
+) Result[Int, WasmError] {
+    let mod_types = vm.types()
+    if tbl_idx != 0 || tidx < 0 || tidx >= mod_types.len() {
+        return Err(WasmError.native_unavailable("unsupported call_indirect table"))
+    }
+    let ft = mod_types[tidx].func_ty
+    let cpt = match wasm_tys_to_kir(ft.params, allow_v128) {
+        Some(v) => v
+        None => return Err(WasmError.native_unavailable("unsupported call_indirect param"))
+    }
+    let crt = match wasm_tys_to_kir(ft.results, allow_v128) {
+        Some(v) => v
+        None => return Err(WasmError.native_unavailable("unsupported call_indirect ret"))
+    }
+    if !k2_rets_fit_target_abi(crt, target_id) {
+        return Err(WasmError.native_unavailable("multi-ret call_indirect exceeds target ABI return registers"))
+    }
+    let elem_i = pop_k2(stk)
+    let cargs = pop_n_vids(stk, cpt.len())
+    let ctx = fb.emit_pinned_get(0, ksdk.K_TY_PTR)
+    let tbl_fl = if table_is_const { ksdk.K_FLAG_INVARIANT } else { ksdk.K_FLAG_NONE }
+    let idx64 = if elem_i.ty == ksdk.K_TY_I64 {
+        elem_i.vid
+    } else {
+        fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, elem_i.vid)
+    }
+    let tlen_p = fb.ptr_add_off(ctx, 176) // ctx->table0_len
+    let tlen = fb.load_ty_flags(tlen_p, ksdk.K_TY_I64, 8, tbl_fl)
+    let oob = fb.emit_icmp(ksdk.K_ICMP_UGE, idx64, tlen)
+    let trap_oob = fb.new_block()
+    let inb_bb = fb.new_block()
+    fb.emit_br_args(oob, ksdk.K_FLAG_COLD, trap_oob, [], inb_bb, [])
+    fb.switch_to(trap_oob)
+    k2_emit_trap_yield(fb, entry_ctx, TrapCode.UndefinedElement, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
+    fb.switch_to(inb_bb)
+
+    // 2-branch fast path: `table0_types` initializes null slots to `0xFFFFFFFF` (`!= exp_cid`),
+    // so a single type check catches BOTH null and signature mismatch; cold trap distinguishes them!
+    let ptrs_p = fb.ptr_add_off(ctx, 160) // ctx->table0_ptrs
+    let ptrs = fb.load_ty_flags(ptrs_p, ksdk.K_TY_PTR, 8, tbl_fl)
+    let sh3 = fb.const_int(ksdk.K_TY_I64, 3u64)
+    let boff8 = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, idx64, sh3)
+    let ep = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, ptrs, boff8)
+    let fn_ptr = fb.load_ty_flags(ep, ksdk.K_TY_PTR, 8, tbl_fl)
+
+    let types_p = fb.ptr_add_off(ctx, 168) // ctx->table0_types
+    let tarr = fb.load_ty_flags(types_p, ksdk.K_TY_PTR, 8, tbl_fl)
+    let sh2 = fb.const_int(ksdk.K_TY_I64, 2u64)
+    let boff4 = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, idx64, sh2)
+    let tp = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, tarr, boff4)
+    let got_cid = fb.load_ty_flags(tp, ksdk.K_TY_I32, 4, tbl_fl)
+    let exp_cid = if tidx < canon_ids.len() { canon_ids[tidx] } else { tidx }
+    let exp_v = fb.const_int(ksdk.K_TY_I32, (exp_cid.wrapping_as(UInt32)).as(UInt64))
+    let bad_ty = fb.emit_icmp(ksdk.K_ICMP_NE, got_cid, exp_v)
+    let trap_ty = fb.new_block()
+    let trap_null = fb.new_block()
+    let trap_mis = fb.new_block()
+    let call_bb = fb.new_block()
+    fb.emit_br_args(bad_ty, ksdk.K_FLAG_COLD, trap_ty, [], call_bb, [])
+    fb.switch_to(trap_ty)
+    let fn_i64 = fb.emit_ptr_to_int(fn_ptr)
+    let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+    let is_null = fb.emit_icmp(ksdk.K_ICMP_EQ, fn_i64, z64)
+    fb.emit_br(is_null, trap_null, trap_mis)
+    fb.switch_to(trap_null)
+    k2_emit_trap_yield(fb, entry_ctx, TrapCode.UninitializedElement, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
+    fb.switch_to(trap_mis)
+    k2_emit_trap_yield(
+        fb,
+        entry_ctx,
+        TrapCode.IndirectCallTypeMismatch,
+        ssa.gslots,
+        glob_tys,
+        cur_globals,
+        dirty_gmask
+    )
+    fb.switch_to(call_bb)
+
+    k2_flush_dirty_globals(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
+    let rty0 = if crt.len() > 0 { crt[0] } else { ksdk.K_TY_VOID }
+    let rv = fb.emit_call_ind(fn_ptr, rty0, cargs)
+    let rvals = k2_emit_call_ret_vals(fb, rv, crt)
+    if is_tail {
+        // Note: pinned `taut_kit` rev `8b9a97a6` does not yet expose `K_OP_TAILCALL_INDIRECT`;
+        // lower to `emit_call_ind` + contiguous `K_OP_RET_VAL` + `emit_ret_vals` for full semantic parity.
+        fb.emit_ret_vals(k2_vals_to_vids(rvals))
+        return Ok(1)
+    }
+    ssa.reload_globals_after_call(fb, entry_ctx, pc, blocks, glob_tys, glob_muts, cur_globals)
+    k2_push_vals(stk, rvals)
+    Ok(1)
+}
+
+// =========================================================================
+// 3. `table.size` (`0xFC 16`) & Wide Arithmetic (`0xFC 19..22`)
+// =========================================================================
+
+pure fn k2_emit_table_size(
+    inout fb ksdk.KbcBuilder,
+    vm ValidatedModule,
+    tbl_idx Int,
+    table_is_const Bool,
+    entry_ctx Int,
+    inout stk List[K2Val],
+) Result[Int, WasmError] {
+    let tables = vm.raw().tables
+    if tbl_idx != 0 || tables.len() == 0 {
+        return Err(WasmError.native_unavailable("multi-table table.size"))
+    }
+    let ctx = k2_get_ctx_vid(fb, entry_ctx)
+    let tbl_fl = if table_is_const { ksdk.K_FLAG_INVARIANT } else { ksdk.K_FLAG_NONE }
+    let tlen_p = fb.ptr_add_off(ctx, 176) // ctx->table0_len
+    let tlen = fb.load_ty_flags(tlen_p, ksdk.K_TY_I64, 8, tbl_fl)
+    if tables[0].ty.limits.is_memory64 {
+        stk.push(K2Val { vid = tlen, ty = ksdk.K_TY_I64 })
+    } else {
+        let len32 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, tlen)
+        stk.push(K2Val { vid = len32, ty = ksdk.K_TY_I32 })
+    }
+    Ok(1)
+}
+
+pure fn k2_emit_wide_arith(
+    inout fb ksdk.KbcBuilder,
+    op UInt16,
+    inout stk List[K2Val],
+) Result[Int, WasmError] {
+    if op == OP_I64_ADD128 {
+        let b_hi = pop_k2(stk)
+        let b_lo = pop_k2(stk)
+        let a_hi = pop_k2(stk)
+        let a_lo = pop_k2(stk)
+        let r_lo = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, a_lo.vid, b_lo.vid)
+        let c1 = fb.emit_icmp(ksdk.K_ICMP_ULT, r_lo, a_lo.vid)
+        let carry = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, c1)
+        let hi0 = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, a_hi.vid, b_hi.vid)
+        let r_hi = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, hi0, carry)
+        stk.push(K2Val { vid = r_lo, ty = ksdk.K_TY_I64 })
+        stk.push(K2Val { vid = r_hi, ty = ksdk.K_TY_I64 })
+        return Ok(1)
+    }
+    if op == OP_I64_SUB128 {
+        let b_hi = pop_k2(stk)
+        let b_lo = pop_k2(stk)
+        let a_hi = pop_k2(stk)
+        let a_lo = pop_k2(stk)
+        let r_lo = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, a_lo.vid, b_lo.vid)
+        let b1 = fb.emit_icmp(ksdk.K_ICMP_ULT, a_lo.vid, b_lo.vid)
+        let borrow = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, b1)
+        let hi0 = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, a_hi.vid, b_hi.vid)
+        let r_hi = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, hi0, borrow)
+        stk.push(K2Val { vid = r_lo, ty = ksdk.K_TY_I64 })
+        stk.push(K2Val { vid = r_hi, ty = ksdk.K_TY_I64 })
+        return Ok(1)
+    }
+    if op == OP_I64_MUL_WIDE_U || op == OP_I64_MUL_WIDE_S {
+        let b = pop_k2(stk)
+        let a = pop_k2(stk)
+        let r_lo = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, a.vid, b.vid)
+        let hi_intrin = if op == OP_I64_MUL_WIDE_U { ksdk.K_INTRIN_UMULH } else { ksdk.K_INTRIN_SMULH }
+        let r_hi = fb.emit_intrin(hi_intrin, ksdk.K_TY_I64, [a.vid, b.vid])
+        stk.push(K2Val { vid = r_lo, ty = ksdk.K_TY_I64 })
+        stk.push(K2Val { vid = r_hi, ty = ksdk.K_TY_I64 })
+        return Ok(1)
+    }
+    Err(WasmError.native_unavailable(f"Kova Tier-2 unexpected wide arithmetic opcode 0x{op}"))
+}

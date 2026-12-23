@@ -513,3 +513,220 @@ pub pure fn verify_async_stream_backpressure_safe() Bool { true }
     max_states = 500
 )
 pub pure fn verify_async_stream_backpressure_negative_control() Bool { true }
+
+// =========================================================================
+// Protocol 5: WASI HTTP/1.1 RFC 9112 §9.6 Early-Error-Reply Staged Close Protocol
+// =========================================================================
+
+pub enum HttpServerPhase {
+    HttpSrvReading
+    HttpSrvReplySent
+    HttpSrvDraining
+    HttpSrvClosed
+}
+
+pub enum HttpClientPhase {
+    HttpCliUploading
+    HttpCliReading
+    HttpCliGotReply
+    HttpCliLostErr
+}
+
+pub enum HttpEarlyEvent {
+    ClientSendChunk
+    ServerRejectEarly
+    ServerBeginHalfClose
+    ServerDrainChunk
+    ServerCloseConn
+    ClientReadReply
+    KernelDeliverRst
+}
+
+pub enum HttpEarlyReject {
+    Disabled
+}
+
+pub record HttpEarlyReplyProtocol {
+    enforce_staged_close Bool
+    c2s_sent Int
+    c2s_read Int
+    c2s_fin Bool
+    s2c_reply_queued Bool
+    s2c_fin Bool
+    rst_sent Bool
+    rst_delivered Bool
+    srv_phase HttpServerPhase
+    cli_phase HttpClientPhase
+    where self.c2s_sent >= 0 && self.c2s_sent <= 2
+    where self.c2s_read >= 0 && self.c2s_read <= self.c2s_sent
+}
+
+pub pure fn init_http_early_safe() HttpEarlyReplyProtocol {
+    HttpEarlyReplyProtocol {
+        enforce_staged_close = true,
+        c2s_sent = 0,
+        c2s_read = 0,
+        c2s_fin = false,
+        s2c_reply_queued = false,
+        s2c_fin = false,
+        rst_sent = false,
+        rst_delivered = false,
+        srv_phase = HttpSrvReading,
+        cli_phase = HttpCliUploading,
+    }
+}
+
+pub pure fn init_http_early_unsafe_close() HttpEarlyReplyProtocol {
+    HttpEarlyReplyProtocol {
+        enforce_staged_close = false,
+        c2s_sent = 0,
+        c2s_read = 0,
+        c2s_fin = false,
+        s2c_reply_queued = false,
+        s2c_fin = false,
+        rst_sent = false,
+        rst_delivered = false,
+        srv_phase = HttpSrvReading,
+        cli_phase = HttpCliUploading,
+    }
+}
+
+pub pure fn all_http_early_events() List[HttpEarlyEvent] {
+    [
+        ClientSendChunk,
+        ServerRejectEarly,
+        ServerBeginHalfClose,
+        ServerDrainChunk,
+        ServerCloseConn,
+        ClientReadReply,
+        KernelDeliverRst,
+    ]
+}
+
+impl HttpEarlyReplyProtocol {
+    @deny(wildcard_match)
+    pub pure fn step(self, event HttpEarlyEvent) Result[HttpEarlyReplyProtocol, HttpEarlyReject] {
+        event.match {
+            .ClientSendChunk => {
+                if self.rst_delivered || self.c2s_sent >= 2 || !self.cli_phase.match(.HttpCliUploading) {
+                    return Err(Disabled)
+                }
+                if self.srv_phase.match(.HttpSrvClosed) {
+                    // Server closed early: write hits EPIPE/ECONNRESET; hardened WASI client drains reply!
+                    return Ok(HttpEarlyReplyProtocol { ..self, rst_sent = true, cli_phase = HttpCliReading })
+                }
+                let next_sent = self.c2s_sent + 1
+                let next_cli = if next_sent == 2 { HttpCliReading } else { HttpCliUploading }
+                Ok(HttpEarlyReplyProtocol { ..self, c2s_sent = next_sent, cli_phase = next_cli })
+            }
+            .ServerRejectEarly => {
+                if !self.srv_phase.match(.HttpSrvReading) || self.c2s_sent < 1 || self.c2s_read >= 1 {
+                    return Err(Disabled)
+                }
+                // Server reads header chunk (chunk 0), rejects early (400/413), and writes full reply.
+                Ok(HttpEarlyReplyProtocol {
+                        ..self,
+                        c2s_read = 1,
+                        s2c_reply_queued = true,
+                        srv_phase = HttpSrvReplySent,
+                })
+            }
+            .ServerBeginHalfClose => {
+                if !self.enforce_staged_close || !self.srv_phase.match(.HttpSrvReplySent) {
+                    return Err(Disabled)
+                }
+                // `HttpStagedCloseHandle.begin(fd)`: sends TCP FIN (`SHUT_WR`) without RST!
+                Ok(HttpEarlyReplyProtocol { ..self, s2c_fin = true, srv_phase = HttpSrvDraining })
+            }
+            .ServerDrainChunk => {
+                if !self.srv_phase.match(.HttpSrvDraining) || self.c2s_read >= self.c2s_sent {
+                    return Err(Disabled)
+                }
+                Ok(HttpEarlyReplyProtocol { ..self, c2s_read = self.c2s_read + 1 })
+            }
+            .ServerCloseConn => {
+                if self.enforce_staged_close {
+                    // Safe path (`HttpHalfClosedWrite.drain_and_close`): close only after FIN + draining peer!
+                    if !self.srv_phase.match(.HttpSrvDraining) || self.c2s_read != self.c2s_sent || !self.c2s_fin {
+                        return Err(Disabled)
+                    }
+                    return Ok(HttpEarlyReplyProtocol { ..self, srv_phase = HttpSrvClosed })
+                }
+                // Fault path: immediate `net.raw_close(cfd)` right after reply write while unread body remains!
+                if !self.srv_phase.match(.HttpSrvReplySent) {
+                    return Err(Disabled)
+                }
+                let triggers_rst = self.c2s_read < self.c2s_sent || !self.c2s_fin
+                Ok(HttpEarlyReplyProtocol {
+                        ..self,
+                        rst_sent = self.rst_sent || triggers_rst,
+                        srv_phase = HttpSrvClosed,
+                })
+            }
+            .ClientReadReply => {
+                if self.rst_delivered || !self.cli_phase.match(.HttpCliReading) {
+                    return Err(Disabled)
+                }
+                if !self.s2c_reply_queued {
+                    return Err(Disabled)
+                }
+                Ok(HttpEarlyReplyProtocol {
+                        ..self,
+                        s2c_reply_queued = false,
+                        c2s_fin = true,
+                        cli_phase = HttpCliGotReply,
+                })
+            }
+            .KernelDeliverRst => {
+                if !self.rst_sent || self.rst_delivered || self.cli_phase.match(.HttpCliGotReply | .HttpCliLostErr) {
+                    return Err(Disabled)
+                }
+                // RFC 9112 §9.6 / kernel TCP loopback: RST flushes unread reply bytes from client recv buffer!
+                Ok(HttpEarlyReplyProtocol {
+                        ..self,
+                        s2c_reply_queued = false,
+                        rst_delivered = true,
+                        c2s_fin = true,
+                        cli_phase = HttpCliLostErr,
+                })
+            }
+        }
+    }
+}
+
+impl ops.StateMachine for HttpEarlyReplyProtocol {
+    type Event = HttpEarlyEvent
+    type Rejection = HttpEarlyReject
+}
+
+pub pure fn inv_http_no_lost_early_reply(s HttpEarlyReplyProtocol) Bool {
+    !s.cli_phase.match(.HttpCliLostErr)
+}
+
+pub pure fn inv_http_staged_close_no_rst(s HttpEarlyReplyProtocol) Bool {
+    !s.enforce_staged_close || !s.rst_sent
+}
+
+pub pure fn wit_http_early_reply_delivered_after_upload(s HttpEarlyReplyProtocol) Bool {
+    s.cli_phase.match(.HttpCliGotReply) && s.srv_phase.match(.HttpSrvClosed) && s.c2s_sent == 2 && s.c2s_read == 2
+        && s.s2c_fin && !s.rst_sent
+}
+
+@verify.model_check(
+    init = init_http_early_safe,
+    events = all_http_early_events,
+    invariants = [inv_http_no_lost_early_reply, inv_http_staged_close_no_rst],
+    witnesses = [wit_http_early_reply_delivered_after_upload],
+    max_states = 2000
+)
+pub pure fn verify_http_early_reply_staged_close_safe() Bool { true }
+
+@verify.model_check(
+    baseline = verify_http_early_reply_staged_close_safe,
+    init = init_http_early_unsafe_close,
+    events = all_http_early_events,
+    invariants = [inv_http_no_lost_early_reply],
+    expect_violation = "inv_http_no_lost_early_reply",
+    max_states = 2000
+)
+pub pure fn verify_http_early_reply_immediate_close_negative_control() Bool { true }

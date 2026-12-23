@@ -1117,3 +1117,180 @@ fn test_wasi_p23_typed_handle_table_and_sink_enums() {
 
     rt.close_all_host_fds()
 }
+
+// --- RFC 9112 §9.6 (`rattle-http1`): Early Error Reply (`400`/`413`/`414`/`431`) Staged Close & Client Drain ---
+@test
+fn test_wasi_p23_rfc9112_early_error_reply_no_rst_loopback() {
+    // 1. Pure parser checks: 400 CL+TE smuggling, 413 oversized body, 414 oversized URI, 431 oversized headers.
+    let smuggle = Bytes.from_text(
+        "POST /upload HTTP/1.1\r\nHost: local\r\nContent-Length: 65536\r\nTransfer-Encoding: chunked\r\n\r\n"
+    )
+    assert match parse_http1_request_head(smuggle, 4096, 1024, 4096) {
+        Http1HeadParseResult.RejectEarly(st, _, _) => st.raw() == 400
+        _ => false
+    }
+    let big_cl = Bytes.from_text("POST /upload HTTP/1.1\r\nHost: local\r\nContent-Length: 65536\r\n\r\n")
+    assert match parse_http1_request_head(big_cl, 4096, 1024, 4096) {
+        Http1HeadParseResult.RejectEarly(st, _, _) => st.raw() == 413
+        _ => false
+    }
+    let long_uri = Bytes.from_text("GET /0123456789abcdef HTTP/1.1\r\nHost: local\r\n\r\n")
+    assert match parse_http1_request_head(long_uri, 4096, 8, 4096) {
+        Http1HeadParseResult.RejectEarly(st, _, _) => st.raw() == 414
+        _ => false
+    }
+    let big_hdr = Bytes.from_text("GET / HTTP/1.1\r\nX-Big: 0123456789abcdef0123456789abcdef")
+    assert match parse_http1_request_head(big_hdr, 32, 1024, 4096) {
+        Http1HeadParseResult.RejectEarly(st, _, _) => st.raw() == 431
+        _ => false
+    }
+
+    // 2. Real TCP loopback: 10x early-400 + 10x early-413 against 64 KiB body uploads (NEVER ECONNRESET!).
+    let lfd = net.raw_tcp_listen("127.0.0.1:0")
+    assert lfd >= 0
+    let port = net.raw_tcp_local_port(lfd)
+    assert port > 0
+
+    let srv = sync.thread_start(|| {
+            var handled = 0
+            while handled < 21 {
+                let cfd = net.raw_tcp_accept(lfd)
+                if cfd < 0 {
+                    sync.sleep_ms(1)
+                    continue
+                }
+                match read_http1_request_from_fd_ex(cfd, 4096, 1024, 4096, 2000) {
+                    Http1ReadReqOutcome.RejectedEarly(st, reason, msg) => {
+                        discard write_http1_early_reject_and_staged_close(cfd, st, reason, msg)
+                    }
+                    Http1ReadReqOutcome.ParsedReq(_, _, _, _) => {
+                        discard write_http1_early_reject_and_staged_close(
+                            cfd,
+                            HttpStatus.from(200),
+                            "OK",
+                            "unexpected-ok"
+                        )
+                    }
+                }
+                handled += 1
+            }
+            net.raw_close(lfd)
+            handled
+    })
+
+    // Build 64 KiB body once
+    var body64 = Bytes.zeroed(65536)
+    var bi = 0
+    while bi < 65536 {
+        body64[bi] = 65u8
+        bi += 1
+    }
+
+    // 10x early 400 (CL + TE smuggling + 64 KiB unread body)
+    var wire400 = Bytes.from_text(
+        "POST /smuggle HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 65536\r\nTransfer-Encoding: chunked\r\n\r\n"
+    )
+    wire400.append(body64)
+    var round = 0
+    while round < 10 {
+        let fd = net.raw_tcp_connect(f"127.0.0.1:{port}")
+        assert fd >= 0
+        var off = 0
+        while off < len(wire400) {
+            let chunk = if off == 0 { wire400 } else { cm_bytes_slice(wire400, off, len(wire400)) }
+            let wn = net.raw_write(fd, chunk)
+            if wn <= 0 { break }
+            off += wn
+        }
+        var resp = Bytes.new(0)
+        while true {
+            let ch = net.raw_read(fd, 4096)
+            if len(ch) == 0 { break }
+            resp.append(ch)
+        }
+        net.raw_close(fd)
+        let txt = resp.to_text()
+        assert txt.starts_with("HTTP/1.1 400 Bad Request")
+        round += 1
+    }
+
+    // 10x early 413 (Content-Length: 65536 > max_body_bytes=4096 + 64 KiB unread body)
+    var wire413 = Bytes.from_text("POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 65536\r\n\r\n")
+    wire413.append(body64)
+    round = 0
+    while round < 10 {
+        let fd = net.raw_tcp_connect(f"127.0.0.1:{port}")
+        assert fd >= 0
+        var off = 0
+        while off < len(wire413) {
+            let chunk = if off == 0 { wire413 } else { cm_bytes_slice(wire413, off, len(wire413)) }
+            let wn = net.raw_write(fd, chunk)
+            if wn <= 0 { break }
+            off += wn
+        }
+        var resp = Bytes.new(0)
+        while true {
+            let ch = net.raw_read(fd, 4096)
+            if len(ch) == 0 { break }
+            resp.append(ch)
+        }
+        net.raw_close(fd)
+        let txt = resp.to_text()
+        assert txt.starts_with("HTTP/1.1 413 Content Too Large")
+        round += 1
+    }
+
+    // 3. Real WASI HTTP outbound client (`http_execute_request`) uploading 256 KiB against early-413 server:
+    //    Client MUST drain the early 413 response even if `raw_write` hits EPIPE/ECONNRESET mid-upload!
+    var body256 = Bytes.zeroed(262144)
+    var b2i = 0
+    while b2i < 262144 {
+        body256[b2i] = 66u8
+        b2i += 1
+    }
+    var cfg = ComponentRunConfig.sandboxed(["http-early-client"])
+    cfg.allow_net = true
+    var rt = ComponentRuntime.new(cfg, NO_FUNC)
+    let fidx = rt.http_fields.len()
+    rt.http_fields.push(CmHttpFields { names = [], vals = [], immutable = true })
+    let fh = match rt.alloc_handle(HandleKind.HttpFields, fidx) { Ok(h) => h, Err(e) => { panic(e.display()); 0 } }
+    let bidx = rt.http_bodies.len()
+    rt.http_bodies.push(CmHttpBody {
+            buf = body256,
+            read_pos = 0,
+            has_content_len = false,
+            expected_len = 0i64,
+            written = 262144i64,
+            stream_taken = false,
+            finished = true,
+    })
+    let bh = match rt.alloc_handle(HandleKind.HttpBody, bidx) { Ok(h) => h, Err(e) => { panic(e.display()); 0 } }
+    let ridx = rt.http_reqs.len()
+    rt.http_reqs.push(CmHttpReq {
+            fields_h = fh,
+            method = "POST",
+            has_scheme = true,
+            scheme = "http",
+            has_authority = true,
+            authority = f"127.0.0.1:{port}",
+            has_path = true,
+            path_query = "/big-upload",
+            body_taken = true,
+            body_h = bh,
+            p3_body_stream_h = -1,
+            p3_trailers_fut_h = -1,
+    })
+    match rt.http_execute_request(ridx) {
+        Ok(resp_h) => {
+            let resp_idx = rt.handle_idx_of(resp_h, HandleKind.HttpResp) ?? -1
+            assert resp_idx >= 0
+            assert rt.http_resps[resp_idx].status == 413u16
+        }
+        Err(etag) => {
+            panic(f"RFC 9112 §9.6 client lost early 413 reply and failed with WASI HTTP error tag {etag}")
+        }
+    }
+    rt.close_all_host_fds()
+    let served = srv.join()
+    assert served == 21
+}

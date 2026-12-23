@@ -1108,76 +1108,8 @@ fn handle_p3_http_prepared_native(
     out
 }
 
-fn parse_http_request_from_fd(cfd Int) (Text, Text, List[(Text, Text)], Bytes) {
-    discard net.raw_set_nonblocking(cfd, true)
-    var raw_req = Bytes.new(0)
-    var reads = 0
-    while reads < 200 {
-        let ch = net.raw_read(cfd, 65536)
-        if len(ch) > 0 {
-            raw_req.append(ch)
-            if cm_find_bytes_seq(raw_req, 0, Bytes.from_text("\r\n\r\n")) >= 0 { break }
-        } else {
-            sync.sleep_ms(1)
-        }
-        reads += 1
-    }
-    var method = "GET"
-    var path_q = "/"
-    var req_hdrs List[(Text, Text)] = []
-    var req_body = Bytes.new(0)
-    let hdr_end = cm_find_bytes_seq(raw_req, 0, Bytes.from_text("\r\n\r\n"))
-    if hdr_end > 0 {
-        let head_txt = cm_bytes_slice(raw_req, 0, hdr_end).to_text()
-        let lines = head_txt.split("\r\n")
-        if lines.len() > 0 {
-            let parts = lines[0].split(" ")
-            if parts.len() >= 2 {
-                method = parts[0]
-                path_q = parts[1]
-            }
-        }
-        var li = 1
-        while li < lines.len() {
-            if let Some(col) = lines[li].find(":") {
-                let hn = cm_trim_ascii_ws(Bytes.from_text(lines[li][..col])).to_text()
-                let hv = cm_trim_ascii_ws(Bytes.from_text(lines[li][col + 1..])).to_text()
-                if len(hn) > 0 { req_hdrs.push((hn, hv)) }
-            }
-            li += 1
-        }
-        if hdr_end + 4 < len(raw_req) {
-            req_body = cm_bytes_slice(raw_req, hdr_end + 4, len(raw_req))
-        }
-    }
-    (method, path_q, req_hdrs, req_body)
-}
-
-fn write_http_response_to_fd(cfd Int, res Result[ServedHttpResponse, WasmError]) {
-    match res {
-        Ok(resp) => {
-            var out = Bytes.from_text(f"HTTP/1.1 {resp.status} OK\r\nContent-Length: {len(resp.body)}\r\nConnection: close\r\n")
-            var rhi = 0
-            while rhi < resp.headers.len() {
-                let (hn, hv) = resp.headers[rhi]
-                let low = cm_ascii_lower(hn)
-                if low != "content-length" && low != "connection" {
-                    out.append(Bytes.from_text(f"{hn}: {hv}\r\n"))
-                }
-                rhi += 1
-            }
-            out.append(Bytes.from_text("\r\n"))
-            out.append(resp.body)
-            discard net.raw_write(cfd, out)
-        }
-        Err(e) => {
-            let msg = Bytes.from_text(e.display())
-            var out = Bytes.from_text(f"HTTP/1.1 500 Internal Server Error\r\nContent-Length: {len(msg)}\r\nConnection: close\r\n\r\n")
-            out.append(msg)
-            discard net.raw_write(cfd, out)
-        }
-    }
-}
+// HTTP/1.1 request framing, RFC 9112 §9.6 early-error-reply rejection, and `@linear` staged TCP close
+// live in `wasi/preview23/http_staged_close.taut`.
 
 // Invoke a WASI Preview 3 HTTP handler component (`[async-lift]wasi:http/handler@0.3.*#handle`) for one request!
 // `backend_mode`: 0 = Auto (ARM64 Native JIT + interpreter fallback), 1 = Interpreter, 2 = Native only.
@@ -1307,25 +1239,36 @@ pub fn serve_wasi_p3_http_tcp_ex(
                         sync.sleep_ms(1)
                         continue
                     }
-                    let (method, path_q, req_hdrs, req_body) = parse_http_request_from_fd(cfd)
-                    let res = handle_p3_http_prepared_native(
-                        vm,
-                        meta,
-                        cbase,
-                        realloc_idx,
-                        handle_idx,
-                        cb_idx,
-                        imp_mods,
-                        imp_names,
-                        cfg,
-                        method,
-                        path_q,
-                        req_hdrs,
-                        req_body,
-                        timeout_ms
-                    )
-                    write_http_response_to_fd(cfd, res)
-                    net.raw_close(cfd)
+                    match read_http1_request_from_fd_ex(
+                        cfd,
+                        HTTP1_DEFAULT_MAX_HEADER_BYTES,
+                        HTTP1_DEFAULT_MAX_TARGET_BYTES,
+                        HTTP1_DEFAULT_MAX_BODY_BYTES,
+                        if timeout_ms > 0 { timeout_ms } else { 5000 },
+                    ) {
+                        Http1ReadReqOutcome.ParsedReq(method, path_q, req_hdrs, req_body) => {
+                            let res = handle_p3_http_prepared_native(
+                                vm,
+                                meta,
+                                cbase,
+                                realloc_idx,
+                                handle_idx,
+                                cb_idx,
+                                imp_mods,
+                                imp_names,
+                                cfg,
+                                method,
+                                path_q,
+                                req_hdrs,
+                                req_body,
+                                timeout_ms
+                            )
+                            discard write_http1_response_and_staged_close(cfd, res)
+                        }
+                        Http1ReadReqOutcome.RejectedEarly(st, reason, msg) => {
+                            discard write_http1_early_reject_and_staged_close(cfd, st, reason, msg)
+                        }
+                    }
                     served += 1
                     if once { break }
                 }
@@ -1354,21 +1297,32 @@ pub fn serve_wasi_p3_http_tcp_ex(
             sync.sleep_ms(1)
             continue
         }
-        let (method, path_q, req_hdrs, req_body) = parse_http_request_from_fd(cfd)
-        let res = handle_p3_http_prepared_interp(
-            vm,
-            realloc_idx,
-            handle_idx,
-            cb_idx,
-            cfg,
-            method,
-            path_q,
-            req_hdrs,
-            req_body,
-            timeout_ms
-        )
-        write_http_response_to_fd(cfd, res)
-        net.raw_close(cfd)
+        match read_http1_request_from_fd_ex(
+            cfd,
+            HTTP1_DEFAULT_MAX_HEADER_BYTES,
+            HTTP1_DEFAULT_MAX_TARGET_BYTES,
+            HTTP1_DEFAULT_MAX_BODY_BYTES,
+            if timeout_ms > 0 { timeout_ms } else { 5000 },
+        ) {
+            Http1ReadReqOutcome.ParsedReq(method, path_q, req_hdrs, req_body) => {
+                let res = handle_p3_http_prepared_interp(
+                    vm,
+                    realloc_idx,
+                    handle_idx,
+                    cb_idx,
+                    cfg,
+                    method,
+                    path_q,
+                    req_hdrs,
+                    req_body,
+                    timeout_ms
+                )
+                discard write_http1_response_and_staged_close(cfd, res)
+            }
+            Http1ReadReqOutcome.RejectedEarly(st, reason, msg) => {
+                discard write_http1_early_reject_and_staged_close(cfd, st, reason, msg)
+            }
+        }
         served += 1
         if once { break }
     }

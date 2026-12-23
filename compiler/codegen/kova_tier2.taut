@@ -12,9 +12,9 @@ import wasmvm.core.module.{
     ValidatedModule, ValidatedFunc, ExternalKind, Instr,
     OP_UNREACHABLE, OP_NOP, OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE, OP_END,
     OP_BR, OP_BR_IF, OP_BR_TABLE, OP_RETURN, OP_CALL, OP_CALL_INDIRECT,
-    OP_RETURN_CALL, OP_DROP, OP_SELECT, OP_SELECT_T,
+    OP_RETURN_CALL, OP_RETURN_CALL_INDIRECT, OP_DROP, OP_SELECT, OP_SELECT_T,
     OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE, OP_GLOBAL_GET, OP_GLOBAL_SET,
-    OP_TABLE_SET, OP_TABLE_GROW, OP_TABLE_FILL, OP_TABLE_COPY, OP_TABLE_INIT,
+    OP_TABLE_SET, OP_TABLE_GROW, OP_TABLE_SIZE, OP_TABLE_FILL, OP_TABLE_COPY, OP_TABLE_INIT,
     OP_I32_LOAD, OP_I64_LOAD, OP_F32_LOAD, OP_F64_LOAD,
     OP_I32_LOAD8_S, OP_I32_LOAD8_U, OP_I32_LOAD16_S, OP_I32_LOAD16_U,
     OP_I64_LOAD8_S, OP_I64_LOAD8_U, OP_I64_LOAD16_S, OP_I64_LOAD16_U,
@@ -45,7 +45,8 @@ import wasmvm.core.module.{
     OP_F64_CONVERT_I32_S, OP_F64_CONVERT_I32_U, OP_F64_CONVERT_I64_S, OP_F64_CONVERT_I64_U, OP_F64_PROMOTE_F32,
     OP_I32_REINTERPRET_F32, OP_I64_REINTERPRET_F64, OP_F32_REINTERPRET_I32, OP_F64_REINTERPRET_I64,
     OP_I32_EXTEND8_S, OP_I32_EXTEND16_S, OP_I64_EXTEND8_S, OP_I64_EXTEND16_S, OP_I64_EXTEND32_S,
-    OP_MEMORY_COPY, OP_MEMORY_FILL, OP_BASE_FC, OP_BASE_FD, OP_BASE_FE,
+    OP_MEMORY_COPY, OP_MEMORY_FILL, OP_I64_ADD128, OP_I64_SUB128, OP_I64_MUL_WIDE_S, OP_I64_MUL_WIDE_U,
+    OP_BASE_FC, OP_BASE_FD, OP_BASE_FE,
 }
 import wasmvm.platform.native.{
     WritableCodeBuf, PublishedCode,
@@ -55,6 +56,7 @@ import wasmvm.platform.native.{
 pure fn lower_wasm_func_to_kbc(
     vm ValidatedModule,
     local_fi Int,
+    target_id Int,
     canon_ids List[Int],
     all_param_tys List[List[Int]],
     all_ret_tys List[List[Int]],
@@ -68,8 +70,8 @@ pure fn lower_wasm_func_to_kbc(
     let fidx = vm.num_imported_funcs() + local_fi
     let ptys = all_param_tys[fidx]
     let rtys = all_ret_tys[fidx]
-    if rtys.len() > 1 {
-        return Err(WasmError.native_unavailable("Kova Tier-2 requires <= 1 return value"))
+    if !k2_rets_fit_target_abi(rtys, target_id) {
+        return Err(WasmError.native_unavailable("Kova Tier-2 multi-value return exceeds target ABI return registers"))
     }
     let extra_ltys = match wasm_tys_to_kir(vf.body.local_types, allow_v128) {
         Some(v) => v
@@ -641,36 +643,25 @@ pure fn lower_wasm_func_to_kbc(
                 fb.emit_tailcall(callee, cargs)
                 unreach = true
             } else {
-                let rty = if crt.len() == 1 { crt[0] } else { ksdk.K_TY_VOID }
-                let rv = fb.emit_call(callee, rty, cargs)
+                let rty0 = if crt.len() > 0 { crt[0] } else { ksdk.K_TY_VOID }
+                let rv = fb.emit_call(callee, rty0, cargs)
+                let rvals = k2_emit_call_ret_vals(fb, rv, crt)
                 if op == OP_RETURN_CALL {
-                    if crt.len() == 1 { fb.emit_ret1(rv) } else { fb.emit_ret_void() }
+                    fb.emit_ret_vals(k2_vals_to_vids(rvals))
                     unreach = true
                 } else {
                     ssa.reload_globals_after_call(fb, entry_ctx, pc, blocks, glob_tys, glob_muts, cur_globals)
-                    if crt.len() == 1 {
-                        stk.push(K2Val { vid = rv, ty = rty })
-                    }
+                    k2_push_vals(stk, rvals)
                 }
             }
-        } else if op == OP_CALL_INDIRECT {
-            discard k2_emit_call_indirect(
-                fb,
-                vm,
-                imm_a.as(Int),
-                imm_b.as(Int),
-                canon_ids,
-                table_is_const,
-                entry_ctx,
-                pc,
-                ssa,
-                blocks,
-                glob_tys,
-                glob_muts,
-                cur_globals,
-                dirty_gmask,
-                stk
+        } else if op == OP_CALL_INDIRECT || op == OP_RETURN_CALL_INDIRECT {
+            let is_tail = op == OP_RETURN_CALL_INDIRECT
+            discard k2_emit_call_indirect_ex(
+                fb, vm, imm_a.as(Int), imm_b.as(Int), target_id, allow_v128, is_tail,
+                canon_ids, table_is_const, entry_ctx, pc, ssa, blocks, glob_tys, glob_muts,
+                cur_globals, dirty_gmask, stk
             )?
+            if is_tail { unreach = true }
         } else if op == OP_DROP {
             discard pop_k2(stk)
         } else if op == OP_SELECT || op == OP_SELECT_T {
@@ -805,12 +796,15 @@ pure fn lower_wasm_func_to_kbc(
             stk.push(K2Val { vid = pages32, ty = ksdk.K_TY_I32 })
         } else if op == OP_MEMORY_GROW {
             if (imm_a.as(Int)) != 0 { return Err(WasmError.native_unavailable("multi-memory grow")) }
+            k2_flush_dirty_globals(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
             let delta = pop_k2(stk)
             let ctx = fb.emit_pinned_get(0, ksdk.K_TY_PTR)
             let fp = fb.ptr_add_off(ctx, 56) // ctx->mem_grow_fn
             let fn_ptr = fb.load_ty_flags(fp, ksdk.K_TY_PTR, 8, ksdk.K_FLAG_INVARIANT)
             let d64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, delta.vid)
             let r64 = fb.emit_call_ind(fn_ptr, ksdk.K_TY_I64, [ctx, d64])
+            let new_m0 = fb.load_ty(ctx, ksdk.K_TY_PTR, 8)
+            fb.emit_pinned_set(1, new_m0)
             let r32 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, r64)
             stk.push(K2Val { vid = r32, ty = ksdk.K_TY_I32 })
         } else if op == OP_MEMORY_FILL {
@@ -1132,6 +1126,10 @@ pure fn lower_wasm_func_to_kbc(
             let kind_u = ((op.as(Int)) - (OP_BASE_FC.as(Int))).as(UInt64)
             let (rv, dty) = k2_emit_trunc_sat_inline(fb, kind_u, a.vid, a.ty, is_aarch64)
             stk.push(K2Val { vid = rv, ty = dty })
+        } else if op == OP_TABLE_SIZE {
+            discard k2_emit_table_size(fb, vm, imm_a.as(Int), table_is_const, entry_ctx, stk)?
+        } else if op.match(OP_I64_ADD128 | OP_I64_SUB128 | OP_I64_MUL_WIDE_S | OP_I64_MUL_WIDE_U) {
+            discard k2_emit_wide_arith(fb, op, stk)?
         } else if allow_v128 && (op.as(Int)) >= (OP_BASE_FD.as(Int)) && (op.as(Int)) < (OP_BASE_FE.as(Int)) {
             discard k2_emit_simd_op(
                 fb,
@@ -1199,9 +1197,13 @@ pub pure fn build_wasm_module_kbc_for_target(
             return Err(WasmError.native_unavailable("invalid func type index"))
         }
         let ft = raw.types[tidx].func_ty
-        let pt = match wasm_tys_to_kir(ft.params, false) { Some(v) => v, None => return Err(WasmError.native_unavailable("unsupported param type")) }
-        let rt = match wasm_tys_to_kir(ft.results, false) { Some(v) => v, None => return Err(WasmError.native_unavailable("unsupported ret type")) }
-        if rt.len() > 1 { return Err(WasmError.native_unavailable("multi-value return unsupported in Tier-2")) }
+        let is_imp = fi < n_imps
+        let fn_v128 = !is_imp && allow_v128
+        let pt = match wasm_tys_to_kir(ft.params, fn_v128) { Some(v) => v, None => return Err(WasmError.native_unavailable("unsupported param type")) }
+        let rt = match wasm_tys_to_kir(ft.results, fn_v128) { Some(v) => v, None => return Err(WasmError.native_unavailable("unsupported ret type")) }
+        if (is_imp && rt.len() > 1) || !k2_rets_fit_target_abi(rt, target_id) {
+            return Err(WasmError.native_unavailable("multi-value return unsupported in Tier-2"))
+        }
         all_param_tys.push(pt)
         all_ret_tys.push(rt)
         fi += 1
@@ -1251,16 +1253,8 @@ pub pure fn build_wasm_module_kbc_for_target(
     var di = 0
     while di < n_defs {
         let fb = lower_wasm_func_to_kbc(
-            vm,
-            di,
-            canon_ids,
-            all_param_tys,
-            all_ret_tys,
-            glob_tys,
-            glob_muts,
-            table_is_const,
-            is_aarch64,
-            allow_v128
+            vm, di, target_id, canon_ids, all_param_tys, all_ret_tys, glob_tys, glob_muts,
+            table_is_const, is_aarch64, allow_v128
         )?
         discard modb.add_func(fb)
         di += 1

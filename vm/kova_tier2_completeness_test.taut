@@ -1,0 +1,436 @@
+// Kova Tier-2 JIT Completeness Differential Parity Suite (`Stack` == `Reg` == `Tier-1` == `Kova Tier-2`):
+//   1. `OP_RETURN_CALL_INDIRECT` (dispatch, deep mutual tail recursion, OOB/null/type-mismatch traps)
+//   2. `OP_TABLE_SIZE` (`0xFC 16`)
+//   3. Core 3.0 Wide Arithmetic (`i64.add128`, `i64.sub128`, `i64.mul_wide_u`, `i64.mul_wide_s`)
+//   4. Multi-Value Internal Function Returns (`call`, `call_indirect`, `return_call`, `return_call_indirect`, mixed GPR+FPR)
+//   5. Internal `v128` Function Parameters & Returns + Per-Target ABI Return Capacity Gate
+
+import std.collections
+import std.testing
+import taut_kit.kova_sdk as ksdk
+import wasmvm.wasm.{
+    WasmError, ErrorKind, TrapCode, FeatureSet, Value,
+}
+import wasmvm.compiler.codegen.{k2_rets_fit_target_abi}
+import wasmvm.platform.native.{host_arch, kova_tier2_available}
+
+// Assert exact value equality across Stack, Reg, and Kova Tier-2 (and ARM64 Tier-1 when `check_tier1` is true).
+fn assert_t2_parity_i64(
+    wb Bytes,
+    export_name Text,
+    a0 UInt64,
+    a1 UInt64,
+    expected UInt64,
+    check_tier1 Bool,
+    label Text,
+) {
+    let feats = FeatureSet.all_core()
+    let args = [Value.i64(a0.wrapping_as(Int64)), Value.i64(a1.wrapping_as(Int64))]
+    match run_stack_only(wb, feats, export_name, args) {
+        Ok((vs, _)) => {
+            if vs[0].lo != expected {
+                panic(f"stack mismatch in {label}: got {vs[0].lo}, want {expected}")
+            }
+        }
+        Err(e) => panic(f"stack failed in {label}: {e.display()}")
+    }
+    match run_reg_interp(wb, feats, export_name, args, false) {
+        Ok((vs, _)) => {
+            if vs[0].lo != expected {
+                panic(f"reg mismatch in {label}: got {vs[0].lo}, want {expected}")
+            }
+        }
+        Err(e) => panic(f"reg failed in {label}: {e.display()}")
+    }
+    if check_tier1 && host_arch() == 1 {
+        match run_native_tier_u64(wb, feats, export_name, a0, a1, 1) {
+            Ok((v, _)) => {
+                if v != expected { panic(f"tier1 mismatch in {label}: got {v}, want {expected}") }
+            }
+            Err(e) => panic(f"tier1 failed in {label}: {e.display()}")
+        }
+    }
+    if kova_tier2_available() {
+        match run_native_tier_u64(wb, feats, export_name, a0, a1, 2) {
+            Ok((v, _)) => {
+                if v != expected { panic(f"kova tier2 mismatch in {label}: got {v}, want {expected}") }
+            }
+            Err(e) => panic(f"kova tier2 failed in {label}: {e.display()}")
+        }
+    }
+}
+
+fn assert_t2_parity_i32(
+    wb Bytes,
+    export_name Text,
+    a0 UInt32,
+    a1 UInt32,
+    expected UInt32,
+    check_tier1 Bool,
+    label Text,
+) {
+    let c3 = FeatureSet.core3()
+    let args = [Value.i32(a0.wrapping_as(Int32)), Value.i32(a1.wrapping_as(Int32))]
+    match run_stack_only(wb, c3, export_name, args) {
+        Ok((vs, _)) => {
+            let got = vs[0].lo.wrapping_as(UInt32)
+            if got != expected { panic(f"stack mismatch in {label}: got {got}, want {expected}") }
+        }
+        Err(e) => panic(f"stack failed in {label}: {e.display()}")
+    }
+    match run_reg_interp(wb, c3, export_name, args, false) {
+        Ok((vs, _)) => {
+            let got = vs[0].lo.wrapping_as(UInt32)
+            if got != expected { panic(f"reg mismatch in {label}: got {got}, want {expected}") }
+        }
+        Err(e) => panic(f"reg failed in {label}: {e.display()}")
+    }
+    if check_tier1 && host_arch() == 1 {
+        match run_native_tier_u64(wb, c3, export_name, a0.as(UInt64), a1.as(UInt64), 1) {
+            Ok((v, _)) => {
+                let got = v.wrapping_as(UInt32)
+                if got != expected { panic(f"tier1 mismatch in {label}: got {got}, want {expected}") }
+            }
+            Err(e) => panic(f"tier1 failed in {label}: {e.display()}")
+        }
+    }
+    if kova_tier2_available() {
+        match run_native_tier_u64(wb, c3, export_name, a0.as(UInt64), a1.as(UInt64), 2) {
+            Ok((v, _)) => {
+                let got = v.wrapping_as(UInt32)
+                if got != expected { panic(f"kova tier2 mismatch in {label}: got {got}, want {expected}") }
+            }
+            Err(e) => panic(f"kova tier2 failed in {label}: {e.display()}")
+        }
+    }
+}
+
+fn assert_t2_trap_i32(
+    wb Bytes,
+    export_name Text,
+    a0 UInt32,
+    a1 UInt32,
+    expected_trap TrapCode,
+    label Text,
+) {
+    let c3 = FeatureSet.core3()
+    let args = [Value.i32(a0.wrapping_as(Int32)), Value.i32(a1.wrapping_as(Int32))]
+    match run_stack_only(wb, c3, export_name, args) {
+        Ok(_) => panic(f"stack unexpectedly succeeded in {label}")
+        Err(e) => { assert e.trap == expected_trap }
+    }
+    if kova_tier2_available() {
+        match run_native_tier_u64(wb, c3, export_name, a0.as(UInt64), a1.as(UInt64), 2) {
+            Ok(_) => panic(f"kova tier2 unexpectedly succeeded in {label}")
+            Err(e) => { assert e.trap == expected_trap }
+        }
+    }
+}
+
+@test
+fn test_kova_tier2_abi_ret_capacity_gate() {
+    let a64 = ksdk.KovaTargetId.DarwinArm64.tag().as(Int)
+    let x64 = ksdk.KovaTargetId.LinuxAmd64.tag().as(Int)
+    let rv64 = ksdk.KovaTargetId.LinuxRiscv64.tag().as(Int)
+    // 3 GPR returns: fits on ARM64 & RV64 (8 GPR ret regs), fails closed on x86-64 (2 GPR ret regs)
+    let three_gpr = [ksdk.K_TY_I64, ksdk.K_TY_I64, ksdk.K_TY_I32]
+    assert k2_rets_fit_target_abi(three_gpr, a64)
+    assert k2_rets_fit_target_abi(three_gpr, rv64)
+    assert !k2_rets_fit_target_abi(three_gpr, x64)
+    // 2 GPR + 2 FPR returns: fits on ARM64, x86-64, and RV64
+    let mixed22 = [ksdk.K_TY_I64, ksdk.K_TY_F64, ksdk.K_TY_I32, ksdk.K_TY_F32]
+    assert k2_rets_fit_target_abi(mixed22, a64)
+    assert k2_rets_fit_target_abi(mixed22, x64)
+    assert k2_rets_fit_target_abi(mixed22, rv64)
+    // 9 returns: fails closed on all targets (`OP_RET_VAL` limit is 8)
+    let nine = [
+        ksdk.K_TY_I32, ksdk.K_TY_I32, ksdk.K_TY_I32, ksdk.K_TY_I32,
+        ksdk.K_TY_I32, ksdk.K_TY_I32, ksdk.K_TY_I32, ksdk.K_TY_I32, ksdk.K_TY_I32,
+    ]
+    assert !k2_rets_fit_target_abi(nine, a64)
+}
+
+// 1. `OP_RETURN_CALL_INDIRECT` + `OP_TABLE_SIZE` (normal dispatch, deep mutual tail recursion, OOB/null/type-mismatch traps)
+@test
+fn test_kova_tier2_return_call_indirect_and_table_size_parity() {
+    // Types:
+    //   0: (i32, i32) -> i32
+    //   1: (i32) -> i32  (for type-mismatch trap in table slot 2)
+    // Table 0: funcref min=5
+    //   slot 0: fn 0 (add_step: if a0 == 0 return a1 else return_call_indirect[0](a0 - 1, a1 + 3, slot=1))
+    //   slot 1: fn 1 (sub_step: if a0 == 0 return a1 else return_call_indirect[0](a0 - 1, a1 + 5, slot=0))
+    //   slot 2: fn 2 (wrong_sig: (i32) -> i32)
+    //   slot 3: null (UninitializedElement trap)
+    //   slot 4: null
+    // Exports:
+    //   "run" -> fn 3: (idx, arg) -> return_call_indirect[type 0, table 0](arg, 10, idx)
+    //   "tsz" -> fn 4: (i32, i32) -> table.size 0
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [
+            2u8,
+            0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,
+            0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8,
+    ])
+    diff_push_section(m, 3u8, [5u8, 0u8, 0u8, 1u8, 0u8, 0u8])
+    // Table section: 1 table, funcref(0x70), limits(0x00, min=5)
+    diff_push_section(m, 4u8, [1u8, 0x70u8, 0x00u8, 5u8])
+    // Exports: "run" -> fn 3, "tsz" -> fn 4
+    diff_push_section(m, 7u8, [
+            2u8,
+            3u8, 0x72u8, 0x75u8, 0x6Eu8, 0x00u8, 3u8,
+            3u8, 0x74u8, 0x73u8, 0x7Au8, 0x00u8, 4u8,
+    ])
+    // Elem section: active at offset 0 -> [fn 0, fn 1, fn 2]
+    diff_push_section(m, 9u8, [1u8, 0u8, 0x41u8, 0u8, 0x0Bu8, 3u8, 0u8, 1u8, 2u8])
+
+    // fn 0: if (a0 == 0) return a1; return_call_indirect (type 0, table 0) (a0 - 1, a1 + 3, 1)
+    let f0 List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x45u8, 0x04u8, 0x40u8, 0x20u8, 1u8, 0x0Fu8, 0x0Bu8,
+        0x20u8, 0u8, 0x41u8, 1u8, 0x6Bu8,
+        0x20u8, 1u8, 0x41u8, 3u8, 0x6Au8,
+        0x41u8, 1u8,
+        0x13u8, 0u8, 0u8,
+        0x0Bu8,
+    ]
+    // fn 1: if (a0 == 0) return a1; return_call_indirect (type 0, table 0) (a0 - 1, a1 + 5, 0)
+    let f1 List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x45u8, 0x04u8, 0x40u8, 0x20u8, 1u8, 0x0Fu8, 0x0Bu8,
+        0x20u8, 0u8, 0x41u8, 1u8, 0x6Bu8,
+        0x20u8, 1u8, 0x41u8, 5u8, 0x6Au8,
+        0x41u8, 0u8,
+        0x13u8, 0u8, 0u8,
+        0x0Bu8,
+    ]
+    // fn 2: (x) -> x + 1
+    let f2 List[UInt8] = [0u8, 0x20u8, 0u8, 0x41u8, 1u8, 0x6Au8, 0x0Bu8]
+    // fn 3 ("run"): (slot, n) -> return_call_indirect[0, 0](n, 10, slot)
+    let f3 List[UInt8] = [
+        0u8,
+        0x20u8, 1u8,
+        0x41u8, 10u8,
+        0x20u8, 0u8,
+        0x13u8, 0u8, 0u8,
+        0x0Bu8,
+    ]
+    // fn 4 ("tsz"): (i32, i32) -> table.size 0 (`0xFC 0x10 0x00`)
+    let f4 List[UInt8] = [0u8, 0xFCu8, 16u8, 0u8, 0x0Bu8]
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1, f2, f3, f4]))
+    let wb = diff_bytes(m)
+
+    // 1a. Deep mutual indirect tail recursion (4000 hops: 2000 * 3 + 2000 * 5 + 10 = 16010)
+    assert_t2_parity_i32(wb, "run", 0u32, 4000u32, 16010u32, true, "return_call_indirect_mutual_4000")
+    // 1b. Odd hop count starting at slot 1 (5 hops: 5+3+5+3+5 + 10 = 31)
+    assert_t2_parity_i32(wb, "run", 1u32, 5u32, 31u32, true, "return_call_indirect_slot1_5")
+    // 1c. Exact traps on type mismatch (slot 2), null slot (slot 3), OOB slot (slot 9)
+    assert_t2_trap_i32(wb, "run", 2u32, 1u32, TrapCode.IndirectCallTypeMismatch, "return_call_indirect_mismatch")
+    assert_t2_trap_i32(wb, "run", 3u32, 1u32, TrapCode.UninitializedElement, "return_call_indirect_null")
+    assert_t2_trap_i32(wb, "run", 9u32, 1u32, TrapCode.UndefinedElement, "return_call_indirect_oob")
+    // 1d. `table.size 0` == 5
+    assert_t2_parity_i32(wb, "tsz", 0u32, 0u32, 5u32, false, "table_size_0")
+}
+
+// 2. Core 3.0 Wide Arithmetic (`i64.add128`, `i64.sub128`, `i64.mul_wide_u`, `i64.mul_wide_s`)
+@test
+fn test_kova_tier2_wide_arithmetic_parity() {
+    // Module with 4 exports `(i64, i64) -> i64` returning `lo ^ rotl(hi, 13)` so BOTH 64-bit halves are verified!
+    //   "add_lo": (a_lo, b_lo) -> add128(a_lo, 5, b_lo, 7) -> lo ^ rotl(hi, 13)
+    //   "sub_lo": (a_lo, b_lo) -> sub128(a_lo, 5, b_lo, 2) -> lo ^ rotl(hi, 13)
+    //   "mulu":   (a, b) -> mul_wide_u(a, b) -> lo ^ rotl(hi, 13)
+    //   "muls":   (a, b) -> mul_wide_s(a, b) -> lo ^ rotl(hi, 13)
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 2u8, 0x7Eu8, 0x7Eu8, 1u8, 0x7Eu8])
+    diff_push_section(m, 3u8, [4u8, 0u8, 0u8, 0u8, 0u8])
+    diff_push_section(m, 7u8, [
+            4u8,
+            6u8, 0x61u8, 0x64u8, 0x64u8, 0x5Fu8, 0x6Cu8, 0x6Fu8, 0u8, 0u8,
+            6u8, 0x73u8, 0x75u8, 0x62u8, 0x5Fu8, 0x6Cu8, 0x6Fu8, 0u8, 1u8,
+            4u8, 0x6Du8, 0x75u8, 0x6Cu8, 0x75u8, 0u8, 2u8,
+            4u8, 0x6Du8, 0x75u8, 0x6Cu8, 0x73u8, 0u8, 3u8,
+    ])
+    // add128(a_lo=p0, a_hi=5, b_lo=p1, b_hi=7) -> (r_lo, r_hi); return r_lo ^ rotl(r_hi, 13)
+    let f_add List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x42u8, 5u8, 0x20u8, 1u8, 0x42u8, 7u8,
+        0xFCu8, 19u8,
+        0x42u8, 13u8, 0x89u8, // i64.rotl(r_hi, 13)
+        0x85u8,               // i64.xor(r_lo, rotl(r_hi, 13))
+        0x0Bu8,
+    ]
+    // sub128(a_lo=p0, a_hi=5, b_lo=p1, b_hi=2) -> (r_lo, r_hi); return r_lo ^ rotl(r_hi, 13)
+    let f_sub List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x42u8, 5u8, 0x20u8, 1u8, 0x42u8, 2u8,
+        0xFCu8, 20u8,
+        0x42u8, 13u8, 0x89u8,
+        0x85u8,
+        0x0Bu8,
+    ]
+    // mul_wide_u(p0, p1) -> (r_lo, r_hi); return r_lo ^ rotl(r_hi, 13)
+    let f_mulu List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x20u8, 1u8,
+        0xFCu8, 22u8,
+        0x42u8, 13u8, 0x89u8,
+        0x85u8,
+        0x0Bu8,
+    ]
+    // mul_wide_s(p0, p1) -> (r_lo, r_hi); return r_lo ^ rotl(r_hi, 13)
+    let f_muls List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x20u8, 1u8,
+        0xFCu8, 21u8,
+        0x42u8, 13u8, 0x89u8,
+        0x85u8,
+        0x0Bu8,
+    ]
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f_add, f_sub, f_mulu, f_muls]))
+    let wb = diff_bytes(m)
+
+    // add128 carry: (MAX, 5) + (1, 7) = (0, 13) -> 0 ^ (13 << 13) = 106496
+    assert_t2_parity_i64(wb, "add_lo", 0xFFFFFFFFFFFFFFFFu64, 1u64, 13u64 << 13, false, "add128_carry")
+    // add128 no-carry: (100, 5) + (200, 7) = (300, 12) -> 300 ^ (12 << 13)
+    assert_t2_parity_i64(wb, "add_lo", 100u64, 200u64, 300u64 ^ (12u64 << 13), false, "add128_nocarry")
+    // sub128 borrow: (0, 5) - (1, 2) = (MAX, 2) -> MAX ^ (2 << 13)
+    assert_t2_parity_i64(wb, "sub_lo", 0u64, 1u64, 0xFFFFFFFFFFFFFFFFu64 ^ (2u64 << 13), false, "sub128_borrow")
+    // sub128 no-borrow: (50, 5) - (20, 2) = (30, 3) -> 30 ^ (3 << 13)
+    assert_t2_parity_i64(wb, "sub_lo", 50u64, 20u64, 30u64 ^ (3u64 << 13), false, "sub128_noborrow")
+    // mul_wide_u: MAX * MAX = (1, MAX - 1)
+    let rot_maxm1 = (0xFFFFFFFFFFFFFFFEu64 << 13) | (0xFFFFFFFFFFFFFFFEu64 >> 51)
+    assert_t2_parity_i64(wb, "mulu", 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 1u64 ^ rot_maxm1, false, "mulu_max")
+    // mul_wide_u: 0x8000000000000000 * 2 = (0, 1) -> 1 << 13
+    assert_t2_parity_i64(wb, "mulu", 0x8000000000000000u64, 2u64, 1u64 << 13, false, "mulu_hi_bit")
+    // mul_wide_s: (-1) * (-1) = (1, 0) -> 1
+    assert_t2_parity_i64(wb, "muls", 0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64, 1u64, false, "muls_neg1_neg1")
+    // mul_wide_s: (-1) * 2 = (-2, -1) -> (-2) ^ (-1) = 1
+    assert_t2_parity_i64(wb, "muls", 0xFFFFFFFFFFFFFFFFu64, 2u64, 1u64, false, "muls_neg1_2")
+    // mul_wide_s: INT64_MIN * INT64_MIN = (0, 0x4000000000000000)
+    let rot_q = (0x4000000000000000u64 << 13) | (0x4000000000000000u64 >> 51)
+    assert_t2_parity_i64(wb, "muls", 0x8000000000000000u64, 0x8000000000000000u64, rot_q, false, "muls_imin_imin")
+}
+
+// 3. Multi-Value Internal Function Returns (`call`, `call_indirect`, `return_call`, `return_call_indirect`, mixed GPR+FPR)
+@test
+fn test_kova_tier2_multi_value_returns_parity() {
+    // Types:
+    //   0: (i64, i64) -> i64          (exported wrappers)
+    //   1: (i64, i64) -> (i64, i64)   (2-ret pair helper)
+    //   2: (i64, i64) -> (i64, f64)   (mixed GPR+FPR 2-ret helper — works on both ARM64 & x86-64!)
+    // Functions:
+    //   fn 0 (type 1): (a, b) -> (a + b, a - b)
+    //   fn 1 (type 1): (a, b) -> (a * b, a ^ b)
+    //   fn 2 (type 1): (a, b) -> return_call 0 (a + 1, b + 2)
+    //   fn 3 (type 1): (a, b) -> return_call_indirect[type 1, table 0](a, b, idx = (a & 1) as i32)
+    //   fn 4 (type 2): (a, b) -> (a + b, f64.convert_i64_s(a - b))
+    //   fn 5 (type 0, export "direct"): calls fn 0, returns r0 * 1000 + r1
+    //   fn 6 (type 0, export "ind"):    call_indirect[type 1, table 0](a, b, 1) -> r0 + r1
+    //   fn 7 (type 0, export "tail"):   calls fn 2 -> r0 * 10 + r1
+    //   fn 8 (type 0, export "tail_i"): calls fn 3 -> r0 + r1
+    //   fn 9 (type 0, export "mixed"):  calls fn 4 -> r0 + i64.trunc_f64_s(r1)
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [
+            3u8,
+            0x60u8, 2u8, 0x7Eu8, 0x7Eu8, 1u8, 0x7Eu8,
+            0x60u8, 2u8, 0x7Eu8, 0x7Eu8, 2u8, 0x7Eu8, 0x7Eu8,
+            0x60u8, 2u8, 0x7Eu8, 0x7Eu8, 2u8, 0x7Eu8, 0x7Cu8,
+    ])
+    diff_push_section(m, 3u8, [10u8, 1u8, 1u8, 1u8, 1u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    diff_push_section(m, 4u8, [1u8, 0x70u8, 0x00u8, 2u8])
+    diff_push_section(m, 7u8, [
+            5u8,
+            6u8, 0x64u8, 0x69u8, 0x72u8, 0x65u8, 0x63u8, 0x74u8, 0u8, 5u8,
+            3u8, 0x69u8, 0x6Eu8, 0x64u8, 0u8, 6u8,
+            4u8, 0x74u8, 0x61u8, 0x69u8, 0x6Cu8, 0u8, 7u8,
+            6u8, 0x74u8, 0x61u8, 0x69u8, 0x6Cu8, 0x5Fu8, 0x69u8, 0u8, 8u8,
+            5u8, 0x6Du8, 0x69u8, 0x78u8, 0x65u8, 0x64u8, 0u8, 9u8,
+    ])
+    diff_push_section(m, 9u8, [1u8, 0u8, 0x41u8, 0u8, 0x0Bu8, 2u8, 0u8, 1u8])
+
+    let f0 List[UInt8] = [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x7Cu8, 0x20u8, 0u8, 0x20u8, 1u8, 0x7Du8, 0x0Bu8]
+    let f1 List[UInt8] = [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x7Eu8, 0x20u8, 0u8, 0x20u8, 1u8, 0x85u8, 0x0Bu8]
+    let f2 List[UInt8] = [
+        0u8, 0x20u8, 0u8, 0x42u8, 1u8, 0x7Cu8, 0x20u8, 1u8, 0x42u8, 2u8, 0x7Cu8, 0x12u8, 0u8, 0x0Bu8,
+    ]
+    let f3 List[UInt8] = [
+        0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x20u8, 0u8, 0xA7u8, 0x41u8, 1u8, 0x71u8, 0x13u8, 1u8, 0u8, 0x0Bu8,
+    ]
+    // f4: (a, b) -> (a + b, f64.convert_i64_s(a - b))
+    let f4 List[UInt8] = [
+        0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x7Cu8, 0x20u8, 0u8, 0x20u8, 1u8, 0x7Du8, 0xB9u8, 0x0Bu8,
+    ]
+    // f5 ("direct"): call 0 -> (r0, r1); local.set 2 (r1); r0 * 1000 + local.get 2
+    let f5 List[UInt8] = [
+        1u8, 1u8, 0x7Eu8, // 1 i64 local (idx 2)
+        0x20u8, 0u8, 0x20u8, 1u8, 0x10u8, 0u8,
+        0x21u8, 2u8,
+        0x42u8, 0xE8u8, 0x07u8, 0x7Eu8, // * 1000
+        0x20u8, 2u8, 0x7Cu8,
+        0x0Bu8,
+    ]
+    // f6 ("ind"): call_indirect[1, 0](a, b, 1) -> r0 + r1
+    let f6 List[UInt8] = [
+        0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x41u8, 1u8, 0x11u8, 1u8, 0u8, 0x7Cu8, 0x0Bu8,
+    ]
+    // f7 ("tail"): call 2 -> (r0, r1); local.set 2; r0 * 10 + local.get 2
+    let f7 List[UInt8] = [
+        1u8, 1u8, 0x7Eu8,
+        0x20u8, 0u8, 0x20u8, 1u8, 0x10u8, 2u8,
+        0x21u8, 2u8,
+        0x42u8, 10u8, 0x7Eu8,
+        0x20u8, 2u8, 0x7Cu8,
+        0x0Bu8,
+    ]
+    // f8 ("tail_i"): call 3 -> r0 + r1
+    let f8 List[UInt8] = [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x10u8, 3u8, 0x7Cu8, 0x0Bu8]
+    // f9 ("mixed"): call 4 -> (r0: i64, r1: f64); i64.trunc_f64_s(r1) + r0
+    let f9 List[UInt8] = [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x10u8, 4u8, 0xB0u8, 0x7Cu8, 0x0Bu8]
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1, f2, f3, f4, f5, f6, f7, f8, f9]))
+    let wb = diff_bytes(m)
+
+    // direct(20, 7): r0 = 27, r1 = 13 -> 27013
+    assert_t2_parity_i64(wb, "direct", 20u64, 7u64, 27013u64, false, "multiret_direct")
+    // ind(6, 5): fn 1 -> (30, 3) -> 33
+    assert_t2_parity_i64(wb, "ind", 6u64, 5u64, 33u64, false, "multiret_call_indirect")
+    // tail(10, 4): fn 0(11, 6) -> (17, 5) -> 175
+    assert_t2_parity_i64(wb, "tail", 10u64, 4u64, 175u64, false, "multiret_return_call")
+    // tail_i(10, 4): even -> fn 0(10, 4) = (14, 6) -> 20
+    assert_t2_parity_i64(wb, "tail_i", 10u64, 4u64, 20u64, false, "multiret_return_call_ind_even")
+    // tail_i(9, 4): odd -> fn 1(9, 4) = (36, 13) -> 49
+    assert_t2_parity_i64(wb, "tail_i", 9u64, 4u64, 49u64, false, "multiret_return_call_ind_odd")
+    // mixed(25, 11): (36, 14.0) -> 36 + 14 = 50
+    assert_t2_parity_i64(wb, "mixed", 25u64, 11u64, 50u64, false, "multiret_mixed_gpr_fpr")
+}
+
+// 4. Internal `v128` Function Parameters & Returns (`(v128, v128) -> v128`)
+@test
+fn test_kova_tier2_v128_internal_func_parity() {
+    // Types:
+    //   0: (v128, v128) -> v128
+    //   1: (i32, i32) -> i32
+    // fn 0 (type 0): i32x4.add(p0, p1) (`0xFD 0xAE 0x01`)
+    // fn 1 (type 1, export "run"): i32x4.extract_lane 2 (call 0 (i32x4.splat(p0), i32x4.splat(p1)))
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [
+            2u8,
+            0x60u8, 2u8, 0x7Bu8, 0x7Bu8, 1u8, 0x7Bu8,
+            0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,
+    ])
+    diff_push_section(m, 3u8, [2u8, 0u8, 1u8])
+    diff_push_section(m, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0u8, 1u8])
+    // fn 0: local.get 0, local.get 1, i32x4.add (0xFD 174 -> 0xAE 0x01)
+    let f0 List[UInt8] = [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0xFDu8, 0xAEu8, 0x01u8, 0x0Bu8]
+    // fn 1: i32x4.splat(p0) [0xFD 17], i32x4.splat(p1) [0xFD 17], call 0, i32x4.extract_lane 2 [0xFD 27 2]
+    let f1 List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0xFDu8, 17u8,
+        0x20u8, 1u8, 0xFDu8, 17u8,
+        0x10u8, 0u8,
+        0xFDu8, 27u8, 2u8,
+        0x0Bu8,
+    ]
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1]))
+    let wb = diff_bytes(m)
+    assert_t2_parity_i32(wb, "run", 1234u32, 5678u32, 6912u32, false, "v128_internal_func_add")
+    assert_t2_parity_i32(wb, "run", 0xFFFFFFF0u32, 0x20u32, 0x10u32, false, "v128_internal_func_wrap")
+}
