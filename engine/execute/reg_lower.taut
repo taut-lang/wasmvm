@@ -245,7 +245,7 @@ pub pure fn lower_module_to_reg(vm ValidatedModule) List[RegFunc] {
                     out[fi] = unsupported_reg_func()
                     changed = true
                 } else if has_v != out[fi].has_v128 {
-                    out[fi] = RegFunc { ..out[fi], has_v128 = true }
+                    out[fi].has_v128 = true
                 }
             }
             fi += 1
@@ -337,6 +337,566 @@ pure fn reg_is_aliased(stk List[RSlot], target_reg Int) Bool {
     false
 }
 
+// Returns >0 instructions consumed on superinstruction match, 0 if none matched, -1 if unsupported.
+pure fn try_lower_reg_superinst(
+    code List[Instr],
+    pc Int,
+    n Int,
+    nlocals Int,
+    tmp_a Int,
+    tmp_b Int,
+    inout ops List[RegOp],
+    inout stk List[RSlot],
+    inout blocks List[RBlock],
+) Int {
+    let ins = code[pc]
+    let op = ins.op
+    match op {
+        OP_LOCAL_GET => {
+            if pc + 6 < n && code[pc + 1].op == OP_I32_CONST && code[pc + 1].imm_a == 1i64
+                && code[pc + 2].op == OP_I32_ADD && code[pc + 3].op == OP_LOCAL_TEE && code[pc + 3].imm_a == ins.imm_a
+                && code[pc + 4].op == OP_LOCAL_GET && code[pc + 5].op == OP_I32_LT_U && code[pc + 6].op == OP_BR_IF {
+                let depth = code[pc + 6].imm_a.as(Int)
+                let tidx = blocks.len() - 1 - depth
+                if tidx >= 0 && tidx < blocks.len() && blocks[tidx].opcode == OP_LOOP {
+                    ops.push(rop(ROP_INC_LT_U_BR, 0, ins.imm_a.as(Int), code[pc + 4].imm_a.as(Int), blocks[tidx].start_pc.as(Int64)))
+                    return 7
+                }
+            }
+            0
+        }
+        OP_I32_CONST => {
+            if ((ins.imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64) == 0x00FF00FFu64 && pc + 9 < n && stk.len() > 0 {
+                let top = stk[stk.len() - 1]
+                if !top.is_const && top.sh_kind == 0 {
+                    let l_id = top.reg
+                    if code[pc + 1].op == OP_I32_AND && code[pc + 2].op == OP_I32_CONST && code[pc + 2].imm_a == 8i64
+                        && code[pc + 3].op == OP_I32_ROTR && code[pc + 4].op == OP_LOCAL_GET
+                        && (code[pc + 4].imm_a.as(Int)) == l_id && code[pc + 5].op == OP_I32_CONST
+                        && code[pc + 5].imm_a == 24i64 && code[pc + 6].op == OP_I32_ROTR && code[pc + 7].op == OP_I32_CONST
+                        && ((code[pc + 7].imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64) == 0x00FF00FFu64
+                        && code[pc + 8].op == OP_I32_AND && code[pc + 9].op == OP_I32_OR {
+                        discard pop_rslot(stk)
+                        let dst = nlocals + stk.len()
+                        ops.push(rop(ROP_I32_REV32, dst, l_id, 0, 0i64))
+                        stk.push(RSlot.reg(dst, false))
+                        return 10
+                    }
+                }
+            }
+            0
+        }
+        OP_I32_MUL => {
+            if pc + 2 < n && code[pc + 1].op == OP_I32_CONST && code[pc + 2].op == OP_I32_ADD
+                && stk.len() >= 2 && stk[stk.len() - 1].is_const {
+                let b_s = pop_rslot(stk)
+                let a_s = pop_rslot(stk)
+                let ra = materialize_rslot(ops, a_s, tmp_a)
+                let packed = (((code[pc + 1].imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64) << 32) | (b_s.cval & 0xFFFFFFFFu64)
+                if pc + 3 < n && (code[pc + 3].op == OP_LOCAL_SET || code[pc + 3].op == OP_LOCAL_TEE) {
+                    let tl = code[pc + 3].imm_a.as(Int)
+                    if !reg_is_aliased(stk, tl) {
+                        ops.push(rop(ROP_LCG_STEP, tl, ra, 0, packed.wrapping_as(Int64)))
+                        if code[pc + 3].op == OP_LOCAL_TEE { stk.push(RSlot.reg(tl, false)) }
+                        return 4
+                    }
+                }
+                let dst = nlocals + stk.len()
+                ops.push(rop(ROP_LCG_STEP, dst, ra, 0, packed.wrapping_as(Int64)))
+                stk.push(RSlot.reg(dst, false))
+                return 3
+            }
+            0
+        }
+        OP_I32_AND => {
+            if pc + 3 < n && stk.len() >= 2 && stk[stk.len() - 1].is_const
+                && code[pc + 1].op == OP_I32_CONST && code[pc + 1].imm_a == 4i64 && code[pc + 2].op == OP_I32_MUL
+                && code[pc + 3].op == OP_I32_LOAD && code[pc + 3].imm_a == 0i64 && ((code[pc + 3].imm_b >> 8) == 0i64) {
+                let m_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+                let ra = materialize_rslot(ops, a_s, tmp_a)
+                let dst = nlocals + stk.len()
+                ops.push(rop(ROP_I32_AND_MUL4_LOAD, dst, ra, 0, (m_s.cval & 0xFFFFFFFFu64).as(Int64)))
+                stk.push(RSlot.reg(dst, false))
+                return 4
+            }
+            0
+        }
+        OP_I32_ADD => {
+            if pc + 1 < n && stk.len() >= 2 && stk[stk.len() - 1].is_const
+                && code[pc + 1].op == OP_I32_LOAD && ((code[pc + 1].imm_b >> 8) == 0i64) {
+                let k_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+                let ra = materialize_rslot(ops, a_s, tmp_a)
+                let moff = (code[pc + 1].imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64
+                let packed = (moff << 32) | (k_s.cval & 0xFFFFFFFFu64)
+                let dst = nlocals + stk.len()
+                ops.push(rop(ROP_I32_ADD_IMM_LOAD, dst, ra, 0, packed.wrapping_as(Int64)))
+                stk.push(RSlot.reg(dst, false))
+                return 2
+            }
+            0
+        }
+        OP_REF_I31 => {
+            if pc + 1 < n && code[pc + 1].op == OP_I31_GET_U {
+                let a_s = pop_rslot(stk)
+                let ra = materialize_rslot(ops, a_s, tmp_a)
+                if pc + 2 < n && (code[pc + 2].op == OP_LOCAL_SET || code[pc + 2].op == OP_LOCAL_TEE) {
+                    let tl = code[pc + 2].imm_a.as(Int)
+                    if !reg_is_aliased(stk, tl) {
+                        ops.push(rop(ROP_REF_I31_GET_U, tl, ra, 0, 0i64))
+                        if code[pc + 2].op == OP_LOCAL_TEE { stk.push(RSlot.reg(tl, false)) }
+                        return 3
+                    }
+                }
+                let dst = nlocals + stk.len()
+                ops.push(rop(ROP_REF_I31_GET_U, dst, ra, 0, 0i64))
+                stk.push(RSlot.reg(dst, false))
+                return 2
+            }
+            0
+        }
+        // @allow(wildcard_match: open UInt16 Wasm opcode checks cmp+br_if fusion or returns 0)
+        _ => {
+            if (op >= OP_I32_EQ && op <= OP_I32_GE_U) && pc + 1 < n && code[pc + 1].op == OP_BR_IF {
+                let depth = code[pc + 1].imm_a.as(Int)
+                let tidx = blocks.len() - 1 - depth
+                if tidx < 0 || tidx >= blocks.len() { return -1 }
+                let b_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+                let ra = materialize_rslot(ops, a_s, tmp_a)
+                let rb = materialize_rslot(ops, b_s, tmp_b)
+                let cc = cmp_op_code(op)
+                if cc < 0 { return -1 }
+                if blocks[tidx].opcode == OP_LOOP {
+                    ops.push(rop(ROP_CMP_BR_IF, cc, ra, rb, blocks[tidx].start_pc.as(Int64)))
+                } else {
+                    flush_rstack_all(ops, stk, nlocals)
+                    let p = ops.len()
+                    ops.push(rop(ROP_CMP_BR_IF, cc, ra, rb, 0i64))
+                    var ep = blocks[tidx].end_patches
+                    ep.push(p)
+                    blocks[tidx].end_patches = ep
+                }
+                return 2
+            }
+            0
+        }
+    }
+}
+
+// Returns extra pc advance (0 or 1), or -1 on unsupported.
+pure fn lower_reg_i32_alu_op(
+    op UInt16,
+    code List[Instr],
+    pc Int,
+    n Int,
+    nlocals Int,
+    local_is_v128 List[Bool],
+    tmp_a Int,
+    tmp_b Int,
+    inout ops List[RegOp],
+    inout stk List[RSlot],
+) Int {
+    let b_s = pop_rslot(stk)
+    let a_s = pop_rslot(stk)
+    if a_s.is_const && b_s.is_const {
+        let a = a_s.cval.wrapping_as(UInt32)
+        let b = b_s.cval.wrapping_as(UInt32)
+        let r = match op {
+            OP_I32_ADD => a.wrapping_add(b)
+            OP_I32_SUB => a.wrapping_sub(b)
+            OP_I32_MUL => a.wrapping_mul(b)
+            OP_I32_AND => a & b
+            OP_I32_OR => a | b
+            OP_I32_XOR => a ^ b
+            OP_I32_SHL => a << (b & 31u32)
+            OP_I32_SHR_U => a >> (b & 31u32)
+            OP_I32_SHR_S => i32_shr_s(a, b)
+            OP_I32_ROTL => i32_rotl(a, b)
+            OP_I32_ROTR => i32_rotr(a, b)
+            // @allow(wildcard_match: open UInt16 Wasm opcode fails closed to -1)
+            _ => return -1
+        }
+        stk.push(RSlot.const_val(r.as(UInt64)))
+        return 0
+    }
+    if b_s.is_const && !a_s.is_const && a_s.sh_kind == 0
+        && (op.match(OP_I32_ROTR | OP_I32_ROTL | OP_I32_SHR_U)) && pc + 1 < n
+        && (code[pc + 1].op == OP_I32_XOR || code[pc + 1].op == OP_LOCAL_GET) {
+        let sk = if op == OP_I32_ROTR { 1 } else if op == OP_I32_ROTL { 2 } else { 3 }
+        let sa = ((b_s.cval.wrapping_as(UInt32)) & 31u32).as(Int)
+        stk.push(RSlot { is_const = false, is_v128 = false, reg = a_s.reg, cval = 0u64, sh_kind = sk, sh_amt = sa })
+        return 0
+    }
+    var dst = nlocals + stk.len()
+    var fused_set = 0
+    if pc + 1 < n && (code[pc + 1].op == OP_LOCAL_SET || code[pc + 1].op == OP_LOCAL_TEE) {
+        let tl = code[pc + 1].imm_a.as(Int)
+        if !local_is_v128[tl] && !reg_is_aliased(stk, tl) {
+            dst = tl
+            fused_set = if code[pc + 1].op == OP_LOCAL_SET { 1 } else { 2 }
+        }
+    }
+    if op == OP_I32_XOR && b_s.sh_kind != 0 {
+        let ra = materialize_rslot(ops, a_s, tmp_a)
+        let xop = if b_s.sh_kind == 1 { ROP_I32_XOR_ROTR_IMM } else if b_s.sh_kind == 2 { ROP_I32_XOR_ROTL_IMM } else { ROP_I32_XOR_SHRU_IMM }
+        ops.push(rop(xop, dst, ra, b_s.reg, b_s.sh_amt.as(Int64)))
+    } else if op == OP_I32_XOR && a_s.sh_kind != 0 {
+        let rb = materialize_rslot(ops, b_s, tmp_b)
+        let xop = if a_s.sh_kind == 1 { ROP_I32_XOR_ROTR_IMM } else if a_s.sh_kind == 2 { ROP_I32_XOR_ROTL_IMM } else { ROP_I32_XOR_SHRU_IMM }
+        ops.push(rop(xop, dst, rb, a_s.reg, a_s.sh_amt.as(Int64)))
+    } else if b_s.is_const {
+        let ra = materialize_rslot(ops, a_s, tmp_a)
+        let cv = (b_s.cval & 0xFFFFFFFFu64).as(Int64)
+        match op {
+            OP_I32_ADD => { ops.push(rop(ROP_I32_ADD_IMM, dst, ra, 0, cv)) }
+            OP_I32_SUB => { ops.push(rop(ROP_I32_SUB_IMM, dst, ra, 0, cv)) }
+            OP_I32_MUL => { ops.push(rop(ROP_I32_MUL_IMM, dst, ra, 0, cv)) }
+            OP_I32_AND => { ops.push(rop(ROP_I32_AND_IMM, dst, ra, 0, cv)) }
+            OP_I32_XOR => { ops.push(rop(ROP_I32_XOR_IMM, dst, ra, 0, cv)) }
+            OP_I32_SHL => { ops.push(rop(ROP_I32_SHL_IMM, dst, ra, 0, cv & 31i64)) }
+            OP_I32_SHR_U => { ops.push(rop(ROP_I32_SHR_U_IMM, dst, ra, 0, cv & 31i64)) }
+            OP_I32_ROTL => { ops.push(rop(ROP_I32_ROTL_IMM, dst, ra, 0, cv & 31i64)) }
+            OP_I32_ROTR => { ops.push(rop(ROP_I32_ROTR_IMM, dst, ra, 0, cv & 31i64)) }
+            // @allow(wildcard_match: open UInt16 Wasm opcode materializes rhs for OR/SHR_S)
+            _ => {
+                let rb = materialize_rslot(ops, b_s, tmp_b)
+                ops.push(rop(if op == OP_I32_OR { ROP_I32_OR } else { ROP_I32_SHR_S }, dst, ra, rb, 0i64))
+            }
+        }
+    } else {
+        let ra = materialize_rslot(ops, a_s, tmp_a)
+        let rb = materialize_rslot(ops, b_s, tmp_b)
+        let ro = match op {
+            OP_I32_ADD => ROP_I32_ADD
+            OP_I32_SUB => ROP_I32_SUB
+            OP_I32_MUL => ROP_I32_MUL
+            OP_I32_AND => ROP_I32_AND
+            OP_I32_OR => ROP_I32_OR
+            OP_I32_XOR => ROP_I32_XOR
+            OP_I32_SHL => ROP_I32_SHL
+            OP_I32_SHR_U => ROP_I32_SHR_U
+            OP_I32_SHR_S => ROP_I32_SHR_S
+            OP_I32_ROTL => ROP_I32_ROTL
+            OP_I32_ROTR => ROP_I32_ROTR
+            // @allow(wildcard_match: open UInt16 Wasm opcode fails closed to -1)
+            _ => return -1
+        }
+        ops.push(rop(ro, dst, ra, rb, 0i64))
+    }
+    if fused_set == 0 {
+        stk.push(RSlot.reg(dst, false))
+        0
+    } else if fused_set == 2 {
+        stk.push(RSlot.reg(dst, false))
+        1
+    } else {
+        1
+    }
+}
+
+pure fn lower_reg_simd_op(
+    ins Instr,
+    nlocals Int,
+    tmp_a Int,
+    inout ops List[RegOp],
+    inout stk List[RSlot],
+) Bool {
+    let sub = (ins.op.as(Int)) - (OP_BASE_FD.as(Int))
+    match sub {
+        12 => {
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_V128_CONST, dst, 0, 0, ins.imm_a))
+            stk.push(RSlot.reg(dst, true))
+            true
+        }
+        17 => {
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_I32X4_SPLAT, dst, ra, 0, 0i64))
+            stk.push(RSlot.reg(dst, true))
+            true
+        }
+        27 => {
+            let v_s = pop_rslot(stk)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_I32X4_EXTRACT, dst, v_s.reg, 0, ins.imm_a))
+            stk.push(RSlot.reg(dst, false))
+            true
+        }
+        81 | 174 | 142 => {
+            let b_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+            let dst = nlocals + stk.len()
+            let ro = if sub == 81 { ROP_V128_XOR } else if sub == 174 { ROP_I32X4_ADD } else { ROP_I16X8_ADD }
+            ops.push(rop(ro, dst, a_s.reg, b_s.reg, 0i64))
+            stk.push(RSlot.reg(dst, true))
+            true
+        }
+        0 | 1 | 8 | 92 => {
+            if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return false }
+            let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let dst = nlocals + stk.len()
+            let ro = match sub {
+                0 => ROP_V128_LOAD
+                1 => ROP_V128_LOAD8X8_S
+                8 => ROP_V128_LOAD16_SPLAT
+                _ => ROP_V128_LOAD32_ZERO
+            }
+            ops.push(rop(ro, dst, ra, 0, ins.imm_a))
+            stk.push(RSlot.reg(dst, true))
+            true
+        }
+        11 => {
+            if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return false }
+            let v_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            ops.push(rop(ROP_V128_STORE, 0, ra, v_s.reg, ins.imm_a))
+            true
+        }
+        86 => {
+            if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return false }
+            let v_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let dst = nlocals + stk.len()
+            let packed = (((ins.aux.as(UInt64)) & 3u64) << 32) | ((ins.imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64)
+            ops.push(rop(ROP_V128_LOAD32_LANE, dst, ra, v_s.reg, packed.wrapping_as(Int64)))
+            stk.push(RSlot.reg(dst, true))
+            true
+        }
+        90 => {
+            if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return false }
+            let v_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a)
+            let packed = (((ins.aux.as(UInt64)) & 3u64) << 32) | ((ins.imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64)
+            ops.push(rop(ROP_V128_STORE32_LANE, 0, ra, v_s.reg, packed.wrapping_as(Int64)))
+            true
+        }
+        _ => false
+    }
+}
+
+pure fn lower_reg_call_op(
+    vm ValidatedModule,
+    ins Instr,
+    nlocals Int,
+    tmp_a Int,
+    tmp_b Int,
+    inout ops List[RegOp],
+    inout stk List[RSlot],
+) Bool {
+    let raw = vm.raw()
+    let funcs = vm.funcs()
+    let fidx = ins.imm_a.as(Int)
+    let c_local = fidx - raw.num_imported_funcs
+    if c_local < 0 || c_local >= funcs.len() { return false }
+    let cft = raw.types[vm.func_type_index(FuncIdx.from(fidx)).raw()].func_ty
+    let cp = cft.params.len()
+    let cr = cft.results.len()
+    if cp > 4 || cr > 1 { return false }
+    if is_reg_inlinable_leaf(vm, c_local) {
+        var a_rev List[RSlot] = []
+        var k = 0
+        while k < cp {
+            a_rev.push(pop_rslot(stk))
+            k += 1
+        }
+        var params_ord List[RSlot] = []
+        var r = cp - 1
+        while r >= 0 {
+            params_ord.push(a_rev[r])
+            r -= 1
+        }
+        let lcode = funcs[c_local].body.code
+        var li2 = 0
+        while li2 < lcode.len() {
+            let lins = lcode[li2]
+            let lop = lins.op
+            if lop == OP_END || lop == OP_NOP {}
+            else if lop == OP_LOCAL_GET { stk.push(params_ord[lins.imm_a.as(Int)]) }
+            else if lop == OP_I32_CONST { stk.push(RSlot.const_val((lins.imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64)) }
+            else if lop >= OP_I32_ADD && lop <= OP_I32_ROTR && (lop < 0x6Du16 || lop > 0x70u16) {
+                let lb = pop_rslot(stk); let la = pop_rslot(stk)
+                let dst = nlocals + stk.len()
+                let ra = materialize_rslot(ops, la, tmp_a)
+                if lb.is_const {
+                    let cv = (lb.cval & 0xFFFFFFFFu64).as(Int64)
+                    match lop {
+                        OP_I32_ADD => { ops.push(rop(ROP_I32_ADD_IMM, dst, ra, 0, cv)) }
+                        OP_I32_SUB => { ops.push(rop(ROP_I32_SUB_IMM, dst, ra, 0, cv)) }
+                        OP_I32_MUL => { ops.push(rop(ROP_I32_MUL_IMM, dst, ra, 0, cv)) }
+                        OP_I32_AND => { ops.push(rop(ROP_I32_AND_IMM, dst, ra, 0, cv)) }
+                        OP_I32_XOR => { ops.push(rop(ROP_I32_XOR_IMM, dst, ra, 0, cv)) }
+                        OP_I32_SHL => { ops.push(rop(ROP_I32_SHL_IMM, dst, ra, 0, cv & 31i64)) }
+                        OP_I32_SHR_U => { ops.push(rop(ROP_I32_SHR_U_IMM, dst, ra, 0, cv & 31i64)) }
+                        OP_I32_ROTL => { ops.push(rop(ROP_I32_ROTL_IMM, dst, ra, 0, cv & 31i64)) }
+                        OP_I32_ROTR => { ops.push(rop(ROP_I32_ROTR_IMM, dst, ra, 0, cv & 31i64)) }
+                        // @allow(wildcard_match: open UInt16 Wasm opcode falls back to OR/SHR_S)
+                        _ => {
+                            let rb = materialize_rslot(ops, lb, tmp_b)
+                            ops.push(rop(if lop == OP_I32_OR { ROP_I32_OR } else { ROP_I32_SHR_S }, dst, ra, rb, 0i64))
+                        }
+                    }
+                } else {
+                    let rb = materialize_rslot(ops, lb, tmp_b)
+                    let ro = match lop {
+                        OP_I32_ADD => ROP_I32_ADD
+                        OP_I32_SUB => ROP_I32_SUB
+                        OP_I32_MUL => ROP_I32_MUL
+                        OP_I32_AND => ROP_I32_AND
+                        OP_I32_OR => ROP_I32_OR
+                        OP_I32_XOR => ROP_I32_XOR
+                        OP_I32_SHL => ROP_I32_SHL
+                        OP_I32_SHR_U => ROP_I32_SHR_U
+                        OP_I32_SHR_S => ROP_I32_SHR_S
+                        OP_I32_ROTL => ROP_I32_ROTL
+                        OP_I32_ROTR => ROP_I32_ROTR
+                        // @allow(wildcard_match: open UInt16 Wasm opcode fails closed)
+                        _ => return false
+                    }
+                    ops.push(rop(ro, dst, ra, rb, 0i64))
+                }
+                stk.push(RSlot.reg(dst, false))
+            }
+            li2 += 1
+        }
+        return true
+    }
+    var a_rev List[RSlot] = []
+    var k = 0
+    while k < cp {
+        a_rev.push(pop_rslot(stk))
+        k += 1
+    }
+    let arg_base = nlocals + stk.len()
+    var ai = 0
+    while ai < cp {
+        let s = a_rev[cp - 1 - ai]
+        let r = materialize_rslot(ops, s, arg_base + ai)
+        if r != arg_base + ai {
+            let mov_op = if s.is_v128 || cft.params[ai].kind.match(.V128) { ROP_V128_MOV } else { ROP_MOV }
+            ops.push(rop(mov_op, arg_base + ai, r, 0, 0i64))
+        }
+        ai += 1
+    }
+    ops.push(rop(ROP_CALL, arg_base, cp, cr, c_local.as(Int64)))
+    if cr == 1 {
+        stk.push(RSlot.reg(arg_base, cft.results[0].kind.match(.V128)))
+    }
+    true
+}
+
+// Returns 1=handled, 0=not handled here, -1=unsupported.
+pure fn lower_reg_gc_atomic_op(
+    vm ValidatedModule,
+    ins Instr,
+    nlocals Int,
+    tmp_a Int,
+    tmp_b Int,
+    tmp_c Int,
+    inout ops List[RegOp],
+    inout stk List[RSlot],
+) Int {
+    let raw = vm.raw()
+    let op = ins.op
+    match op {
+        OP_REF_I31 => {
+            let a_s = pop_rslot(stk); let ra = materialize_rslot(ops, a_s, tmp_a)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_REF_I31, dst, ra, 0, 0i64))
+            stk.push(RSlot.reg(dst, false)); 1
+        }
+        OP_I31_GET_U | OP_I31_GET_S => {
+            let a_s = pop_rslot(stk); let ra = materialize_rslot(ops, a_s, tmp_a)
+            let dst = nlocals + stk.len()
+            ops.push(rop(if op == OP_I31_GET_U { ROP_I31_GET_U } else { ROP_I31_GET_S }, dst, ra, 0, 0i64))
+            stk.push(RSlot.reg(dst, false)); 1
+        }
+        OP_STRUCT_NEW => {
+            let tidx = ins.imm_a.as(Int)
+            let fcnt = raw.types[tidx].fields.len()
+            if fcnt == 1 {
+                let f0 = pop_rslot(stk); let r0 = materialize_rslot(ops, f0, tmp_a)
+                let dst = nlocals + stk.len()
+                ops.push(rop(ROP_STRUCT_NEW1, dst, r0, 0, tidx.as(Int64)))
+                stk.push(RSlot.reg(dst, false)); 1
+            } else if fcnt == 2 {
+                let f1 = pop_rslot(stk); let f0 = pop_rslot(stk)
+                let r0 = materialize_rslot(ops, f0, tmp_a); let r1 = materialize_rslot(ops, f1, tmp_b)
+                let dst = nlocals + stk.len()
+                ops.push(rop(ROP_STRUCT_NEW2, dst, r0, r1, tidx.as(Int64)))
+                stk.push(RSlot.reg(dst, false)); 1
+            } else { -1 }
+        }
+        OP_STRUCT_GET => {
+            let tidx = ins.imm_a.as(Int); let fidx = ins.imm_b.as(Int)
+            let f_is_v128 = tidx >= 0 && tidx < raw.types.len() && fidx >= 0
+                && fidx < raw.types[tidx].fields.len() && raw.types[tidx].fields[fidx].val_ty.kind.match(.V128)
+            let h_s = pop_rslot(stk); let rh = materialize_rslot(ops, h_s, tmp_a)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_STRUCT_GET, dst, rh, 0, ins.imm_b))
+            stk.push(RSlot.reg(dst, f_is_v128)); 1
+        }
+        OP_STRUCT_SET => {
+            let v_s = pop_rslot(stk); let h_s = pop_rslot(stk)
+            let rh = materialize_rslot(ops, h_s, tmp_a); let rv = materialize_rslot(ops, v_s, tmp_b)
+            ops.push(rop(ROP_STRUCT_SET, 0, rh, rv, ins.imm_b)); 1
+        }
+        OP_ARRAY_GET => {
+            let tidx = ins.imm_a.as(Int)
+            let e_is_v128 = tidx >= 0 && tidx < raw.types.len() && raw.types[tidx].elem_field.val_ty.kind.match(.V128)
+            let i_s = pop_rslot(stk); let h_s = pop_rslot(stk)
+            let rh = materialize_rslot(ops, h_s, tmp_a); let ri = materialize_rslot(ops, i_s, tmp_b)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_ARRAY_GET, dst, rh, ri, 0i64))
+            stk.push(RSlot.reg(dst, e_is_v128)); 1
+        }
+        OP_ARRAY_SET => {
+            let v_s = pop_rslot(stk); let i_s = pop_rslot(stk); let h_s = pop_rslot(stk)
+            let rh = materialize_rslot(ops, h_s, tmp_a); let ri = materialize_rslot(ops, i_s, tmp_b); let rv = materialize_rslot(ops, v_s, tmp_c)
+            ops.push(rop(ROP_ARRAY_SET, 0, rh, ri, rv.as(Int64))); 1
+        }
+        OP_ARRAY_LEN => {
+            let h_s = pop_rslot(stk); let rh = materialize_rslot(ops, h_s, tmp_a)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_ARRAY_LEN, dst, rh, 0, 0i64))
+            stk.push(RSlot.reg(dst, false)); 1
+        }
+        OP_I32_ATOMIC_RMW_ADD => {
+            if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return -1 }
+            let v_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a); let rv = materialize_rslot(ops, v_s, tmp_b)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_ATOMIC_RMW_ADD, dst, ra, rv, ins.imm_a))
+            stk.push(RSlot.reg(dst, false)); 1
+        }
+        OP_ATOMIC_NOTIFY => {
+            if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return -1 }
+            let c_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a); discard c_s
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_ATOMIC_NOTIFY, dst, ra, 0, ins.imm_a))
+            stk.push(RSlot.reg(dst, false)); 1
+        }
+        OP_ATOMIC_WAIT32 => -1
+        OP_I32_ATOMIC_LOAD => {
+            if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return -1 }
+            let a_s = pop_rslot(stk); let ra = materialize_rslot(ops, a_s, tmp_a)
+            let dst = nlocals + stk.len()
+            ops.push(rop(ROP_ATOMIC_LOAD, dst, ra, 0, ins.imm_a))
+            stk.push(RSlot.reg(dst, false)); 1
+        }
+        OP_I32_ATOMIC_STORE => {
+            if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return -1 }
+            let v_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+            let ra = materialize_rslot(ops, a_s, tmp_a); let rv = materialize_rslot(ops, v_s, tmp_b)
+            ops.push(rop(ROP_ATOMIC_STORE, 0, ra, rv, ins.imm_a)); 1
+        }
+        OP_ATOMIC_FENCE => 1
+        // @allow(wildcard_match: open UInt16 Wasm opcode signals non-GC/atomic op)
+        _ => 0
+    }
+}
+
 pure fn lower_func_to_reg(vm ValidatedModule, local_fidx Int) RegFunc {
     let raw = vm.raw()
     let funcs = vm.funcs()
@@ -379,218 +939,73 @@ pure fn lower_func_to_reg(vm ValidatedModule, local_fidx Int) RegFunc {
             continue
         }
 
-        // Superinstruction 1: `local.get i; i32.const 1; i32.add; local.tee i; local.get n; i32.lt_u; br_if $loop` -> 1 RegOp!
-        if op == OP_LOCAL_GET && pc + 6 < n && code[pc + 1].op == OP_I32_CONST && code[pc + 1].imm_a == 1i64
-            && code[pc + 2].op == OP_I32_ADD && code[pc + 3].op == OP_LOCAL_TEE && code[pc + 3].imm_a == ins.imm_a
-            && code[pc + 4].op == OP_LOCAL_GET && code[pc + 5].op == OP_I32_LT_U && code[pc + 6].op == OP_BR_IF {
-            let depth = code[pc + 6].imm_a.as(Int)
-            let tidx = blocks.len() - 1 - depth
-            if tidx >= 0 && tidx < blocks.len() && blocks[tidx].opcode == OP_LOOP {
-                let idx_r = ins.imm_a.as(Int)
-                let lim_r = code[pc + 4].imm_a.as(Int)
-                ops.push(rop(ROP_INC_LT_U_BR, 0, idx_r, lim_r, blocks[tidx].start_pc.as(Int64)))
-                pc += 7
-                continue
-            }
+        let sup = try_lower_reg_superinst(code, pc, n, nlocals, tmp_a, tmp_b, ops, stk, blocks)
+        if sup < 0 { return unsupported_reg_func() }
+        if sup > 0 {
+            pc += sup
+            continue
         }
 
-        // Superinstruction 2: SHA-256 Clang 32-bit byte-swap (`((x & 0x00FF00FF) >>> 8) | ((x >>> 24) & 0x00FF00FF)`) -> 1 RegOp!
-        if op == OP_I32_CONST && ((ins.imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64) == 0x00FF00FFu64 && pc + 9 < n
-            && stk.len() > 0 {
-            let top = stk[stk.len() - 1]
-            if !top.is_const && top.sh_kind == 0 {
-                let l_id = top.reg
-                if code[pc + 1].op == OP_I32_AND && code[pc + 2].op == OP_I32_CONST && code[pc + 2].imm_a == 8i64
-                    && code[pc + 3].op == OP_I32_ROTR && code[pc + 4].op == OP_LOCAL_GET
-                    && (code[pc + 4].imm_a.as(Int)) == l_id && code[pc + 5].op == OP_I32_CONST
-                    && code[pc + 5].imm_a == 24i64 && code[pc + 6].op == OP_I32_ROTR && code[pc + 7].op == OP_I32_CONST
-                    && ((code[pc + 7].imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64) == 0x00FF00FFu64
-                    && code[pc + 8].op == OP_I32_AND && code[pc + 9].op == OP_I32_OR {
-                    discard pop_rslot(stk)
-                    let dst = nlocals + stk.len()
-                    ops.push(rop(ROP_I32_REV32, dst, l_id, 0, 0i64))
-                    stk.push(RSlot.reg(dst, false))
-                    pc += 10
-                    continue
+        if op >= OP_I32_ADD && op <= OP_I32_ROTR && (op < 0x6Du16 || op > 0x70u16) {
+            let adv = lower_reg_i32_alu_op(op, code, pc, n, nlocals, local_is_v128, tmp_a, tmp_b, ops, stk)
+            if adv < 0 { return unsupported_reg_func() }
+            pc += 1 + adv
+            continue
+        }
+
+        if (op.as(Int)) >= (OP_BASE_FD.as(Int)) && (op.as(Int)) < (OP_BASE_FE.as(Int)) {
+            if !lower_reg_simd_op(ins, nlocals, tmp_a, ops, stk) { return unsupported_reg_func() }
+            pc += 1
+            continue
+        }
+
+        let ga = lower_reg_gc_atomic_op(vm, ins, nlocals, tmp_a, tmp_b, tmp_c, ops, stk)
+        if ga < 0 { return unsupported_reg_func() }
+        if ga > 0 {
+            pc += 1
+            continue
+        }
+
+        match op {
+            OP_LOCAL_GET => {
+                let lidx = ins.imm_a.as(Int)
+                stk.push(RSlot.reg(lidx, local_is_v128[lidx]))
+            }
+            OP_LOCAL_SET | OP_LOCAL_TEE => {
+                let lidx = ins.imm_a.as(Int)
+                let v = pop_rslot(stk)
+                if lidx >= 0 { flush_reg_aliases(ops, stk, LocalIdx.from(lidx), nlocals) }
+                if local_is_v128[lidx] {
+                    if v.reg != lidx { ops.push(rop(ROP_V128_MOV, lidx, v.reg, 0, 0i64)) }
+                } else if v.sh_kind != 0 {
+                    let sh_op = if v.sh_kind == 1 { ROP_I32_ROTR_IMM } else if v.sh_kind == 2 { ROP_I32_ROTL_IMM } else { ROP_I32_SHR_U_IMM }
+                    ops.push(rop(sh_op, lidx, v.reg, 0, v.sh_amt.as(Int64)))
+                } else if v.is_const {
+                    ops.push(rop(ROP_MOV_IMM, lidx, 0, 0, v.cval.wrapping_as(Int64)))
+                } else if v.reg != lidx {
+                    ops.push(rop(ROP_MOV, lidx, v.reg, 0, 0i64))
                 }
+                if op == OP_LOCAL_TEE { stk.push(RSlot.reg(lidx, local_is_v128[lidx])) }
             }
-        }
-
-        // Superinstruction 3: Fused LCG `i32.mul #A; i32.const #B; i32.add` -> 1 RegOp!
-        if op == OP_I32_MUL && pc + 2 < n && code[pc + 1].op == OP_I32_CONST && code[pc + 2].op == OP_I32_ADD
-            && stk.len() >= 2 && stk[stk.len() - 1].is_const {
-            let b_s = pop_rslot(stk)
-            let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let mul_k = (b_s.cval & 0xFFFFFFFFu64)
-            let add_k = ((code[pc + 1].imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64)
-            let packed = (add_k << 32) | mul_k
-            var dst = nlocals + stk.len()
-            var skip = 3
-            if pc + 3 < n && (code[pc + 3].op == OP_LOCAL_SET || code[pc + 3].op == OP_LOCAL_TEE) {
-                let tl = code[pc + 3].imm_a.as(Int)
-                if !reg_is_aliased(stk, tl) {
-                    dst = tl
-                    ops.push(rop(ROP_LCG_STEP, dst, ra, 0, packed.wrapping_as(Int64)))
-                    if code[pc + 3].op == OP_LOCAL_TEE { stk.push(RSlot.reg(dst, false)) }
-                    pc += 4
-                    continue
-                }
+            OP_I32_CONST => { stk.push(RSlot.const_val((ins.imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64)) }
+            OP_I64_CONST | OP_F64_CONST => { stk.push(RSlot.const_val(ins.imm_a.wrapping_as(UInt64))) }
+            OP_REF_NULL => { stk.push(RSlot.const_val(0u64)) }
+            OP_DROP => { discard pop_rslot(stk) }
+            OP_SELECT | OP_SELECT_T => {
+                let c_s = pop_rslot(stk); let b_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+                if a_s.is_v128 || b_s.is_v128 { return unsupported_reg_func() }
+                let ra = materialize_rslot(ops, a_s, tmp_a)
+                let rb = materialize_rslot(ops, b_s, tmp_b)
+                let rc = materialize_rslot(ops, c_s, tmp_c)
+                let dst = nlocals + stk.len()
+                ops.push(rop(ROP_SELECT, dst, ra, rb, rc.as(Int64)))
+                stk.push(RSlot.reg(dst, false))
             }
-            ops.push(rop(ROP_LCG_STEP, dst, ra, 0, packed.wrapping_as(Int64)))
-            stk.push(RSlot.reg(dst, false))
-            pc += skip
-            continue
-        }
-
-        // Superinstruction 4: Fused `(x & mask) * 4 -> i32.load` (`dependent-address`, `memory-load-store`!) -> 1 RegOp!
-        if op == OP_I32_AND && pc + 3 < n && stk.len() >= 2 && stk[stk.len() - 1].is_const
-            && code[pc + 1].op == OP_I32_CONST && code[pc + 1].imm_a == 4i64 && code[pc + 2].op == OP_I32_MUL
-            && code[pc + 3].op == OP_I32_LOAD && code[pc + 3].imm_a == 0i64 && ((code[pc + 3].imm_b >> 8) == 0i64) {
-            let m_s = pop_rslot(stk)
-            let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let dst = nlocals + stk.len()
-            ops.push(rop(ROP_I32_AND_MUL4_LOAD, dst, ra, 0, (m_s.cval & 0xFFFFFFFFu64).as(Int64)))
-            stk.push(RSlot.reg(dst, false))
-            pc += 4
-            continue
-        }
-
-        // Superinstruction 5: Fused `(x + imm) -> i32.load off` (SHA-256 Rust!) -> 1 RegOp!
-        if op == OP_I32_ADD && pc + 1 < n && stk.len() >= 2 && stk[stk.len() - 1].is_const
-            && code[pc + 1].op == OP_I32_LOAD && ((code[pc + 1].imm_b >> 8) == 0i64) {
-            let k_s = pop_rslot(stk)
-            let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let moff = (code[pc + 1].imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64
-            let packed = (moff << 32) | (k_s.cval & 0xFFFFFFFFu64)
-            let dst = nlocals + stk.len()
-            ops.push(rop(ROP_I32_ADD_IMM_LOAD, dst, ra, 0, packed.wrapping_as(Int64)))
-            stk.push(RSlot.reg(dst, false))
-            pc += 2
-            continue
-        }
-
-        // Superinstruction 6: Fused `ref.i31; i31.get_u` -> 1 RegOp!
-        if op == OP_REF_I31 && pc + 1 < n && code[pc + 1].op == OP_I31_GET_U {
-            let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            if pc + 2 < n && (code[pc + 2].op == OP_LOCAL_SET || code[pc + 2].op == OP_LOCAL_TEE) {
-                let tl = code[pc + 2].imm_a.as(Int)
-                if !reg_is_aliased(stk, tl) {
-                    ops.push(rop(ROP_REF_I31_GET_U, tl, ra, 0, 0i64))
-                    if code[pc + 2].op == OP_LOCAL_TEE { stk.push(RSlot.reg(tl, false)) }
-                    pc += 3
-                    continue
-                }
-            }
-            let dst = nlocals + stk.len()
-            ops.push(rop(ROP_REF_I31_GET_U, dst, ra, 0, 0i64))
-            stk.push(RSlot.reg(dst, false))
-            pc += 2
-            continue
-        }
-
-        // Superinstruction 7: Fused `cmp; br_if` -> 1 RegOp!
-        if (op >= OP_I32_EQ && op <= OP_I32_GE_U) && pc + 1 < n && code[pc + 1].op == OP_BR_IF {
-            let depth = code[pc + 1].imm_a.as(Int)
-            let tidx = blocks.len() - 1 - depth
-            if tidx < 0 || tidx >= blocks.len() { return unsupported_reg_func() }
-            let b_s = pop_rslot(stk)
-            let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let rb = materialize_rslot(ops, b_s, tmp_b)
-            let cc = cmp_op_code(op)
-            if cc < 0 { return unsupported_reg_func() }
-            if blocks[tidx].opcode == OP_LOOP {
-                ops.push(rop(ROP_CMP_BR_IF, cc, ra, rb, blocks[tidx].start_pc.as(Int64)))
-            } else {
-                flush_rstack_all(ops, stk, nlocals)
-                let p = ops.len()
-                ops.push(rop(ROP_CMP_BR_IF, cc, ra, rb, 0i64))
-                var ep = blocks[tidx].end_patches
-                ep.push(p)
-                blocks[tidx] = RBlock { ..blocks[tidx], end_patches = ep }
-            }
-            pc += 2
-            continue
-        }
-
-        var handled = true
-        if op == OP_LOCAL_GET {
-            let lidx = ins.imm_a.as(Int)
-            stk.push(RSlot.reg(lidx, local_is_v128[lidx]))
-        } else if op == OP_LOCAL_SET || op == OP_LOCAL_TEE {
-            let lidx = ins.imm_a.as(Int)
-            let v = pop_rslot(stk)
-            if lidx >= 0 {
-                flush_reg_aliases(ops, stk, LocalIdx.from(lidx), nlocals)
-            }
-            if local_is_v128[lidx] {
-                if v.reg != lidx { ops.push(rop(ROP_V128_MOV, lidx, v.reg, 0, 0i64)) }
-            } else if v.sh_kind != 0 {
-                let sh_op = if v.sh_kind == 1 { ROP_I32_ROTR_IMM } else if v.sh_kind == 2 { ROP_I32_ROTL_IMM } else { ROP_I32_SHR_U_IMM }
-                ops.push(rop(sh_op, lidx, v.reg, 0, v.sh_amt.as(Int64)))
-            } else if v.is_const {
-                ops.push(rop(ROP_MOV_IMM, lidx, 0, 0, v.cval.wrapping_as(Int64)))
-            } else if v.reg != lidx {
-                ops.push(rop(ROP_MOV, lidx, v.reg, 0, 0i64))
-            }
-            if op == OP_LOCAL_TEE { stk.push(RSlot.reg(lidx, local_is_v128[lidx])) }
-        } else if op == OP_I32_CONST {
-            stk.push(RSlot.const_val((ins.imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64))
-        } else if op == OP_I64_CONST || op == OP_F64_CONST {
-            stk.push(RSlot.const_val(ins.imm_a.wrapping_as(UInt64)))
-        } else if op == OP_REF_NULL {
-            stk.push(RSlot.const_val(0u64))
-        } else if op == OP_DROP {
-            discard pop_rslot(stk)
-        } else if op == OP_SELECT || op == OP_SELECT_T {
-            let c_s = pop_rslot(stk)
-            let b_s = pop_rslot(stk)
-            let a_s = pop_rslot(stk)
-            if a_s.is_v128 || b_s.is_v128 { return unsupported_reg_func() }
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let rb = materialize_rslot(ops, b_s, tmp_b)
-            let rc = materialize_rslot(ops, c_s, tmp_c)
-            let dst = nlocals + stk.len()
-            ops.push(rop(ROP_SELECT, dst, ra, rb, rc.as(Int64)))
-            stk.push(RSlot.reg(dst, false))
-        } else if op >= OP_I32_ADD && op <= OP_I32_ROTR && (op < 0x6Du16 || op > 0x70u16) {
-            let b_s = pop_rslot(stk)
-            let a_s = pop_rslot(stk)
-            // Constant fold!
-            if a_s.is_const && b_s.is_const {
-                let a = a_s.cval.wrapping_as(UInt32)
-                let b = b_s.cval.wrapping_as(UInt32)
-                let r = match op {
-                    OP_I32_ADD => a.wrapping_add(b)
-                    OP_I32_SUB => a.wrapping_sub(b)
-                    OP_I32_MUL => a.wrapping_mul(b)
-                    OP_I32_AND => a & b
-                    OP_I32_OR => a | b
-                    OP_I32_XOR => a ^ b
-                    OP_I32_SHL => a << (b & 31u32)
-                    OP_I32_SHR_U => a >> (b & 31u32)
-                    OP_I32_SHR_S => i32_shr_s(a, b)
-                    OP_I32_ROTL => i32_rotl(a, b)
-                    OP_I32_ROTR => i32_rotr(a, b)
-                    // @allow(wildcard_match: open UInt16 Wasm opcode fails closed to unsupported_reg_func)
-                    _ => return unsupported_reg_func()
-                }
-                stk.push(RSlot.const_val(r.as(UInt64)))
-            } else if b_s.is_const && !a_s.is_const && a_s.sh_kind == 0
-                && (op.match(OP_I32_ROTR | OP_I32_ROTL | OP_I32_SHR_U)) && pc + 1 < n
-                && (code[pc + 1].op == OP_I32_XOR || code[pc + 1].op == OP_LOCAL_GET) {
-                // Defer shift/rotate for SHA-256 `XOR+ROTR/ROTL/SHR_U` superinstruction!
-                let sk = if op == OP_I32_ROTR { 1 } else if op == OP_I32_ROTL { 2 } else { 3 }
-                let sa = ((b_s.cval.wrapping_as(UInt32)) & 31u32).as(Int)
-                stk.push(RSlot { is_const = false, is_v128 = false, reg = a_s.reg, cval = 0u64, sh_kind = sk, sh_amt = sa })
-            } else {
-                // Choose direct-to-local dst if next op is `local.set/tee`!
+            OP_I32_DIV_S | OP_I32_DIV_U | OP_I32_REM_S | OP_I32_REM_U => {
+                let b_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+                let ra = materialize_rslot(ops, a_s, tmp_a); let rb = materialize_rslot(ops, b_s, tmp_b)
                 var dst = nlocals + stk.len()
-                var fused_set = 0 // 0=none, 1=set, 2=tee
+                var fused_set = 0
                 if pc + 1 < n && (code[pc + 1].op == OP_LOCAL_SET || code[pc + 1].op == OP_LOCAL_TEE) {
                     let tl = code[pc + 1].imm_a.as(Int)
                     if !local_is_v128[tl] && !reg_is_aliased(stk, tl) {
@@ -598,522 +1013,232 @@ pure fn lower_func_to_reg(vm ValidatedModule, local_fidx Int) RegFunc {
                         fused_set = if code[pc + 1].op == OP_LOCAL_SET { 1 } else { 2 }
                     }
                 }
-                // Check SHA-256 XOR + deferred shift/rotate fusion!
-                if op == OP_I32_XOR && b_s.sh_kind != 0 {
-                    let ra = materialize_rslot(ops, a_s, tmp_a)
-                    let xop = if b_s.sh_kind == 1 { ROP_I32_XOR_ROTR_IMM } else if b_s.sh_kind == 2 { ROP_I32_XOR_ROTL_IMM } else { ROP_I32_XOR_SHRU_IMM }
-                    ops.push(rop(xop, dst, ra, b_s.reg, b_s.sh_amt.as(Int64)))
-                } else if op == OP_I32_XOR && a_s.sh_kind != 0 {
-                    let rb = materialize_rslot(ops, b_s, tmp_b)
-                    let xop = if a_s.sh_kind == 1 { ROP_I32_XOR_ROTR_IMM } else if a_s.sh_kind == 2 { ROP_I32_XOR_ROTL_IMM } else { ROP_I32_XOR_SHRU_IMM }
-                    ops.push(rop(xop, dst, rb, a_s.reg, a_s.sh_amt.as(Int64)))
-                } else if b_s.is_const {
-                    let ra = materialize_rslot(ops, a_s, tmp_a)
-                    let cv = (b_s.cval & 0xFFFFFFFFu64).as(Int64)
-                    if op == OP_I32_ADD { ops.push(rop(ROP_I32_ADD_IMM, dst, ra, 0, cv)) }
-                    else if op == OP_I32_SUB { ops.push(rop(ROP_I32_SUB_IMM, dst, ra, 0, cv)) }
-                    else if op == OP_I32_MUL { ops.push(rop(ROP_I32_MUL_IMM, dst, ra, 0, cv)) }
-                    else if op == OP_I32_AND { ops.push(rop(ROP_I32_AND_IMM, dst, ra, 0, cv)) }
-                    else if op == OP_I32_XOR { ops.push(rop(ROP_I32_XOR_IMM, dst, ra, 0, cv)) }
-                    else if op == OP_I32_SHL { ops.push(rop(ROP_I32_SHL_IMM, dst, ra, 0, cv & 31i64)) }
-                    else if op == OP_I32_SHR_U { ops.push(rop(ROP_I32_SHR_U_IMM, dst, ra, 0, cv & 31i64)) }
-                    else if op == OP_I32_ROTL { ops.push(rop(ROP_I32_ROTL_IMM, dst, ra, 0, cv & 31i64)) }
-                    else if op == OP_I32_ROTR { ops.push(rop(ROP_I32_ROTR_IMM, dst, ra, 0, cv & 31i64)) }
-                    else {
-                        let rb = materialize_rslot(ops, b_s, tmp_b)
-                        let ro = if op == OP_I32_OR { ROP_I32_OR } else { ROP_I32_SHR_S }
-                        ops.push(rop(ro, dst, ra, rb, 0i64))
-                    }
-                } else {
-                    let ra = materialize_rslot(ops, a_s, tmp_a)
-                    let rb = materialize_rslot(ops, b_s, tmp_b)
-                    let ro = match op {
-                        OP_I32_ADD => ROP_I32_ADD
-                        OP_I32_SUB => ROP_I32_SUB
-                        OP_I32_MUL => ROP_I32_MUL
-                        OP_I32_AND => ROP_I32_AND
-                        OP_I32_OR => ROP_I32_OR
-                        OP_I32_XOR => ROP_I32_XOR
-                        OP_I32_SHL => ROP_I32_SHL
-                        OP_I32_SHR_U => ROP_I32_SHR_U
-                        OP_I32_SHR_S => ROP_I32_SHR_S
-                        OP_I32_ROTL => ROP_I32_ROTL
-                        OP_I32_ROTR => ROP_I32_ROTR
-                        // @allow(wildcard_match: open UInt16 Wasm opcode fails closed to unsupported_reg_func)
-                        _ => return unsupported_reg_func()
-                    }
-                    ops.push(rop(ro, dst, ra, rb, 0i64))
+                let sub_k = match op {
+                    OP_I32_DIV_S => 0i64
+                    OP_I32_DIV_U => 1i64
+                    OP_I32_REM_S => 2i64
+                    // @allow(wildcard_match: outer match arm restricts op to the 4 i32 div/rem opcodes)
+                    _ => 3i64
                 }
-                if fused_set == 0 {
-                    stk.push(RSlot.reg(dst, false))
-                } else if fused_set == 2 {
+                ops.push(rop(ROP_I32_DIVREM, dst, ra, rb, sub_k))
+                if fused_set == 0 { stk.push(RSlot.reg(dst, false)) }
+                else if fused_set == 2 {
                     stk.push(RSlot.reg(dst, false))
                     pc += 1
-                } else {
-                    pc += 1
                 }
+                else { pc += 1 }
             }
-        } else if op.match(OP_I32_DIV_S | OP_I32_DIV_U | OP_I32_REM_S | OP_I32_REM_U) {
-            let b_s = pop_rslot(stk)
-            let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let rb = materialize_rslot(ops, b_s, tmp_b)
-            var dst = nlocals + stk.len()
-            var fused_set = 0
-            if pc + 1 < n && (code[pc + 1].op == OP_LOCAL_SET || code[pc + 1].op == OP_LOCAL_TEE) {
-                let tl = code[pc + 1].imm_a.as(Int)
-                if !local_is_v128[tl] && !reg_is_aliased(stk, tl) {
-                    dst = tl
-                    fused_set = if code[pc + 1].op == OP_LOCAL_SET { 1 } else { 2 }
-                }
+            OP_I32_EQZ => {
+                let a_s = pop_rslot(stk); let ra = materialize_rslot(ops, a_s, tmp_a)
+                let dst = nlocals + stk.len()
+                ops.push(rop(ROP_I32_EQZ, dst, ra, 0, 0i64))
+                stk.push(RSlot.reg(dst, false))
             }
-            let sub_k = if op == OP_I32_DIV_S { 0i64 }
-            else if op == OP_I32_DIV_U { 1i64 }
-            else if op == OP_I32_REM_S { 2i64 }
-            else { 3i64 }
-            ops.push(rop(ROP_I32_DIVREM, dst, ra, rb, sub_k))
-            if fused_set == 0 {
-                stk.push(RSlot.reg(dst, false))
-            } else if fused_set == 2 {
-                stk.push(RSlot.reg(dst, false))
-                pc += 1
-            } else {
-                pc += 1
-            }
-        } else if op == OP_I32_EQZ {
-            let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let dst = nlocals + stk.len()
-            ops.push(rop(ROP_I32_EQZ, dst, ra, 0, 0i64))
-            stk.push(RSlot.reg(dst, false))
-        } else if op >= OP_I32_EQ && op <= OP_I32_GE_U {
-            let b_s = pop_rslot(stk)
-            let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let rb = materialize_rslot(ops, b_s, tmp_b)
-            let dst = nlocals + stk.len()
-            let cc = cmp_op_code(op)
-            if cc < 0 { return unsupported_reg_func() }
-            ops.push(rop(ROP_I32_CMP, dst, ra, rb, cc.as(Int64)))
-            stk.push(RSlot.reg(dst, false))
-        } else if op.match(OP_F64_ADD | OP_F64_SUB | OP_F64_MUL | OP_F64_DIV) {
-            let b_s = pop_rslot(stk)
-            let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let rb = materialize_rslot(ops, b_s, tmp_b)
-            var dst = nlocals + stk.len()
-            var fused_set = 0
-            if pc + 1 < n && (code[pc + 1].op == OP_LOCAL_SET || code[pc + 1].op == OP_LOCAL_TEE) {
-                let tl = code[pc + 1].imm_a.as(Int)
-                if !local_is_v128[tl] && !reg_is_aliased(stk, tl) {
-                    dst = tl
-                    fused_set = if code[pc + 1].op == OP_LOCAL_SET { 1 } else { 2 }
-                }
-            }
-            let ro = if op == OP_F64_ADD { ROP_F64_ADD } else if op == OP_F64_SUB { ROP_F64_SUB } else if op == OP_F64_MUL { ROP_F64_MUL } else { ROP_F64_DIV }
-            ops.push(rop(ro, dst, ra, rb, 0i64))
-            if fused_set == 0 { stk.push(RSlot.reg(dst, false)) }
-            else if fused_set == 2 {
-                stk.push(RSlot.reg(dst, false))
-                pc += 1
-            }
-            else { pc += 1 }
-        } else if op.match(OP_F64_CONVERT_I32_U | OP_F64_CONVERT_I32_S | OP_I32_TRUNC_F64_U | OP_I32_TRUNC_F64_S) {
-            let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let dst = nlocals + stk.len()
-            let ro = if op == OP_F64_CONVERT_I32_U { ROP_F64_CONV_I32_U } else if op == OP_F64_CONVERT_I32_S { ROP_F64_CONV_I32_S } else if op == OP_I32_TRUNC_F64_U { ROP_I32_TRUNC_F64_U } else { ROP_I32_TRUNC_F64_S }
-            ops.push(rop(ro, dst, ra, 0, 0i64))
-            stk.push(RSlot.reg(dst, false))
-        } else if op.match(OP_I32_LOAD | OP_I32_LOAD8_U | OP_I32_LOAD16_S | OP_I64_LOAD | OP_F64_LOAD) {
-            if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return unsupported_reg_func() }
-            let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let dst = nlocals + stk.len()
-            let ro = if op == OP_I32_LOAD { ROP_I32_LOAD } else if op == OP_I32_LOAD8_U { ROP_I32_LOAD8_U } else if op == OP_I32_LOAD16_S { ROP_I32_LOAD16_S } else if op == OP_I64_LOAD { ROP_I64_LOAD } else { ROP_F64_LOAD }
-            ops.push(rop(ro, dst, ra, 0, ins.imm_a))
-            stk.push(RSlot.reg(dst, false))
-        } else if op.match(OP_I32_STORE | OP_I32_STORE8 | OP_I32_STORE16 | OP_I64_STORE | OP_F64_STORE) {
-            if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return unsupported_reg_func() }
-            let v_s = pop_rslot(stk)
-            let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let rv = materialize_rslot(ops, v_s, tmp_b)
-            let ro = if op == OP_I32_STORE { ROP_I32_STORE } else if op == OP_I32_STORE8 { ROP_I32_STORE8 } else if op == OP_I32_STORE16 { ROP_I32_STORE16 } else if op == OP_I64_STORE { ROP_I64_STORE } else { ROP_F64_STORE }
-            ops.push(rop(ro, 0, ra, rv, ins.imm_a))
-        } else if op == OP_MEMORY_FILL {
-            if ins.imm_a != 0i64 { return unsupported_reg_func() }
-            let l_s = pop_rslot(stk); let v_s = pop_rslot(stk); let d_s = pop_rslot(stk)
-            let rd = materialize_rslot(ops, d_s, tmp_a)
-            let rv = materialize_rslot(ops, v_s, tmp_b)
-            let rl = materialize_rslot(ops, l_s, tmp_c)
-            ops.push(rop(ROP_MEM_FILL, rd, rv, rl, 0i64))
-        } else if op == OP_MEMORY_SIZE {
-            if ins.imm_a != 0i64 { return unsupported_reg_func() }
-            let dst = nlocals + stk.len()
-            ops.push(rop(ROP_MEM_SIZE, dst, 0, 0, 0i64))
-            stk.push(RSlot.reg(dst, false))
-        } else if op == OP_GLOBAL_GET {
-            let gidx = ins.imm_a.as(Int)
-            let g_is_v128 = gidx >= raw.num_imported_globals
-                && (gidx - raw.num_imported_globals) < raw.globals.len()
-                && raw.globals[gidx - raw.num_imported_globals].ty.val_ty.kind.match(.V128)
-            let dst = nlocals + stk.len()
-            ops.push(rop(ROP_GLOBAL_GET, dst, 0, 0, ins.imm_a))
-            stk.push(RSlot.reg(dst, g_is_v128))
-        } else if op == OP_GLOBAL_SET {
-            let v_s = pop_rslot(stk)
-            let rv = materialize_rslot(ops, v_s, tmp_a)
-            ops.push(rop(ROP_GLOBAL_SET, 0, rv, 0, ins.imm_a))
-        } else {
-            handled = false
-        }
-        if handled {
-            pc += 1
-            continue
-        }
-
-        // Group 2: WasmGC, Threads, SIMD, Calls, Control Flow
-        handled = true
-        if op == OP_REF_I31 {
-            let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let dst = nlocals + stk.len()
-            ops.push(rop(ROP_REF_I31, dst, ra, 0, 0i64))
-            stk.push(RSlot.reg(dst, false))
-        } else if op == OP_I31_GET_U || op == OP_I31_GET_S {
-            let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let dst = nlocals + stk.len()
-            ops.push(rop(if op == OP_I31_GET_U { ROP_I31_GET_U } else { ROP_I31_GET_S }, dst, ra, 0, 0i64))
-            stk.push(RSlot.reg(dst, false))
-        } else if op == OP_STRUCT_NEW {
-            let tidx = ins.imm_a.as(Int)
-            let fcnt = raw.types[tidx].fields.len()
-            if fcnt == 1 {
-                let f0 = pop_rslot(stk)
-                let r0 = materialize_rslot(ops, f0, tmp_a)
-                let dst = nlocals + stk.len()
-                ops.push(rop(ROP_STRUCT_NEW1, dst, r0, 0, tidx.as(Int64)))
-                stk.push(RSlot.reg(dst, false))
-            } else if fcnt == 2 {
-                let f1 = pop_rslot(stk); let f0 = pop_rslot(stk)
-                let r0 = materialize_rslot(ops, f0, tmp_a)
-                let r1 = materialize_rslot(ops, f1, tmp_b)
-                let dst = nlocals + stk.len()
-                ops.push(rop(ROP_STRUCT_NEW2, dst, r0, r1, tidx.as(Int64)))
-                stk.push(RSlot.reg(dst, false))
-            } else { return unsupported_reg_func() }
-        } else if op == OP_STRUCT_GET {
-            let tidx = ins.imm_a.as(Int)
-            let fidx = ins.imm_b.as(Int)
-            let f_is_v128 = tidx >= 0 && tidx < raw.types.len() && fidx >= 0
-                && fidx < raw.types[tidx].fields.len()
-                && raw.types[tidx].fields[fidx].val_ty.kind.match(.V128)
-            let h_s = pop_rslot(stk)
-            let rh = materialize_rslot(ops, h_s, tmp_a)
-            let dst = nlocals + stk.len()
-            ops.push(rop(ROP_STRUCT_GET, dst, rh, 0, ins.imm_b))
-            stk.push(RSlot.reg(dst, f_is_v128))
-        } else if op == OP_STRUCT_SET {
-            let v_s = pop_rslot(stk); let h_s = pop_rslot(stk)
-            let rh = materialize_rslot(ops, h_s, tmp_a)
-            let rv = materialize_rslot(ops, v_s, tmp_b)
-            ops.push(rop(ROP_STRUCT_SET, 0, rh, rv, ins.imm_b))
-        } else if op == OP_ARRAY_GET {
-            let tidx = ins.imm_a.as(Int)
-            let e_is_v128 = tidx >= 0 && tidx < raw.types.len()
-                && raw.types[tidx].elem_field.val_ty.kind.match(.V128)
-            let i_s = pop_rslot(stk); let h_s = pop_rslot(stk)
-            let rh = materialize_rslot(ops, h_s, tmp_a)
-            let ri = materialize_rslot(ops, i_s, tmp_b)
-            let dst = nlocals + stk.len()
-            ops.push(rop(ROP_ARRAY_GET, dst, rh, ri, 0i64))
-            stk.push(RSlot.reg(dst, e_is_v128))
-        } else if op == OP_ARRAY_SET {
-            let v_s = pop_rslot(stk); let i_s = pop_rslot(stk); let h_s = pop_rslot(stk)
-            let rh = materialize_rslot(ops, h_s, tmp_a)
-            let ri = materialize_rslot(ops, i_s, tmp_b)
-            let rv = materialize_rslot(ops, v_s, tmp_c)
-            ops.push(rop(ROP_ARRAY_SET, 0, rh, ri, rv.as(Int64)))
-        } else if op == OP_ARRAY_LEN {
-            let h_s = pop_rslot(stk)
-            let rh = materialize_rslot(ops, h_s, tmp_a)
-            let dst = nlocals + stk.len()
-            ops.push(rop(ROP_ARRAY_LEN, dst, rh, 0, 0i64))
-            stk.push(RSlot.reg(dst, false))
-        } else if op == OP_I32_ATOMIC_RMW_ADD {
-            if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return unsupported_reg_func() }
-            let v_s = pop_rslot(stk); let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let rv = materialize_rslot(ops, v_s, tmp_b)
-            let dst = nlocals + stk.len()
-            ops.push(rop(ROP_ATOMIC_RMW_ADD, dst, ra, rv, ins.imm_a))
-            stk.push(RSlot.reg(dst, false))
-        } else if op == OP_ATOMIC_NOTIFY {
-            if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return unsupported_reg_func() }
-            let c_s = pop_rslot(stk); let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            discard c_s
-            let dst = nlocals + stk.len()
-            ops.push(rop(ROP_ATOMIC_NOTIFY, dst, ra, 0, ins.imm_a))
-            stk.push(RSlot.reg(dst, false))
-        } else if op == OP_ATOMIC_WAIT32 {
-            // P1-06: Preserve full timeout & wait semantics via stack interpreter (`LinearMemory.atomic_wait`).
-            return unsupported_reg_func()
-        } else if op == OP_I32_ATOMIC_LOAD {
-            if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return unsupported_reg_func() }
-            let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let dst = nlocals + stk.len()
-            ops.push(rop(ROP_ATOMIC_LOAD, dst, ra, 0, ins.imm_a))
-            stk.push(RSlot.reg(dst, false))
-        } else if op == OP_I32_ATOMIC_STORE {
-            if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return unsupported_reg_func() }
-            let v_s = pop_rslot(stk); let a_s = pop_rslot(stk)
-            let ra = materialize_rslot(ops, a_s, tmp_a)
-            let rv = materialize_rslot(ops, v_s, tmp_b)
-            ops.push(rop(ROP_ATOMIC_STORE, 0, ra, rv, ins.imm_a))
-        } else if op == OP_ATOMIC_FENCE {
-            // Sequential consistency satisfied in single-threaded interpreter
-        } else if (op.as(Int)) >= (OP_BASE_FD.as(Int)) && (op.as(Int)) < (OP_BASE_FE.as(Int)) {
-            let sub = (op.as(Int)) - (OP_BASE_FD.as(Int))
-            if sub == 12 {
-                let dst = nlocals + stk.len()
-                ops.push(rop(ROP_V128_CONST, dst, 0, 0, ins.imm_a))
-                stk.push(RSlot.reg(dst, true))
-            } else if sub == 17 {
-                let a_s = pop_rslot(stk)
-                let ra = materialize_rslot(ops, a_s, tmp_a)
-                let dst = nlocals + stk.len()
-                ops.push(rop(ROP_I32X4_SPLAT, dst, ra, 0, 0i64))
-                stk.push(RSlot.reg(dst, true))
-            } else if sub == 27 {
-                let v_s = pop_rslot(stk)
-                let dst = nlocals + stk.len()
-                ops.push(rop(ROP_I32X4_EXTRACT, dst, v_s.reg, 0, ins.imm_a))
-                stk.push(RSlot.reg(dst, false))
-            } else if sub.match(81 | 174 | 142) {
+            OP_F64_ADD | OP_F64_SUB | OP_F64_MUL | OP_F64_DIV => {
                 let b_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+                let ra = materialize_rslot(ops, a_s, tmp_a); let rb = materialize_rslot(ops, b_s, tmp_b)
+                var dst = nlocals + stk.len()
+                var fused_set = 0
+                if pc + 1 < n && (code[pc + 1].op == OP_LOCAL_SET || code[pc + 1].op == OP_LOCAL_TEE) {
+                    let tl = code[pc + 1].imm_a.as(Int)
+                    if !local_is_v128[tl] && !reg_is_aliased(stk, tl) {
+                        dst = tl
+                        fused_set = if code[pc + 1].op == OP_LOCAL_SET { 1 } else { 2 }
+                    }
+                }
+                let ro = match op {
+                    OP_F64_ADD => ROP_F64_ADD
+                    OP_F64_SUB => ROP_F64_SUB
+                    OP_F64_MUL => ROP_F64_MUL
+                    // @allow(wildcard_match: outer match arm restricts op to the 4 f64 arithmetic opcodes)
+                    _ => ROP_F64_DIV
+                }
+                ops.push(rop(ro, dst, ra, rb, 0i64))
+                if fused_set == 0 { stk.push(RSlot.reg(dst, false)) }
+                else if fused_set == 2 {
+                    stk.push(RSlot.reg(dst, false))
+                    pc += 1
+                }
+                else { pc += 1 }
+            }
+            OP_F64_CONVERT_I32_U | OP_F64_CONVERT_I32_S | OP_I32_TRUNC_F64_U | OP_I32_TRUNC_F64_S => {
+                let a_s = pop_rslot(stk); let ra = materialize_rslot(ops, a_s, tmp_a)
                 let dst = nlocals + stk.len()
-                let ro = if sub == 81 { ROP_V128_XOR } else if sub == 174 { ROP_I32X4_ADD } else { ROP_I16X8_ADD }
-                ops.push(rop(ro, dst, a_s.reg, b_s.reg, 0i64))
-                stk.push(RSlot.reg(dst, true))
-            } else if sub.match(0 | 1 | 8 | 92) {
+                let ro = match op {
+                    OP_F64_CONVERT_I32_U => ROP_F64_CONV_I32_U
+                    OP_F64_CONVERT_I32_S => ROP_F64_CONV_I32_S
+                    OP_I32_TRUNC_F64_U => ROP_I32_TRUNC_F64_U
+                    // @allow(wildcard_match: outer match arm restricts op to the 4 f64/i32 conversion opcodes)
+                    _ => ROP_I32_TRUNC_F64_S
+                }
+                ops.push(rop(ro, dst, ra, 0, 0i64))
+                stk.push(RSlot.reg(dst, false))
+            }
+            OP_I32_LOAD | OP_I32_LOAD8_U | OP_I32_LOAD16_S | OP_I64_LOAD | OP_F64_LOAD => {
                 if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return unsupported_reg_func() }
-                let a_s = pop_rslot(stk)
-                let ra = materialize_rslot(ops, a_s, tmp_a)
+                let a_s = pop_rslot(stk); let ra = materialize_rslot(ops, a_s, tmp_a)
                 let dst = nlocals + stk.len()
-                let ro = if sub == 0 { ROP_V128_LOAD } else if sub == 1 { ROP_V128_LOAD8X8_S } else if sub == 8 { ROP_V128_LOAD16_SPLAT } else { ROP_V128_LOAD32_ZERO }
+                let ro = match op {
+                    OP_I32_LOAD => ROP_I32_LOAD
+                    OP_I32_LOAD8_U => ROP_I32_LOAD8_U
+                    OP_I32_LOAD16_S => ROP_I32_LOAD16_S
+                    OP_I64_LOAD => ROP_I64_LOAD
+                    // @allow(wildcard_match: outer match arm restricts op to the 5 scalar load opcodes)
+                    _ => ROP_F64_LOAD
+                }
                 ops.push(rop(ro, dst, ra, 0, ins.imm_a))
-                stk.push(RSlot.reg(dst, true))
-            } else if sub == 11 {
+                stk.push(RSlot.reg(dst, false))
+            }
+            OP_I32_STORE | OP_I32_STORE8 | OP_I32_STORE16 | OP_I64_STORE | OP_F64_STORE => {
                 if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return unsupported_reg_func() }
                 let v_s = pop_rslot(stk); let a_s = pop_rslot(stk)
-                let ra = materialize_rslot(ops, a_s, tmp_a)
-                ops.push(rop(ROP_V128_STORE, 0, ra, v_s.reg, ins.imm_a))
-            } else if sub == 86 {
-                if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return unsupported_reg_func() }
-                let v_s = pop_rslot(stk); let a_s = pop_rslot(stk)
-                let ra = materialize_rslot(ops, a_s, tmp_a)
+                let ra = materialize_rslot(ops, a_s, tmp_a); let rv = materialize_rslot(ops, v_s, tmp_b)
+                let ro = match op {
+                    OP_I32_STORE => ROP_I32_STORE
+                    OP_I32_STORE8 => ROP_I32_STORE8
+                    OP_I32_STORE16 => ROP_I32_STORE16
+                    OP_I64_STORE => ROP_I64_STORE
+                    // @allow(wildcard_match: outer match arm restricts op to the 5 scalar store opcodes)
+                    _ => ROP_F64_STORE
+                }
+                ops.push(rop(ro, 0, ra, rv, ins.imm_a))
+            }
+            OP_MEMORY_FILL => {
+                if ins.imm_a != 0i64 { return unsupported_reg_func() }
+                let l_s = pop_rslot(stk); let v_s = pop_rslot(stk); let d_s = pop_rslot(stk)
+                let rd = materialize_rslot(ops, d_s, tmp_a); let rv = materialize_rslot(ops, v_s, tmp_b); let rl = materialize_rslot(ops, l_s, tmp_c)
+                ops.push(rop(ROP_MEM_FILL, rd, rv, rl, 0i64))
+            }
+            OP_MEMORY_SIZE => {
+                if ins.imm_a != 0i64 { return unsupported_reg_func() }
                 let dst = nlocals + stk.len()
-                let packed = (((ins.aux.as(UInt64)) & 3u64) << 32) | ((ins.imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64)
-                ops.push(rop(ROP_V128_LOAD32_LANE, dst, ra, v_s.reg, packed.wrapping_as(Int64)))
-                stk.push(RSlot.reg(dst, true))
-            } else if sub == 90 {
-                if ((ins.imm_b >> 8) & 0xFFFFFFFFi64) != 0i64 { return unsupported_reg_func() }
-                let v_s = pop_rslot(stk); let a_s = pop_rslot(stk)
-                let ra = materialize_rslot(ops, a_s, tmp_a)
-                let packed = (((ins.aux.as(UInt64)) & 3u64) << 32) | ((ins.imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64)
-                ops.push(rop(ROP_V128_STORE32_LANE, 0, ra, v_s.reg, packed.wrapping_as(Int64)))
-            } else { return unsupported_reg_func() }
-        } else if op == OP_CALL {
-            let fidx = ins.imm_a.as(Int)
-            let c_local = fidx - raw.num_imported_funcs
-            if c_local < 0 || c_local >= funcs.len() { return unsupported_reg_func() }
-            let cft = raw.types[vm.func_type_index(FuncIdx.from(fidx)).raw()].func_ty
-            let cp = cft.params.len()
-            let cr = cft.results.len()
-            if cp > 4 || cr > 1 { return unsupported_reg_func() }
-            if is_reg_inlinable_leaf(vm, c_local) {
-                var a_rev List[RSlot] = []
-                var k = 0
-                while k < cp {
-                    a_rev.push(pop_rslot(stk))
-                    k += 1
-                }
-                var params_ord List[RSlot] = []
-                var r = cp - 1
-                while r >= 0 {
-                    params_ord.push(a_rev[r])
-                    r -= 1
-                }
-                let lcode = funcs[c_local].body.code
-                var li2 = 0
-                while li2 < lcode.len() {
-                    let lins = lcode[li2]
-                    let lop = lins.op
-                    if lop == OP_END || lop == OP_NOP {}
-                    else if lop == OP_LOCAL_GET { stk.push(params_ord[lins.imm_a.as(Int)]) }
-                    else if lop == OP_I32_CONST {
-                        stk.push(RSlot.const_val((lins.imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64))
-                    }
-                    else if lop >= OP_I32_ADD && lop <= OP_I32_ROTR && (lop < 0x6Du16 || lop > 0x70u16) {
-                        let lb = pop_rslot(stk); let la = pop_rslot(stk)
-                        let dst = nlocals + stk.len()
-                        let ra = materialize_rslot(ops, la, tmp_a)
-                        if lb.is_const {
-                            let cv = (lb.cval & 0xFFFFFFFFu64).as(Int64)
-                            if lop == OP_I32_ADD { ops.push(rop(ROP_I32_ADD_IMM, dst, ra, 0, cv)) }
-                            else if lop == OP_I32_SUB { ops.push(rop(ROP_I32_SUB_IMM, dst, ra, 0, cv)) }
-                            else if lop == OP_I32_MUL { ops.push(rop(ROP_I32_MUL_IMM, dst, ra, 0, cv)) }
-                            else if lop == OP_I32_AND { ops.push(rop(ROP_I32_AND_IMM, dst, ra, 0, cv)) }
-                            else if lop == OP_I32_XOR { ops.push(rop(ROP_I32_XOR_IMM, dst, ra, 0, cv)) }
-                            else if lop == OP_I32_SHL { ops.push(rop(ROP_I32_SHL_IMM, dst, ra, 0, cv & 31i64)) }
-                            else if lop == OP_I32_SHR_U { ops.push(rop(ROP_I32_SHR_U_IMM, dst, ra, 0, cv & 31i64)) }
-                            else if lop == OP_I32_ROTL { ops.push(rop(ROP_I32_ROTL_IMM, dst, ra, 0, cv & 31i64)) }
-                            else if lop == OP_I32_ROTR { ops.push(rop(ROP_I32_ROTR_IMM, dst, ra, 0, cv & 31i64)) }
-                            else {
-                                let rb = materialize_rslot(ops, lb, tmp_b)
-                                ops.push(rop(if lop == OP_I32_OR { ROP_I32_OR } else { ROP_I32_SHR_S }, dst, ra, rb, 0i64))
-                            }
-                        } else {
-                            let rb = materialize_rslot(ops, lb, tmp_b)
-                            let ro = match lop {
-                                OP_I32_ADD => ROP_I32_ADD
-                                OP_I32_SUB => ROP_I32_SUB
-                                OP_I32_MUL => ROP_I32_MUL
-                                OP_I32_AND => ROP_I32_AND
-                                OP_I32_OR => ROP_I32_OR
-                                OP_I32_XOR => ROP_I32_XOR
-                                OP_I32_SHL => ROP_I32_SHL
-                                OP_I32_SHR_U => ROP_I32_SHR_U
-                                OP_I32_SHR_S => ROP_I32_SHR_S
-                                OP_I32_ROTL => ROP_I32_ROTL
-                                OP_I32_ROTR => ROP_I32_ROTR
-                                // @allow(wildcard_match: open UInt16 Wasm opcode fails closed to unsupported_reg_func)
-                                _ => return unsupported_reg_func()
-                            }
-                            ops.push(rop(ro, dst, ra, rb, 0i64))
-                        }
-                        stk.push(RSlot.reg(dst, false))
-                    }
-                    li2 += 1
-                }
-            } else {
-                // Direct register call! Materialize args into contiguous slots [arg_base .. arg_base+cp)
-                var a_rev List[RSlot] = []
-                var k = 0
-                while k < cp {
-                    a_rev.push(pop_rslot(stk))
-                    k += 1
-                }
-                let arg_base = nlocals + stk.len()
-                var ai = 0
-                while ai < cp {
-                    let s = a_rev[cp - 1 - ai]
-                    let r = materialize_rslot(ops, s, arg_base + ai)
-                    if r != arg_base + ai {
-                        let mov_op = if s.is_v128 || cft.params[ai].kind.match(.V128) {
-                            ROP_V128_MOV
-                        } else {
-                            ROP_MOV
-                        }
-                        ops.push(rop(mov_op, arg_base + ai, r, 0, 0i64))
-                    }
-                    ai += 1
-                }
-                ops.push(rop(ROP_CALL, arg_base, cp, cr, c_local.as(Int64)))
-                if cr == 1 {
-                    let ret_v128 = cft.results[0].kind.match(.V128)
-                    stk.push(RSlot.reg(arg_base, ret_v128))
-                }
+                ops.push(rop(ROP_MEM_SIZE, dst, 0, 0, 0i64))
+                stk.push(RSlot.reg(dst, false))
             }
-        } else if op == OP_BLOCK || op == OP_LOOP {
-            if ins.imm_a != -1i64 { return unsupported_reg_func() }
-            flush_rstack_all(ops, stk, nlocals)
-            blocks.push(RBlock { opcode = op, start_pc = ops.len(), else_patch = -1, stack_base = stk.len(), end_patches = [], has_else = false })
-        } else if op == OP_IF {
-            if ins.imm_a != -1i64 { return unsupported_reg_func() }
-            let c_s = pop_rslot(stk)
-            flush_rstack_all(ops, stk, nlocals)
-            let rc = materialize_rslot(ops, c_s, tmp_a)
-            let bp = ops.len()
-            ops.push(rop(ROP_BR_IF_ZERO, 0, rc, 0, 0i64))
-            blocks.push(RBlock { opcode = OP_IF, start_pc = ops.len(), else_patch = bp, stack_base = stk.len(), end_patches = [], has_else = false })
-        } else if op == OP_ELSE {
-            flush_rstack_all(ops, stk, nlocals)
-            let bi = blocks.len() - 1
-            let ej = ops.len()
-            ops.push(rop(ROP_JMP, 0, 0, 0, 0i64))
-            let else_start = ops.len()
-            let ep_off = blocks[bi].else_patch
-            ops[ep_off] = RegOp { ..ops[ep_off], imm = else_start.as(Int64) }
-            var ep = blocks[bi].end_patches
-            ep.push(ej)
-            blocks[bi] = RBlock { ..blocks[bi], has_else = true, end_patches = ep }
-            while stk.len() > blocks[bi].stack_base { discard stk.pop() }
-        } else if op == OP_END {
-            flush_rstack_all(ops, stk, nlocals)
-            if let Some(blk) = blocks.pop() {
-                let end_pc = ops.len()
-                if blk.opcode == OP_IF && !blk.has_else && blk.else_patch >= 0 {
-                    ops[blk.else_patch] = RegOp { ..ops[blk.else_patch], imm = end_pc.as(Int64) }
-                }
-                var ei = 0
-                while ei < blk.end_patches.len() {
-                    let p = blk.end_patches[ei]
-                    ops[p] = RegOp { ..ops[p], imm = end_pc.as(Int64) }
-                    ei += 1
-                }
-                if blocks.len() == 0 { break }
+            OP_GLOBAL_GET => {
+                let gidx = ins.imm_a.as(Int)
+                let g_is_v128 = gidx >= raw.num_imported_globals
+                    && (gidx - raw.num_imported_globals) < raw.globals.len()
+                    && raw.globals[gidx - raw.num_imported_globals].ty.val_ty.kind.match(.V128)
+                let dst = nlocals + stk.len()
+                ops.push(rop(ROP_GLOBAL_GET, dst, 0, 0, ins.imm_a))
+                stk.push(RSlot.reg(dst, g_is_v128))
             }
-        } else if op == OP_BR {
-            let depth = ins.imm_a.as(Int)
-            let tidx = blocks.len() - 1 - depth
-            if tidx < 0 || tidx >= blocks.len() || tidx == 0 { return unsupported_reg_func() }
-            if stk.len() != blocks[tidx].stack_base { return unsupported_reg_func() }
-            if pc + 1 < n && code[pc + 1].op != OP_END && code[pc + 1].op != OP_ELSE { return unsupported_reg_func() }
-            flush_rstack_all(ops, stk, nlocals)
-            if blocks[tidx].opcode == OP_LOOP {
-                ops.push(rop(ROP_JMP, 0, 0, 0, blocks[tidx].start_pc.as(Int64)))
-            } else {
-                let p = ops.len()
-                ops.push(rop(ROP_JMP, 0, 0, 0, 0i64))
-                var ep = blocks[tidx].end_patches
-                ep.push(p)
-                blocks[tidx] = RBlock { ..blocks[tidx], end_patches = ep }
+            OP_GLOBAL_SET => {
+                let v_s = pop_rslot(stk); let rv = materialize_rslot(ops, v_s, tmp_a)
+                ops.push(rop(ROP_GLOBAL_SET, 0, rv, 0, ins.imm_a))
             }
-        } else if op == OP_BR_IF {
-            let c_s = pop_rslot(stk)
-            let depth = ins.imm_a.as(Int)
-            let tidx = blocks.len() - 1 - depth
-            if tidx < 0 || tidx >= blocks.len() || tidx == 0 { return unsupported_reg_func() }
-            if stk.len() != blocks[tidx].stack_base { return unsupported_reg_func() }
-            let rc = materialize_rslot(ops, c_s, tmp_a)
-            if blocks[tidx].opcode == OP_LOOP {
-                ops.push(rop(ROP_BR_IF, 0, rc, 0, blocks[tidx].start_pc.as(Int64)))
-            } else {
+            OP_CALL => {
+                if !lower_reg_call_op(vm, ins, nlocals, tmp_a, tmp_b, ops, stk) { return unsupported_reg_func() }
+            }
+            OP_BLOCK | OP_LOOP => {
+                if ins.imm_a != -1i64 { return unsupported_reg_func() }
                 flush_rstack_all(ops, stk, nlocals)
-                let p = ops.len()
-                ops.push(rop(ROP_BR_IF, 0, rc, 0, 0i64))
-                var ep = blocks[tidx].end_patches
-                ep.push(p)
-                blocks[tidx] = RBlock { ..blocks[tidx], end_patches = ep }
+                blocks.push(RBlock { opcode = op, start_pc = ops.len(), else_patch = -1, stack_base = stk.len(), end_patches = [], has_else = false })
             }
-        } else if op == OP_UNREACHABLE {
-            if pc + 1 < n && code[pc + 1].op != OP_END && code[pc + 1].op != OP_ELSE { return unsupported_reg_func() }
-            ops.push(rop(ROP_TRAP, 0, 0, 0, (TrapCode.Unreachable.as(Int)).as(Int64)))
-        } else if op == OP_RETURN {
-            if nresults == 1 && stk.len() > 0 {
-                let rv = pop_rslot(stk)
-                let rr = materialize_rslot(ops, rv, tmp_a)
-                ops.push(rop(ROP_RET, 1, rr, 0, 0i64))
-            } else {
-                ops.push(rop(ROP_RET, 0, 0, 0, 0i64))
+            OP_IF => {
+                if ins.imm_a != -1i64 { return unsupported_reg_func() }
+                let c_s = pop_rslot(stk)
+                flush_rstack_all(ops, stk, nlocals)
+                let rc = materialize_rslot(ops, c_s, tmp_a)
+                let bp = ops.len()
+                ops.push(rop(ROP_BR_IF_ZERO, 0, rc, 0, 0i64))
+                blocks.push(RBlock { opcode = OP_IF, start_pc = ops.len(), else_patch = bp, stack_base = stk.len(), end_patches = [], has_else = false })
             }
-        } else {
-            return unsupported_reg_func()
+            OP_ELSE => {
+                flush_rstack_all(ops, stk, nlocals)
+                let bi = blocks.len() - 1
+                let ej = ops.len()
+                ops.push(rop(ROP_JMP, 0, 0, 0, 0i64))
+                let else_start = ops.len()
+                let ep_off = blocks[bi].else_patch
+                ops[ep_off].imm = else_start.as(Int64)
+                var ep = blocks[bi].end_patches
+                ep.push(ej)
+                blocks[bi].has_else = true
+                blocks[bi].end_patches = ep
+                while stk.len() > blocks[bi].stack_base { discard stk.pop() }
+            }
+            OP_END => {
+                flush_rstack_all(ops, stk, nlocals)
+                if let Some(blk) = blocks.pop() {
+                    let end_pc = ops.len()
+                    if blk.opcode == OP_IF && !blk.has_else && blk.else_patch >= 0 {
+                        ops[blk.else_patch].imm = end_pc.as(Int64)
+                    }
+                    var ei = 0
+                    while ei < blk.end_patches.len() {
+                        ops[blk.end_patches[ei]].imm = end_pc.as(Int64)
+                        ei += 1
+                    }
+                    if blocks.len() == 0 { break }
+                }
+            }
+            OP_BR => {
+                let depth = ins.imm_a.as(Int)
+                let tidx = blocks.len() - 1 - depth
+                if tidx < 0 || tidx >= blocks.len() || tidx == 0 { return unsupported_reg_func() }
+                if stk.len() != blocks[tidx].stack_base { return unsupported_reg_func() }
+                if pc + 1 < n && code[pc + 1].op != OP_END && code[pc + 1].op != OP_ELSE {
+                    return unsupported_reg_func()
+                }
+                flush_rstack_all(ops, stk, nlocals)
+                if blocks[tidx].opcode == OP_LOOP {
+                    ops.push(rop(ROP_JMP, 0, 0, 0, blocks[tidx].start_pc.as(Int64)))
+                } else {
+                    let p = ops.len()
+                    ops.push(rop(ROP_JMP, 0, 0, 0, 0i64))
+                    var ep = blocks[tidx].end_patches
+                    ep.push(p)
+                    blocks[tidx].end_patches = ep
+                }
+            }
+            OP_BR_IF => {
+                let c_s = pop_rslot(stk)
+                let depth = ins.imm_a.as(Int)
+                let tidx = blocks.len() - 1 - depth
+                if tidx < 0 || tidx >= blocks.len() || tidx == 0 { return unsupported_reg_func() }
+                if stk.len() != blocks[tidx].stack_base { return unsupported_reg_func() }
+                let rc = materialize_rslot(ops, c_s, tmp_a)
+                if blocks[tidx].opcode == OP_LOOP {
+                    ops.push(rop(ROP_BR_IF, 0, rc, 0, blocks[tidx].start_pc.as(Int64)))
+                } else {
+                    flush_rstack_all(ops, stk, nlocals)
+                    let p = ops.len()
+                    ops.push(rop(ROP_BR_IF, 0, rc, 0, 0i64))
+                    var ep = blocks[tidx].end_patches
+                    ep.push(p)
+                    blocks[tidx].end_patches = ep
+                }
+            }
+            OP_UNREACHABLE => {
+                if pc + 1 < n && code[pc + 1].op != OP_END && code[pc + 1].op != OP_ELSE {
+                    return unsupported_reg_func()
+                }
+                ops.push(rop(ROP_TRAP, 0, 0, 0, (TrapCode.Unreachable.as(Int)).as(Int64)))
+            }
+            OP_RETURN => {
+                if nresults == 1 && stk.len() > 0 {
+                    let rv = pop_rslot(stk); let rr = materialize_rslot(ops, rv, tmp_a)
+                    ops.push(rop(ROP_RET, 1, rr, 0, 0i64))
+                } else {
+                    ops.push(rop(ROP_RET, 0, 0, 0, 0i64))
+                }
+            }
+            // @allow(wildcard_match: open UInt16 Wasm opcode handles i32 cmp range or fails closed to unsupported_reg_func)
+            _ => {
+                if op >= OP_I32_EQ && op <= OP_I32_GE_U {
+                    let b_s = pop_rslot(stk); let a_s = pop_rslot(stk)
+                    let ra = materialize_rslot(ops, a_s, tmp_a); let rb = materialize_rslot(ops, b_s, tmp_b)
+                    let dst = nlocals + stk.len()
+                    let cc = cmp_op_code(op)
+                    if cc < 0 { return unsupported_reg_func() }
+                    ops.push(rop(ROP_I32_CMP, dst, ra, rb, cc.as(Int64)))
+                    stk.push(RSlot.reg(dst, false))
+                } else {
+                    return unsupported_reg_func()
+                }
+            }
         }
         pc += 1
     }
@@ -1173,6 +1298,8 @@ pure fn gc_copy_one(
         new_words.push(old_words[old_off + k * 2 + 1])
         k += 1
     }
-    new_hdrs.push(GcHeader { ..hdr, data_off = new_woff.wrapping_as(Int32) })
+    var nhdr = hdr
+    nhdr.data_off = new_woff.wrapping_as(Int32)
+    new_hdrs.push(nhdr)
     make_handle(tg, new_slot, gn)
 }

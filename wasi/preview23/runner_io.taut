@@ -1,0 +1,490 @@
+// WASI Preview 2 `wasi:io/streams` input/output stream dispatchers for `ComponentRuntime`.
+// Split into per-operation `impl ComponentRuntime` blocks for fast parallel L0 verification.
+
+import std.os.fs
+import std.os.net
+import std.sync
+import wasmvm.wasm.{WasmError, Value}
+import wasmvm.engine.state.{Instance}
+
+impl ComponentRuntime {
+    fn dispatch_wasi_io_output_write(
+        inout self,
+        fn_name Text,
+        args List[Value],
+        inout inst Instance
+    ) Result[Option[List[Value]], WasmError] {
+        let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
+        let ptr = args[1].lo.wrapping_as(UInt32)
+        let n = (args[2].lo.wrapping_as(UInt32)).as(Int)
+        let retptr = args[3].lo.wrapping_as(UInt32)
+        let chunk = if n > 0 { inst.memories[0].read_slice(ptr.as(UInt64), n, -1)? } else { Bytes.new(0) }
+        if let Some(fsi) = self.handle_idx_of(h, HandleKind.FsOutStream) {
+            let fst = self.file_streams[fsi]
+            let fdesc = self.fs_descs[fst.desc_idx]
+            if fdesc.is_dir {
+                let eh = self.alloc_handle(HandleKind.IoErr, FS_ERR_IS_DIR.as(Int))?
+                discard cm_write_stream_op_failed(inst, retptr, eh)?
+                return Ok(Some([]))
+            }
+            let hfd = fdesc.host_fd.raw()
+            var wr_err = -1
+            if !fdesc.open {
+                wr_err = FS_ERR_BAD_DESC.as(Int)
+            } else if len(chunk) > 0 {
+                if fst.append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) }
+                else { discard fs.lseek_fd(hfd, fst.offset, fs.SEEK_START) }
+                match write_all_host_fd(hfd, chunk) {
+                    Ok(wn) => { self.file_streams[fsi] = { var ru = fst; ru.offset = fst.offset + wn; ru } }
+                    Err(ec) => { wr_err = ec }
+                }
+            }
+            if wr_err >= 0 {
+                let eh = self.alloc_handle(HandleKind.IoErr, wr_err)?
+                discard cm_write_stream_op_failed(inst, retptr, eh)?
+            } else {
+                discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 0u8, -1)?
+            }
+            return Ok(Some([]))
+        }
+        if let Some(tidx) = self.handle_idx_of(h, HandleKind.TcpOutStream) {
+            let ts = self.sockets_tcp[tidx]
+            if ts.fd < 0 || ts.tx_shutdown {
+                discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
+                return Ok(Some([]))
+            }
+            if len(chunk) > 0 {
+                let max_tries = if fn_name == "[method]output-stream.blocking-write-and-flush" { 500 } else { 50 }
+                match write_all_tcp_fd(ts.fd, chunk, max_tries) {
+                    Ok(_) => {}
+                    Err(ec) => {
+                        let eh = self.alloc_handle(HandleKind.IoErr, ec)?
+                        discard cm_write_stream_op_failed(inst, retptr, eh)?
+                        return Ok(Some([]))
+                    }
+                }
+            }
+            discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 0u8, -1)?
+            return Ok(Some([]))
+        }
+        if let Some(bidx) = self.handle_idx_of(h, HandleKind.HttpOutStream) {
+            var b = self.http_bodies[bidx]
+            let next_w = b.written + (len(chunk).as(Int64))
+            if b.has_content_len && next_w > b.expected_len {
+                self.http_bodies[bidx] = {
+                    var ru = b
+                    ru.written = next_w
+                    ru
+                }
+                let eh = self.alloc_handle(HandleKind.IoErr, 1017)?
+                self.set_handle_extra(eh, next_w)
+                discard cm_write_stream_op_failed(inst, retptr, eh)?
+                return Ok(Some([]))
+            }
+            b.buf.append(chunk)
+            b.written = next_w
+            self.http_bodies[bidx] = b
+            discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 0u8, -1)?
+            return Ok(Some([]))
+        }
+        if n > 0 {
+            let ok_w = if h == 3 { self.emit_stderr(chunk) } else { self.emit_stdout(chunk) }
+            if !ok_w {
+                discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
+                return Ok(Some([]))
+            }
+        } else if (h == 2 && self.stdout_closed) || (h == 3 && self.stderr_closed) {
+            discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
+            return Ok(Some([]))
+        }
+        discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 0u8, -1)?
+        Ok(Some([]))
+    }
+}
+
+impl ComponentRuntime {
+    fn dispatch_wasi_io_output_zeroes(
+        inout self,
+        fn_name Text,
+        args List[Value],
+        inout inst Instance
+    ) Result[Option[List[Value]], WasmError] {
+        let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
+        var rem = args[1].lo.wrapping_as(Int)
+        let retptr = args[2].lo.wrapping_as(UInt32)
+        var closed = false
+        var op_err = -1
+        if rem > 4194304 { rem = 4194304 }
+        while rem > 0 {
+            let n = if rem > 65536 { 65536 } else { rem }
+            let zb = Bytes.zeroed(n)
+            if let Some(tidx) = self.handle_idx_of(h, HandleKind.TcpOutStream) {
+                let ts = self.sockets_tcp[tidx]
+                if ts.fd < 0 || ts.tx_shutdown {
+                    closed = true
+                    break
+                }
+                let max_tries = if fn_name == "[method]output-stream.blocking-write-zeroes-and-flush" { 500 } else { 50 }
+                if let Err(ec) = write_all_tcp_fd(ts.fd, zb, max_tries) {
+                    op_err = ec
+                    break
+                }
+            } else if let Some(fsi) = self.handle_idx_of(h, HandleKind.FsOutStream) {
+                let fst = self.file_streams[fsi]
+                let fdesc = self.fs_descs[fst.desc_idx]
+                if !fdesc.open {
+                    op_err = FS_ERR_BAD_DESC.as(Int)
+                    break
+                }
+                let hfd = fdesc.host_fd.raw()
+                if fst.append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) } else { discard fs.lseek_fd(hfd, fst.offset, fs.SEEK_START) }
+                match write_all_host_fd(hfd, zb) {
+                    Ok(wn) => { self.file_streams[fsi] = { var ru = fst; ru.offset = fst.offset + wn; ru } }
+                    Err(ec) => {
+                        op_err = ec
+                        break
+                    }
+                }
+            } else if h == 3 {
+                if !self.emit_stderr(zb) {
+                    closed = true
+                    break
+                }
+            } else {
+                if !self.emit_stdout(zb) {
+                    closed = true
+                    break
+                }
+            }
+            rem -= n
+        }
+        if op_err >= 0 {
+            let eh = self.alloc_handle(HandleKind.IoErr, op_err)?
+            discard cm_write_stream_op_failed(inst, retptr, eh)?
+        } else if closed { discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)? }
+        else { discard inst.memories[0].fill(retptr.as(UInt64), 0u8, 12u64, -1)? }
+        Ok(Some([]))
+    }
+}
+
+impl ComponentRuntime {
+    fn dispatch_wasi_io_output_splice(
+        inout self,
+        fn_name Text,
+        args List[Value],
+        inout inst Instance
+    ) Result[Option[List[Value]], WasmError] {
+        let out_h = (args[0].lo.wrapping_as(UInt32)).as(Int)
+        let in_h = (args[1].lo.wrapping_as(UInt32)).as(Int)
+        let max_len = args[2].lo.wrapping_as(Int)
+        let retptr = args[3].lo.wrapping_as(UInt32)
+        let want = if max_len > 65536 { 65536 } else if max_len < 0 { 0 } else { max_len }
+        var data = Bytes.new(0)
+        var is_closed = false
+        if in_h == 1 {
+            let rem = len(self.config.stdin_buf) - self.stdin_pos
+            if rem <= 0 { is_closed = true } else {
+                let take = if want < rem { want } else { rem }
+                data = cm_bytes_slice(self.config.stdin_buf, self.stdin_pos, self.stdin_pos + take)
+                self.stdin_pos += take
+            }
+        } else if let Some(fsi) = self.handle_idx_of(in_h, HandleKind.FsInStream) {
+            let fst = self.file_streams[fsi]
+            discard fs.lseek_fd(self.fs_descs[fst.desc_idx].host_fd.raw(), fst.offset, fs.SEEK_START)
+            match fs.read_fd(self.fs_descs[fst.desc_idx].host_fd.raw(), want) {
+                Ok(ch) => {
+                    if len(ch) == 0 { is_closed = true } else {
+                        data = ch
+                        self.file_streams[fsi] = {
+                            var ru = fst
+                            ru.offset = fst.offset + len(ch)
+                            ru
+                        }
+                    }
+                }
+                Err(_) => { is_closed = true }
+            }
+        } else if let Some(bidx) = self.handle_idx_of(in_h, HandleKind.HttpInStream) {
+            let b = self.http_bodies[bidx]
+            let rem = len(b.buf) - b.read_pos
+            if rem <= 0 { is_closed = true } else {
+                let take = if want < rem { want } else { rem }
+                data = cm_bytes_slice(b.buf, b.read_pos, b.read_pos + take)
+                self.http_bodies[bidx] = {
+                    var ru = b
+                    ru.read_pos = b.read_pos + take
+                    ru
+                }
+            }
+        } else if let Some(tidx) = self.handle_idx_of(in_h, HandleKind.TcpInStream) {
+            let ts = self.sockets_tcp[tidx]
+            if ts.fd < 0 || ts.rx_shutdown { is_closed = true } else {
+                data = net.raw_read(ts.fd, want)
+                if len(data) == 0 && !net.last_would_block() { is_closed = true }
+            }
+        } else { is_closed = true }
+        if is_closed {
+            discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
+            return Ok(Some([]))
+        }
+        var actual_written = 0
+        if len(data) > 0 {
+            if out_h == 3 {
+                if !self.emit_stderr(data) {
+                    discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
+                    return Ok(Some([]))
+                }
+                actual_written = len(data)
+            } else if out_h == 2 {
+                if !self.emit_stdout(data) {
+                    discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
+                    return Ok(Some([]))
+                }
+                actual_written = len(data)
+            } else if let Some(fsi) = self.handle_idx_of(out_h, HandleKind.FsOutStream) {
+                let fst = self.file_streams[fsi]
+                let fdesc = self.fs_descs[fst.desc_idx]
+                if !fdesc.open || fdesc.is_dir {
+                    let eh = self.alloc_handle(HandleKind.IoErr, if fdesc.is_dir { FS_ERR_IS_DIR.as(Int) } else { FS_ERR_BAD_DESC.as(Int) })?
+                    discard cm_write_stream_op_failed_at(inst, retptr, 16u64, 8u64, eh)?
+                    return Ok(Some([]))
+                }
+                let hfd = fdesc.host_fd.raw()
+                if fst.append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) } else { discard fs.lseek_fd(hfd, fst.offset, fs.SEEK_START) }
+                match write_all_host_fd(hfd, data) {
+                    Ok(wn) => {
+                        self.file_streams[fsi] = {
+                            var ru = fst
+                            ru.offset = fst.offset + wn
+                            ru
+                        }
+                        actual_written = wn
+                    }
+                    Err(ec) => {
+                        let eh = self.alloc_handle(HandleKind.IoErr, ec)?
+                        discard cm_write_stream_op_failed_at(inst, retptr, 16u64, 8u64, eh)?
+                        return Ok(Some([]))
+                    }
+                }
+            } else if let Some(tidx) = self.handle_idx_of(out_h, HandleKind.TcpOutStream) {
+                let ts = self.sockets_tcp[tidx]
+                if ts.fd < 0 || ts.tx_shutdown {
+                    discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
+                    return Ok(Some([]))
+                }
+                let max_tries = if fn_name == "[method]output-stream.blocking-splice" { 500 } else { 50 }
+                match write_all_tcp_fd(ts.fd, data, max_tries) {
+                    Ok(wn) => { actual_written = wn }
+                    Err(ec) => {
+                        let eh = self.alloc_handle(HandleKind.IoErr, ec)?
+                        discard cm_write_stream_op_failed_at(inst, retptr, 16u64, 8u64, eh)?
+                        return Ok(Some([]))
+                    }
+                }
+            } else {
+                if !self.emit_stdout(data) {
+                    discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
+                    return Ok(Some([]))
+                }
+                actual_written = len(data)
+            }
+        }
+        discard inst.memories[0].fill(retptr.as(UInt64), 0u8, 16u64, -1)?
+        discard inst.memories[0].store_u64((retptr.as(UInt64)) + 8u64, 0u64, actual_written.wrapping_as(UInt64), -1)?
+        Ok(Some([]))
+    }
+}
+
+impl ComponentRuntime {
+    fn dispatch_wasi_io_output(
+        inout self,
+        fn_name Text,
+        args List[Value],
+        inout inst Instance
+    ) Result[Option[List[Value]], WasmError] {
+        if fn_name == "[method]output-stream.check-write" {
+            let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
+            let retptr = args[1].lo.wrapping_as(UInt32)
+            if (h == 2 && self.stdout_closed) || (h == 3 && self.stderr_closed) {
+                discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
+                return Ok(Some([]))
+            }
+            if let Some(tidx) = self.handle_idx_of(h, HandleKind.TcpOutStream) {
+                let ts = self.sockets_tcp[tidx]
+                if ts.fd < 0 || ts.tx_shutdown {
+                    discard cm_write_stream_closed(inst, retptr, 16u64, 8u64)?
+                    return Ok(Some([]))
+                }
+            }
+            discard inst.memories[0].fill(retptr.as(UInt64), 0u8, 16u64, -1)?
+            discard inst.memories[0].store_u64((retptr.as(UInt64)) + 8u64, 0u64, 65536u64, -1)?
+            return Ok(Some([]))
+        }
+        if fn_name == "[method]output-stream.write" || fn_name == "[method]output-stream.blocking-write-and-flush" {
+            return self.dispatch_wasi_io_output_write(fn_name, args, inst)
+        }
+        if fn_name == "[method]output-stream.write-zeroes"
+            || fn_name == "[method]output-stream.blocking-write-zeroes-and-flush" {
+            return self.dispatch_wasi_io_output_zeroes(fn_name, args, inst)
+        }
+        if fn_name == "[method]output-stream.blocking-splice" || fn_name == "[method]output-stream.splice" {
+            return self.dispatch_wasi_io_output_splice(fn_name, args, inst)
+        }
+        if fn_name == "[method]output-stream.flush" || fn_name == "[method]output-stream.blocking-flush" {
+            let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
+            let retptr = args[1].lo.wrapping_as(UInt32)
+            if (h == 2 && self.stdout_closed) || (h == 3 && self.stderr_closed) {
+                discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
+                return Ok(Some([]))
+            }
+            if let Some(tidx) = self.handle_idx_of(h, HandleKind.TcpOutStream) {
+                let ts = self.sockets_tcp[tidx]
+                if ts.fd < 0 || ts.tx_shutdown {
+                    discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
+                    return Ok(Some([]))
+                }
+            }
+            discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 0u8, -1)?
+            return Ok(Some([]))
+        }
+        Ok(None)
+    }
+}
+
+impl ComponentRuntime {
+    fn dispatch_wasi_io_input(
+        inout self,
+        fn_name Text,
+        args List[Value],
+        inout inst Instance
+    ) Result[Option[List[Value]], WasmError] {
+        if fn_name == "[method]output-stream.subscribe" || fn_name == "[method]input-stream.subscribe" {
+            let ph = self.alloc_child_pollable((args[0].lo.wrapping_as(UInt32)).as(Int), 0)?
+            return Ok(Some([Value.i32(ph.wrapping_as(Int32))]))
+        }
+        if fn_name != "[method]input-stream.read" && fn_name != "[method]input-stream.blocking-read" {
+            return Ok(None)
+        }
+        let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
+        let max_n = args[1].lo.wrapping_as(Int)
+        let retptr = args[2].lo.wrapping_as(UInt32)
+        if let Some(fsi) = self.handle_idx_of(h, HandleKind.FsInStream) {
+            let fst = self.file_streams[fsi]
+            let fdesc = self.fs_descs[fst.desc_idx]
+            if fdesc.is_dir {
+                let eh = self.alloc_handle(HandleKind.IoErr, FS_ERR_IS_DIR.as(Int))?
+                discard cm_write_stream_op_failed(inst, retptr, eh)?
+                return Ok(Some([]))
+            }
+            let want = if max_n > 65536 { 65536 } else if max_n < 0 { 0 } else { max_n }
+            if want == 0 {
+                discard inst.memories[0].fill(retptr.as(UInt64), 0u8, 12u64, -1)?
+                return Ok(Some([]))
+            }
+            discard fs.lseek_fd(fdesc.host_fd.raw(), fst.offset, fs.SEEK_START)
+            match fs.read_fd(fdesc.host_fd.raw(), want) {
+                Ok(chunk) => {
+                    let got = len(chunk)
+                    if got == 0 {
+                        discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
+                        return Ok(Some([]))
+                    }
+                    self.file_streams[fsi] = {
+                        var ru = fst
+                        ru.offset = fst.offset + got
+                        ru
+                    }
+                    let dp = self.cabi_alloc(inst, 1, got)?
+                    discard inst.memories[0].write_bytes_at(dp.as(UInt64), chunk, 0, got, -1)?
+                    discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 0u8, -1)?
+                    discard inst.memories[0].store_u32((retptr.as(UInt64)) + 4u64, 0u64, dp, -1)?
+                    discard inst.memories[0].store_u32((retptr.as(UInt64)) + 8u64, 0u64, got.wrapping_as(UInt32), -1)?
+                }
+                Err(e) => {
+                    let eh = self.alloc_handle(HandleKind.IoErr, cm_posix_err_to_fs(e).as(Int))?
+                    discard cm_write_stream_op_failed(inst, retptr, eh)?
+                }
+            }
+            return Ok(Some([]))
+        }
+        if let Some(bidx) = self.handle_idx_of(h, HandleKind.HttpInStream) {
+            let b = self.http_bodies[bidx]
+            let rem = len(b.buf) - b.read_pos
+            if rem <= 0 {
+                discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
+                return Ok(Some([]))
+            }
+            let want = if max_n > 65536 { 65536 } else if max_n < 0 { 0 } else { max_n }
+            let take = if want < rem { want } else { rem }
+            let dp = if take > 0 { self.cabi_alloc(inst, 1, take)? } else { 0u32 }
+            if take > 0 { discard inst.memories[0].write_bytes_at(dp.as(UInt64), b.buf, b.read_pos, take, -1)? }
+            self.http_bodies[bidx] = {
+                var ru = b
+                ru.read_pos = b.read_pos + take
+                ru
+            }
+            discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 0u8, -1)?
+            discard inst.memories[0].store_u32((retptr.as(UInt64)) + 4u64, 0u64, dp, -1)?
+            discard inst.memories[0].store_u32((retptr.as(UInt64)) + 8u64, 0u64, take.as(UInt32), -1)?
+            return Ok(Some([]))
+        }
+        if let Some(tidx) = self.handle_idx_of(h, HandleKind.TcpInStream) {
+            let ts = self.sockets_tcp[tidx]
+            if ts.fd < 0 || ts.local_rx_shutdown {
+                discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
+                return Ok(Some([]))
+            }
+            let want = if max_n > 65536 { 65536 } else if max_n < 0 { 0 } else { max_n }
+            if want == 0 {
+                if ts.rx_shutdown { discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)? }
+                else { discard inst.memories[0].fill(retptr.as(UInt64), 0u8, 12u64, -1)? }
+                return Ok(Some([]))
+            }
+            var chunk = net.raw_read(ts.fd, want)
+            if len(chunk) == 0 && net.last_would_block() {
+                if fn_name == "[method]input-stream.blocking-read" {
+                    let max_tries = if ts.rx_shutdown { 5 } else { 50 }
+                    var tries = 0
+                    while tries < max_tries && len(chunk) == 0 && net.last_would_block() {
+                        sync.sleep_ms(1)
+                        chunk = net.raw_read(ts.fd, want)
+                        tries += 1
+                    }
+                }
+                if len(chunk) == 0 && !ts.rx_shutdown && net.last_would_block() {
+                    discard inst.memories[0].fill(retptr.as(UInt64), 0u8, 12u64, -1)?
+                    return Ok(Some([]))
+                }
+            }
+            if len(chunk) == 0 {
+                discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
+                return Ok(Some([]))
+            }
+            let got = len(chunk)
+            let dp = self.cabi_alloc(inst, 1, got)?
+            discard inst.memories[0].write_bytes_at(dp.as(UInt64), chunk, 0, got, -1)?
+            discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 0u8, -1)?
+            discard inst.memories[0].store_u32((retptr.as(UInt64)) + 4u64, 0u64, dp, -1)?
+            discard inst.memories[0].store_u32((retptr.as(UInt64)) + 8u64, 0u64, got.wrapping_as(UInt32), -1)?
+            return Ok(Some([]))
+        }
+        if h == 1 && self.config.stdin_is_dir {
+            let eh = self.alloc_handle(HandleKind.IoErr, FS_ERR_IS_DIR.as(Int))?
+            discard cm_write_stream_op_failed(inst, retptr, eh)?
+            return Ok(Some([]))
+        }
+        let rem = len(self.config.stdin_buf) - self.stdin_pos
+        if rem <= 0 {
+            discard cm_write_stream_closed(inst, retptr, 12u64, 4u64)?
+            return Ok(Some([]))
+        }
+        let take = if max_n < rem { max_n } else { rem }
+        let dp = self.cabi_alloc(inst, 1, take)?
+        discard inst.memories[0].write_bytes_at(dp.as(UInt64), self.config.stdin_buf, self.stdin_pos, take, -1)?
+        self.stdin_pos += take
+        discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 0u8, -1)?
+        discard inst.memories[0].store_u32((retptr.as(UInt64)) + 4u64, 0u64, dp, -1)?
+        discard inst.memories[0].store_u32((retptr.as(UInt64)) + 8u64, 0u64, take.wrapping_as(UInt32), -1)?
+        Ok(Some([]))
+    }
+}

@@ -619,180 +619,34 @@ pure fn compute_call_crossing_mask(
     cross
 }
 
-// Build a frequency-sorted local register plan in 2 compact scans!
-// Leaf functions get up to 17 GPRs (`x8..x12, x7..x4, x20, x22..x28`) + 16 FP/NEON!
-// Non-leaf functions assign call-crossing locals to callee-saved `x20, x22..x28` AND call-free locals to caller-saved `x8..x12` (up to 13 GPRs)!
-pure fn build_local_plan(
+pure fn plan_assign_local_regs(
     vm ValidatedModule,
     vf ValidatedFunc,
-    nparams Int,
-    param_types List[ValType],
+    nlocals Int,
+    clen Int,
+    is_leaf Bool,
     mem0_guarded Bool,
-    allow_inline Bool
-) LocalPlan {
-    let raw = vm.raw()
-    let funcs = vm.funcs()
-    let nlocals = nparams + vf.body.local_types.len()
-    let code = vf.body.code
-    var is_leaf = true
-    var has_loops = false
-    var has_v128 = false
-    let nres = raw.types[vf.body.type_idx.raw()].func_ty.results.len()
-    var has_multival_blk = nres >= 2
-    var has_inlined_leaf = false
-
-    // Classify every local (0=GPR, 1=f64, 2=v128, 3=f32) and initialize frequency + static bitmask arrays
-    var val_class List[Int] = []
-    var local_nonnull List[Bool] = []
-    var freq List[Int] = []
-    var local_const_mask List[Int] = []
+    allow_inline Bool,
+    val_class List[Int],
+    freq List[Int],
+    gpr_pool List[Int],
+    fp_pool List[Int],
+    inout hw_reg List[Int],
+    inout max_stk_regs Int,
+) (Int, Int) {
+    var has_fp_local = false
     var i = 0
     while i < nlocals {
-        let vt = if i < nparams {
-            param_types[i]
-        } else {
-            vf.body.local_types[i - nparams]
-        }
-        let vk = vt.kind
-        let vc = if vk.match(.F64) { 1 }
-        else if vk.match(.V128) {
-            has_v128 = true
-            2
-        }
-        else if vk.match(.F32) { 3 }
-        else { 0 }
-        val_class.push(vc)
-        local_nonnull.push(vk.match(.Ref) && !vt.ref_ty.nullable)
-        freq.push(if i < nparams { 2 } else { 0 })
-        local_const_mask.push(-2)
-        i += 1
-    }
-
-    // Pass 1 (unified): scan `is_leaf`, `has_v128`, `has_multival_blk`, exponential loop-weighted `freq`, & `local_const_mask`!
-    var blk_is_loop List[Bool] = []
-    var loop_d = 0
-    var loop_w = 1
-    var ci = 0
-    let clen = code.len()
-    while ci < clen {
-        let op = code[ci].op
-        if op == OP_LOOP {
-            has_loops = true
-            blk_is_loop.push(true)
-            loop_d += 1
-            loop_w = if loop_d == 1 { 16 } else if loop_d == 2 { 256 } else if loop_d == 3 { 4096 } else { 65536 }
-            if code[ci].imm_a >= 0i64 { has_multival_blk = true }
-        } else if op == OP_BLOCK || op == OP_IF {
-            blk_is_loop.push(false)
-            if code[ci].imm_a >= 0i64 { has_multival_blk = true }
-        } else if op == OP_END {
-            if let Some(was_l) = blk_is_loop.pop() {
-                if was_l && loop_d > 0 {
-                    loop_d -= 1
-                    loop_w = if loop_d == 0 { 1 } else if loop_d == 1 { 16 } else if loop_d == 2 { 256 } else if loop_d == 3 { 4096 } else { 65536 }
-                }
-            }
-        } else if op == OP_LOCAL_GET {
-            let lidx = code[ci].imm_a.as(Int)
-            if lidx >= 0 && lidx < nlocals {
-                freq[lidx] = freq[lidx] + loop_w
-            }
-        } else if op == OP_LOCAL_SET || op == OP_LOCAL_TEE {
-            let lidx = code[ci].imm_a.as(Int)
-            if lidx >= 0 && lidx < nlocals {
-                freq[lidx] = freq[lidx] + loop_w
-                if lidx >= nparams && val_class[lidx] == 0 {
-                    if ci >= 2 && code[ci - 1].op == OP_I32_AND && code[ci - 2].op == OP_I32_CONST {
-                        let mv = ((code[ci - 2].imm_a.wrapping_as(UInt64)).wrapping_as(UInt32)).as(Int)
-                        if mv >= 0 && low_bitmask_imms(mv) >= 0 {
-                            if local_const_mask[lidx] == -2 { local_const_mask[lidx] = mv }
-                            else if local_const_mask[lidx] != mv { local_const_mask[lidx] = -1 }
-                        } else { local_const_mask[lidx] = -1 }
-                    } else { local_const_mask[lidx] = -1 }
-                }
-            }
-        } else if op == OP_CALL {
-            let c_local = (code[ci].imm_a.as(Int)) - raw.num_imported_funcs
-            if allow_inline && is_inlinable_leaf(vm, c_local, mem0_guarded) {
-                has_inlined_leaf = true
-            } else {
-                is_leaf = false
-            }
-        } else if is_call_clobber_op(vm, op, code[ci].imm_a, mem0_guarded, allow_inline) {
-            is_leaf = false
-        } else if (op.as(Int)) >= (OP_BASE_FD.as(Int)) && (op.as(Int)) < (OP_BASE_FE.as(Int)) {
-            has_v128 = true
-        }
-        ci += 1
-    }
-    var lmi = 0
-    while lmi < nlocals {
-        if local_const_mask[lmi] < 0 { local_const_mask[lmi] = -1 }
-        lmi += 1
-    }
-
-    // Build pool of available GPR local registers:
-    // Leaf functions get up to 20 hardware GPRs (`x8..x12`, `x7..x3`, `x20`, `x22..x30`) + 16 FP/NEON!
-    // Put zero-prologue-cost caller-saved regs (`x8..x12`, non-clashing `x7..x5`) first, then callee-saved (`x20, x22..x30`),
-    // and deep-borrow / param-overlapping regs (`x7..x3`) last so compact leaves stay 0-clash & wide-stack!
-    var gpr_pool List[Int] = []
-    var max_stk_regs = 12
-    if is_leaf {
-        gpr_pool.push(8); gpr_pool.push(9); gpr_pool.push(10); gpr_pool.push(11); gpr_pool.push(12)
-        max_stk_regs = 8
-        let ms = vf.max_stack.as(Int)
-        if (ms <= 7 || (has_loops && nlocals > 15)) && nparams <= 7 { gpr_pool.push(7) }
-        if (ms <= 6 || (has_loops && nlocals > 16)) && nparams <= 6 { gpr_pool.push(6) }
-        if (ms <= 5 || (has_loops && nlocals > 17)) && nparams <= 5 { gpr_pool.push(5) }
-        if (ms <= 4) && nparams <= 4 { gpr_pool.push(4) }
-    }
-    if mem0_guarded { gpr_pool.push(20) }
-    gpr_pool.push(22); gpr_pool.push(23); gpr_pool.push(24); gpr_pool.push(25)
-    gpr_pool.push(26); gpr_pool.push(27); gpr_pool.push(28)
-    if is_leaf {
-        // `save_fp_lr == false` in leaves, so `x29` & `x30` are free GPRs saved/restored via `used_cs_regs`!
-        gpr_pool.push(29); gpr_pool.push(30)
-        // Loop-heavy high-pressure leaves (e.g. CoreMark matrix 23 locals) unlock `x7..x3`
-        // (straight-line deep-stack leaves like BLAKE3 keep `max_stk_regs = ms` so operand-stack vspills stay 0!).
-        if has_loops {
-            if nlocals > 15 && nparams > 7 { gpr_pool.push(7) }
-            if nlocals > 16 && nparams > 6 { gpr_pool.push(6) }
-            if nlocals > 17 && nparams > 5 { gpr_pool.push(5) }
-            if nlocals > 18 && !((vf.max_stack.as(Int)) <= 4 && nparams <= 4) { gpr_pool.push(4) }
-            if nlocals > 19 { gpr_pool.push(3) }
-        }
-    }
-
-    // Build pool of available FP/NEON local registers (`v16..v31` -> zero callee-save overhead;
-    // in leaf funcs all FP/NEON locals are eligible; in non-leaf funcs, call-free FP/NEON locals are eligible!)
-    var fp_pool List[Int] = []
-    var vr = 16
-    while vr <= 31 {
-        fp_pool.push(vr)
-        vr += 1
-    }
-
-    var hw_reg List[Int] = []
-    var spill_off List[Int] = []
-    var has_fp_local = false
-    i = 0
-    while i < nlocals {
-        hw_reg.push(-1)
-        spill_off.push(0)
         if val_class[i] > 0 { has_fp_local = true }
         i += 1
     }
 
     var cross_mask = 0xFFFFFFFFFFFFFFFFu64
     var has_cross_mask = false
-    // For non-leaf functions with > 8 locals: assign call-free locals to caller-saved `x8..x12` FIRST (0 callee-save spills!),
-    // then assign remaining (and call-crossing) locals to callee-saved `x20, x22..x28`!
     var g_used = 0
     if !is_leaf && nlocals > 8 && nlocals <= 64 && clen <= 4000 {
         cross_mask = compute_call_crossing_mask(vm, vf, nlocals, mem0_guarded, allow_inline)
         has_cross_mask = true
-        var cs_used = 0
-        // Step 1: Give caller-saved `x8..x12` to hottest call-free GPR locals!
         var caller_pool List[Int] = [8, 9, 10, 11, 12]
         var cr_used = 0
         while cr_used < caller_pool.len() {
@@ -811,10 +665,8 @@ pure fn build_local_plan(
             hw_reg[best] = caller_pool[cr_used]
             cr_used += 1
         }
-        if cr_used > 0 {
-            max_stk_regs = 8
-        }
-        // Step 2: Give callee-saved `gpr_pool` (`x20, x22..x28`) to hottest remaining GPR locals!
+        if cr_used > 0 { max_stk_regs = 8 }
+        var cs_used = 0
         while cs_used < gpr_pool.len() {
             var best = -1
             var best_f = -1
@@ -832,7 +684,6 @@ pure fn build_local_plan(
         }
         g_used = cs_used
     } else {
-        // Greedy frequency-ordered assignment for GPR locals
         while g_used < gpr_pool.len() {
             var best = -1
             var best_f = -1
@@ -850,8 +701,6 @@ pure fn build_local_plan(
         }
     }
 
-    // Greedy frequency-ordered assignment for FP/NEON locals (`f32`, `f64`, `v128`).
-    // Non-leaf functions assign call-free FP/NEON locals to caller-saved `v16..v31` (0 callee-save overhead!).
     if !is_leaf && has_fp_local && !has_cross_mask && nlocals <= 64 && clen <= 4000 {
         cross_mask = compute_call_crossing_mask(vm, vf, nlocals, mem0_guarded, allow_inline)
         has_cross_mask = true
@@ -875,332 +724,143 @@ pure fn build_local_plan(
             f_used += 1
         }
     }
+    (g_used, f_used)
+}
 
-    // Pass 2 (unified): Hoist loop-invariant `i32.const`, large linear-memory offsets (`> 4095`), immutable globals, `v128.const`, & `f64.const` in ONE scan!
-    var hoisted_vals List[UInt32] = []
-    var hoisted_regs List[Int] = []
-    var hoisted_moffs List[UInt64] = []
-    var hoisted_moff_regs List[Int] = []
-    var cand_moffs List[UInt64] = []
-    var cand_moff_cnt List[Int] = []
-    var hoisted_globals List[Int] = []
-    var hoisted_global_regs List[Int] = []
-    var hoisted_global_nonnull List[Bool] = []
-    var hoisted_global_len_regs List[Int] = []
-    var hoisted_global_data_regs List[Int] = []
-    var hoisted_global_e0_regs List[Int] = []
-    var hoisted_global_e1_regs List[Int] = []
-    var hoisted_v128_idx List[Int] = []
-    var hoisted_v128_regs List[Int] = []
-    var hoisted_f64_vals List[UInt64] = []
-    var hoisted_f64_regs List[Int] = []
-    let op_vconst = ((OP_BASE_FD.as(Int)) + 12).as(UInt16)
+// Build a frequency-sorted local register plan in 2 compact scans!
+// Leaf functions get up to 17 GPRs (`x8..x12, x7..x4, x20, x22..x28`) + 16 FP/NEON!
+// Non-leaf functions assign call-crossing locals to callee-saved `x20, x22..x28` AND call-free locals to caller-saved `x8..x12` (up to 13 GPRs)!
+pure fn build_local_plan(
+    vm ValidatedModule,
+    vf ValidatedFunc,
+    nparams Int,
+    param_types List[ValType],
+    mem0_guarded Bool,
+    allow_inline Bool
+) LocalPlan {
+    let raw = vm.raw()
+    let nlocals = nparams + vf.body.local_types.len()
+    let clen = vf.body.code.len()
+    let nres = raw.types[vf.body.type_idx.raw()].func_ty.results.len()
+    let scan = plan_scan_func_metrics(vm, vf, nparams, param_types, mem0_guarded, allow_inline)
+    let is_leaf = scan.is_leaf
+    let has_loops = scan.has_loops
+    let has_v128 = scan.has_v128
+    let has_multival_blk = scan.has_multival_blk
+    let has_inlined_leaf = scan.has_inlined_leaf
+    let val_class = scan.val_class
+    let local_nonnull = scan.local_nonnull
+    let freq = scan.freq
+    let local_const_mask = scan.local_const_mask
 
-    if g_used < gpr_pool.len() || f_used < fp_pool.len() {
-        var hc_blk List[Bool] = []
-        var loop_depth = 0
-        var hi = 0
-        while hi < clen && (g_used < gpr_pool.len() || f_used < fp_pool.len()) {
-            let cop = code[hi].op
-            if cop == OP_LOOP {
-                hc_blk.push(true)
-                loop_depth += 1
-            }
-            else if cop == OP_BLOCK || cop == OP_IF { hc_blk.push(false) }
-            else if cop == OP_END {
-                if let Some(was_l) = hc_blk.pop() {
-                    if was_l && loop_depth > 0 { loop_depth -= 1 }
-                }
-            } else if g_used < gpr_pool.len() && mem0_guarded && cop >= OP_I32_LOAD && cop <= OP_I64_STORE32 {
-                let mo = code[hi].imm_a.wrapping_as(UInt64)
-                if mo > 4095u64 && mo <= 0xFFFFFFFFu64 {
-                    let midx = ((code[hi].imm_b >> 8) & 0xFFFFFFFFi64).as(Int)
-                    if midx == 0 {
-                        var already = false
-                        var mi = 0
-                        while mi < hoisted_moffs.len() {
-                            if hoisted_moffs[mi] == mo {
-                                already = true
-                                break
-                            }
-                            mi += 1
-                        }
-                        if !already {
-                            if loop_depth > 0 {
-                                hoisted_moffs.push(mo)
-                                hoisted_moff_regs.push(gpr_pool[g_used])
-                                g_used += 1
-                            } else {
-                                var cidx = -1
-                                var ci_m = 0
-                                while ci_m < cand_moffs.len() {
-                                    if cand_moffs[ci_m] == mo {
-                                        cidx = ci_m
-                                        break
-                                    }
-                                    ci_m += 1
-                                }
-                                if cidx < 0 {
-                                    cand_moffs.push(mo)
-                                    cand_moff_cnt.push(1)
-                                } else {
-                                    cand_moff_cnt[cidx] = cand_moff_cnt[cidx] + 1
-                                    if cand_moff_cnt[cidx] >= 2 {
-                                        hoisted_moffs.push(mo)
-                                        hoisted_moff_regs.push(gpr_pool[g_used])
-                                        g_used += 1
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if loop_depth > 0 && g_used < gpr_pool.len() && cop == OP_I32_CONST {
-                let cv = (code[hi].imm_a.wrapping_as(UInt64)).wrapping_as(UInt32)
-                let ci_val = cv.as(Int)
-                let nxt = if hi + 1 < clen { code[hi + 1].op } else { OP_NOP }
-                let is_neg_imm12 = ci_val >= 4294963201
-                    && (nxt == OP_I32_ADD || nxt == OP_I32_SUB || (nxt >= OP_I32_EQ && nxt <= OP_I32_GE_U))
-                let (bm_r, _) = encode_bitmask32(cv)
-                let is_bitmask_op = bm_r >= 0 && (nxt.match(OP_I32_AND | OP_I32_OR | OP_I32_XOR))
-                let is_mul_const = nxt == OP_I32_MUL && ci_val > 2 && ci_val != 3 && ci_val != 4 && ci_val != 5
-                    && ci_val != 8 && ci_val != 9 && ci_val != 10 && ci_val != 16 && ci_val != 17
-                let is_atomic_rhs = nxt.match(OP_I32_ATOMIC_RMW_ADD | OP_I32_ATOMIC_RMW_OR | OP_I32_ATOMIC_RMW_XOR |
-                    OP_I32_ATOMIC_RMW_SUB | OP_I32_ATOMIC_RMW_AND | OP_I32_ATOMIC_RMW_XCHG)
-                var is_select_const = false
-                if ci_val != 0 {
-                    var sk_i = 1
-                    while sk_i <= 6 && hi + sk_i < clen {
-                        let sop = code[hi + sk_i].op
-                        if sop == OP_SELECT || sop == OP_SELECT_T {
-                            is_select_const = true
-                            break
-                        }
-                        if sop.match(OP_LOOP | OP_BLOCK | OP_END | OP_BR | OP_BR_IF) {
-                            break
-                        }
-                        sk_i += 1
-                    }
-                }
-                if ((ci_val > 4095 && !is_neg_imm12 && !is_bitmask_op) || is_mul_const || is_atomic_rhs || is_select_const) {
-                    var seen = false
-                    var si = 0
-                    while si < hoisted_vals.len() {
-                        if hoisted_vals[si] == cv {
-                            seen = true
-                            break
-                        }
-                        si += 1
-                    }
-                    if !seen {
-                        hoisted_vals.push(cv)
-                        hoisted_regs.push(gpr_pool[g_used])
-                        g_used += 1
-                    }
-                }
-            } else if g_used < gpr_pool.len() && cop == OP_CALL {
-                let c_local = (code[hi].imm_a.as(Int)) - raw.num_imported_funcs
-                if allow_inline && is_inlinable_leaf(vm, c_local, mem0_guarded) {
-                    let lcode = funcs[c_local].body.code
-                    var li_c = 0
-                    while li_c < lcode.len() && g_used < gpr_pool.len() {
-                        let lop = lcode[li_c].op
-                        if loop_depth > 0 && lop == OP_I32_CONST {
-                            let cv = (lcode[li_c].imm_a.wrapping_as(UInt64)).wrapping_as(UInt32)
-                            let ci_val = cv.as(Int)
-                            let (bm_r, _) = encode_bitmask32(cv)
-                            if ci_val > 4095 && bm_r < 0 && ci_val < 4294963201 {
-                                var seen = false
-                                var si = 0
-                                while si < hoisted_vals.len() {
-                                    if hoisted_vals[si] == cv {
-                                        seen = true
-                                        break
-                                    }
-                                    si += 1
-                                }
-                                if !seen {
-                                    hoisted_vals.push(cv)
-                                    hoisted_regs.push(gpr_pool[g_used])
-                                    g_used += 1
-                                }
-                            }
-                        } else if mem0_guarded && lop >= OP_I32_LOAD && lop <= OP_I64_LOAD32_U {
-                            let mo = lcode[li_c].imm_a.wrapping_as(UInt64)
-                            if mo > 4095u64 && mo <= 0xFFFFFFFFu64 {
-                                var already = false
-                                var mi = 0
-                                while mi < hoisted_moffs.len() {
-                                    if hoisted_moffs[mi] == mo {
-                                        already = true
-                                        break
-                                    }
-                                    mi += 1
-                                }
-                                if !already {
-                                    hoisted_moffs.push(mo)
-                                    hoisted_moff_regs.push(gpr_pool[g_used])
-                                    g_used += 1
-                                }
-                            }
-                        }
-                        li_c += 1
-                    }
-                }
-            } else if loop_depth > 0 && g_used < gpr_pool.len() && cop == OP_GLOBAL_GET {
-                let gidx = code[hi].imm_a.as(Int)
-                let lg = gidx - raw.num_imported_globals
-                if lg >= 0 && lg < raw.globals.len() && !raw.globals[lg].ty.mutable {
-                    let gvt = raw.globals[lg].ty.val_ty
-                    if !gvt.kind.match(.F32) && !gvt.kind.match(.F64)
-                        && !gvt.kind.match(.V128) {
-                        var seen = false
-                        var si = 0
-                        while si < hoisted_globals.len() {
-                            if hoisted_globals[si] == gidx {
-                                seen = true
-                                break
-                            }
-                            si += 1
-                        }
-                        if !seen {
-                            let is_nn = gvt.kind.match(.Ref) && !gvt.ref_ty.nullable
-                            let gti = gvt.ref_ty.heap.type_idx.raw()
-                            let is_arr = is_nn && gti >= 0
-                                && gti < raw.types.len()
-                                && raw.types[gti].comp_kind.match(.Array)
-                            let is_imm_arr = is_arr && !raw.types[gti].elem_field.mutable
-                            hoisted_globals.push(gidx)
-                            hoisted_global_regs.push(gpr_pool[g_used])
-                            hoisted_global_nonnull.push(is_nn)
-                            g_used += 1
-                            if is_arr && g_used + 1 < gpr_pool.len() {
-                                hoisted_global_len_regs.push(gpr_pool[g_used])
-                                hoisted_global_data_regs.push(gpr_pool[g_used + 1])
-                                g_used += 2
-                            } else {
-                                hoisted_global_len_regs.push(-1)
-                                hoisted_global_data_regs.push(-1)
-                            }
-                            if is_imm_arr && g_used + 1 < gpr_pool.len() {
-                                hoisted_global_e0_regs.push(gpr_pool[g_used])
-                                hoisted_global_e1_regs.push(gpr_pool[g_used + 1])
-                                g_used += 2
-                            } else {
-                                hoisted_global_e0_regs.push(-1)
-                                hoisted_global_e1_regs.push(-1)
-                            }
-                        }
-                    }
-                }
-            } else if loop_depth > 0 && f_used < fp_pool.len() && cop == op_vconst {
-                let vidx = code[hi].imm_a.as(Int)
-                var seen = false
-                var si = 0
-                while si < hoisted_v128_idx.len() {
-                    if hoisted_v128_idx[si] == vidx {
-                        seen = true
-                        break
-                    }
-                    si += 1
-                }
-                if !seen {
-                    hoisted_v128_idx.push(vidx)
-                    hoisted_v128_regs.push(fp_pool[f_used])
-                    f_used += 1
-                }
-            } else if loop_depth > 0 && f_used < fp_pool.len() && cop == OP_F64_CONST {
-                let fv = code[hi].imm_a.wrapping_as(UInt64)
-                var seen = false
-                var si = 0
-                while si < hoisted_f64_vals.len() {
-                    if hoisted_f64_vals[si] == fv {
-                        seen = true
-                        break
-                    }
-                    si += 1
-                }
-                if !seen {
-                    hoisted_f64_vals.push(fv)
-                    hoisted_f64_regs.push(fp_pool[f_used])
-                    f_used += 1
-                }
-            }
-            hi += 1
+    // Build pool of available GPR local registers
+    var gpr_pool List[Int] = []
+    var max_stk_regs = 12
+    if is_leaf {
+        gpr_pool.push(8); gpr_pool.push(9); gpr_pool.push(10); gpr_pool.push(11); gpr_pool.push(12)
+        max_stk_regs = 8
+        let ms = vf.max_stack.as(Int)
+        if (ms <= 7 || (has_loops && nlocals > 15)) && nparams <= 7 { gpr_pool.push(7) }
+        if (ms <= 6 || (has_loops && nlocals > 16)) && nparams <= 6 { gpr_pool.push(6) }
+        if (ms <= 5 || (has_loops && nlocals > 17)) && nparams <= 5 { gpr_pool.push(5) }
+        if (ms <= 4) && nparams <= 4 { gpr_pool.push(4) }
+    }
+    if mem0_guarded { gpr_pool.push(20) }
+    gpr_pool.push(22); gpr_pool.push(23); gpr_pool.push(24); gpr_pool.push(25)
+    gpr_pool.push(26); gpr_pool.push(27); gpr_pool.push(28)
+    if is_leaf {
+        gpr_pool.push(29); gpr_pool.push(30)
+        if has_loops {
+            if nlocals > 15 && nparams > 7 { gpr_pool.push(7) }
+            if nlocals > 16 && nparams > 6 { gpr_pool.push(6) }
+            if nlocals > 17 && nparams > 5 { gpr_pool.push(5) }
+            if nlocals > 18 && !((vf.max_stack.as(Int)) <= 4 && nparams <= 4) { gpr_pool.push(4) }
+            if nlocals > 19 { gpr_pool.push(3) }
         }
     }
 
-    // Exact tight `max_stk_regs` for leaf functions: never overlaps any assigned local or hoisted GPR!
+    var fp_pool List[Int] = []
+    var vr = 16
+    while vr <= 31 {
+        fp_pool.push(vr)
+        vr += 1
+    }
+
+    var hw_reg = List.filled(nlocals, -1)
+    var spill_off = List.filled(nlocals, 0)
+    let (g_used, f_used) = plan_assign_local_regs(
+        vm, vf, nlocals, clen, is_leaf, mem0_guarded, allow_inline,
+        val_class, freq, gpr_pool, fp_pool, hw_reg, max_stk_regs
+    )
+
+    let hr = plan_hoist_invariants(vm, vf, mem0_guarded, allow_inline, gpr_pool, fp_pool, g_used, f_used)
+
     if is_leaf {
         max_stk_regs = 8
         var mri = 0
         while mri < nlocals {
-            if val_class[mri] == 0 && hw_reg[mri] >= 0 && hw_reg[mri] < max_stk_regs {
-                max_stk_regs = hw_reg[mri]
+            if val_class[mri] == 0 && hw_reg[mri] >= 0 && hw_reg[mri] < max_stk_regs { max_stk_regs = hw_reg[mri] }
+            mri += 1
+        }
+        mri = 0
+        while mri < hr.hoisted_regs.len() {
+            if hr.hoisted_regs[mri] >= 0 && hr.hoisted_regs[mri] < max_stk_regs { max_stk_regs = hr.hoisted_regs[mri] }
+            mri += 1
+        }
+        mri = 0
+        while mri < hr.hoisted_moff_regs.len() {
+            if hr.hoisted_moff_regs[mri] >= 0 && hr.hoisted_moff_regs[mri] < max_stk_regs {
+                max_stk_regs = hr.hoisted_moff_regs[mri]
             }
             mri += 1
         }
         mri = 0
-        while mri < hoisted_regs.len() {
-            if hoisted_regs[mri] >= 0 && hoisted_regs[mri] < max_stk_regs { max_stk_regs = hoisted_regs[mri] }
-            mri += 1
-        }
-        mri = 0
-        while mri < hoisted_moff_regs.len() {
-            if hoisted_moff_regs[mri] >= 0 && hoisted_moff_regs[mri] < max_stk_regs {
-                max_stk_regs = hoisted_moff_regs[mri]
+        while mri < hr.hoisted_global_regs.len() {
+            if hr.hoisted_global_regs[mri] >= 0 && hr.hoisted_global_regs[mri] < max_stk_regs {
+                max_stk_regs = hr.hoisted_global_regs[mri]
             }
-            mri += 1
-        }
-        mri = 0
-        while mri < hoisted_global_regs.len() {
-            if hoisted_global_regs[mri] >= 0 && hoisted_global_regs[mri] < max_stk_regs {
-                max_stk_regs = hoisted_global_regs[mri]
+            if hr.hoisted_global_len_regs[mri] >= 0 && hr.hoisted_global_len_regs[mri] < max_stk_regs {
+                max_stk_regs = hr.hoisted_global_len_regs[mri]
             }
-            if hoisted_global_len_regs[mri] >= 0 && hoisted_global_len_regs[mri] < max_stk_regs {
-                max_stk_regs = hoisted_global_len_regs[mri]
+            if hr.hoisted_global_data_regs[mri] >= 0 && hr.hoisted_global_data_regs[mri] < max_stk_regs {
+                max_stk_regs = hr.hoisted_global_data_regs[mri]
             }
-            if hoisted_global_data_regs[mri] >= 0 && hoisted_global_data_regs[mri] < max_stk_regs {
-                max_stk_regs = hoisted_global_data_regs[mri]
+            if hr.hoisted_global_e0_regs[mri] >= 0 && hr.hoisted_global_e0_regs[mri] < max_stk_regs {
+                max_stk_regs = hr.hoisted_global_e0_regs[mri]
             }
-            if hoisted_global_e0_regs[mri] >= 0 && hoisted_global_e0_regs[mri] < max_stk_regs {
-                max_stk_regs = hoisted_global_e0_regs[mri]
-            }
-            if hoisted_global_e1_regs[mri] >= 0 && hoisted_global_e1_regs[mri] < max_stk_regs {
-                max_stk_regs = hoisted_global_e1_regs[mri]
+            if hr.hoisted_global_e1_regs[mri] >= 0 && hr.hoisted_global_e1_regs[mri] < max_stk_regs {
+                max_stk_regs = hr.hoisted_global_e1_regs[mri]
             }
             mri += 1
         }
     }
 
-    // Collect the exact minimal set of callee-saved GPRs (`x20, x22..x30`) actually touched!
     var used_cs_regs List[Int] = []
-    i = 0
+    var i = 0
     while i < nlocals {
         if val_class[i] == 0 && hw_reg[i] >= 0 { push_unique_cs_reg(used_cs_regs, hw_reg[i]) }
         i += 1
     }
     i = 0
-    while i < hoisted_regs.len() {
-        push_unique_cs_reg(used_cs_regs, hoisted_regs[i])
+    while i < hr.hoisted_regs.len() {
+        push_unique_cs_reg(used_cs_regs, hr.hoisted_regs[i])
         i += 1
     }
     i = 0
-    while i < hoisted_moff_regs.len() {
-        push_unique_cs_reg(used_cs_regs, hoisted_moff_regs[i])
+    while i < hr.hoisted_moff_regs.len() {
+        push_unique_cs_reg(used_cs_regs, hr.hoisted_moff_regs[i])
         i += 1
     }
     i = 0
-    while i < hoisted_global_regs.len() {
-        push_unique_cs_reg(used_cs_regs, hoisted_global_regs[i])
-        push_unique_cs_reg(used_cs_regs, hoisted_global_len_regs[i])
-        push_unique_cs_reg(used_cs_regs, hoisted_global_data_regs[i])
-        push_unique_cs_reg(used_cs_regs, hoisted_global_e0_regs[i])
-        push_unique_cs_reg(used_cs_regs, hoisted_global_e1_regs[i])
+    while i < hr.hoisted_global_regs.len() {
+        push_unique_cs_reg(used_cs_regs, hr.hoisted_global_regs[i])
+        push_unique_cs_reg(used_cs_regs, hr.hoisted_global_len_regs[i])
+        push_unique_cs_reg(used_cs_regs, hr.hoisted_global_data_regs[i])
+        push_unique_cs_reg(used_cs_regs, hr.hoisted_global_e0_regs[i])
+        push_unique_cs_reg(used_cs_regs, hr.hoisted_global_e1_regs[i])
         i += 1
     }
 
-    // Exact minimal frame layout: `[x29, x30 if !is_leaf] + [used_cs_regs pairs] + [local spills] + [vspill area]`!
     let save_fp_lr = !is_leaf
     var cur_off = if save_fp_lr { 16 } else { 0 }
     let cs_pairs = (used_cs_regs.len() + 1) / 2
@@ -1255,21 +915,21 @@ pure fn build_local_plan(
         spill_off = spill_off,
         val_class = val_class,
         local_nonnull = local_nonnull,
-        hoisted_vals = hoisted_vals,
-        hoisted_regs = hoisted_regs,
-        hoisted_moffs = hoisted_moffs,
-        hoisted_moff_regs = hoisted_moff_regs,
-        hoisted_globals = hoisted_globals,
-        hoisted_global_regs = hoisted_global_regs,
-        hoisted_global_nonnull = hoisted_global_nonnull,
-        hoisted_global_len_regs = hoisted_global_len_regs,
-        hoisted_global_data_regs = hoisted_global_data_regs,
-        hoisted_global_e0_regs = hoisted_global_e0_regs,
-        hoisted_global_e1_regs = hoisted_global_e1_regs,
-        hoisted_v128_idx = hoisted_v128_idx,
-        hoisted_v128_regs = hoisted_v128_regs,
-        hoisted_f64_vals = hoisted_f64_vals,
-        hoisted_f64_regs = hoisted_f64_regs,
+        hoisted_vals = hr.hoisted_vals,
+        hoisted_regs = hr.hoisted_regs,
+        hoisted_moffs = hr.hoisted_moffs,
+        hoisted_moff_regs = hr.hoisted_moff_regs,
+        hoisted_globals = hr.hoisted_globals,
+        hoisted_global_regs = hr.hoisted_global_regs,
+        hoisted_global_nonnull = hr.hoisted_global_nonnull,
+        hoisted_global_len_regs = hr.hoisted_global_len_regs,
+        hoisted_global_data_regs = hr.hoisted_global_data_regs,
+        hoisted_global_e0_regs = hr.hoisted_global_e0_regs,
+        hoisted_global_e1_regs = hr.hoisted_global_e1_regs,
+        hoisted_v128_idx = hr.hoisted_v128_idx,
+        hoisted_v128_regs = hr.hoisted_v128_regs,
+        hoisted_f64_vals = hr.hoisted_f64_vals,
+        hoisted_f64_regs = hr.hoisted_f64_regs,
         local_const_mask = local_const_mask,
         used_cs_regs = used_cs_regs,
         save_fp_lr = save_fp_lr,
