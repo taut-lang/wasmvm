@@ -7,7 +7,6 @@ import std.collections
 import std.ffi
 import std.mem as mem
 import std.sync as sync
-import std.time as time
 
 /// Zero-cost nominal handle to an off-heap shared linear-memory control block (`NULL_SHARED_MEM_HANDLE` = absent).
 /// Mirrors `CtxAddr = MutPtr[CVoid]` with zero runtime overhead (`D-54`).
@@ -59,6 +58,7 @@ extern "C" fn mmap(addr MutPtr[CVoid], length USize, prot CInt, flags CInt, fd C
 extern "C" fn munmap(addr MutPtr[CVoid], length USize) CInt
 
 @target(os = "macos")
+@mem.no_heap
 fn _shm_map_raw(reserve Int, _init_bytes Int) Int {
     // PROT_READ|PROT_WRITE = 3; MAP_PRIVATE|MAP_ANON = 0x1002 (4098)
     let p = unsafe { mmap(0.as(MutPtr[CVoid]), reserve.wrapping_as(USize), 3i32, 4098i32, -1i32, 0isize).as(Int) }
@@ -66,9 +66,11 @@ fn _shm_map_raw(reserve Int, _init_bytes Int) Int {
 }
 
 @target(os = "macos")
+@mem.no_heap
 fn _shm_commit_raw(_base Int, _off Int, _len Int) Bool { true }
 
 @target(os = "macos")
+@mem.no_heap
 fn _shm_unmap_raw(base Int, reserve Int) {
     if base != 0 && reserve > 0 {
         unsafe { discard munmap(base.as(MutPtr[CVoid]), reserve.as(USize)) }
@@ -82,6 +84,7 @@ extern "C" fn mmap(addr MutPtr[CVoid], length USize, prot CInt, flags CInt, fd C
 extern "C" fn munmap(addr MutPtr[CVoid], length USize) CInt
 
 @target(os = "linux")
+@mem.no_heap
 fn _shm_map_raw(reserve Int, _init_bytes Int) Int {
     // PROT_READ|PROT_WRITE = 3; MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE = 0x4022 (16418)
     let p = unsafe { mmap(0.as(MutPtr[CVoid]), reserve.wrapping_as(USize), 3i32, 16418i32, -1i32, 0isize).as(Int) }
@@ -89,9 +92,11 @@ fn _shm_map_raw(reserve Int, _init_bytes Int) Int {
 }
 
 @target(os = "linux")
+@mem.no_heap
 fn _shm_commit_raw(_base Int, _off Int, _len Int) Bool { true }
 
 @target(os = "linux")
+@mem.no_heap
 fn _shm_unmap_raw(base Int, reserve Int) {
     if base != 0 && reserve > 0 {
         unsafe { discard munmap(base.as(MutPtr[CVoid]), reserve.as(USize)) }
@@ -105,6 +110,7 @@ extern "C" fn VirtualAlloc(addr MutPtr[CVoid], size USize, alloc_type UInt32, pr
 extern "C" fn VirtualFree(addr MutPtr[CVoid], size USize, free_type UInt32) CInt
 
 @target(os = "windows")
+@mem.no_heap
 fn _shm_map_raw(reserve Int, init_bytes Int) Int {
     if reserve <= 0 { return 0 }
     // MEM_RESERVE = 0x2000 (8192); PAGE_NOACCESS = 1
@@ -122,6 +128,7 @@ fn _shm_map_raw(reserve Int, init_bytes Int) Int {
 }
 
 @target(os = "windows")
+@mem.no_heap
 fn _shm_commit_raw(base Int, off Int, length Int) Bool {
     if length <= 0 { return true }
     let c = unsafe {
@@ -131,49 +138,88 @@ fn _shm_commit_raw(base Int, off Int, length Int) Bool {
 }
 
 @target(os = "windows")
+@mem.no_heap
 fn _shm_unmap_raw(base Int, _reserve Int) {
     if base != 0 {
         unsafe { discard VirtualFree(base.as(MutPtr[CVoid]), 0usize, 32768u32) }
     }
 }
 
+// Minimal `@mem.no_heap`-compatible C-ABI declarations for `taut_rt` hardware atomics, futex,
+// monotonic clock, and libc bulk memory (already linked by `taut_rt` / libc; zero extra C shims!).
+extern "C" fn taut_atomic_mem_load(addr USize, width Int) Int
+extern "C" fn taut_atomic_mem_store(addr USize, width Int, val Int) Int
+extern "C" fn taut_atomic_mem_rmw(addr USize, width Int, op Int, rhs Int) Int
+extern "C" fn taut_atomic_mem_cas(addr USize, width Int, expected Int, desired Int) Int
+extern "C" fn taut_atomic_mem_fence(ord Int) Int
+extern "C" fn taut_atomic_wait32(addr USize, expected Int, timeout_ns Int) Int
+extern "C" fn taut_atomic_notify(addr USize, max_count Int) Int
+extern "C" fn taut_time_now_ns() Int
+extern "C" fn free(ptr MutPtr[CVoid])
+extern "C" fn memcpy(dst MutPtr[CVoid], src Ptr[CVoid], n USize) MutPtr[CVoid]
+extern "C" fn memset(dst MutPtr[CVoid], c CInt, n USize) MutPtr[CVoid]
+
 // =========================================================================
-// Raw Control-Block Field Accessors & 3-State Futex Mutex
+// Raw Control-Block Field Accessors & 3-State Futex Mutex (`@mem.no_heap`)
 // =========================================================================
 
 @inline
+@mem.no_heap
 fn _shm_get_i64(h Int, off Int) Int {
     unsafe { (h.wrapping_add(off).as(Ptr[Int])).read() }
 }
 
 @inline
+@mem.no_heap
 fn _shm_set_i64(h Int, off Int, v Int) {
     unsafe { (h.wrapping_add(off).as(MutPtr[Int])).write(v) }
 }
 
-@inline
-fn _shm_lock(h Int) {
-    let lp = h.wrapping_add(SHM_OFF_LOCK).as(MutPtr[UInt8])
-    if unsafe { sync.atomic_mem_cas(lp, 4, 0, 1) } == 0 {
-        return
-    }
+// Out-of-line contended adaptive spin + futex backoff so `-O2` never inlines blocking `futex_wait32` loops into hot lock callers.
+@mem.no_heap
+fn _shm_lock_slow(lp USize) {
+    var spins = 0
     while true {
-        let cur = unsafe { sync.atomic_mem_cas(lp, 4, 1, 2) }
-        if cur == 1 || cur == 2 {
-            unsafe { discard sync.futex_wait32(lp, 2, -1) }
-        }
-        if unsafe { sync.atomic_mem_cas(lp, 4, 0, 2) } == 0 {
-            return
+        if spins < 32 {
+            let st = unsafe { taut_atomic_mem_load(lp, 4) }
+            if st == 0 {
+                if unsafe { taut_atomic_mem_cas(lp, 4, 0, 1) } == 0 {
+                    return
+                }
+            }
+            spins = spins.wrapping_add(1)
+        } else {
+            let cur = unsafe { taut_atomic_mem_cas(lp, 4, 1, 2) }
+            if cur == 1 || cur == 2 {
+                unsafe { discard taut_atomic_wait32(lp, 2, -1) }
+            }
+            if unsafe { taut_atomic_mem_cas(lp, 4, 0, 2) } == 0 {
+                return
+            }
+            spins = 0
         }
     }
 }
 
-@inline
+@mem.no_heap
+fn _shm_lock(h Int) {
+    let lp = h.wrapping_add(SHM_OFF_LOCK).wrapping_as(USize)
+    if unsafe { taut_atomic_mem_cas(lp, 4, 0, 1) } != 0 {
+        _shm_lock_slow(lp)
+    }
+}
+
+@mem.no_heap
+fn _shm_unlock_wake(lp USize) {
+    unsafe { discard taut_atomic_notify(lp, 1) }
+}
+
+@mem.no_heap
 fn _shm_unlock(h Int) {
-    let lp = h.wrapping_add(SHM_OFF_LOCK).as(MutPtr[UInt8])
-    let prev = unsafe { sync.atomic_mem_rmw(lp, 4, sync.RMW_XCHG, 0) }
+    let lp = h.wrapping_add(SHM_OFF_LOCK).wrapping_as(USize)
+    let prev = unsafe { taut_atomic_mem_rmw(lp, 4, sync.RMW_XCHG, 0) }
     if prev == 2 {
-        unsafe { discard sync.futex_wake_one(lp) }
+        _shm_unlock_wake(lp)
     }
 }
 
@@ -182,28 +228,40 @@ fn _shm_unlock(h Int) {
 // =========================================================================
 
 impl SharedMemHandle {
+    @mem.no_heap
     pub pure fn null() SharedMemHandle {
         NULL_SHARED_MEM_HANDLE
     }
 
+    @mem.no_heap
     pub pure fn from_ptr(p MutPtr[CVoid]) SharedMemHandle {
         SharedMemHandle.from(p)
     }
 
+    @mem.no_heap
     pub pure fn from_usize(v USize) SharedMemHandle {
         SharedMemHandle.from(v.as(MutPtr[CVoid]))
     }
 
+    @mem.no_heap
     pub pure fn as_int(self) Int {
         self.raw().as(Int)
     }
 
+    @mem.no_heap
     pub pure fn is_null(self) Bool {
         (self.raw().as(USize)) == 0usize
     }
 
+    @mem.no_heap
     pub pure fn is_valid(self) Bool {
         (self.raw().as(USize)) != 0usize
+    }
+
+    /// Sequentially-consistent hardware memory barrier for WebAssembly `atomic.fence` (`0xFE 0x03`).
+    @mem.no_heap
+    pub fn fence() {
+        unsafe { discard taut_atomic_mem_fence(sync.ORDER_SEQ_CST) }
     }
 
     pub fn create(
@@ -255,34 +313,37 @@ impl SharedMemHandle {
         SharedMemHandle.from_ptr(ctrl.as(MutPtr[CVoid]))
     }
 
+    @mem.no_heap
     pub fn free(self) {
         let handle = self.as_int()
         if handle == 0 { return }
         let mptr = _shm_get_i64(handle, SHM_OFF_MOD_PTR)
         let mlen = _shm_get_i64(handle, SHM_OFF_MOD_LEN)
         if mptr != 0 && mlen > 0 {
-            unsafe { mem.free(mptr.as(MutPtr[UInt8]), mlen) }
+            unsafe { free(mptr.as(MutPtr[CVoid])) }
         }
         let base = _shm_get_i64(handle, SHM_OFF_BASE)
         let reserve = _shm_get_i64(handle, SHM_OFF_RESERVE)
         _shm_unmap_raw(base, reserve)
-        unsafe { mem.free(handle.as(MutPtr[UInt8]), SHM_CTRL_BYTES) }
+        unsafe { free(handle.as(MutPtr[CVoid])) }
     }
 
+    @mem.no_heap
     pub fn byte_len(self) Int {
         let handle = self.as_int()
         if handle == 0 { return 0 }
-        unsafe { sync.atomic_mem_load(handle.wrapping_add(SHM_OFF_CUR_LEN).as(Ptr[UInt8]), 8) }
+        unsafe { taut_atomic_mem_load(handle.wrapping_add(SHM_OFF_CUR_LEN).wrapping_as(USize), 8) }
     }
 
+    @mem.no_heap
     pub fn grow(self, delta_pages Int) Int {
         let handle = self.as_int()
         if handle == 0 || delta_pages < 0 { return -1 }
         _shm_lock(handle)
-        let cur = unsafe { sync.atomic_mem_load(handle.wrapping_add(SHM_OFF_CUR_LEN).as(Ptr[UInt8]), 8) }
+        let cur = unsafe { taut_atomic_mem_load(handle.wrapping_add(SHM_OFF_CUR_LEN).wrapping_as(USize), 8) }
         let page_b = _shm_get_i64(handle, SHM_OFF_PAGE_BYTES)
         let max_b = _shm_get_i64(handle, SHM_OFF_MAX_BYTES)
-        if page_b <= 0 {
+        if page_b <= 0 || cur < 0 || max_b < 0 {
             _shm_unlock(handle)
             return -1
         }
@@ -291,8 +352,9 @@ impl SharedMemHandle {
             _shm_unlock(handle)
             return -1
         }
-        let add = delta_pages * page_b
-        if add > max_b || cur > max_b - add {
+        // Explicit bounds check above guarantees `0 <= delta_pages * page_b <= max_b <= INT64_MAX` (0 `.ovf` under lock).
+        let add = delta_pages.wrapping_mul(page_b)
+        if add < 0 || add > max_b || cur > max_b - add {
             _shm_unlock(handle)
             return -1
         }
@@ -301,46 +363,69 @@ impl SharedMemHandle {
             _shm_unlock(handle)
             return -1
         }
-        unsafe { sync.atomic_mem_store(handle.wrapping_add(SHM_OFF_CUR_LEN).as(MutPtr[UInt8]), 8, cur + add) }
+        let next_len = cur.wrapping_add(add)
+        unsafe { discard taut_atomic_mem_store(handle.wrapping_add(SHM_OFF_CUR_LEN).wrapping_as(USize), 8, next_len) }
         _shm_unlock(handle)
         cur_pages
     }
 
+    @mem.no_heap
     pub fn try_spawn(self) Int {
         let handle = self.as_int()
         if handle == 0 { return -1 }
         _shm_lock(handle)
-        let cancelled = unsafe { sync.atomic_mem_load(handle.wrapping_add(SHM_OFF_CANCEL_FLAG).as(Ptr[UInt8]), 4) }
-        let active = unsafe { sync.atomic_mem_load(handle.wrapping_add(SHM_OFF_ACTIVE_THREADS).as(Ptr[UInt8]), 4) }
+        let cancelled = unsafe { taut_atomic_mem_load(handle.wrapping_add(SHM_OFF_CANCEL_FLAG).wrapping_as(USize), 4) }
+        if cancelled != 0 {
+            _shm_unlock(handle)
+            return -1
+        }
+        let ap = handle.wrapping_add(SHM_OFF_ACTIVE_THREADS).wrapping_as(USize)
         let max_t = _shm_get_i64(handle, SHM_OFF_MAX_THREADS)
-        if cancelled != 0 || active >= max_t {
+        var spawned = false
+        while true {
+            let active = unsafe { taut_atomic_mem_load(ap, 4) }
+            if active < 0 || active >= max_t {
+                break
+            }
+            if unsafe { taut_atomic_mem_cas(ap, 4, active, active.wrapping_add(1)) } == active {
+                spawned = true
+                break
+            }
+        }
+        if !spawned {
             _shm_unlock(handle)
             return -1
         }
         var tid = _shm_get_i64(handle, SHM_OFF_NEXT_TID)
-        _shm_set_i64(handle, SHM_OFF_NEXT_TID, tid.wrapping_add(1))
-        if tid <= 0 { tid = 1 }
-        unsafe { sync.atomic_mem_store(handle.wrapping_add(SHM_OFF_ACTIVE_THREADS).as(MutPtr[UInt8]), 4, active + 1) }
+        if tid <= 0 || tid > 536870911 { tid = 1 }
+        let next_tid = if tid >= 536870911 { 1 } else { tid.wrapping_add(1) }
+        _shm_set_i64(handle, SHM_OFF_NEXT_TID, next_tid)
         _shm_unlock(handle)
         tid
     }
 
+    /// Lock-free worker completion decrement (`SHM_OFF_ACTIVE_THREADS`).
+    /// Never acquires `_shm_lock` so the last worker never dereferences `ShmCtrl` after publishing
+    /// `active <= 1` to `wait_all_workers()` -> `free()`, eliminating teardown `_shm_unlock` UAF!
+    @mem.no_heap
     pub fn thread_done(self) {
         let handle = self.as_int()
         if handle == 0 { return }
-        _shm_lock(handle)
-        let ap = handle.wrapping_add(SHM_OFF_ACTIVE_THREADS).as(MutPtr[UInt8])
-        let active = unsafe { sync.atomic_mem_load(ap.as(Ptr[UInt8]), 4) }
-        if active > 0 {
+        let ap = handle.wrapping_add(SHM_OFF_ACTIVE_THREADS).wrapping_as(USize)
+        while true {
+            let active = unsafe { taut_atomic_mem_load(ap, 4) }
+            if active <= 0 { return }
             let next = active - 1
-            unsafe { sync.atomic_mem_store(ap, 4, next) }
-            if next <= 1 {
-                unsafe { discard sync.futex_wake_all(ap) }
+            if unsafe { taut_atomic_mem_cas(ap, 4, active, next) } == active {
+                if next <= 1 {
+                    unsafe { discard taut_atomic_notify(ap, -1) }
+                }
+                return
             }
         }
-        _shm_unlock(handle)
     }
 
+    @mem.no_heap
     pub fn request_exit(self, code Int) {
         let handle = self.as_int()
         if handle == 0 { return }
@@ -349,21 +434,21 @@ impl SharedMemHandle {
             _shm_set_i64(handle, SHM_OFF_EXIT_SET, 1)
             _shm_set_i64(handle, SHM_OFF_EXIT_CODE, code)
         }
-        let cp = handle.wrapping_add(SHM_OFF_CANCEL_FLAG).as(MutPtr[UInt8])
+        let cp = handle.wrapping_add(SHM_OFF_CANCEL_FLAG).wrapping_as(USize)
         unsafe {
-            sync.atomic_mem_store(cp, 4, 1)
-            discard sync.futex_wake_all(cp)
+            discard taut_atomic_mem_store(cp, 4, 1)
+            discard taut_atomic_notify(cp, -1)
         }
         let st_waiting = ShmWaiterState.Waiting.tag().as(Int)
         let st_cancelled = ShmWaiterState.Cancelled.tag().as(Int)
         var i = 0
         while i < SHM_MAX_WAITERS {
-            let sp = handle.wrapping_add(SHM_OFF_WAITERS + i * SHM_WAITER_STRIDE).as(MutPtr[UInt8])
-            let st = unsafe { sync.atomic_mem_load(sp.as(Ptr[UInt8]), 4) }
+            let sp = handle.wrapping_add(SHM_OFF_WAITERS + i * SHM_WAITER_STRIDE).wrapping_as(USize)
+            let st = unsafe { taut_atomic_mem_load(sp, 4) }
             if st == st_waiting {
                 unsafe {
-                    sync.atomic_mem_store(sp, 4, st_cancelled)
-                    discard sync.futex_wake_one(sp)
+                    discard taut_atomic_mem_store(sp, 4, st_cancelled)
+                    discard taut_atomic_notify(sp, 1)
                 }
             }
             i += 1
@@ -371,12 +456,14 @@ impl SharedMemHandle {
         _shm_unlock(handle)
     }
 
+    @mem.no_heap
     pub fn is_cancelled(self) Bool {
         let handle = self.as_int()
         if handle == 0 { return false }
-        unsafe { sync.atomic_mem_load(handle.wrapping_add(SHM_OFF_CANCEL_FLAG).as(Ptr[UInt8]), 4) != 0 }
+        unsafe { taut_atomic_mem_load(handle.wrapping_add(SHM_OFF_CANCEL_FLAG).wrapping_as(USize), 4) != 0 }
     }
 
+    @mem.no_heap
     pub fn exit_code(self) Int {
         let handle = self.as_int()
         if handle == 0 { return 0 }
@@ -390,42 +477,47 @@ impl SharedMemHandle {
         c
     }
 
+    @mem.no_heap
     pub fn wait_cancel(self, timeout_ns Int) Bool {
         let handle = self.as_int()
         if handle == 0 { return false }
-        let cp = handle.wrapping_add(SHM_OFF_CANCEL_FLAG).as(MutPtr[UInt8])
-        if unsafe { sync.atomic_mem_load(cp.as(Ptr[UInt8]), 4) } != 0 {
+        let cp = handle.wrapping_add(SHM_OFF_CANCEL_FLAG).wrapping_as(USize)
+        if unsafe { taut_atomic_mem_load(cp, 4) } != 0 {
             return true
         }
         if timeout_ns == 0 {
             return false
         }
         let has_to = timeout_ns > 0
-        let deadline = if has_to { time.monotonic_ns().wrapping_add(timeout_ns) } else { 0 }
-        while unsafe { sync.atomic_mem_load(cp.as(Ptr[UInt8]), 4) } == 0 {
+        let start_ns = if has_to { unsafe { taut_time_now_ns() } } else { 0 }
+        let timeout_u64 = if has_to { timeout_ns.as(UInt64) } else { 0u64 }
+        while unsafe { taut_atomic_mem_load(cp, 4) } == 0 {
             let wait_ns = if has_to {
-                let rem = deadline.wrapping_sub(time.monotonic_ns())
-                if rem <= 0 { break }
-                rem
+                let elapsed_u64 = (unsafe { taut_time_now_ns() }.wrapping_sub(start_ns)).wrapping_as(UInt64)
+                if elapsed_u64 >= timeout_u64 { break }
+                let rem_u64 = timeout_u64 - elapsed_u64
+                if rem_u64 > 1000000000u64 { 1000000000 } else { rem_u64.as(Int) }
             } else {
                 -1
             }
-            let r = unsafe { sync.futex_wait32(cp, 0, wait_ns) }
+            let r = unsafe { taut_atomic_wait32(cp, 0, wait_ns) }
             if r == sync.WAIT_TIMED_OUT && has_to {
-                break
+                let elapsed2 = (unsafe { taut_time_now_ns() }.wrapping_sub(start_ns)).wrapping_as(UInt64)
+                if elapsed2 >= timeout_u64 { break }
             }
         }
-        unsafe { sync.atomic_mem_load(cp.as(Ptr[UInt8]), 4) != 0 }
+        unsafe { taut_atomic_mem_load(cp, 4) != 0 }
     }
 
+    @mem.no_heap
     pub fn wait_all_workers(self) {
         let handle = self.as_int()
         if handle == 0 { return }
-        let ap = handle.wrapping_add(SHM_OFF_ACTIVE_THREADS).as(MutPtr[UInt8])
+        let ap = handle.wrapping_add(SHM_OFF_ACTIVE_THREADS).wrapping_as(USize)
         while true {
-            let active = unsafe { sync.atomic_mem_load(ap.as(Ptr[UInt8]), 4) }
+            let active = unsafe { taut_atomic_mem_load(ap, 4) }
             if active <= 1 { break }
-            unsafe { discard sync.futex_wait32(ap, active, -1) }
+            unsafe { discard taut_atomic_wait32(ap, active, -1) }
         }
     }
 
@@ -446,17 +538,23 @@ impl SharedMemHandle {
         out
     }
 
+    @mem.no_heap
     pub fn load_u8(self, idx Int) UInt8 {
-        let base = _shm_get_i64(self.as_int(), SHM_OFF_BASE)
-        let v = unsafe { sync.atomic_mem_load(base.wrapping_add(idx).as(Ptr[UInt8]), 1) }
+        let handle = self.as_int()
+        if handle == 0 { return 0u8 }
+        let base = _shm_get_i64(handle, SHM_OFF_BASE)
+        let v = unsafe { taut_atomic_mem_load(base.wrapping_add(idx).wrapping_as(USize), 1) }
         (v & 255).as(UInt8)
     }
 
+    @mem.no_heap
     pub fn load_u16(self, idx Int) UInt16 {
-        let base = _shm_get_i64(self.as_int(), SHM_OFF_BASE)
+        let handle = self.as_int()
+        if handle == 0 { return 0u16 }
+        let base = _shm_get_i64(handle, SHM_OFF_BASE)
         let addr = base.wrapping_add(idx)
         if (idx & 1) == 0 {
-            let v = unsafe { sync.atomic_mem_load(addr.as(Ptr[UInt8]), 2) }
+            let v = unsafe { taut_atomic_mem_load(addr.wrapping_as(USize), 2) }
             return (v & 65535).as(UInt16)
         }
         let b0 = unsafe { (addr.as(Ptr[UInt8])).read().as(Int) } & 255
@@ -464,11 +562,14 @@ impl SharedMemHandle {
         (b0 | (b1 << 8)).as(UInt16)
     }
 
+    @mem.no_heap
     pub fn load_u32(self, idx Int) UInt32 {
-        let base = _shm_get_i64(self.as_int(), SHM_OFF_BASE)
+        let handle = self.as_int()
+        if handle == 0 { return 0u32 }
+        let base = _shm_get_i64(handle, SHM_OFF_BASE)
         let addr = base.wrapping_add(idx)
         if (idx & 3) == 0 {
-            let v = unsafe { sync.atomic_mem_load(addr.as(Ptr[UInt8]), 4) }
+            let v = unsafe { taut_atomic_mem_load(addr.wrapping_as(USize), 4) }
             return ((v.wrapping_as(UInt64)) & 0xFFFFFFFFu64).as(UInt32)
         }
         let b0 = unsafe { (addr.as(Ptr[UInt8])).read().as(UInt32) }
@@ -478,11 +579,14 @@ impl SharedMemHandle {
         b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
     }
 
+    @mem.no_heap
     pub fn load_u64(self, idx Int) UInt64 {
-        let base = _shm_get_i64(self.as_int(), SHM_OFF_BASE)
+        let handle = self.as_int()
+        if handle == 0 { return 0u64 }
+        let base = _shm_get_i64(handle, SHM_OFF_BASE)
         let addr = base.wrapping_add(idx)
         if (idx & 7) == 0 {
-            return unsafe { sync.atomic_mem_load(addr.as(Ptr[UInt8]), 8).wrapping_as(UInt64) }
+            return unsafe { taut_atomic_mem_load(addr.wrapping_as(USize), 8).wrapping_as(UInt64) }
         }
         var acc UInt64 = 0u64
         var k = 0
@@ -494,16 +598,22 @@ impl SharedMemHandle {
         acc
     }
 
+    @mem.no_heap
     pub fn store_u8(self, idx Int, val UInt8) {
-        let base = _shm_get_i64(self.as_int(), SHM_OFF_BASE)
-        unsafe { sync.atomic_mem_store(base.wrapping_add(idx).as(MutPtr[UInt8]), 1, val.as(Int)) }
+        let handle = self.as_int()
+        if handle == 0 { return }
+        let base = _shm_get_i64(handle, SHM_OFF_BASE)
+        unsafe { discard taut_atomic_mem_store(base.wrapping_add(idx).wrapping_as(USize), 1, val.as(Int)) }
     }
 
+    @mem.no_heap
     pub fn store_u16(self, idx Int, val UInt16) {
-        let base = _shm_get_i64(self.as_int(), SHM_OFF_BASE)
+        let handle = self.as_int()
+        if handle == 0 { return }
+        let base = _shm_get_i64(handle, SHM_OFF_BASE)
         let addr = base.wrapping_add(idx)
         if (idx & 1) == 0 {
-            unsafe { sync.atomic_mem_store(addr.as(MutPtr[UInt8]), 2, val.as(Int)) }
+            unsafe { discard taut_atomic_mem_store(addr.wrapping_as(USize), 2, val.as(Int)) }
             return
         }
         let v = val.as(Int)
@@ -513,11 +623,14 @@ impl SharedMemHandle {
         }
     }
 
+    @mem.no_heap
     pub fn store_u32(self, idx Int, val UInt32) {
-        let base = _shm_get_i64(self.as_int(), SHM_OFF_BASE)
+        let handle = self.as_int()
+        if handle == 0 { return }
+        let base = _shm_get_i64(handle, SHM_OFF_BASE)
         let addr = base.wrapping_add(idx)
         if (idx & 3) == 0 {
-            unsafe { sync.atomic_mem_store(addr.as(MutPtr[UInt8]), 4, val.as(Int)) }
+            unsafe { discard taut_atomic_mem_store(addr.wrapping_as(USize), 4, val.as(Int)) }
             return
         }
         unsafe {
@@ -528,11 +641,14 @@ impl SharedMemHandle {
         }
     }
 
+    @mem.no_heap
     pub fn store_u64(self, idx Int, val UInt64) {
-        let base = _shm_get_i64(self.as_int(), SHM_OFF_BASE)
+        let handle = self.as_int()
+        if handle == 0 { return }
+        let base = _shm_get_i64(handle, SHM_OFF_BASE)
         let addr = base.wrapping_add(idx)
         if (idx & 7) == 0 {
-            unsafe { sync.atomic_mem_store(addr.as(MutPtr[UInt8]), 8, val.wrapping_as(Int)) }
+            unsafe { discard taut_atomic_mem_store(addr.wrapping_as(USize), 8, val.wrapping_as(Int)) }
             return
         }
         var k = 0
@@ -543,27 +659,31 @@ impl SharedMemHandle {
         }
     }
 
+    @mem.no_heap
     pub fn write_slice(self, dst Int, src Ptr[UInt8], cnt Int) {
         let handle = self.as_int()
         if handle == 0 || cnt <= 0 { return }
         let base = _shm_get_i64(handle, SHM_OFF_BASE)
-        unsafe { discard mem.memcpy(base.wrapping_add(dst).as(MutPtr[UInt8]), src, cnt) }
+        unsafe { discard memcpy(base.wrapping_add(dst).as(MutPtr[CVoid]), src.as(Ptr[CVoid]), cnt.as(USize)) }
     }
 
+    @mem.no_heap
     pub fn read_slice(self, src Int, dst MutPtr[UInt8], cnt Int) {
         let handle = self.as_int()
         if handle == 0 || cnt <= 0 { return }
         let base = _shm_get_i64(handle, SHM_OFF_BASE)
-        unsafe { discard mem.memcpy(dst, base.wrapping_add(src).as(Ptr[UInt8]), cnt) }
+        unsafe { discard memcpy(dst.as(MutPtr[CVoid]), base.wrapping_add(src).as(Ptr[CVoid]), cnt.as(USize)) }
     }
 
+    @mem.no_heap
     pub fn fill(self, dst Int, val UInt8, cnt Int) {
         let handle = self.as_int()
         if handle == 0 || cnt <= 0 { return }
         let base = _shm_get_i64(handle, SHM_OFF_BASE)
-        unsafe { discard mem.memset(base.wrapping_add(dst).as(MutPtr[UInt8]), val.as(Int), cnt) }
+        unsafe { discard memset(base.wrapping_add(dst).as(MutPtr[CVoid]), val.as(CInt), cnt.as(USize)) }
     }
 
+    @mem.no_heap
     pub fn copy_within(self, dst Int, src Int, cnt Int) {
         let handle = self.as_int()
         if handle == 0 || cnt <= 0 || dst == src { return }
@@ -592,21 +712,27 @@ impl SharedMemHandle {
     }
 
     // kind: 0=add, 1=sub, 2=and, 3=or, 4=xor, 5=xchg
+    @mem.no_heap
     pub fn rmw(self, idx Int, width Int, kind Int, rhs UInt64) UInt64 {
-        let base = _shm_get_i64(self.as_int(), SHM_OFF_BASE)
-        let p = base.wrapping_add(idx).as(MutPtr[UInt8])
+        let handle = self.as_int()
+        if handle == 0 { return 0u64 }
+        let base = _shm_get_i64(handle, SHM_OFF_BASE)
+        let p = base.wrapping_add(idx).wrapping_as(USize)
         let op = if kind >= 0 && kind <= 4 { kind } else { sync.RMW_XCHG }
-        let prev = unsafe { sync.atomic_mem_rmw(p, width, op, rhs.wrapping_as(Int)).wrapping_as(UInt64) }
+        let prev = unsafe { taut_atomic_mem_rmw(p, width, op, rhs.wrapping_as(Int)).wrapping_as(UInt64) }
         if width == 1 { prev & 0xFFu64 }
         else if width == 2 { prev & 0xFFFFu64 }
         else if width == 4 { prev & 0xFFFFFFFFu64 }
         else { prev }
     }
 
+    @mem.no_heap
     pub fn cmpxchg(self, idx Int, width Int, expected UInt64, repl UInt64) UInt64 {
-        let base = _shm_get_i64(self.as_int(), SHM_OFF_BASE)
-        let p = base.wrapping_add(idx).as(MutPtr[UInt8])
-        let prev = unsafe { sync.atomic_mem_cas(p, width, expected.wrapping_as(Int), repl.wrapping_as(Int)).wrapping_as(UInt64) }
+        let handle = self.as_int()
+        if handle == 0 { return 0u64 }
+        let base = _shm_get_i64(handle, SHM_OFF_BASE)
+        let p = base.wrapping_add(idx).wrapping_as(USize)
+        let prev = unsafe { taut_atomic_mem_cas(p, width, expected.wrapping_as(Int), repl.wrapping_as(Int)).wrapping_as(UInt64) }
         if width == 1 { prev & 0xFFu64 }
         else if width == 2 { prev & 0xFFFFu64 }
         else if width == 4 { prev & 0xFFFFFFFFu64 }
@@ -614,21 +740,22 @@ impl SharedMemHandle {
     }
 
     // Returns: 0 = woken by notify, 1 = not-equal, 2 = timed-out, -1 = process cancelled/exited.
+    @mem.no_heap
     pub fn wait(self, idx Int, is64 Bool, expected UInt64, timeout_ns Int) Int {
         let handle = self.as_int()
         if handle == 0 { return 1 }
         _shm_lock(handle)
-        if unsafe { sync.atomic_mem_load(handle.wrapping_add(SHM_OFF_CANCEL_FLAG).as(Ptr[UInt8]), 4) } != 0 {
+        if unsafe { taut_atomic_mem_load(handle.wrapping_add(SHM_OFF_CANCEL_FLAG).wrapping_as(USize), 4) } != 0 {
             _shm_unlock(handle)
             return -1
         }
         let base = _shm_get_i64(handle, SHM_OFF_BASE)
-        let addr = base.wrapping_add(idx).as(Ptr[UInt8])
+        let addr = base.wrapping_add(idx).wrapping_as(USize)
         let eq = if is64 {
-            let cur = unsafe { sync.atomic_mem_load(addr, 8).wrapping_as(UInt64) }
+            let cur = unsafe { taut_atomic_mem_load(addr, 8).wrapping_as(UInt64) }
             cur == expected
         } else {
-            let cur = (unsafe { sync.atomic_mem_load(addr, 4).wrapping_as(UInt64) }) & 0xFFFFFFFFu64
+            let cur = (unsafe { taut_atomic_mem_load(addr, 4).wrapping_as(UInt64) }) & 0xFFFFFFFFu64
             cur == (expected & 0xFFFFFFFFu64)
         }
         if !eq {
@@ -649,42 +776,43 @@ impl SharedMemHandle {
         var i = 0
         while i < SHM_MAX_WAITERS {
             let sp = handle.wrapping_add(SHM_OFF_WAITERS + i * SHM_WAITER_STRIDE)
-            if unsafe { sync.atomic_mem_load(sp.as(Ptr[UInt8]), 4) } == st_free {
+            let sp_u = sp.wrapping_as(USize)
+            if unsafe { taut_atomic_mem_load(sp_u, 4) } == st_free {
                 slot = i
                 _shm_set_i64(sp, 8, idx)
-                unsafe { sync.atomic_mem_store(sp.as(MutPtr[UInt8]), 4, st_waiting) }
+                unsafe { discard taut_atomic_mem_store(sp_u, 4, st_waiting) }
                 break
             }
             i += 1
         }
         _shm_unlock(handle)
-        if slot < 0 {
+        if slot < 0 || slot >= SHM_MAX_WAITERS {
             return 2
         }
 
-        let slot_ptr = handle.wrapping_add(SHM_OFF_WAITERS + slot * SHM_WAITER_STRIDE).as(MutPtr[UInt8])
+        let slot_ptr = handle.wrapping_add(SHM_OFF_WAITERS + slot * SHM_WAITER_STRIDE).wrapping_as(USize)
         let has_to = timeout_ns > 0
-        let start_ns = if has_to { time.monotonic_ns() } else { 0 }
+        let start_ns = if has_to { unsafe { taut_time_now_ns() } } else { 0 }
         let timeout_u64 = if has_to { timeout_ns.as(UInt64) } else { 0u64 }
-        while unsafe { sync.atomic_mem_load(slot_ptr.as(Ptr[UInt8]), 4) } == st_waiting {
+        while unsafe { taut_atomic_mem_load(slot_ptr, 4) } == st_waiting {
             let wait_ns = if has_to {
-                let elapsed_u64 = (time.monotonic_ns().wrapping_sub(start_ns)).wrapping_as(UInt64)
+                let elapsed_u64 = (unsafe { taut_time_now_ns() }.wrapping_sub(start_ns)).wrapping_as(UInt64)
                 if elapsed_u64 >= timeout_u64 { break }
                 let rem_u64 = timeout_u64 - elapsed_u64
                 if rem_u64 > 1000000000u64 { 1000000000 } else { rem_u64.as(Int) }
             } else {
                 -1
             }
-            let r = unsafe { sync.futex_wait32(slot_ptr, st_waiting, wait_ns) }
+            let r = unsafe { taut_atomic_wait32(slot_ptr, st_waiting, wait_ns) }
             if r == sync.WAIT_TIMED_OUT && has_to {
-                let elapsed2 = (time.monotonic_ns().wrapping_sub(start_ns)).wrapping_as(UInt64)
+                let elapsed2 = (unsafe { taut_time_now_ns() }.wrapping_sub(start_ns)).wrapping_as(UInt64)
                 if elapsed2 >= timeout_u64 { break }
             }
         }
 
         _shm_lock(handle)
-        let final_st = unsafe { sync.atomic_mem_load(slot_ptr.as(Ptr[UInt8]), 4) }
-        unsafe { sync.atomic_mem_store(slot_ptr, 4, st_free) }
+        let final_st = unsafe { taut_atomic_mem_load(slot_ptr, 4) }
+        unsafe { discard taut_atomic_mem_store(slot_ptr, 4, st_free) }
         _shm_unlock(handle)
         if final_st == st_woken {
             0
@@ -695,6 +823,7 @@ impl SharedMemHandle {
         }
     }
 
+    @mem.no_heap
     pub fn notify(self, idx Int, count UInt32) Int {
         let handle = self.as_int()
         if handle == 0 || count == 0u32 { return 0 }
@@ -705,10 +834,11 @@ impl SharedMemHandle {
         var i = 0
         while i < SHM_MAX_WAITERS && woken < count {
             let sp = handle.wrapping_add(SHM_OFF_WAITERS + i * SHM_WAITER_STRIDE)
-            if unsafe { sync.atomic_mem_load(sp.as(Ptr[UInt8]), 4) } == st_waiting && _shm_get_i64(sp, 8) == idx {
+            let sp_u = sp.wrapping_as(USize)
+            if unsafe { taut_atomic_mem_load(sp_u, 4) } == st_waiting && _shm_get_i64(sp, 8) == idx {
                 unsafe {
-                    sync.atomic_mem_store(sp.as(MutPtr[UInt8]), 4, st_woken)
-                    discard sync.futex_wake_one(sp.as(MutPtr[UInt8]))
+                    discard taut_atomic_mem_store(sp_u, 4, st_woken)
+                    discard taut_atomic_notify(sp_u, 1)
                 }
                 woken += 1u32
             }

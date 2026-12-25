@@ -8,6 +8,7 @@ import wasmvm.core.module.{
     OP_NOP, OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE, OP_END,
     OP_BR, OP_BR_IF, OP_BR_TABLE, OP_RETURN,
     OP_CALL, OP_RETURN_CALL, OP_CALL_INDIRECT, OP_RETURN_CALL_INDIRECT, OP_CALL_REF, OP_RETURN_CALL_REF,
+    OP_SELECT, OP_SELECT_T,
     OP_LOCAL_GET, OP_I32_CONST,
     OP_I32_LOAD, OP_I64_LOAD, OP_F32_LOAD, OP_F64_LOAD,
     OP_I32_LOAD8_S, OP_I32_LOAD8_U, OP_I32_LOAD16_S, OP_I32_LOAD16_U,
@@ -155,6 +156,9 @@ pure fn k2_lower_unreach_op(
                 unreach = false
             } else {
                 unreach = true
+            }
+            if blocks.len() == 0 {
+                return Ok(true)
             }
         }
     }
@@ -402,12 +406,71 @@ pure fn k2_lower_structured_op(
                     gphi_i += 1
                 }
                 dirty_gmask = merged_dirty
+                if blocks.len() == 0 {
+                    return Ok(true)
+                }
             }
         }
         // @allow(wildcard_match: open UInt16 Wasm opcode fails closed with Err)
         _ => return Err(WasmError.native_unavailable(f"Kova Tier-2 unexpected structured opcode 0x{op}"))
     }
     Ok(false)
+}
+
+pure fn k2_in_loop(blocks List[K2Block]) Bool {
+    var i = 0
+    while i < blocks.len() {
+        if blocks[i].opcode == OP_LOOP { return true }
+        i += 1
+    }
+    false
+}
+
+pure fn k2_br_exits_loop(blocks List[K2Block], tidx Int) Bool {
+    if tidx < 0 || tidx >= blocks.len() || blocks[tidx].opcode == OP_LOOP { return false }
+    var i = tidx + 1
+    while i < blocks.len() {
+        if blocks[i].opcode == OP_LOOP { return true }
+        i += 1
+    }
+    false
+}
+
+pure fn k2_resolve_branch_target(
+    inout fb ksdk.KbcBuilder,
+    entry_ctx Int,
+    tidx Int,
+    inout blocks List[K2Block],
+    stk List[K2Val],
+    cur_locals List[Int],
+    gslots List[Int],
+    glob_tys List[Int],
+    cur_globals List[Int],
+    dirty_gmask UInt64,
+    inout ret_stub_bb Int,
+) (Int, List[Int]) {
+    if blocks[tidx].opcode == OP_LOOP {
+        let bargs = peek_n_vids(stk, blocks[tidx].param_tys.len())
+        let targs = append_phi_vids_all(bargs, blocks[tidx].head_phis, cur_locals, blocks[tidx].head_gphis, cur_globals)
+        return (blocks[tidx].head_bb, targs)
+    }
+    if blocks[tidx].end_bb < 0 {
+        if ret_stub_bb < 0 {
+            let saved = fb.cur_block()
+            let rbb = fb.new_block()
+            fb.switch_to(rbb)
+            k2_flush_dirty_globals_readonly(fb, entry_ctx, gslots, glob_tys, cur_globals, dirty_gmask)
+            fb.emit_ret_vals(peek_n_vids(stk, blocks[tidx].result_tys.len()))
+            fb.switch_to_block(saved)
+            ret_stub_bb = rbb
+        }
+        return (ret_stub_bb, [])
+    }
+    blocks[tidx].end_dirty = blocks[tidx].end_dirty | dirty_gmask
+    blocks[tidx].end_reachable = true
+    let bargs = peek_n_vids(stk, blocks[tidx].result_tys.len())
+    let targs = append_phi_vids_all(bargs, blocks[tidx].end_phis, cur_locals, blocks[tidx].end_gphis, cur_globals)
+    (blocks[tidx].end_bb, targs)
 }
 
 pure fn k2_lower_branch_op(
@@ -469,18 +532,25 @@ pure fn k2_lower_branch_op(
                     blocks[tidx].head_gphis,
                     cur_globals
                 )
+                // Loop backedge bias (Ball-Larus): strongly prefer backedge over loop exit!
                 if cond_inv {
-                    fb.emit_br_args(cond_i1, ksdk.K_FLAG_NONE, cont_bb, [], blocks[tidx].head_bb, targs)
+                    fb.emit_br_args(cond_i1, ksdk.K_FLAG_COLD, cont_bb, [], blocks[tidx].head_bb, targs)
                 } else {
-                    fb.emit_br_args(cond_i1, ksdk.K_FLAG_NONE, blocks[tidx].head_bb, targs, cont_bb, [])
+                    fb.emit_br_args(cond_i1, ksdk.K_FLAG_HOT, blocks[tidx].head_bb, targs, cont_bb, [])
                 }
             } else if blocks[tidx].end_bb < 0 {
                 let rbb = fb.new_block()
                 let bargs = peek_n_vids(stk, blocks[tidx].result_tys.len())
-                if cond_inv {
-                    fb.emit_br(cond_i1, cont_bb, rbb)
+                let exits_loop = k2_br_exits_loop(blocks, tidx)
+                let fl = if exits_loop {
+                    if cond_inv { ksdk.K_FLAG_HOT } else { ksdk.K_FLAG_COLD }
                 } else {
-                    fb.emit_br(cond_i1, rbb, cont_bb)
+                    ksdk.K_FLAG_NONE
+                }
+                if cond_inv {
+                    fb.emit_br_args(cond_i1, fl, cont_bb, [], rbb, [])
+                } else {
+                    fb.emit_br_args(cond_i1, fl, rbb, [], cont_bb, [])
                 }
                 fb.switch_to(rbb)
                 k2_flush_dirty_globals_readonly(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
@@ -494,10 +564,17 @@ pure fn k2_lower_branch_op(
                     blocks[tidx].end_gphis,
                     cur_globals
                 )
-                if cond_inv {
-                    fb.emit_br_args(cond_i1, ksdk.K_FLAG_NONE, cont_bb, [], blocks[tidx].end_bb, targs)
+                // Breaking out of an enclosing loop is cold; keep loop body as straight-line fallthrough!
+                let exits_loop = k2_br_exits_loop(blocks, tidx)
+                let fl = if exits_loop {
+                    if cond_inv { ksdk.K_FLAG_HOT } else { ksdk.K_FLAG_COLD }
                 } else {
-                    fb.emit_br_args(cond_i1, ksdk.K_FLAG_NONE, blocks[tidx].end_bb, targs, cont_bb, [])
+                    ksdk.K_FLAG_NONE
+                }
+                if cond_inv {
+                    fb.emit_br_args(cond_i1, fl, cont_bb, [], blocks[tidx].end_bb, targs)
+                } else {
+                    fb.emit_br_args(cond_i1, fl, blocks[tidx].end_bb, targs, cont_bb, [])
                 }
                 blocks[tidx].end_dirty = blocks[tidx].end_dirty | dirty_gmask
                 blocks[tidx].end_reachable = true
@@ -511,12 +588,72 @@ pure fn k2_lower_branch_op(
             if st_t < 0 || cnt_t < 0 || st_t + cnt_t >= vf.body.br_table_pool.len() {
                 return Err(WasmError.native_unavailable("bad br_table pool"))
             }
-            let cur_b = fb.cur_block()
-            var tr_tidx List[Int] = []
-            var tr_bb List[Int] = []
             let def_d = vf.body.br_table_pool[st_t + cnt_t].as(Int)
             let def_tidx = blocks.len() - 1 - def_d
             if def_tidx < 0 || def_tidx >= blocks.len() { return Err(WasmError.native_unavailable("bad br_table def")) }
+
+            // Loop-interior small `br_table` whose default stays inside the loop (e.g. lexer/scanner
+            // inner loops testing a few delimiter chars): emit a single `icmp.ule idx, max -> br.cold`
+            // guard so the hot default path stays straight-line fallthrough with zero indirect jump!
+            if k2_in_loop(blocks) && !k2_br_exits_loop(blocks, def_tidx) && cnt_t <= 4 {
+                var nc_vals List[Int] = []
+                var nc_tidx List[Int] = []
+                var tk_s = 0
+                while tk_s < cnt_t {
+                    let cd = vf.body.br_table_pool[st_t + tk_s].as(Int)
+                    let ctidx = blocks.len() - 1 - cd
+                    if ctidx < 0 || ctidx >= blocks.len() {
+                        return Err(WasmError.native_unavailable("bad br_table case"))
+                    }
+                    if ctidx != def_tidx {
+                        nc_vals.push(tk_s)
+                        nc_tidx.push(ctidx)
+                    }
+                    tk_s += 1
+                }
+                var ret_stub = -1
+                let (def_bb, def_args) = k2_resolve_branch_target(
+                    fb, entry_ctx, def_tidx, blocks, stk, cur_locals,
+                    ssa.gslots, glob_tys, cur_globals, dirty_gmask, ret_stub
+                )
+                if nc_vals.len() == 0 {
+                    fb.emit_jmp_args(def_bb, def_args)
+                    unreach = true
+                    return Ok(())
+                }
+                if nc_vals.len() >= 2 {
+                    let max_v = nc_vals[nc_vals.len() - 1]
+                    let max_c = fb.const_int(ksdk.K_TY_I32, max_v.wrapping_as(UInt64))
+                    let in_tbl = fb.emit_icmp(ksdk.K_ICMP_ULE, idx_v.vid, max_c)
+                    let tbl_bb = fb.new_block()
+                    fb.emit_br_args(in_tbl, ksdk.K_FLAG_COLD, tbl_bb, [], def_bb, def_args)
+                    fb.switch_to(tbl_bb)
+                }
+                var ci = 0
+                while ci < nc_vals.len() {
+                    let (tbb, targs) = k2_resolve_branch_target(
+                        fb, entry_ctx, nc_tidx[ci], blocks, stk, cur_locals,
+                        ssa.gslots, glob_tys, cur_globals, dirty_gmask, ret_stub
+                    )
+                    let cv = fb.const_int(ksdk.K_TY_I32, nc_vals[ci].wrapping_as(UInt64))
+                    let c1 = fb.emit_icmp(ksdk.K_ICMP_EQ, idx_v.vid, cv)
+                    let c_fl = if k2_br_exits_loop(blocks, nc_tidx[ci]) { ksdk.K_FLAG_COLD } else { ksdk.K_FLAG_NONE }
+                    if ci + 1 < nc_vals.len() {
+                        let next_bb = fb.new_block()
+                        fb.emit_br_args(c1, c_fl, tbb, targs, next_bb, [])
+                        fb.switch_to(next_bb)
+                    } else {
+                        fb.emit_br_args(c1, c_fl, tbb, targs, def_bb, def_args)
+                    }
+                    ci += 1
+                }
+                unreach = true
+                return Ok(())
+            }
+
+            let cur_b = fb.cur_block()
+            var tr_tidx List[Int] = []
+            var tr_bb List[Int] = []
             let def_bb = k2_br_table_target_bb(
                 fb, entry_ctx, def_tidx, blocks, stk, cur_locals,
                 ssa.gslots, glob_tys, cur_globals, dirty_gmask, tr_tidx, tr_bb
@@ -542,8 +679,13 @@ pure fn k2_lower_branch_op(
         }
         OP_RETURN => {
             let rvals = peek_n_vids(stk, rtys.len())
-            k2_flush_dirty_globals_readonly(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
-            fb.emit_ret_vals(rvals)
+            if blocks.len() > 0 && blocks[0].end_bb >= 0 {
+                fb.emit_jmp_args(blocks[0].end_bb, rvals)
+                blocks[0].end_reachable = true
+            } else {
+                k2_flush_dirty_globals_readonly(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
+                fb.emit_ret_vals(rvals)
+            }
             unreach = true
         }
         // @allow(wildcard_match: open UInt16 Wasm opcode fails closed with Err)
@@ -670,7 +812,7 @@ pure fn k2_lower_int_op(
 ) Result[Unit, WasmError] {
     if op == OP_I32_EQZ || op == OP_I64_EQZ {
         let a = pop_k2(stk)
-        if op == OP_I32_EQZ && a.cond_i1 >= 0 {
+        if a.cond_i1 >= 0 {
             k2_push_cmp(fb, stk, a.cond_i1, !a.cond_inv, next_op)
         } else {
             let ty = if op == OP_I32_EQZ { ksdk.K_TY_I32 } else { ksdk.K_TY_I64 }
@@ -745,6 +887,23 @@ pure fn k2_lower_int_op(
             let rv = fb.emit_binop(kop, ty, a.vid, sh)
             if !is64 { stk.push(k2_track_i32_binop(op, a, b, rv)) } else { stk.push(K2Val { vid = rv, ty = ty }) }
         }
+        return Ok(())
+    }
+    // Exact algebraic fusion (`(a ^ b) == 0 <-> a == b` and `(a - b) == 0 <-> a == b`):
+    // avoids separate `eor`/`sub` + `cbz` in favor of macro-fused `cmp + b.eq` / `b.ne`!
+    if (op == OP_I32_XOR || op == OP_I32_SUB) && next_op == OP_I32_EQZ {
+        let c1 = fb.emit_icmp(ksdk.K_ICMP_EQ, a.vid, b.vid)
+        stk.push(K2Val { vid = -1, ty = ksdk.K_TY_I32, cond_i1 = c1, cond_inv = true })
+        return Ok(())
+    }
+    if (op == OP_I64_XOR || op == OP_I64_SUB) && next_op == OP_I64_EQZ {
+        let c1 = fb.emit_icmp(ksdk.K_ICMP_EQ, a.vid, b.vid)
+        stk.push(K2Val { vid = -1, ty = ksdk.K_TY_I64, cond_i1 = c1, cond_inv = true })
+        return Ok(())
+    }
+    if (op == OP_I32_XOR || op == OP_I32_SUB) && next_op.match(OP_IF | OP_BR_IF | OP_SELECT | OP_SELECT_T) {
+        let c1 = fb.emit_icmp(ksdk.K_ICMP_NE, a.vid, b.vid)
+        stk.push(K2Val { vid = -1, ty = ksdk.K_TY_I32, cond_i1 = c1, cond_inv = false })
         return Ok(())
     }
     let kop = match op {
@@ -958,6 +1117,9 @@ pure fn k2_lower_call_op(
     allow_v128 Bool,
     canon_ids List[Int],
     table_is_const Bool,
+    inline_leaf_ok List[Bool],
+    caller_fidx Int,
+    inline_depth Int,
     entry_ctx Int,
     pc Int,
     ssa FuncSsaScan,
@@ -965,6 +1127,9 @@ pure fn k2_lower_call_op(
     all_ret_tys List[List[Int]],
     glob_tys List[Int],
     glob_muts List[Bool],
+    glob_nonnull List[Bool],
+    glob_arr_lens List[Int],
+    is_aarch64 Bool,
     inout blocks List[K2Block],
     inout cur_globals List[Int],
     inout dirty_gmask UInt64,
@@ -980,6 +1145,27 @@ pure fn k2_lower_call_op(
             let cpt = all_param_tys[callee]
             let crt = all_ret_tys[callee]
             let cargs = pop_n_vids(stk, cpt.len())
+            // General hot-loop leaf inlining: inline single/dual-callsite leaf helpers called inside
+            // loops directly into the caller's SSA CFG (eliminates call/frame overhead & exposes
+            // store-to-load forwarding across loop iterations without code bloat!).
+            if op == OP_CALL && inline_depth == 0 && callee != caller_fidx
+                && callee < inline_leaf_ok.len() && inline_leaf_ok[callee] && k2_in_loop(blocks) {
+                k2_flush_dirty_globals(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
+                let local_callee = callee - vm.num_imported_funcs()
+                if local_callee >= 0 && local_callee < vm.funcs().len() {
+                    let (inlined_vals, inlined_unreach) = k2_inline_leaf_func_body(
+                        fb, vm, local_callee, target_id, canon_ids, all_param_tys, all_ret_tys,
+                        glob_tys, glob_muts, glob_nonnull, glob_arr_lens, table_is_const,
+                        is_aarch64, allow_v128, cargs
+                    )?
+                    if inlined_unreach {
+                        unreach = true
+                    } else {
+                        k2_push_vals(stk, inlined_vals)
+                    }
+                    return Ok(())
+                }
+            }
             k2_flush_dirty_globals(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
             if op == OP_RETURN_CALL && cpt.len() <= 8 {
                 fb.emit_tailcall(callee, cargs)

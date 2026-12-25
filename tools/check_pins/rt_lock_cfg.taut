@@ -1,0 +1,1167 @@
+// tools/check_pins/rt_lock_cfg.taut — A-08/A-09 Universal CFG Lock-Held Non-Reentrancy &
+// Two-Sided `-O0`/`-O2` Runtime Effect-Coloring + Cold-Bloat Auditor for WasmVM.
+//
+// Machine-verifies WasmVM's concurrency, lock, futex, and atomic invariants directly on compiled
+// Kova KIR (both `-O0` pre-opt and `-O2` post-opt):
+//   1. Universal CFG Lock-Held Non-Reentrancy Audit (`-O0` KIR):
+//      Scans EVERY function that acquires a runtime lock (`_shm_lock`, `taut_mutex_lock`,
+//      `pthread_mutex_lock`, etc.) and runs a block-level CFG fixed-point pass (including diamond
+//      conditional locks and `tailcall @_shm_unlock`) rejecting ANY direct or transitive:
+//        - nested / re-entrant lock acquisition or lock-order cycle (`E_RT_LOCK_CFG_NESTED`, `E_RT_LOCK_CFG_REENTRANT`)
+//        - blocking wait / sleep while holding a lock (except condvar wait) (`E_RT_LOCK_CFG_BLOCKING`)
+//        - Wasm / host callback or `call_indirect` while holding a lock (`E_RT_LOCK_CFG_CALLBACK`)
+//        - panic / trap / checked-overflow (`.ovf.`) unwinding past unlock (`E_RT_LOCK_CFG_PANIC`)
+//        - Perceus heap / GC allocation while holding a lock (`E_RT_LOCK_CFG_HEAP_ALLOC`)
+//        - returning (`ret`) while still holding a lock (`E_RT_LOCK_CFG_LEAK`)
+//   2. Two-Sided `-O0`/`-O2` Runtime Effect-Coloring & Cold-Bloat Gate:
+//      - Color 0 (`PureLeaf`): 0 heap alloc, 0 atomic/lock, 0 blocking, 0 panic/trap, 0 `call_indirect`.
+//      - Color 1 (`LeafAtomicLock`): 0 Perceus heap alloc, 0 callback/`call_indirect`, 0 `.ovf.`/trap,
+//        0 `taut_thread_sleep_ms`; `SharedMemHandle__thread_done` MUST stay lock-free (`E_RT_LOCK_FREE_THREAD_DONE`);
+//        LOWER-BOUND: `-O2` MUST preserve required atomics (`cas`/`rmw`/`load`/`store`), `futex` wait/notify,
+//        and `taut_atomic_mem_fence` (`atomic.fence` in BOTH `SharedMemHandle__fence` and `exec_atomic_op`)!
+//      - Cold-`noinline` Bloat Gate: `-O2` MUST NOT inline `taut_atomic_wait32` into hot lock callers
+//        (`grow`, `try_spawn`, `request_exit`, `exit_code`, `notify`); backoff stays in `_shm_lock_slow`.
+
+import std.collections
+import std.ffi
+
+@ffi.repr(UInt8)
+@derive(Eq, FromRepr, EnumName)
+enum LockHoldKind {
+    Unreached = 0
+    Unlocked = 1
+    CondHeld = 2
+    UncondHeld = 3
+}
+
+@ffi.repr(UInt8)
+@derive(Eq, EnumName)
+pub enum WasmRtColorTier {
+    PureLeaf = 0
+    LeafAtomicLock = 1
+}
+
+pub record WasmRtAuditSummary {
+    pub color0_roots     Int
+    pub color1_roots     Int
+    pub lock_fns_audited Int
+    pub wait32_fns       Int
+}
+
+record LockCfgState {
+    kind     LockHoldKind
+    cond_key Text
+}
+
+impl LockCfgState {
+    pure fn unreached() LockCfgState {
+        LockCfgState { kind = LockHoldKind.Unreached, cond_key = "" }
+    }
+
+    pure fn unlocked() LockCfgState {
+        LockCfgState { kind = LockHoldKind.Unlocked, cond_key = "" }
+    }
+
+    pure fn cond_held(key Text) LockCfgState {
+        LockCfgState { kind = LockHoldKind.CondHeld, cond_key = key }
+    }
+
+    pure fn uncond_held() LockCfgState {
+        LockCfgState { kind = LockHoldKind.UncondHeld, cond_key = "" }
+    }
+
+    pure fn is_held(self) Bool {
+        self.kind.match(LockHoldKind.CondHeld | LockHoldKind.UncondHeld)
+    }
+
+    pure fn equals(self, other LockCfgState) Bool {
+        self.kind == other.kind && self.cond_key == other.cond_key
+    }
+
+    pure fn join(self, other LockCfgState) LockCfgState {
+        if self.kind == LockHoldKind.Unreached { return other }
+        if other.kind == LockHoldKind.Unreached { return self }
+        if self.equals(other) { return self }
+        if self.kind == LockHoldKind.Unlocked && other.kind == LockHoldKind.CondHeld {
+            return other
+        }
+        if other.kind == LockHoldKind.Unlocked && self.kind == LockHoldKind.CondHeld {
+            return self
+        }
+        LockCfgState.uncond_held()
+    }
+}
+
+record KirCallGraph {
+    fn_names      List[Text]
+    fn_id         collections.Map[Text, Int]
+    adj           List[List[Int]]
+    ext_callees   List[List[Text]]
+    all_callees   List[List[Text]]
+    has_indirect  List[Bool]
+    has_ovf_trap  List[Bool]
+}
+
+record ReachEffects {
+    reaches_heap_alloc  Bool
+    reaches_atomic_load Bool
+    reaches_atomic_st   Bool
+    reaches_atomic_rmw  Bool
+    reaches_atomic_cas  Bool
+    reaches_fence       Bool
+    reaches_wait32      Bool
+    reaches_notify      Bool
+    reaches_lock        Bool
+    reaches_blocking    Bool
+    reaches_sleep       Bool
+    reaches_callback    Bool
+    reaches_panic       Bool
+    heap_chain          Text
+    blocking_chain      Text
+    callback_chain      Text
+    panic_chain         Text
+}
+
+pure fn is_kir_ident_byte(b Int) Bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b.match(95 | 46 | 36)
+}
+
+pure fn is_lock_impl_sym(nm Text) Bool {
+    nm.match("taut_fn__shm_lock" | "taut_fn__shm_lock_slow" | "taut_fn__shm_unlock" | "taut_fn__shm_unlock_wake")
+}
+
+pure fn is_lock_acq_sym(callee Text) Bool {
+    callee.match(
+        "taut_fn__shm_lock"
+        | "taut_mutex_lock"
+        | "pthread_mutex_lock"
+        | "AcquireSRWLockExclusive"
+        | "EnterCriticalSection"
+    )
+}
+
+pure fn is_lock_rel_sym(callee Text) Bool {
+    callee.match(
+        "taut_fn__shm_unlock"
+        | "taut_mutex_unlock"
+        | "pthread_mutex_unlock"
+        | "ReleaseSRWLockExclusive"
+        | "LeaveCriticalSection"
+    )
+}
+
+pure fn is_condvar_wait_sym(callee Text) Bool {
+    callee.match(
+        "taut_condvar_wait"
+        | "taut_condvar_wait_timeout_ns"
+        | "pthread_cond_wait"
+        | "pthread_cond_timedwait"
+        | "SleepConditionVariableSRW"
+        | "SleepConditionVariableCS"
+    )
+}
+
+pure fn is_blocking_wait_sym(sym Text) Bool {
+    sym.match(
+        "taut_atomic_wait32"
+        | "taut_atomic_wait64"
+        | "taut_fn_futex_wait32"
+        | "taut_fn_futex_wait64"
+        | "taut_fn_atomic_wait32"
+        | "taut_fn_atomic_wait64"
+        | "taut_thread_sleep_ms"
+        | "taut_fn_sleep_ms"
+        | "taut_thread_join"
+        | "taut_fn___m__Thread__join"
+        | "nanosleep"
+        | "usleep"
+        | "poll"
+        | "Sleep"
+    )
+}
+
+pure fn is_wasm_callback_sym(sym Text) Bool {
+    sym.match(
+        "taut_wasm_jit_call2"
+        | "taut_wasm_jit_call2_pinned"
+        | "taut_wasm_wasi_start_args"
+        | "taut_wasm_wasi_resume"
+        | "taut_wasm_wasi_call_nested4"
+        | "taut_fn_run_interp_loop"
+        | "taut_fn_resume_session"
+        | "taut_fn___m__WasiP1Process__dispatch"
+        | "taut_fn___m__ComponentRuntime__dispatch"
+    )
+}
+
+pure fn is_panic_sym(sym Text) Bool {
+    sym.match("taut_panic" | "taut_panic_str" | "taut_panic_overflow" | "panic" | "abort" | "__assert_fail")
+        || sym.starts_with("taut_panic_")
+}
+
+pure fn is_perceus_or_gc_alloc_sym(sym Text) Bool {
+    sym.match(
+        "kova_taut_alloc_words"
+        | "kova_taut_list_new"
+        | "kova_taut_list_new_rc"
+        | "kova_taut_closure_alloc"
+        | "kova_taut_rc_inc"
+        | "kova_taut_rc_dec"
+        | "kova_taut_rec_rc_inc"
+        | "taut_rc_alloc"
+        | "taut_fn_alloc"
+        | "malloc"
+        | "calloc"
+        | "realloc"
+        | "taut_wasm_gc_slow_alloc_helper"
+    )
+}
+
+pure fn is_atomic_load_sym(sym Text) Bool {
+    sym.match("taut_atomic_mem_load" | "taut_fn_atomic_mem_load" | "taut_atomic_load")
+}
+
+pure fn is_atomic_store_sym(sym Text) Bool {
+    sym.match("taut_atomic_mem_store" | "taut_fn_atomic_mem_store" | "taut_atomic_store")
+}
+
+pure fn is_atomic_rmw_sym(sym Text) Bool {
+    sym.match("taut_atomic_mem_rmw" | "taut_fn_atomic_mem_rmw" | "taut_atomic_swap")
+}
+
+pure fn is_atomic_cas_sym(sym Text) Bool {
+    sym.match("taut_atomic_mem_cas" | "taut_fn_atomic_mem_cas" | "taut_atomic_cas")
+}
+
+pure fn is_atomic_fence_sym(sym Text) Bool {
+    sym.match("taut_atomic_mem_fence" | "taut_fn_atomic_mem_fence")
+}
+
+pure fn is_futex_wait_sym(sym Text) Bool {
+    sym.match("taut_atomic_wait32" | "taut_atomic_wait64" | "taut_fn_futex_wait32" | "taut_fn_futex_wait64")
+}
+
+pure fn is_futex_notify_sym(sym Text) Bool {
+    sym.match(
+        "taut_atomic_notify"
+        | "taut_fn_futex_wake"
+        | "taut_fn_futex_wake_one"
+        | "taut_fn_futex_wake_all"
+        | "taut_fn_atomic_notify"
+    )
+}
+
+pure fn line_has_ovf_or_trap(ln Text) Bool {
+    ln.contains(".ovf.") || ln.starts_with("trap ") || ln == "trap"
+}
+
+pure fn format_chain(names List[Text], parent List[Int], leaf Int, tail_tag Text) Text {
+    var rev List[Text] = []
+    var cur = leaf
+    var guard = 0
+    while cur >= 0 && cur < len(names) && guard < 64 {
+        rev.push(names[cur])
+        cur = parent[cur]
+        guard += 1
+    }
+    var out = ""
+    var i = len(rev) - 1
+    while i >= 0 {
+        out = if out.is_empty() { rev[i] } else { f"{out} -> {rev[i]}" }
+        i -= 1
+    }
+    if !tail_tag.is_empty() {
+        out = if out.is_empty() { tail_tag } else { f"{out} -> {tail_tag}" }
+    }
+    out
+}
+
+pure fn extract_kir_label_before_paren(tok Text) Text {
+    var i = 0
+    while i < tok.len() {
+        let ch = tok.byte_at(i).as(Int)
+        if ch == 40 || ch == 58 {
+            return tok[0..i]
+        }
+        i += 1
+    }
+    ""
+}
+
+pure fn extract_line_events(ln Text) List[Text] {
+    var out List[Text] = []
+    if ln.contains("call_indirect") {
+        out.push("<call_indirect>")
+    }
+    if line_has_ovf_or_trap(ln) {
+        out.push("<ovf_or_trap>")
+    }
+    if ln.contains("call") && ln.contains("@") {
+        var i = 0
+        while i < ln.len() {
+            if ln.byte_at(i).as(Int) == 64 {
+                var e = i + 1
+                while e < ln.len() && is_kir_ident_byte(ln.byte_at(e).as(Int)) {
+                    e += 1
+                }
+                if e > i + 1 && e < ln.len() && ln.byte_at(e).as(Int) == 40 {
+                    out.push(ln[i + 1..e])
+                }
+                i = e
+            } else {
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+pure fn extract_br_parts(term Text) (Text, Text, Text) {
+    var pos = 3
+    while pos < term.len() && term.byte_at(pos).as(Int) == 32 { pos += 1 }
+    var c_end = pos
+    while c_end < term.len() && term.byte_at(c_end).as(Int) != 44 && term.byte_at(c_end).as(Int) != 32 {
+        c_end += 1
+    }
+    let cond = term[pos..c_end]
+    var p = c_end
+    while p < term.len() && (term.byte_at(p).as(Int) == 44 || term.byte_at(p).as(Int) == 32) {
+        p += 1
+    }
+    var t1_end = p
+    while t1_end < term.len() && is_kir_ident_byte(term.byte_at(t1_end).as(Int)) {
+        t1_end += 1
+    }
+    let t1 = term[p..t1_end]
+    p = t1_end
+    var depth = 0
+    while p < term.len() {
+        let ch = term.byte_at(p).as(Int)
+        if ch == 40 {
+            depth += 1
+        } else if ch == 41 {
+            depth -= 1
+            if depth == 0 {
+                p += 1
+                break
+            }
+        }
+        p += 1
+    }
+    while p < term.len() && (term.byte_at(p).as(Int) == 44 || term.byte_at(p).as(Int) == 32) {
+        p += 1
+    }
+    var t2_end = p
+    while t2_end < term.len() && is_kir_ident_byte(term.byte_at(t2_end).as(Int)) {
+        t2_end += 1
+    }
+    let t2 = term[p..t2_end]
+    (cond, t1, t2)
+}
+
+pure fn extract_switch_targets(term Text) List[Text] {
+    var out List[Text] = []
+    var i = 0
+    while i < term.len() {
+        let ch = term.byte_at(i).as(Int)
+        if is_kir_ident_byte(ch) {
+            var e = i + 1
+            while e < term.len() && is_kir_ident_byte(term.byte_at(e).as(Int)) {
+                e += 1
+            }
+            if e < term.len() && term.byte_at(e).as(Int) == 40 {
+                out.push(term[i..e])
+            }
+            i = e
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+impl KirCallGraph {
+    pub pure fn parse(kir_text Text) Result[KirCallGraph, Text] {
+        var fn_names List[Text] = []
+        var fn_id = collections.Map[Text, Int].new()
+        var raw_callees List[List[Text]] = []
+        var has_indirect List[Bool] = []
+        var has_ovf_trap List[Bool] = []
+
+        var cur_idx = -1
+        for _, raw_ln in kir_text.split("\n") {
+            if raw_ln.starts_with("fn @") {
+                var e = 4
+                while e < raw_ln.len() && is_kir_ident_byte(raw_ln.byte_at(e).as(Int)) {
+                    e += 1
+                }
+                if e > 4 {
+                    let nm = raw_ln[4..e]
+                    cur_idx = len(fn_names)
+                    fn_names.push(nm)
+                    fn_id.set(nm, cur_idx)
+                    raw_callees.push([])
+                    has_indirect.push(false)
+                    has_ovf_trap.push(false)
+                }
+                continue
+            }
+            if raw_ln == "}" {
+                cur_idx = -1
+                continue
+            }
+            if cur_idx < 0 { continue }
+            let ln = raw_ln.trim()
+            if ln.is_empty() || ln.starts_with(";") || ln.ends_with(":") { continue }
+            if ln.contains("call_indirect") {
+                has_indirect[cur_idx] = true
+            }
+            if line_has_ovf_or_trap(ln) {
+                has_ovf_trap[cur_idx] = true
+            }
+            if ln.contains("call") && ln.contains("@") {
+                var i = 0
+                while i < ln.len() {
+                    if ln.byte_at(i).as(Int) == 64 {
+                        var e = i + 1
+                        while e < ln.len() && is_kir_ident_byte(ln.byte_at(e).as(Int)) {
+                            e += 1
+                        }
+                        if e > i + 1 && e < ln.len() && ln.byte_at(e).as(Int) == 40 {
+                            let callee = ln[i + 1..e]
+                            var cs = raw_callees[cur_idx]
+                            cs.push(callee)
+                            raw_callees[cur_idx] = cs
+                        }
+                        i = e
+                    } else {
+                        i += 1
+                    }
+                }
+            }
+        }
+        let nf = len(fn_names)
+        if nf == 0 {
+            return Err("E_RT_COLORING: parsed 0 functions from KIR input")
+        }
+        var adj List[List[Int]] = []
+        var ext_callees List[List[Text]] = []
+        var u = 0
+        while u < nf {
+            var edges List[Int] = []
+            var exts List[Text] = []
+            for _, cname in raw_callees[u] {
+                match fn_id.get(cname) {
+                    Some(v) => { edges.push(v) }
+                    None => { exts.push(cname) }
+                }
+            }
+            adj.push(edges)
+            ext_callees.push(exts)
+            u += 1
+        }
+        Ok(KirCallGraph {
+                fn_names,
+                fn_id,
+                adj,
+                ext_callees,
+                all_callees = raw_callees,
+                has_indirect,
+                has_ovf_trap,
+        })
+    }
+
+    pure fn direct_calls_callee(self, sym Text, target Text) Bool {
+        match self.fn_id.get(sym) {
+            Some(id) => {
+                for _, c in self.all_callees[id] {
+                    if c == target { return true }
+                }
+                false
+            }
+            None => false
+        }
+    }
+
+    pure fn count_fns_directly_calling(self, target Text) Int {
+        var cnt = 0
+        var u = 0
+        while u < len(self.fn_names) {
+            var found = false
+            for _, c in self.all_callees[u] {
+                if c == target {
+                    found = true
+                    break
+                }
+            }
+            if found { cnt += 1 }
+            u += 1
+        }
+        cnt
+    }
+
+    // kind: 0=heap_alloc, 1=blocking_wait, 2=callback_or_indirect, 3=panic_or_ovf_trap, 4=lock_acq
+    pure fn compute_effect_closure(self, kind Int) List[Bool] {
+        let nf = len(self.fn_names)
+        var mark = List.filled(nf, false)
+        var rev List[List[Int]] = []
+        var i = 0
+        while i < nf {
+            rev.push([])
+            i += 1
+        }
+        var q List[Int] = []
+        i = 0
+        while i < nf {
+            let nm = self.fn_names[i]
+            var seed = false
+            if kind == 0 {
+                seed = is_perceus_or_gc_alloc_sym(nm)
+            } else if kind == 1 {
+                seed = is_blocking_wait_sym(nm)
+            } else if kind == 2 {
+                seed = is_wasm_callback_sym(nm) || self.has_indirect[i]
+            } else if kind == 3 {
+                seed = is_panic_sym(nm) || self.has_ovf_trap[i]
+            } else {
+                seed = is_lock_acq_sym(nm) && !is_lock_impl_sym(nm)
+            }
+            if !seed {
+                for _, ext in self.ext_callees[i] {
+                    if kind == 0 && is_perceus_or_gc_alloc_sym(ext) { seed = true }
+                    if kind == 1 && is_blocking_wait_sym(ext) { seed = true }
+                    if kind == 2 && is_wasm_callback_sym(ext) { seed = true }
+                    if kind == 3 && is_panic_sym(ext) { seed = true }
+                    if kind == 4 && is_lock_acq_sym(ext) { seed = true }
+                }
+            }
+            if !seed && kind == 4 {
+                for _, c in self.all_callees[i] {
+                    if is_lock_acq_sym(c) && !is_lock_impl_sym(nm) { seed = true }
+                }
+            }
+            if seed {
+                mark[i] = true
+                q.push(i)
+            }
+            for _, dst in self.adj[i] {
+                var r = rev[dst]
+                r.push(i)
+                rev[dst] = r
+            }
+            i += 1
+        }
+        var head = 0
+        while head < len(q) {
+            let cur = q[head]
+            head += 1
+            for _, caller in rev[cur] {
+                if !mark[caller] {
+                    mark[caller] = true
+                    q.push(caller)
+                }
+            }
+        }
+        mark
+    }
+
+    pure fn reach_effects(self, root Int) ReachEffects {
+        let nf = len(self.fn_names)
+        var visited = List.filled(nf, false)
+        var parent = List.filled(nf, -1)
+        visited[root] = true
+        var q List[Int] = [root]
+        var head = 0
+
+        var eff = ReachEffects {
+            reaches_heap_alloc = false,
+            reaches_atomic_load = false,
+            reaches_atomic_st = false,
+            reaches_atomic_rmw = false,
+            reaches_atomic_cas = false,
+            reaches_fence = false,
+            reaches_wait32 = false,
+            reaches_notify = false,
+            reaches_lock = false,
+            reaches_blocking = false,
+            reaches_sleep = false,
+            reaches_callback = false,
+            reaches_panic = false,
+            heap_chain = "",
+            blocking_chain = "",
+            callback_chain = "",
+            panic_chain = "",
+        }
+
+        while head < len(q) {
+            let u = q[head]
+            head += 1
+            let nm = self.fn_names[u]
+            if is_atomic_load_sym(nm) { eff.reaches_atomic_load = true }
+            if is_atomic_store_sym(nm) { eff.reaches_atomic_st = true }
+            if is_atomic_rmw_sym(nm) { eff.reaches_atomic_rmw = true }
+            if is_atomic_cas_sym(nm) { eff.reaches_atomic_cas = true }
+            if is_atomic_fence_sym(nm) { eff.reaches_fence = true }
+            if is_futex_wait_sym(nm) { eff.reaches_wait32 = true }
+            if is_futex_notify_sym(nm) { eff.reaches_notify = true }
+            if is_lock_acq_sym(nm) { eff.reaches_lock = true }
+            if is_perceus_or_gc_alloc_sym(nm) && !eff.reaches_heap_alloc {
+                eff.reaches_heap_alloc = true
+                eff.heap_chain = format_chain(self.fn_names, parent, u, "")
+            }
+            if is_blocking_wait_sym(nm) && !eff.reaches_blocking {
+                eff.reaches_blocking = true
+                eff.blocking_chain = format_chain(self.fn_names, parent, u, "")
+            }
+            if nm.match("taut_thread_sleep_ms" | "taut_fn_sleep_ms") {
+                eff.reaches_sleep = true
+            }
+            if (is_wasm_callback_sym(nm) || self.has_indirect[u]) && !eff.reaches_callback {
+                eff.reaches_callback = true
+                let tag = if self.has_indirect[u] { "call_indirect" } else { "" }
+                eff.callback_chain = format_chain(self.fn_names, parent, u, tag)
+            }
+            if (is_panic_sym(nm) || self.has_ovf_trap[u]) && !eff.reaches_panic {
+                eff.reaches_panic = true
+                let tag = if self.has_ovf_trap[u] { "ovf_or_trap" } else { "" }
+                eff.panic_chain = format_chain(self.fn_names, parent, u, tag)
+            }
+
+            for _, ext in self.ext_callees[u] {
+                if is_atomic_load_sym(ext) { eff.reaches_atomic_load = true }
+                if is_atomic_store_sym(ext) { eff.reaches_atomic_st = true }
+                if is_atomic_rmw_sym(ext) { eff.reaches_atomic_rmw = true }
+                if is_atomic_cas_sym(ext) { eff.reaches_atomic_cas = true }
+                if is_atomic_fence_sym(ext) { eff.reaches_fence = true }
+                if is_futex_wait_sym(ext) { eff.reaches_wait32 = true }
+                if is_futex_notify_sym(ext) { eff.reaches_notify = true }
+                if is_lock_acq_sym(ext) { eff.reaches_lock = true }
+                if is_perceus_or_gc_alloc_sym(ext) && !eff.reaches_heap_alloc {
+                    eff.reaches_heap_alloc = true
+                    eff.heap_chain = format_chain(self.fn_names, parent, u, ext)
+                }
+                if is_blocking_wait_sym(ext) && !eff.reaches_blocking {
+                    eff.reaches_blocking = true
+                    eff.blocking_chain = format_chain(self.fn_names, parent, u, ext)
+                }
+                if ext.match("taut_thread_sleep_ms" | "taut_fn_sleep_ms") {
+                    eff.reaches_sleep = true
+                }
+                if is_wasm_callback_sym(ext) && !eff.reaches_callback {
+                    eff.reaches_callback = true
+                    eff.callback_chain = format_chain(self.fn_names, parent, u, ext)
+                }
+                if is_panic_sym(ext) && !eff.reaches_panic {
+                    eff.reaches_panic = true
+                    eff.panic_chain = format_chain(self.fn_names, parent, u, ext)
+                }
+            }
+            for _, v in self.adj[u] {
+                if !visited[v] {
+                    visited[v] = true
+                    parent[v] = u
+                    q.push(v)
+                }
+            }
+        }
+        eff
+    }
+
+    pure fn check_single_fn_lock_cfg(
+        self,
+        fn_name Text,
+        fn_lines List[Text],
+        t_alloc List[Bool],
+        t_block List[Bool],
+        t_cb List[Bool],
+        t_panic List[Bool],
+        t_lock List[Bool],
+    ) Result[(Bool, List[Int]), Text] {
+        if is_lock_impl_sym(fn_name) {
+            return Ok((false, []))
+        }
+        var blk_names List[Text] = []
+        var blk_id = collections.Map[Text, Int].new()
+        var blk_events List[List[Text]] = []
+        var blk_term List[Text] = []
+
+        var cur_b = -1
+        var has_direct_lock = false
+        for _, raw_ln in fn_lines {
+            let ln = raw_ln.trim()
+            if ln.is_empty() || ln.starts_with(";") { continue }
+            if ln.ends_with(":") {
+                let lbl = extract_kir_label_before_paren(ln)
+                if !lbl.is_empty() {
+                    cur_b = len(blk_names)
+                    blk_names.push(lbl)
+                    blk_id.set(lbl, cur_b)
+                    blk_events.push([])
+                    blk_term.push("")
+                }
+                continue
+            }
+            if cur_b < 0 { continue }
+            let evs = extract_line_events(ln)
+            if len(evs) > 0 {
+                var cur_evs = blk_events[cur_b]
+                for _, c in evs {
+                    if is_lock_acq_sym(c) { has_direct_lock = true }
+                    cur_evs.push(c)
+                }
+                blk_events[cur_b] = cur_evs
+            }
+            blk_term[cur_b] = ln
+        }
+
+        if !has_direct_lock || len(blk_names) == 0 {
+            return Ok((false, []))
+        }
+
+        let nb = len(blk_names)
+        var succs List[List[Int]] = []
+        var pred_cnt = List.filled(nb, 0)
+        var br_cond = List.filled(nb, "")
+        var br_then = List.filled(nb, -1)
+        var br_else = List.filled(nb, -1)
+        var bi = 0
+        while bi < nb {
+            succs.push([])
+            bi += 1
+        }
+
+        bi = 0
+        while bi < nb {
+            let term = blk_term[bi]
+            if term.starts_with("jmp ") {
+                let lbl = extract_kir_label_before_paren(term[4..term.len()].trim())
+                if let Some(dst) = blk_id.get(lbl) {
+                    var ss = succs[bi]
+                    ss.push(dst)
+                    succs[bi] = ss
+                    pred_cnt[dst] = pred_cnt[dst] + 1
+                }
+            } else if term.starts_with("br ") {
+                let (cond, t1, t2) = extract_br_parts(term)
+                let ti = blk_id.get(t1) ?? -1
+                let fi = blk_id.get(t2) ?? -1
+                br_cond[bi] = cond
+                br_then[bi] = ti
+                br_else[bi] = fi
+                if ti >= 0 {
+                    var ss = succs[bi]
+                    ss.push(ti)
+                    succs[bi] = ss
+                    pred_cnt[ti] = pred_cnt[ti] + 1
+                }
+                if fi >= 0 && fi != ti {
+                    var ss = succs[bi]
+                    ss.push(fi)
+                    succs[bi] = ss
+                    pred_cnt[fi] = pred_cnt[fi] + 1
+                }
+            } else if term.starts_with("switch ") {
+                let tgts = extract_switch_targets(term)
+                for _, tlbl in tgts {
+                    if let Some(dst) = blk_id.get(tlbl) {
+                        var ss = succs[bi]
+                        var dup = false
+                        for _, ex in ss {
+                            if ex == dst { dup = true }
+                        }
+                        if !dup {
+                            ss.push(dst)
+                            succs[bi] = ss
+                            pred_cnt[dst] = pred_cnt[dst] + 1
+                        }
+                    }
+                }
+            }
+            bi += 1
+        }
+
+        // Single-predecessor conditional arm tracking (`if use_lock { _shm_lock(h) }`)
+        var cond_arm_key = List.filled(nb, "")
+        bi = 0
+        while bi < nb {
+            if !br_cond[bi].is_empty() {
+                let ti = br_then[bi]
+                let fi = br_else[bi]
+                if ti >= 0 && pred_cnt[ti] == 1 { cond_arm_key[ti] = br_cond[bi] }
+                if fi >= 0 && pred_cnt[fi] == 1 { cond_arm_key[fi] = f"!{br_cond[bi]}" }
+            }
+            bi += 1
+        }
+
+        var in_st List[LockCfgState] = []
+        var out_st List[LockCfgState] = []
+        bi = 0
+        while bi < nb {
+            in_st.push(LockCfgState.unreached())
+            out_st.push(LockCfgState.unreached())
+            bi += 1
+        }
+        in_st[0] = LockCfgState.unlocked()
+
+        let max_iters = nb * 8 + 64
+        var iter = 0
+        var changed = true
+        while changed && iter < max_iters {
+            changed = false
+            iter += 1
+            bi = 0
+            while bi < nb {
+                if in_st[bi].kind != LockHoldKind.Unreached {
+                    var cur = in_st[bi]
+                    for _, c in blk_events[bi] {
+                        if is_lock_acq_sym(c) {
+                            if !cur.is_held() {
+                                cur = if !cond_arm_key[bi].is_empty() {
+                                    LockCfgState.cond_held(cond_arm_key[bi])
+                                } else {
+                                    LockCfgState.uncond_held()
+                                }
+                            }
+                        } else if is_lock_rel_sym(c) {
+                            cur = LockCfgState.unlocked()
+                        }
+                    }
+                    if !cur.equals(out_st[bi]) {
+                        out_st[bi] = cur
+                        changed = true
+                    }
+                    for _, dst in succs[bi] {
+                        var edge_st = out_st[bi]
+                        if edge_st.kind == LockHoldKind.CondHeld && !br_cond[bi].is_empty() {
+                            if edge_st.cond_key == br_cond[bi] && dst == br_else[bi] {
+                                edge_st = LockCfgState.unlocked()
+                            } else if edge_st.cond_key == f"!{br_cond[bi]}" && dst == br_then[bi] {
+                                edge_st = LockCfgState.unlocked()
+                            }
+                        }
+                        let merged = in_st[dst].join(edge_st)
+                        if !merged.equals(in_st[dst]) {
+                            in_st[dst] = merged
+                            changed = true
+                        }
+                    }
+                }
+                bi += 1
+            }
+        }
+
+        // Audit every event and terminator reached while holding a lock!
+        var held_internal List[Int] = []
+        bi = 0
+        while bi < nb {
+            if in_st[bi].kind != LockHoldKind.Unreached {
+                var cur = in_st[bi]
+                for _, c in blk_events[bi] {
+                    if is_lock_acq_sym(c) {
+                        if cur.is_held() {
+                            return Err(
+                                f"E_RT_LOCK_CFG_NESTED: @{fn_name} @{blk_names[bi]} re-acquires lock via @{c} while lock already held"
+                            )
+                        }
+                        cur = if !cond_arm_key[bi].is_empty() {
+                            LockCfgState.cond_held(cond_arm_key[bi])
+                        } else {
+                            LockCfgState.uncond_held()
+                        }
+                        continue
+                    }
+                    if is_lock_rel_sym(c) {
+                        cur = LockCfgState.unlocked()
+                        continue
+                    }
+                    if !cur.is_held() { continue }
+                    if is_condvar_wait_sym(c) { continue }
+                    if c == "<call_indirect>" {
+                        return Err(
+                            f"E_RT_LOCK_CFG_CALLBACK: @{fn_name} @{blk_names[bi]} executes call_indirect while holding lock"
+                        )
+                    }
+                    if c == "<ovf_or_trap>" {
+                        return Err(
+                            f"E_RT_LOCK_CFG_PANIC: @{fn_name} @{blk_names[bi]} executes trapping .ovf./trap while holding lock"
+                        )
+                    }
+                    match self.fn_id.get(c) {
+                        Some(cid) => {
+                            held_internal.push(cid)
+                            if t_lock[cid] {
+                                return Err(
+                                    f"E_RT_LOCK_CFG_REENTRANT: @{fn_name} @{blk_names[bi]} calls lock-acquiring @{c} while holding lock"
+                                )
+                            }
+                            if t_alloc[cid] {
+                                return Err(
+                                    f"E_RT_LOCK_CFG_HEAP_ALLOC: @{fn_name} @{blk_names[bi]} calls @{c} (reaches Perceus/GC heap alloc) while holding lock"
+                                )
+                            }
+                            if t_block[cid] {
+                                return Err(
+                                    f"E_RT_LOCK_CFG_BLOCKING: @{fn_name} @{blk_names[bi]} calls @{c} (reaches blocking wait/sleep/join) while holding lock"
+                                )
+                            }
+                            if t_cb[cid] {
+                                return Err(
+                                    f"E_RT_LOCK_CFG_CALLBACK: @{fn_name} @{blk_names[bi]} calls @{c} (reaches Wasm callback/call_indirect) while holding lock"
+                                )
+                            }
+                            if t_panic[cid] {
+                                return Err(
+                                    f"E_RT_LOCK_CFG_PANIC: @{fn_name} @{blk_names[bi]} calls @{c} (reaches panic/trap/checked-ovf) while holding lock"
+                                )
+                            }
+                        }
+                        None => {
+                            if is_perceus_or_gc_alloc_sym(c) {
+                                return Err(
+                                    f"E_RT_LOCK_CFG_HEAP_ALLOC: @{fn_name} @{blk_names[bi]} calls extern @{c} while holding lock"
+                                )
+                            }
+                            if is_blocking_wait_sym(c) {
+                                return Err(
+                                    f"E_RT_LOCK_CFG_BLOCKING: @{fn_name} @{blk_names[bi]} calls extern @{c} while holding lock"
+                                )
+                            }
+                            if is_wasm_callback_sym(c) {
+                                return Err(
+                                    f"E_RT_LOCK_CFG_CALLBACK: @{fn_name} @{blk_names[bi]} calls extern @{c} while holding lock"
+                                )
+                            }
+                            if is_panic_sym(c) {
+                                return Err(
+                                    f"E_RT_LOCK_CFG_PANIC: @{fn_name} @{blk_names[bi]} calls extern @{c} while holding lock"
+                                )
+                            }
+                        }
+                    }
+                }
+                let term = blk_term[bi]
+                if cur.is_held() && (term == "ret" || term.starts_with("ret ")) {
+                    return Err(
+                        f"E_RT_LOCK_CFG_LEAK: @{fn_name} @{blk_names[bi]} returns while still holding lock"
+                    )
+                }
+            }
+            bi += 1
+        }
+        Ok((true, held_internal))
+    }
+
+    pure fn check_lock_reentrancy_cycles(
+        self,
+        lock_fn_ids List[Int],
+        held_edges List[List[Int]],
+    ) Result[Bool, Text] {
+        let nf = len(self.fn_names)
+        var idx = 0
+        while idx < len(lock_fn_ids) {
+            let src = lock_fn_ids[idx]
+            let starts = held_edges[idx]
+            if len(starts) > 0 {
+                var vis = List.filled(nf, false)
+                var q List[Int] = []
+                for _, dst in starts {
+                    if dst == src {
+                        return Err(
+                            f"E_RT_LOCK_CFG_REENTRANT: @{self.fn_names[src]} directly recurses while holding lock"
+                        )
+                    }
+                    if !vis[dst] {
+                        vis[dst] = true
+                        q.push(dst)
+                    }
+                }
+                var head = 0
+                while head < len(q) {
+                    let u = q[head]
+                    head += 1
+                    for _, v in self.adj[u] {
+                        if v == src {
+                            return Err(
+                                f"E_RT_LOCK_CFG_REENTRANT: @{self.fn_names[src]} transitively re-enters itself via @{self.fn_names[u]} while holding lock"
+                            )
+                        }
+                        if !vis[v] {
+                            vis[v] = true
+                            q.push(v)
+                        }
+                    }
+                }
+            }
+            idx += 1
+        }
+        Ok(true)
+    }
+
+    pub pure fn audit_universal_lock_cfg(self, kir_text Text) Result[Int, Text] {
+        let t_alloc = self.compute_effect_closure(0)
+        let t_block = self.compute_effect_closure(1)
+        let t_cb = self.compute_effect_closure(2)
+        let t_panic = self.compute_effect_closure(3)
+        let t_lock = self.compute_effect_closure(4)
+
+        var audited = 0
+        var lock_fn_ids List[Int] = []
+        var held_edges List[List[Int]] = []
+
+        var cur_fn = ""
+        var cur_lines List[Text] = []
+        for _, raw_ln in kir_text.split("\n") {
+            if raw_ln.starts_with("fn @") {
+                var e = 4
+                while e < raw_ln.len() && is_kir_ident_byte(raw_ln.byte_at(e).as(Int)) {
+                    e += 1
+                }
+                cur_fn = if e > 4 { raw_ln[4..e] } else { "" }
+                cur_lines = []
+                continue
+            }
+            if raw_ln == "}" {
+                if !cur_fn.is_empty() {
+                    let (had_lock, held_int) = self.check_single_fn_lock_cfg(
+                        cur_fn,
+                        cur_lines,
+                        t_alloc,
+                        t_block,
+                        t_cb,
+                        t_panic,
+                        t_lock,
+                    )?
+                    if had_lock {
+                        audited += 1
+                        if let Some(fid) = self.fn_id.get(cur_fn) {
+                            lock_fn_ids.push(fid)
+                            held_edges.push(held_int)
+                        }
+                    }
+                }
+                cur_fn = ""
+                cur_lines = []
+                continue
+            }
+            if !cur_fn.is_empty() {
+                cur_lines.push(raw_ln)
+            }
+        }
+        discard self.check_lock_reentrancy_cycles(lock_fn_ids, held_edges)?
+        Ok(audited)
+    }
+
+    pure fn check_single_color(
+        self,
+        sym Text,
+        tier WasmRtColorTier,
+        req_load Bool,
+        req_store Bool,
+        req_rmw Bool,
+        req_cas Bool,
+        req_fence Bool,
+        req_wait32 Bool,
+        req_notify Bool,
+        forbid_lock Bool,
+        forbid_blocking Bool,
+    ) Result[Bool, Text] {
+        let root = match self.fn_id.get(sym) {
+            Some(id) => id
+            None => return Err(f"E_RT_COLORING: required WasmVM symbol @{sym} missing from KIR")
+        }
+        let eff = self.reach_effects(root)
+        match tier {
+            WasmRtColorTier.PureLeaf => {
+                if eff.reaches_heap_alloc {
+                    return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches heap alloc: {eff.heap_chain}")
+                }
+                if eff.reaches_lock || eff.reaches_atomic_load || eff.reaches_atomic_st
+                    || eff.reaches_atomic_rmw || eff.reaches_atomic_cas || eff.reaches_fence {
+                    return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches lock/atomic sync")
+                }
+                if eff.reaches_blocking {
+                    return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches blocking wait: {eff.blocking_chain}")
+                }
+                if eff.reaches_callback {
+                    return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches callback/indirect: {eff.callback_chain}")
+                }
+                if eff.reaches_panic {
+                    return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches panic/trap/ovf: {eff.panic_chain}")
+                }
+            }
+            WasmRtColorTier.LeafAtomicLock => {
+                if eff.reaches_heap_alloc {
+                    return Err(f"E_RT_COLOR1_UPPER: @{sym} reaches Perceus/GC heap alloc: {eff.heap_chain}")
+                }
+                if eff.reaches_callback {
+                    return Err(f"E_RT_COLOR1_UPPER: @{sym} reaches Wasm callback/indirect: {eff.callback_chain}")
+                }
+                if eff.reaches_panic {
+                    return Err(f"E_RT_COLOR1_UPPER: @{sym} reaches panic/trap/ovf: {eff.panic_chain}")
+                }
+                if eff.reaches_sleep {
+                    return Err(f"E_RT_COLOR1_UPPER: @{sym} reaches thread_sleep_ms")
+                }
+                if forbid_lock && eff.reaches_lock {
+                    return Err(f"E_RT_LOCK_FREE_THREAD_DONE: @{sym} must stay lock-free (acquired _shm_lock)")
+                }
+                if forbid_blocking && eff.reaches_blocking {
+                    return Err(f"E_RT_COLOR1_UPPER: non-blocking @{sym} reaches blocking wait: {eff.blocking_chain}")
+                }
+                if req_load && !eff.reaches_atomic_load {
+                    return Err(f"E_RT_COLOR1_LOWER: @{sym} lost required atomic_mem_load under optimization")
+                }
+                if req_store && !eff.reaches_atomic_st {
+                    return Err(f"E_RT_COLOR1_LOWER: @{sym} lost required atomic_mem_store under optimization")
+                }
+                if req_rmw && !eff.reaches_atomic_rmw {
+                    return Err(f"E_RT_COLOR1_LOWER: @{sym} lost required atomic_mem_rmw under optimization")
+                }
+                if req_cas && !eff.reaches_atomic_cas {
+                    return Err(f"E_RT_COLOR1_LOWER: @{sym} lost required atomic_mem_cas under optimization")
+                }
+                if req_fence && !eff.reaches_fence {
+                    return Err(f"E_RT_COLOR1_LOWER: @{sym} lost required atomic_mem_fence under optimization")
+                }
+                if req_wait32 && !eff.reaches_wait32 {
+                    return Err(f"E_RT_COLOR1_LOWER: @{sym} lost required futex_wait32 under optimization")
+                }
+                if req_notify && !eff.reaches_notify {
+                    return Err(f"E_RT_COLOR1_LOWER: @{sym} lost required futex_notify under optimization")
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pure fn audit_cold_bloat(self, is_opt Bool) Result[Int, Text] {
+        // Hot lock callers MUST NOT directly inline `taut_atomic_wait32` (must stay out-of-line in `_shm_lock_slow`!)
+        let no_wait_callers = [
+            "taut_fn__shm_lock",
+            "taut_fn___m__SharedMemHandle__grow",
+            "taut_fn___m__SharedMemHandle__try_spawn",
+            "taut_fn___m__SharedMemHandle__thread_done",
+            "taut_fn___m__SharedMemHandle__request_exit",
+            "taut_fn___m__SharedMemHandle__exit_code",
+            "taut_fn___m__SharedMemHandle__notify",
+        ]
+        for _, nm in no_wait_callers {
+            if self.direct_calls_callee(nm, "taut_atomic_wait32") {
+                return Err(
+                    f"E_RT_COLD_BLOAT: @{nm} directly inlined `taut_atomic_wait32` (keep futex backoff in `_shm_lock_slow`)"
+                )
+            }
+        }
+        let wait32_fns = self.count_fns_directly_calling("taut_atomic_wait32")
+        // Exact 4 legitimate futex-wait primitives at `-O0` (`_shm_lock_slow`, `wait`, `wait_cancel`, `wait_all_workers`)
+        // plus at most 2 cold teardown wrappers (`LinearMemory.close` / `Drop.drop`) inlining `wait_all_workers` at `-O2`:
+        // zero `-O2` inlining spread into hot lock callers (`_shm_lock`, `grow`, `try_spawn`, `request_exit`, `exit_code`, `notify`)!
+        let max_wait32 = if is_opt { 6 } else { 4 }
+        if wait32_fns > max_wait32 {
+            return Err(
+                f"E_RT_COLD_BLOAT: `taut_atomic_wait32` spread to {wait32_fns} functions (cap <= {max_wait32})"
+            )
+        }
+        Ok(wait32_fns)
+    }
+}

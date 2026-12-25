@@ -54,7 +54,8 @@ import wasmvm.platform.native.{
     kova_tier2_available, kova_host_target_id, kova_tier2_compile_kbc,
 }
 
-pure fn lower_wasm_func_to_kbc(
+pure fn k2_lower_body_into(
+    inout fb ksdk.KbcBuilder,
     vm ValidatedModule,
     local_fi Int,
     target_id Int,
@@ -66,16 +67,17 @@ pure fn lower_wasm_func_to_kbc(
     glob_nonnull List[Bool],
     glob_arr_lens List[Int],
     table_is_const Bool,
+    inline_leaf_ok List[Bool],
     is_aarch64 Bool,
     allow_v128 Bool,
-) Result[ksdk.KbcBuilder, WasmError] {
+    init_args List[Int],
+    inline_ret_bb Int,
+    inline_depth Int,
+) Result[(List[K2Val], Bool), WasmError] {
     let vf = vm.funcs()[local_fi]
     let fidx = vm.num_imported_funcs() + local_fi
     let ptys = all_param_tys[fidx]
     let rtys = all_ret_tys[fidx]
-    if !k2_rets_fit_target_abi(rtys, target_id) {
-        return Err(WasmError.native_unavailable("Kova Tier-2 multi-value return exceeds target ABI return registers"))
-    }
     let extra_ltys = match wasm_tys_to_kir(vf.body.local_types, allow_v128, true) {
         Some(v) => v
         None => return Err(WasmError.native_unavailable("unsupported local type in Kova Tier-2"))
@@ -109,12 +111,11 @@ pure fn lower_wasm_func_to_kbc(
     let ssa = scan_func_ssa_info(code, nlocals, glob_muts)
     let ng = ssa.gslots.len()
 
-    var fb = ksdk.KbcBuilder.new(f"f{fidx}", ptys, rtys)
-
-    // Leaf pinned-register hoisting: when `!ssa.has_call`, `M_PINNED_GET` binds directly to
-    // hardware `x28`/`x27` with 0 spills, shrinking loop KIR inst count & enabling Kova unrolling!
-    let entry_ctx = if !ssa.has_call && ng > 0 { fb.emit_pinned_get(0, ksdk.K_TY_PTR) } else { -1 }
-    let entry_m0 = if !ssa.has_call && ssa.has_mem_op { fb.emit_pinned_get(1, ksdk.K_TY_PTR) } else { -1 }
+    // Leaf pinned-register hoisting: when `!ssa.has_call` and top-level (not inlined into a non-leaf
+    // caller), `M_PINNED_GET` binds directly to hardware `x28`/`x27` with 0 spills!
+    let entry_ctx = if inline_depth == 0 && !ssa.has_call && ng > 0 { fb.emit_pinned_get(0, ksdk.K_TY_PTR) } else { -1 }
+    let entry_m0 = if inline_depth == 0 && !ssa.has_call
+        && ssa.has_mem_op { fb.emit_pinned_get(1, ksdk.K_TY_PTR) } else { -1 }
     let simd_ctx = k2_build_v128_ctx(fb, vf, allow_v128)
 
     // Direct Block-Parameter SSA for ALL Wasm locals (0 OP_STACK_SLOTs, bypasses mem2reg slot caps!)
@@ -123,7 +124,7 @@ pure fn lower_wasm_func_to_kbc(
     li = 0
     while li < nlocals {
         if li < nparams {
-            cur_locals.push(fb.param_vid(li))
+            cur_locals.push(init_args[li])
             local_meta.push(K2Range {})
         } else {
             cur_locals.push(k2_emit_zero_for_ty(fb, local_tys[li]))
@@ -149,7 +150,7 @@ pure fn lower_wasm_func_to_kbc(
     var blocks List[K2Block] = [K2Block {
             opcode = OP_BLOCK,
             head_bb = 0,
-            end_bb = -1,
+            end_bb = inline_ret_bb,
             else_bb = -1,
             has_else = false,
             stack_base = 0,
@@ -210,7 +211,9 @@ pure fn lower_wasm_func_to_kbc(
             OP_CALL | OP_RETURN_CALL | OP_CALL_INDIRECT | OP_RETURN_CALL_INDIRECT | OP_CALL_REF | OP_RETURN_CALL_REF => {
                 k2_lower_call_op(
                     fb, vm, op, imm_a, imm_b, target_id, allow_v128, canon_ids, table_is_const,
+                    inline_leaf_ok, fidx, inline_depth,
                     entry_ctx, pc, ssa, all_param_tys, all_ret_tys, glob_tys, glob_muts,
+                    glob_nonnull, glob_arr_lens, is_aarch64,
                     blocks, cur_globals, dirty_gmask, stk, unreach
                 )?
             }
@@ -233,6 +236,8 @@ pure fn lower_wasm_func_to_kbc(
                 stk.push(K2Val {
                         vid = cur_locals[lidx],
                         ty = local_tys[lidx],
+                        cond_i1 = lm.cond_i1,
+                        cond_inv = lm.cond_inv,
                         u32_max = lm.u32_max,
                         addr_base = lm.addr_base,
                         addr_shift = lm.addr_shift,
@@ -250,6 +255,8 @@ pure fn lower_wasm_func_to_kbc(
                     v.addr_base,
                     v.addr_shift,
                     v.addr_off,
+                    v.cond_i1,
+                    v.cond_inv,
                     v.nonnull,
                     v.static_arr_len
                 )
@@ -354,6 +361,70 @@ pure fn lower_wasm_func_to_kbc(
         pc += 1
     }
 
+    Ok((stk, unreach))
+}
+
+pure fn k2_inline_leaf_func_body(
+    inout fb ksdk.KbcBuilder,
+    vm ValidatedModule,
+    local_fi Int,
+    target_id Int,
+    canon_ids List[Int],
+    all_param_tys List[List[Int]],
+    all_ret_tys List[List[Int]],
+    glob_tys List[Int],
+    glob_muts List[Bool],
+    glob_nonnull List[Bool],
+    glob_arr_lens List[Int],
+    table_is_const Bool,
+    is_aarch64 Bool,
+    allow_v128 Bool,
+    cargs List[Int],
+) Result[(List[K2Val], Bool), WasmError] {
+    let fidx = vm.num_imported_funcs() + local_fi
+    let rtys = all_ret_tys[fidx]
+    let ret_bb = fb.new_block_with_params(rtys)
+    k2_lower_body_into(
+        fb, vm, local_fi, target_id, canon_ids, all_param_tys, all_ret_tys,
+        glob_tys, glob_muts, glob_nonnull, glob_arr_lens, table_is_const,
+        [], is_aarch64, allow_v128, cargs, ret_bb, 1
+    )
+}
+
+pure fn lower_wasm_func_to_kbc(
+    vm ValidatedModule,
+    local_fi Int,
+    target_id Int,
+    canon_ids List[Int],
+    all_param_tys List[List[Int]],
+    all_ret_tys List[List[Int]],
+    glob_tys List[Int],
+    glob_muts List[Bool],
+    glob_nonnull List[Bool],
+    glob_arr_lens List[Int],
+    table_is_const Bool,
+    inline_leaf_ok List[Bool],
+    is_aarch64 Bool,
+    allow_v128 Bool,
+) Result[ksdk.KbcBuilder, WasmError] {
+    let fidx = vm.num_imported_funcs() + local_fi
+    let ptys = all_param_tys[fidx]
+    let rtys = all_ret_tys[fidx]
+    if !k2_rets_fit_target_abi(rtys, target_id) {
+        return Err(WasmError.native_unavailable("Kova Tier-2 multi-value return exceeds target ABI return registers"))
+    }
+    var fb = ksdk.KbcBuilder.new(f"f{fidx}", ptys, rtys)
+    var init_args List[Int] = []
+    var pi = 0
+    while pi < ptys.len() {
+        init_args.push(fb.param_vid(pi))
+        pi += 1
+    }
+    discard k2_lower_body_into(
+        fb, vm, local_fi, target_id, canon_ids, all_param_tys, all_ret_tys,
+        glob_tys, glob_muts, glob_nonnull, glob_arr_lens, table_is_const,
+        inline_leaf_ok, is_aarch64, allow_v128, init_args, -1, 0
+    )?
     Ok(fb)
 }
 
@@ -466,12 +537,84 @@ pub pure fn build_wasm_module_kbc_for_target(
         tf += 1
     }
 
+    // Compute bounded single/dual-callsite leaf-inlining eligibility (`<= 512` Wasm ops, 0 calls,
+    // 0 globals, 0 SIMD, `<= 32` locals, `1..=2` direct call sites) for hot-loop call sites.
+    var call_counts = List.filled(total_fns, 0)
+    var cf = 0
+    while cf < n_defs {
+        let fcode = funcs[cf].body.code
+        var cc = 0
+        while cc < fcode.len() {
+            if fcode[cc].op == OP_CALL || fcode[cc].op == OP_RETURN_CALL {
+                let cal = fcode[cc].imm_a.as(Int)
+                if cal >= 0 && cal < total_fns {
+                    call_counts[cal] = call_counts[cal] + 1
+                }
+            }
+            cc += 1
+        }
+        cf += 1
+    }
+    var inline_leaf_ok = List.filled(total_fns, false)
+    var lf = 0
+    while lf < n_defs {
+        let fidx_l = n_imps + lf
+        let vf_l = funcs[lf]
+        let fcode = vf_l.body.code
+        let nloc_l = all_param_tys[fidx_l].len() + vf_l.body.local_types.len()
+        if call_counts[fidx_l] >= 1 && call_counts[fidx_l] <= 2 && fcode.len() <= 512 && nloc_l <= 32 {
+            var leaf_clean = true
+            var pi_l = 0
+            while pi_l < all_param_tys[fidx_l].len() {
+                if all_param_tys[fidx_l][pi_l] == ksdk.K_TY_V128 {
+                    leaf_clean = false
+                    break
+                }
+                pi_l += 1
+            }
+            var ri_l = 0
+            while leaf_clean && ri_l < all_ret_tys[fidx_l].len() {
+                if all_ret_tys[fidx_l][ri_l] == ksdk.K_TY_V128 {
+                    leaf_clean = false
+                    break
+                }
+                ri_l += 1
+            }
+            var li_l = 0
+            while leaf_clean && li_l < vf_l.body.local_types.len() {
+                if vf_l.body.local_types[li_l].kind.match(.V128) {
+                    leaf_clean = false
+                    break
+                }
+                li_l += 1
+            }
+            var lc = 0
+            while leaf_clean && lc < fcode.len() {
+                let lop = fcode[lc].op
+                if lop.match(
+                    OP_CALL | OP_RETURN_CALL | OP_CALL_INDIRECT | OP_RETURN_CALL_INDIRECT
+                    | OP_CALL_REF | OP_RETURN_CALL_REF | OP_GLOBAL_GET | OP_GLOBAL_SET
+                    | OP_MEMORY_GROW | OP_MEMORY_COPY | OP_MEMORY_FILL
+                    | OP_TABLE_SET | OP_TABLE_GROW | OP_TABLE_FILL | OP_TABLE_COPY | OP_TABLE_INIT
+                ) || (lop.as(Int)) >= (OP_BASE_FD.as(Int)) {
+                    leaf_clean = false
+                    break
+                }
+                lc += 1
+            }
+            if leaf_clean {
+                inline_leaf_ok[fidx_l] = true
+            }
+        }
+        lf += 1
+    }
+
     // 2. Lower every defined Wasm function `0..n_defs-1` to `.kbc` v1 SSA IR
     var di = 0
     while di < n_defs {
         let fb = lower_wasm_func_to_kbc(
             vm, di, target_id, canon_ids, all_param_tys, all_ret_tys, glob_tys, glob_muts,
-            glob_nonnull, glob_arr_lens, table_is_const, is_aarch64, allow_v128
+            glob_nonnull, glob_arr_lens, table_is_const, inline_leaf_ok, is_aarch64, allow_v128
         )?
         discard modb.add_func(fb)
         di += 1

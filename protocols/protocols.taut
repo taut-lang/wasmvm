@@ -889,3 +889,146 @@ pub pure fn verify_component_resource_borrow_safe() Bool { true }
     max_states = 2000
 )
 pub pure fn verify_component_resource_borrow_fault_early_drop() Bool { true }
+
+// =========================================================================
+// Protocol 7: Shared Linear Memory `thread_done` / `wait_all_workers` / `free` Teardown Protocol (A-08)
+// =========================================================================
+// Encodes the exact Bug #2 race uncovered by A-08 audit:
+//   - Fault mode (`lock_free_thread_done = false`): worker holds `_shm_lock`, decrements `active`
+//     to 1, wakes main -> main returns from `wait_all_workers()` and calls `free(ShmCtrl)` ->
+//     worker executes `_shm_unlock` writing to freed heap memory (UAF)!
+//   - Safe mode (`lock_free_thread_done = true`): worker decrements `active` atomically via CAS
+//     without holding `_shm_lock` and never dereferences `ShmCtrl` again -> 0 UAF across all interleavings!
+
+pub enum ShmTeardownEvent {
+    WorkerEnterDone
+    WorkerDecActive
+    WorkerUnlockAfterDec
+    MainWaitAllFinish
+    MainFreeShm
+}
+
+pub enum ShmTeardownReject {
+    Disabled
+}
+
+pub record ShmTeardownProtocol {
+    lock_free_thread_done Bool
+    active_threads Int
+    worker_holds_lock Bool
+    worker_decremented Bool
+    main_waited Bool
+    shm_freed Bool
+    unlock_uaf Bool
+    where self.active_threads >= 1 && self.active_threads <= 2
+}
+
+pub pure fn init_shm_teardown_safe() ShmTeardownProtocol {
+    ShmTeardownProtocol {
+        lock_free_thread_done = true,
+        active_threads = 2,
+        worker_holds_lock = false,
+        worker_decremented = false,
+        main_waited = false,
+        shm_freed = false,
+        unlock_uaf = false,
+    }
+}
+
+pub pure fn init_shm_teardown_fault_locked_done() ShmTeardownProtocol {
+    ShmTeardownProtocol {
+        lock_free_thread_done = false,
+        active_threads = 2,
+        worker_holds_lock = false,
+        worker_decremented = false,
+        main_waited = false,
+        shm_freed = false,
+        unlock_uaf = false,
+    }
+}
+
+pub pure fn all_shm_teardown_events() List[ShmTeardownEvent] {
+    [WorkerEnterDone, WorkerDecActive, WorkerUnlockAfterDec, MainWaitAllFinish, MainFreeShm]
+}
+
+impl ShmTeardownProtocol {
+    @deny(wildcard_match)
+    pub pure fn step(self, event ShmTeardownEvent) Result[ShmTeardownProtocol, ShmTeardownReject] {
+        event.match {
+            .WorkerEnterDone => {
+                if self.lock_free_thread_done || self.worker_holds_lock || self.worker_decremented || self.shm_freed {
+                    return Err(Disabled)
+                }
+                Ok(ShmTeardownProtocol { ..self, worker_holds_lock = true })
+            }
+            .WorkerDecActive => {
+                if self.worker_decremented || self.active_threads <= 1 {
+                    return Err(Disabled)
+                }
+                if !self.lock_free_thread_done && !self.worker_holds_lock {
+                    return Err(Disabled)
+                }
+                Ok(ShmTeardownProtocol {
+                        ..self,
+                        active_threads = self.active_threads - 1,
+                        worker_decremented = true,
+                })
+            }
+            .WorkerUnlockAfterDec => {
+                if !self.worker_holds_lock || !self.worker_decremented {
+                    return Err(Disabled)
+                }
+                let uaf = self.shm_freed
+                Ok(ShmTeardownProtocol {
+                        ..self,
+                        worker_holds_lock = false,
+                        unlock_uaf = self.unlock_uaf || uaf,
+                })
+            }
+            .MainWaitAllFinish => {
+                if self.main_waited || self.active_threads > 1 {
+                    return Err(Disabled)
+                }
+                Ok(ShmTeardownProtocol { ..self, main_waited = true })
+            }
+            .MainFreeShm => {
+                if !self.main_waited || self.shm_freed {
+                    return Err(Disabled)
+                }
+                Ok(ShmTeardownProtocol { ..self, shm_freed = true })
+            }
+        }
+    }
+}
+
+impl ops.StateMachine for ShmTeardownProtocol {
+    type Event = ShmTeardownEvent
+    type Rejection = ShmTeardownReject
+}
+
+pub pure fn inv_shm_no_unlock_uaf(s ShmTeardownProtocol) Bool {
+    !s.unlock_uaf && !(s.shm_freed && s.worker_holds_lock)
+}
+
+pub pure fn wit_shm_clean_free(s ShmTeardownProtocol) Bool {
+    s.shm_freed && s.active_threads == 1 && !s.worker_holds_lock && !s.unlock_uaf
+}
+
+@verify.model_check(
+    init = init_shm_teardown_safe,
+    events = all_shm_teardown_events,
+    invariants = [inv_shm_no_unlock_uaf],
+    witnesses = [wit_shm_clean_free],
+    max_states = 500
+)
+pub pure fn verify_shm_teardown_safe() Bool { true }
+
+@verify.model_check(
+    baseline = verify_shm_teardown_safe,
+    init = init_shm_teardown_fault_locked_done,
+    events = all_shm_teardown_events,
+    invariants = [inv_shm_no_unlock_uaf],
+    expect_violation = "inv_shm_no_unlock_uaf",
+    max_states = 500
+)
+pub pure fn verify_shm_teardown_negative_control() Bool { true }
