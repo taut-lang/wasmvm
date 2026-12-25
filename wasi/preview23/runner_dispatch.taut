@@ -15,7 +15,7 @@ import wasmvm.core.module.{
 }
 import wasmvm.core.decode.{decode_module, DecodeLimits}
 import wasmvm.core.validate.{validate_module}
-import wasmvm.platform.native.{NativeCtx, PublishedCode, host_arch, ignore_sigpipe, poll_fd_readable, native_wasi_call_nested4}
+import wasmvm.platform.native.{NativeCtx, PublishedCode, host_arch, host_ignore_sigpipe, poll_fd_readable, native_wasi_call_nested4}
 import wasmvm.compiler.codegen.{CompiledWasiModule, compile_module_arm64_wasi}
 import wasmvm.engine.memory.{LinearMemory}
 import wasmvm.engine.heap.{GcHeap}
@@ -54,7 +54,9 @@ impl ComponentRuntime {
         }
         true
     }
+}
 
+impl ComponentRuntime {
     fn dispatch_wasi_poll_random_clocks(
         inout self,
         base_mod Text,
@@ -265,255 +267,49 @@ impl ComponentRuntime {
         }
         Ok(None)
     }
+}
 
-    fn dispatch_cm_stream_ops(
+impl ComponentRuntime {
+    fn dispatch_cm_stream_write(
         inout self,
         fn_name Text,
         args List[Value],
         inout inst Instance
     ) Result[Option[List[Value]], WasmError] {
-        if str_contains(fn_name, "[stream-new-") {
-            let packed = self.new_stream_pair()?
-            return Ok(Some([Value.i64(packed.wrapping_as(Int64))]))
+        let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
+        let ptr = args[1].lo.wrapping_as(UInt32)
+        let cnt = (args[2].lo.wrapping_as(UInt32)).as(Int)
+        let sidx = match self.live_handle_idx_of(h, HandleKind.StreamWrite) {
+            Some(v) => v
+            None => return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
         }
-        if str_contains(fn_name, "[stream-write-") {
-            let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let ptr = args[1].lo.wrapping_as(UInt32)
-            let cnt = (args[2].lo.wrapping_as(UInt32)).as(Int)
-            let sidx = match self.live_handle_idx_of(h, HandleKind.StreamWrite) {
-                Some(v) => v
-                None => return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
-            }
-            var st = self.streams[sidx]
-            if !st.read_open && st.sink == StreamSinkKind.Pipe {
-                return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
-            }
-            let is_unit = str_contains(fn_name, "-unit]")
-            if st.sink == StreamSinkKind.Stdout || st.sink == StreamSinkKind.Stderr {
-                if cnt > 0 && !is_unit {
-                    let chunk = inst.memories[0].read_slice(ptr.as(UInt64), cnt, -1)?
-                    let ok_w = if st.sink == StreamSinkKind.Stdout { self.emit_stdout(chunk) } else { self.emit_stderr(chunk) }
-                    if !ok_w { return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))])) }
-                }
-                return Ok(Some([Value.i32((((cnt.as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
-            }
-            if st.sink == StreamSinkKind.P3FsWrite {
-                let take = if cnt > 65536 { 65536 } else { cnt }
-                if take > 0 && !is_unit && st.fs_desc_idx >= 0 && st.fs_desc_idx < self.fs_descs.len() {
-                    let chunk = inst.memories[0].read_slice(ptr.as(UInt64), take, -1)?
-                    let hfd = self.fs_descs[st.fs_desc_idx].host_fd.raw()
-                    if st.fs_append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) } else { discard fs.lseek_fd(hfd, st.fs_offset, fs.SEEK_START) }
-                    match fs.write_fd(hfd, chunk) {
-                        Ok(wn) => {
-                            self.streams[sidx] = CmStream { ..st, fs_offset = st.fs_offset + wn }
-                            return Ok(Some([Value.i32((((wn.wrapping_as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
-                        }
-                        Err(e) => {
-                            if st.linked_future_idx >= 0 {
-                                discard self.resolve_future_bytes(
-                                    st.linked_future_idx,
-                                    cm_make_p3_fs_err_bytes(cm_posix_err_to_fs(e)),
-                                    inst
-                                )?
-                            }
-                            return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
-                        }
-                    }
-                }
-                return Ok(Some([Value.i32((((take.as(UInt32)) << 4) | CM_STATUS_COMPLETED).as(Int32))]))
-            }
-            if st.sink == StreamSinkKind.P3TcpSend {
-                if st.tcp_sock_idx >= 0 && st.tcp_sock_idx < self.sockets_tcp.len() {
-                    let ts = self.sockets_tcp[st.tcp_sock_idx]
-                    let peer_dead = ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len()
-                        && self.sockets_tcp[ts.peer_idx].fd < 0
-                    if ts.fd < 0 || ts.tx_shutdown || peer_dead {
-                        if st.linked_future_idx >= 0 {
-                            discard self.resolve_future_bytes(
-                                st.linked_future_idx,
-                                cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET),
-                                inst
-                            )?
-                        }
-                        return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
-                    }
-                    if cnt > 0 && !is_unit {
-                        let take = if cnt > 65536 { 65536 } else { cnt }
-                        let chunk = inst.memories[0].read_slice(ptr.as(UInt64), take, -1)?
-                        let wn = net.raw_write(ts.fd, chunk)
-                        if wn > 0 {
-                            self.sockets_tcp[st.tcp_sock_idx] = CmTcpSocket { ..ts, bytes_sent = ts.bytes_sent + (wn.as(Int64)) }
-                            return Ok(Some([Value.i32((((wn.wrapping_as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
-                        }
-                        if wn < 0 && net.last_would_block() {
-                            self.streams[sidx] = CmStream { ..st, has_pending_write = true, pending_write_ptr = ptr, pending_write_len = take }
-                            return Ok(Some([Value.i32(CM_BLOCKED.wrapping_as(Int32))]))
-                        }
-                        if st.linked_future_idx >= 0 {
-                            discard self.resolve_future_bytes(
-                                st.linked_future_idx,
-                                cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET),
-                                inst
-                            )?
-                        }
-                        return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
-                    }
-                }
-                return Ok(Some([Value.i32((((cnt.as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
-            }
-            if st.has_pending_read {
-                let take = if cnt < st.pending_read_cap { cnt } else { st.pending_read_cap }
-                if take > 0 && !is_unit {
-                    let chunk = inst.memories[0].read_slice(ptr.as(UInt64), take, -1)?
-                    discard inst.memories[0].write_bytes_at(st.pending_read_ptr.as(UInt64), chunk, 0, take, -1)?
-                }
-                self.streams[sidx] = CmStream { ..st, has_pending_read = false }
-                let ev_pay = ((take.wrapping_as(UInt32)) << 4) | CM_STATUS_COMPLETED
-                self.push_event(st.read_ws, CM_EVENT_STREAM_READ, st.read_handle, ev_pay)
-                return Ok(Some([Value.i32(ev_pay.wrapping_as(Int32))]))
-            }
+        var st = self.streams[sidx]
+        if !st.read_open && st.sink == StreamSinkKind.Pipe {
+            return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+        }
+        let is_unit = str_contains(fn_name, "-unit]")
+        if st.sink == StreamSinkKind.Stdout || st.sink == StreamSinkKind.Stderr {
             if cnt > 0 && !is_unit {
-                let cur_len = len(st.buf) - st.read_pos
-                if st.http_has_cl && ((cur_len + cnt).as(Int64)) > st.http_expected_len {
-                    let over = (cur_len + cnt).wrapping_as(UInt64)
-                    if st.linked_future_idx >= 0 {
-                        discard self.resolve_future_bytes(
-                            st.linked_future_idx,
-                            cm_make_http_body_size_err_bytes(over),
-                            inst
-                        )?
-                    }
-                    if st.pending_http_subtask > 0 {
-                        let sh = st.pending_http_subtask
-                        let pws = st.pending_http_ws
-                        discard cm_write_http_body_size_err(inst, st.pending_http_retptr, over)?
-                        if pws > 0 {
-                            self.streams[sidx] = CmStream { ..st, read_open = false, pending_http_subtask = 0, pending_http_done = false }
-                            self.push_event(pws, CM_EVENT_SUBTASK, sh, 2u32)
-                        } else {
-                            self.streams[sidx] = CmStream { ..st, read_open = false, pending_http_done = true }
-                        }
-                    } else {
-                        self.streams[sidx] = CmStream { ..st, read_open = false }
-                    }
-                    return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
-                }
-                let take = if cnt > 65536 { 65536 } else { cnt }
-                let chunk = inst.memories[0].read_slice(ptr.as(UInt64), take, -1)?
-                var b = st.buf
-                b.append(chunk)
-                self.streams[sidx] = CmStream { ..st, buf = b }
-                return Ok(Some([Value.i32((((take.as(UInt32)) << 4) | CM_STATUS_COMPLETED).as(Int32))]))
+                let chunk = inst.memories[0].read_slice(ptr.as(UInt64), cnt, -1)?
+                let ok_w = if st.sink == StreamSinkKind.Stdout { self.emit_stdout(chunk) } else { self.emit_stderr(chunk) }
+                if !ok_w { return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))])) }
             }
             return Ok(Some([Value.i32((((cnt.as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
         }
-        if str_contains(fn_name, "[stream-read-") {
-            let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let ptr = args[1].lo.wrapping_as(UInt32)
-            let cap = (args[2].lo.wrapping_as(UInt32)).as(Int)
-            let sidx = match self.live_handle_idx_of(h, HandleKind.StreamRead) {
-                Some(v) => v
-                None => return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
-            }
-            var st = self.streams[sidx]
-            if st.sink == StreamSinkKind.P3DirEntries && st.dir_stream_idx >= 0 {
-                let ds = self.dir_streams[st.dir_stream_idx]
-                let rem = ds.types.len() - ds.pos
-                if rem <= 0 { return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))])) }
-                let take = if cap < rem { cap } else { rem }
-                var k = 0
-                while k < take {
-                    let noff = ds.name_offs[ds.pos + k]
-                    let nlen = ds.name_lens[ds.pos + k]
-                    let ty = ds.types[ds.pos + k]
-                    let np = if nlen > 0 { self.cabi_alloc(inst, 1, nlen)? } else { 0u32 }
-                    if nlen > 0 {
-                        discard inst.memories[0].write_bytes_at(np.as(UInt64), ds.names_blob, noff, nlen, -1)?
-                    }
-                    let off = (ptr.as(UInt64)) + ((k * 24).as(UInt64))
-                    discard inst.memories[0].fill(off, 0u8, 24u64, -1)?
-                    discard inst.memories[0].store_u8(off, 0u64, ty, -1)?
-                    discard inst.memories[0].store_u32(off + 16u64, 0u64, np, -1)?
-                    discard inst.memories[0].store_u32(off + 20u64, 0u64, nlen.wrapping_as(UInt32), -1)?
-                    k += 1
-                }
-                self.dir_streams[st.dir_stream_idx] = CmDirStream { ..ds, pos = ds.pos + take }
-                return Ok(Some([Value.i32((((take.as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
-            }
-            if st.sink == StreamSinkKind.P3TcpListen && st.tcp_sock_idx >= 0 {
-                let ls = self.sockets_tcp[st.tcp_sock_idx]
-                if ls.fd < 0 || ls.state != TCP_ST_LISTENING {
-                    return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
-                }
-                let cfd = net.raw_tcp_accept(ls.fd)
-                if cfd < 0 {
-                    if net.last_would_block() {
-                        self.streams[sidx] = CmStream { ..st, has_pending_read = true, pending_read_ptr = ptr, pending_read_cap = cap }
-                        return Ok(Some([Value.i32(CM_BLOCKED.wrapping_as(Int32))]))
-                    }
-                    return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
-                }
-                let cidx = self.register_accepted_tcp(st.tcp_sock_idx, cfd)
-                let ch = self.alloc_handle(HandleKind.TcpSock, cidx)?
-                discard inst.memories[0].store_u32(ptr.as(UInt64), 0u64, ch.wrapping_as(UInt32), -1)?
-                return Ok(Some([Value.i32(((1u32 << 4) | CM_STATUS_COMPLETED).as(Int32))]))
-            }
-            if st.sink == StreamSinkKind.P3TcpRecv && st.tcp_sock_idx >= 0 {
-                let ts = self.sockets_tcp[st.tcp_sock_idx]
-                if ts.fd < 0 {
-                    if st.linked_future_idx >= 0 {
-                        discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)?
-                    }
-                    return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
-                }
-                let want = if cap > 65536 { 65536 } else if cap < 0 { 0 } else { cap }
-                if want == 0 {
-                    self.streams[sidx] = CmStream { ..st, has_pending_read = true, pending_read_ptr = ptr, pending_read_cap = 0 }
-                    return Ok(Some([Value.i32(CM_BLOCKED.wrapping_as(Int32))]))
-                }
-                let chunk = net.raw_read(ts.fd, want)
-                if len(chunk) == 0 {
-                    let peer_pending = ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len()
-                        && ts.bytes_recvd < self.sockets_tcp[ts.peer_idx].bytes_sent
-                    if (!ts.rx_shutdown || peer_pending) && net.last_would_block() {
-                        self.streams[sidx] = CmStream { ..st, has_pending_read = true, pending_read_ptr = ptr, pending_read_cap = want }
-                        return Ok(Some([Value.i32(CM_BLOCKED.wrapping_as(Int32))]))
-                    }
-                    if st.linked_future_idx >= 0 {
-                        discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)?
-                    }
-                    return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
-                }
-                self.sockets_tcp[st.tcp_sock_idx] = CmTcpSocket { ..ts, bytes_recvd = ts.bytes_recvd + (len(chunk).as(Int64)) }
-                discard inst.memories[0].write_bytes_at(ptr.as(UInt64), chunk, 0, len(chunk), -1)?
-                return Ok(Some([Value.i32((((len(chunk).wrapping_as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
-            }
-            if st.sink == StreamSinkKind.P3FsRead && st.fs_desc_idx >= 0 {
-                let fd_rec = self.fs_descs[st.fs_desc_idx]
-                if !fd_rec.open || !fd_rec.host_fd.is_valid() {
-                    if st.linked_future_idx >= 0 {
-                        discard self.resolve_future_bytes(
-                            st.linked_future_idx,
-                            cm_make_p3_fs_err_bytes(FS_ERR_BAD_DESC),
-                            inst
-                        )?
-                    }
-                    return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
-                }
-                let want = if cap > 65536 { 65536 } else if cap < 0 { 0 } else { cap }
-                discard fs.lseek_fd(fd_rec.host_fd.raw(), st.fs_offset, fs.SEEK_START)
-                match fs.read_fd(fd_rec.host_fd.raw(), want) {
-                    Ok(chunk) => {
-                        let got = len(chunk)
-                        if got == 0 {
-                            if st.linked_future_idx >= 0 {
-                                discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)?
-                            }
-                            return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+        if st.sink == StreamSinkKind.P3FsWrite {
+            let take = if cnt > 65536 { 65536 } else { cnt }
+            if take > 0 && !is_unit && st.fs_desc_idx >= 0 && st.fs_desc_idx < self.fs_descs.len() {
+                let chunk = inst.memories[0].read_slice(ptr.as(UInt64), take, -1)?
+                let hfd = self.fs_descs[st.fs_desc_idx].host_fd.raw()
+                if st.fs_append { discard fs.lseek_fd(hfd, 0, fs.SEEK_END) } else { discard fs.lseek_fd(hfd, st.fs_offset, fs.SEEK_START) }
+                match fs.write_fd(hfd, chunk) {
+                    Ok(wn) => {
+                        self.streams[sidx] = {
+                            var ru = st
+                            ru.fs_offset = st.fs_offset + wn
+                            ru
                         }
-                        self.streams[sidx] = CmStream { ..st, fs_offset = st.fs_offset + got }
-                        discard inst.memories[0].write_bytes_at(ptr.as(UInt64), chunk, 0, got, -1)?
-                        return Ok(Some([Value.i32((((got.wrapping_as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
+                        return Ok(Some([Value.i32((((wn.wrapping_as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
                     }
                     Err(e) => {
                         if st.linked_future_idx >= 0 {
@@ -527,26 +323,337 @@ impl ComponentRuntime {
                     }
                 }
             }
-            // P2-03: O(N) read cursor with periodic compaction (no O(N^2) suffix copy!).
-            let avail = len(st.buf) - st.read_pos
-            if avail > 0 {
-                let take = if cap < avail { cap } else { avail }
-                if take > 0 {
-                    discard inst.memories[0].write_bytes_at(ptr.as(UInt64), st.buf, st.read_pos, take, -1)?
-                    let next_pos = st.read_pos + take
-                    if next_pos >= len(st.buf) {
-                        self.streams[sidx] = CmStream { ..st, buf = Bytes.new(0), read_pos = 0 }
-                    } else if next_pos >= 65536 && next_pos * 2 >= len(st.buf) {
-                        self.streams[sidx] = CmStream { ..st, buf = cm_bytes_slice(st.buf, next_pos, len(st.buf)), read_pos = 0 }
+            return Ok(Some([Value.i32((((take.as(UInt32)) << 4) | CM_STATUS_COMPLETED).as(Int32))]))
+        }
+        if st.sink == StreamSinkKind.P3TcpSend {
+            if st.tcp_sock_idx >= 0 && st.tcp_sock_idx < self.sockets_tcp.len() {
+                let ts = self.sockets_tcp[st.tcp_sock_idx]
+                let peer_dead = ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len()
+                    && self.sockets_tcp[ts.peer_idx].fd < 0
+                if ts.fd < 0 || ts.tx_shutdown || peer_dead {
+                    if st.linked_future_idx >= 0 {
+                        discard self.resolve_future_bytes(
+                            st.linked_future_idx,
+                            cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET),
+                            inst
+                        )?
+                    }
+                    return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+                }
+                if cnt > 0 && !is_unit {
+                    let take = if cnt > 65536 { 65536 } else { cnt }
+                    let chunk = inst.memories[0].read_slice(ptr.as(UInt64), take, -1)?
+                    let wn = net.raw_write(ts.fd, chunk)
+                    if wn > 0 {
+                        self.sockets_tcp[st.tcp_sock_idx] = {
+                            var ru = ts
+                            ru.bytes_sent = ts.bytes_sent + (wn.as(Int64))
+                            ru
+                        }
+                        return Ok(Some([Value.i32((((wn.wrapping_as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
+                    }
+                    if wn < 0 && net.last_would_block() {
+                        self.streams[sidx] = {
+                            var ru = st
+                            ru.has_pending_write = true
+                            ru.pending_write_ptr = ptr
+                            ru.pending_write_len = take
+                            ru
+                        }
+                        return Ok(Some([Value.i32(CM_BLOCKED.wrapping_as(Int32))]))
+                    }
+                    if st.linked_future_idx >= 0 {
+                        discard self.resolve_future_bytes(
+                            st.linked_future_idx,
+                            cm_make_p3_sock_err_bytes(P3_SOCK_ERR_CONN_RESET),
+                            inst
+                        )?
+                    }
+                    return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+                }
+            }
+            return Ok(Some([Value.i32((((cnt.as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
+        }
+        if st.has_pending_read {
+            let take = if cnt < st.pending_read_cap { cnt } else { st.pending_read_cap }
+            if take > 0 && !is_unit {
+                let chunk = inst.memories[0].read_slice(ptr.as(UInt64), take, -1)?
+                discard inst.memories[0].write_bytes_at(st.pending_read_ptr.as(UInt64), chunk, 0, take, -1)?
+            }
+            self.streams[sidx] = {
+                var ru = st
+                ru.has_pending_read = false
+                ru
+            }
+            let ev_pay = ((take.wrapping_as(UInt32)) << 4) | CM_STATUS_COMPLETED
+            self.push_event(st.read_ws, CM_EVENT_STREAM_READ, st.read_handle, ev_pay)
+            return Ok(Some([Value.i32(ev_pay.wrapping_as(Int32))]))
+        }
+        if cnt > 0 && !is_unit {
+            let cur_len = len(st.buf) - st.read_pos
+            if st.http_has_cl && ((cur_len + cnt).as(Int64)) > st.http_expected_len {
+                let over = (cur_len + cnt).wrapping_as(UInt64)
+                if st.linked_future_idx >= 0 {
+                    discard self.resolve_future_bytes(
+                        st.linked_future_idx,
+                        cm_make_http_body_size_err_bytes(over),
+                        inst
+                    )?
+                }
+                if st.pending_http_subtask > 0 {
+                    let sh = st.pending_http_subtask
+                    let pws = st.pending_http_ws
+                    discard cm_write_http_body_size_err(inst, st.pending_http_retptr, over)?
+                    if pws > 0 {
+                        self.streams[sidx] = {
+                            var ru = st
+                            ru.read_open = false
+                            ru.pending_http_subtask = 0
+                            ru.pending_http_done = false
+                            ru
+                        }
+                        self.push_event(pws, CM_EVENT_SUBTASK, sh, 2u32)
                     } else {
-                        self.streams[sidx] = CmStream { ..st, read_pos = next_pos }
+                        self.streams[sidx] = {
+                            var ru = st
+                            ru.read_open = false
+                            ru.pending_http_done = true
+                            ru
+                        }
+                    }
+                } else {
+                    self.streams[sidx] = {
+                        var ru = st
+                        ru.read_open = false
+                        ru
                     }
                 }
-                return Ok(Some([Value.i32((((take.as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
+                return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
             }
-            if !st.write_open { return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))])) }
-            self.streams[sidx] = CmStream { ..st, has_pending_read = true, pending_read_ptr = ptr, pending_read_cap = cap }
-            return Ok(Some([Value.i32(CM_BLOCKED.wrapping_as(Int32))]))
+            let take = if cnt > 65536 { 65536 } else { cnt }
+            let chunk = inst.memories[0].read_slice(ptr.as(UInt64), take, -1)?
+            var b = st.buf
+            b.append(chunk)
+            self.streams[sidx] = {
+                var ru = st
+                ru.buf = b
+                ru
+            }
+            return Ok(Some([Value.i32((((take.as(UInt32)) << 4) | CM_STATUS_COMPLETED).as(Int32))]))
+        }
+        Ok(Some([Value.i32((((cnt.as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
+    }
+}
+
+impl ComponentRuntime {
+    fn dispatch_cm_stream_read(
+        inout self,
+        args List[Value],
+        inout inst Instance
+    ) Result[Option[List[Value]], WasmError] {
+        let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
+        let ptr = args[1].lo.wrapping_as(UInt32)
+        let cap = (args[2].lo.wrapping_as(UInt32)).as(Int)
+        let sidx = match self.live_handle_idx_of(h, HandleKind.StreamRead) {
+            Some(v) => v
+            None => return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+        }
+        var st = self.streams[sidx]
+        if st.sink == StreamSinkKind.P3DirEntries && st.dir_stream_idx >= 0 {
+            let ds = self.dir_streams[st.dir_stream_idx]
+            let rem = ds.types.len() - ds.pos
+            if rem <= 0 { return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))])) }
+            let take = if cap < rem { cap } else { rem }
+            var k = 0
+            while k < take {
+                let noff = ds.name_offs[ds.pos + k]
+                let nlen = ds.name_lens[ds.pos + k]
+                let ty = ds.types[ds.pos + k]
+                let np = if nlen > 0 { self.cabi_alloc(inst, 1, nlen)? } else { 0u32 }
+                if nlen > 0 { discard inst.memories[0].write_bytes_at(np.as(UInt64), ds.names_blob, noff, nlen, -1)? }
+                let off = (ptr.as(UInt64)) + ((k * 24).as(UInt64))
+                discard inst.memories[0].fill(off, 0u8, 24u64, -1)?
+                discard inst.memories[0].store_u8(off, 0u64, ty, -1)?
+                discard inst.memories[0].store_u32(off + 16u64, 0u64, np, -1)?
+                discard inst.memories[0].store_u32(off + 20u64, 0u64, nlen.wrapping_as(UInt32), -1)?
+                k += 1
+            }
+            self.dir_streams[st.dir_stream_idx] = {
+                var ru = ds
+                ru.pos = ds.pos + take
+                ru
+            }
+            return Ok(Some([Value.i32((((take.as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
+        }
+        if st.sink == StreamSinkKind.P3TcpListen && st.tcp_sock_idx >= 0 {
+            let ls = self.sockets_tcp[st.tcp_sock_idx]
+            if ls.fd < 0 || ls.state != TCP_ST_LISTENING { return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))])) }
+            let cfd = net.raw_tcp_accept(ls.fd)
+            if cfd < 0 {
+                if net.last_would_block() {
+                    self.streams[sidx] = {
+                        var ru = st
+                        ru.has_pending_read = true
+                        ru.pending_read_ptr = ptr
+                        ru.pending_read_cap = cap
+                        ru
+                    }
+                    return Ok(Some([Value.i32(CM_BLOCKED.wrapping_as(Int32))]))
+                }
+                return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+            }
+            let cidx = self.register_accepted_tcp(st.tcp_sock_idx, cfd)
+            let ch = self.alloc_handle(HandleKind.TcpSock, cidx)?
+            discard inst.memories[0].store_u32(ptr.as(UInt64), 0u64, ch.wrapping_as(UInt32), -1)?
+            return Ok(Some([Value.i32(((1u32 << 4) | CM_STATUS_COMPLETED).as(Int32))]))
+        }
+        if st.sink == StreamSinkKind.P3TcpRecv && st.tcp_sock_idx >= 0 {
+            let ts = self.sockets_tcp[st.tcp_sock_idx]
+            if ts.fd < 0 {
+                if st.linked_future_idx >= 0 {
+                    discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)?
+                }
+                return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+            }
+            let want = if cap > 65536 { 65536 } else if cap < 0 { 0 } else { cap }
+            if want == 0 {
+                self.streams[sidx] = {
+                    var ru = st
+                    ru.has_pending_read = true
+                    ru.pending_read_ptr = ptr
+                    ru.pending_read_cap = 0
+                    ru
+                }
+                return Ok(Some([Value.i32(CM_BLOCKED.wrapping_as(Int32))]))
+            }
+            let chunk = net.raw_read(ts.fd, want)
+            if len(chunk) == 0 {
+                let peer_pending = ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len()
+                    && ts.bytes_recvd < self.sockets_tcp[ts.peer_idx].bytes_sent
+                if (!ts.rx_shutdown || peer_pending) && net.last_would_block() {
+                    self.streams[sidx] = {
+                        var ru = st
+                        ru.has_pending_read = true
+                        ru.pending_read_ptr = ptr
+                        ru.pending_read_cap = want
+                        ru
+                    }
+                    return Ok(Some([Value.i32(CM_BLOCKED.wrapping_as(Int32))]))
+                }
+                if st.linked_future_idx >= 0 {
+                    discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)?
+                }
+                return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+            }
+            self.sockets_tcp[st.tcp_sock_idx] = {
+                var ru = ts
+                ru.bytes_recvd = ts.bytes_recvd + (len(chunk).as(Int64))
+                ru
+            }
+            discard inst.memories[0].write_bytes_at(ptr.as(UInt64), chunk, 0, len(chunk), -1)?
+            return Ok(Some([Value.i32((((len(chunk).wrapping_as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
+        }
+        if st.sink == StreamSinkKind.P3FsRead && st.fs_desc_idx >= 0 {
+            let fd_rec = self.fs_descs[st.fs_desc_idx]
+            if !fd_rec.open || !fd_rec.host_fd.is_valid() {
+                if st.linked_future_idx >= 0 {
+                    discard self.resolve_future_bytes(
+                        st.linked_future_idx,
+                        cm_make_p3_fs_err_bytes(FS_ERR_BAD_DESC),
+                        inst
+                    )?
+                }
+                return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+            }
+            let want = if cap > 65536 { 65536 } else if cap < 0 { 0 } else { cap }
+            discard fs.lseek_fd(fd_rec.host_fd.raw(), st.fs_offset, fs.SEEK_START)
+            match fs.read_fd(fd_rec.host_fd.raw(), want) {
+                Ok(chunk) => {
+                    let got = len(chunk)
+                    if got == 0 {
+                        if st.linked_future_idx >= 0 {
+                            discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)?
+                        }
+                        return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+                    }
+                    self.streams[sidx] = {
+                        var ru = st
+                        ru.fs_offset = st.fs_offset + got
+                        ru
+                    }
+                    discard inst.memories[0].write_bytes_at(ptr.as(UInt64), chunk, 0, got, -1)?
+                    return Ok(Some([Value.i32((((got.wrapping_as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
+                }
+                Err(e) => {
+                    if st.linked_future_idx >= 0 {
+                        discard self.resolve_future_bytes(
+                            st.linked_future_idx,
+                            cm_make_p3_fs_err_bytes(cm_posix_err_to_fs(e)),
+                            inst
+                        )?
+                    }
+                    return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+                }
+            }
+        }
+        let avail = len(st.buf) - st.read_pos
+        if avail > 0 {
+            let take = if cap < avail { cap } else { avail }
+            if take > 0 {
+                discard inst.memories[0].write_bytes_at(ptr.as(UInt64), st.buf, st.read_pos, take, -1)?
+                let next_pos = st.read_pos + take
+                if next_pos >= len(st.buf) {
+                    self.streams[sidx] = {
+                        var ru = st
+                        ru.buf = Bytes.new(0)
+                        ru.read_pos = 0
+                        ru
+                    }
+                } else if next_pos >= 65536 && next_pos * 2 >= len(st.buf) {
+                    self.streams[sidx] = {
+                        var ru = st
+                        ru.buf = cm_bytes_slice(st.buf, next_pos, len(st.buf))
+                        ru.read_pos = 0
+                        ru
+                    }
+                } else {
+                    self.streams[sidx] = {
+                        var ru = st
+                        ru.read_pos = next_pos
+                        ru
+                    }
+                }
+            }
+            return Ok(Some([Value.i32((((take.as(UInt32)) << 4) | CM_STATUS_COMPLETED).wrapping_as(Int32))]))
+        }
+        if !st.write_open { return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))])) }
+        self.streams[sidx] = {
+            var ru = st
+            ru.has_pending_read = true
+            ru.pending_read_ptr = ptr
+            ru.pending_read_cap = cap
+            ru
+        }
+        Ok(Some([Value.i32(CM_BLOCKED.wrapping_as(Int32))]))
+    }
+}
+
+impl ComponentRuntime {
+    fn dispatch_cm_stream_ops(
+        inout self,
+        fn_name Text,
+        args List[Value],
+        inout inst Instance
+    ) Result[Option[List[Value]], WasmError] {
+        if str_contains(fn_name, "[stream-new-") {
+            let packed = self.new_stream_pair()?
+            return Ok(Some([Value.i64(packed.wrapping_as(Int64))]))
+        }
+        if str_contains(fn_name, "[stream-write-") {
+            return self.dispatch_cm_stream_write(fn_name, args, inst)
+        }
+        if str_contains(fn_name, "[stream-read-") {
+            return self.dispatch_cm_stream_read(args, inst)
         }
         if str_contains(fn_name, "[stream-cancel-read-") || str_contains(fn_name, "[stream-cancel-write-") {
             let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
@@ -554,12 +661,19 @@ impl ComponentRuntime {
                 let sidx = he.idx
                 if he.kind == HandleKind.StreamRead {
                     let st = self.streams[sidx]
-                    self.streams[sidx] = CmStream { ..st, has_pending_read = false }
+                    self.streams[sidx] = {
+                        var ru = st
+                        ru.has_pending_read = false
+                        ru
+                    }
                     self.purge_waitset_events(st.read_ws, h)
-                }
-                else if he.kind == HandleKind.StreamWrite {
+                } else if he.kind == HandleKind.StreamWrite {
                     let st = self.streams[sidx]
-                    self.streams[sidx] = CmStream { ..st, has_pending_write = false }
+                    self.streams[sidx] = {
+                        var ru = st
+                        ru.has_pending_write = false
+                        ru
+                    }
                     self.purge_waitset_events(st.write_ws, h)
                 }
             }
@@ -570,17 +684,25 @@ impl ComponentRuntime {
             if let Some(sidx) = self.live_handle_idx_of(h, HandleKind.StreamWrite) {
                 let st = self.streams[sidx]
                 self.purge_all_waitset_events(h)
-                self.streams[sidx] = CmStream { ..st, write_open = false }
+                self.streams[sidx] = {
+                    var ru = st
+                    ru.write_open = false
+                    ru
+                }
                 if st.has_pending_read {
-                    self.streams[sidx] = CmStream { ..self.streams[sidx], has_pending_read = false }
+                    self.streams[sidx].has_pending_read = false
                     self.push_event(st.read_ws, CM_EVENT_STREAM_READ, st.read_handle, CM_STATUS_DROPPED)
                 }
                 if st.sink == StreamSinkKind.P3TcpSend && st.tcp_sock_idx >= 0
                     && st.tcp_sock_idx < self.sockets_tcp.len() {
                     let ts = self.sockets_tcp[st.tcp_sock_idx]
-                    self.sockets_tcp[st.tcp_sock_idx] = CmTcpSocket { ..ts, tx_shutdown = true }
+                    self.sockets_tcp[st.tcp_sock_idx] = {
+                        var ru = ts
+                        ru.tx_shutdown = true
+                        ru
+                    }
                     if ts.peer_idx >= 0 && ts.peer_idx < self.sockets_tcp.len() {
-                        self.sockets_tcp[ts.peer_idx] = CmTcpSocket { ..self.sockets_tcp[ts.peer_idx], rx_shutdown = true }
+                        self.sockets_tcp[ts.peer_idx].rx_shutdown = true
                     }
                     if st.linked_future_idx >= 0 {
                         discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)?
@@ -593,18 +715,17 @@ impl ComponentRuntime {
                 } else if st.linked_future_idx >= 0 {
                     if st.sink == StreamSinkKind.P3FsWrite {
                         discard self.resolve_future_bytes(st.linked_future_idx, Bytes.zeroed(16), inst)?
-                    }
-                    else { discard self.resolve_future(st.linked_future_idx, 0u8, inst)? }
+                    } else { discard self.resolve_future(st.linked_future_idx, 0u8, inst)? }
                 }
                 if st.pending_http_subtask > 0 && !st.pending_http_done {
                     let sh = st.pending_http_subtask
                     let pws = st.pending_http_ws
                     discard self.write_http_send_result(st.pending_http_req_idx, st.pending_http_retptr, inst)?
                     if pws > 0 {
-                        self.streams[sidx] = CmStream { ..self.streams[sidx], pending_http_subtask = 0, pending_http_done = false }
+                        self.streams[sidx].pending_http_subtask = 0; self.streams[sidx].pending_http_done = false
                         self.push_event(pws, CM_EVENT_SUBTASK, sh, 2u32)
                     } else {
-                        self.streams[sidx] = CmStream { ..self.streams[sidx], pending_http_done = true }
+                        self.streams[sidx].pending_http_done = true
                     }
                 }
                 self.mark_handle_dead(h)
@@ -615,7 +736,7 @@ impl ComponentRuntime {
             let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
             if let Some(sidx) = self.live_handle_idx_of(h, HandleKind.StreamRead) {
                 self.purge_all_waitset_events(h)
-                self.streams[sidx] = CmStream { ..self.streams[sidx], has_pending_read = false }
+                self.streams[sidx].has_pending_read = false
                 discard self.abort_host_stream_source(sidx, inst)?
                 self.mark_handle_dead(h)
             }
@@ -623,7 +744,187 @@ impl ComponentRuntime {
         }
         Ok(None)
     }
+}
 
+impl ComponentRuntime {
+    fn dispatch_cm_futures_and_drops(
+        inout self,
+        fn_name Text,
+        args List[Value],
+        inout inst Instance
+    ) Result[Option[List[Value]], WasmError] {
+        if str_contains(fn_name, "[future-new-") {
+            let packed = self.new_future_pair()?
+            return Ok(Some([Value.i64(packed.wrapping_as(Int64))]))
+        }
+        if str_contains(fn_name, "[future-read-") {
+            let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
+            let ptr = args[1].lo.wrapping_as(UInt32)
+            let fidx = match self.live_handle_idx_of(h, HandleKind.FutureRead) {
+                Some(v) => v
+                None => return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+            }
+            let f = self.futures[fidx]
+            if f.ready {
+                if len(f.val_bytes) > 0 {
+                    discard inst.memories[0].write_bytes_at(ptr.as(UInt64), f.val_bytes, 0, len(f.val_bytes), -1)?
+                } else { discard inst.memories[0].store_u8(ptr.as(UInt64), 0u64, f.val_byte, -1)? }
+                return Ok(Some([Value.i32(CM_STATUS_COMPLETED.as(Int32))]))
+            }
+            if !f.write_open { return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))])) }
+            self.futures[fidx] = {
+                var ru = f
+                ru.has_pending_read = true
+                ru.pending_read_ptr = ptr
+                ru.read_cancelled = false
+                ru
+            }
+            return Ok(Some([Value.i32(CM_BLOCKED.wrapping_as(Int32))]))
+        }
+        if str_contains(fn_name, "[future-write-") {
+            let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
+            let fidx = match self.live_handle_idx_of(h, HandleKind.FutureWrite) {
+                Some(v) => v
+                None => return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
+            }
+            let v = inst.memories[0].load_u8((args[1].lo.wrapping_as(UInt32)).as(UInt64), 0u64, -1)?
+            discard self.resolve_future(fidx, v, inst)?
+            return Ok(Some([Value.i32(CM_STATUS_COMPLETED.as(Int32))]))
+        }
+        if str_contains(fn_name, "[future-cancel-") {
+            let h = if args.len() > 0 { (args[0].lo.wrapping_as(UInt32)).as(Int) } else { 0 }
+            if let Some(he) = self.handle_entry(h) {
+                let k = he.kind
+                let fidx = he.idx
+                if k == HandleKind.FutureRead && fidx >= 0 && fidx < self.futures.len() {
+                    let f = self.futures[fidx]
+                    self.futures[fidx] = {
+                        var ru = f
+                        ru.has_pending_read = false
+                        ru.read_cancelled = true
+                        ru
+                    }
+                    self.purge_waitset_events(f.read_ws, h)
+                } else if k == HandleKind.FutureWrite && fidx >= 0 && fidx < self.futures.len() {
+                    let f = self.futures[fidx]
+                    self.futures[fidx] = {
+                        var ru = f
+                        ru.write_open = false
+                        ru
+                    }
+                    self.purge_waitset_events(f.write_ws, h)
+                }
+            }
+            return Ok(Some([Value.i32(CM_STATUS_CANCELLED.as(Int32))]))
+        }
+        if str_contains(fn_name, "[future-drop-") {
+            let h = if args.len() > 0 { (args[0].lo.wrapping_as(UInt32)).as(Int) } else { 0 }
+            if let Some(he) = self.handle_entry(h) {
+                if he.alive {
+                    let k = he.kind
+                    let fidx = he.idx
+                    if k == HandleKind.FutureRead && fidx >= 0 && fidx < self.futures.len() {
+                        let f = self.futures[fidx]
+                        self.futures[fidx] = {
+                            var ru = f
+                            ru.read_open = false
+                            ru.has_pending_read = false
+                            ru
+                        }
+                        self.purge_waitset_events(f.read_ws, h)
+                    } else if k == HandleKind.FutureWrite && fidx >= 0 && fidx < self.futures.len() {
+                        let f = self.futures[fidx]
+                        self.futures[fidx] = {
+                            var ru = f
+                            ru.write_open = false
+                            ru.has_pending_read = false
+                            ru
+                        }
+                        if f.has_pending_read && !f.ready && !f.read_cancelled && f.read_open {
+                            self.push_event(f.read_ws, CM_EVENT_FUTURE_READ, f.read_handle, CM_STATUS_DROPPED)
+                        }
+                    }
+                    self.mark_handle_dead(h)
+                }
+            }
+            return Ok(Some([]))
+        }
+        if str_contains(fn_name, "[resource-drop]") {
+            let h = if args.len() > 0 { (args[0].lo.wrapping_as(UInt32)).as(Int) } else { 0 }
+            if let Some(he) = self.handle_entry(h) {
+                if he.alive {
+                    var ci = 1
+                    while ci < self.handles.len() {
+                        if self.handles[ci].alive {
+                            if let Some(p) = self.handles[ci].parent {
+                                if p == h {
+                                    return Err(WasmError.component_err("cannot drop resource while child handle is still alive"))
+                                }
+                            }
+                        }
+                        ci += 1
+                    }
+                    self.mark_handle_dead(h)
+                    let k = he.kind
+                    let idx = he.idx
+                    if k == HandleKind.TcpSock && idx >= 0 && idx < self.sockets_tcp.len() { self.release_tcp_ref(idx) }
+                    else if k == HandleKind.UdpSock && idx >= 0 && idx < self.sockets_udp.len()
+                        && self.sockets_udp[idx].has_sock {
+                        let um = self.sockets_udp[idx]
+                        self.udp_socks[um.sock_idx].close()
+                        self.sockets_udp[idx] = {
+                            var ru = um
+                            ru.has_sock = false
+                            ru
+                        }
+                    } else if k == HandleKind.HttpReq && idx >= 0 && idx < self.http_reqs.len() {
+                        let req = self.http_reqs[idx]
+                        if !req.body_taken {
+                            if let Some(st_idx) = self.handle_idx_of(req.p3_body_stream_h, HandleKind.StreamRead) {
+                                self.streams[st_idx].read_open = false
+                            }
+                        }
+                    } else if k == HandleKind.HttpResp && idx >= 0 && idx < self.http_resps.len() {
+                        let resp = self.http_resps[idx]
+                        if !resp.body_taken {
+                            if let Some(st_idx) = self.handle_idx_of(resp.p3_body_stream_h, HandleKind.StreamRead) {
+                                self.streams[st_idx].read_open = false
+                            }
+                        }
+                    } else if k == HandleKind.FsDesc && idx >= 0 && idx < self.fs_descs.len() && self.fs_descs[idx].open
+                        && self.fs_descs[idx].host_fd.is_valid() {
+                        discard fs.close_fd(self.fs_descs[idx].host_fd.raw())
+                        self.fs_descs[idx].open = false; self.fs_descs[idx].host_fd = INVALID_FD
+                    }
+                }
+            }
+            return Ok(Some([]))
+        }
+        if fn_name == "[subtask-drop]" || fn_name == "[subtask-cancel]" {
+            let h = if args.len() > 0 { (args[0].lo.wrapping_as(UInt32)).as(Int) } else { 0 }
+            if let Some(idx) = self.handle_idx_of(h, HandleKind.Subtask) {
+                if idx < 0 {
+                    let tidx = -1 - idx
+                    if tidx >= 0 && tidx < self.timers.len() { self.timers[tidx].active = false }
+                } else if idx >= 0 && idx < self.streams.len() && self.streams[idx].pending_http_subtask == h {
+                    var ru = self.streams[idx]
+                    ru.pending_http_subtask = 0
+                    ru.pending_http_req_idx = -1
+                    ru.pending_http_retptr = 0u32
+                    ru.pending_http_ws = 0
+                    ru.pending_http_done = false
+                    self.streams[idx] = ru
+                }
+                self.purge_all_waitset_events(h)
+                if fn_name == "[subtask-drop]" { self.mark_handle_dead(h) }
+            }
+            return Ok(Some(if fn_name == "[subtask-cancel]" { [Value.i32(0i32)] } else { [] }))
+        }
+        Ok(None)
+    }
+}
+
+impl ComponentRuntime {
     fn dispatch_cm_async_builtins(
         inout self,
         fn_name Text,
@@ -676,19 +977,19 @@ impl ComponentRuntime {
                     let idx = he.idx
                     if k == HandleKind.StreamRead {
                         let old_ws = self.streams[idx].read_ws
-                        self.streams[idx] = CmStream { ..self.streams[idx], read_ws = ws }
+                        self.streams[idx].read_ws = ws
                         self.migrate_waitset_events(old_ws, ws, wh)
                     } else if k == HandleKind.StreamWrite {
                         let old_ws = self.streams[idx].write_ws
-                        self.streams[idx] = CmStream { ..self.streams[idx], write_ws = ws }
+                        self.streams[idx].write_ws = ws
                         self.migrate_waitset_events(old_ws, ws, wh)
                     } else if k == HandleKind.FutureRead {
                         let old_ws = self.futures[idx].read_ws
-                        self.futures[idx] = CmFuture { ..self.futures[idx], read_ws = ws }
+                        self.futures[idx].read_ws = ws
                         self.migrate_waitset_events(old_ws, ws, wh)
                     } else if k == HandleKind.FutureWrite {
                         let old_ws = self.futures[idx].write_ws
-                        self.futures[idx] = CmFuture { ..self.futures[idx], write_ws = ws }
+                        self.futures[idx].write_ws = ws
                         self.migrate_waitset_events(old_ws, ws, wh)
                     } else if k == HandleKind.Subtask {
                         let old_ws = he.extra.as(Int)
@@ -701,19 +1002,40 @@ impl ComponentRuntime {
                                 let due = tm.fired
                                     || ((time.monotonic_ns().wrapping_sub(tm.start_ns)).wrapping_as(UInt64)) >= tm.dur_u64
                                 if tm.active && due && ws > 0 {
-                                    self.timers[tidx] = CmTimerSubtask { ..tm, ws = ws, active = false, fired = true }
+                                    self.timers[tidx] = {
+                                        var ru = tm
+                                        ru.ws = ws
+                                        ru.active = false
+                                        ru.fired = true
+                                        ru
+                                    }
                                     self.push_event(ws, CM_EVENT_SUBTASK, wh, 2u32)
                                 } else {
-                                    self.timers[tidx] = CmTimerSubtask { ..tm, ws = ws, fired = due }
+                                    self.timers[tidx] = {
+                                        var ru = tm
+                                        ru.ws = ws
+                                        ru.fired = due
+                                        ru
+                                    }
                                 }
                             }
                         } else if idx >= 0 && idx < self.streams.len() && self.streams[idx].pending_http_subtask == wh {
                             let st = self.streams[idx]
                             if st.pending_http_done && ws > 0 {
-                                self.streams[idx] = CmStream { ..st, pending_http_ws = ws, pending_http_subtask = 0, pending_http_done = false }
+                                self.streams[idx] = {
+                                    var ru = st
+                                    ru.pending_http_ws = ws
+                                    ru.pending_http_subtask = 0
+                                    ru.pending_http_done = false
+                                    ru
+                                }
                                 self.push_event(ws, CM_EVENT_SUBTASK, wh, 2u32)
                             } else {
-                                self.streams[idx] = CmStream { ..st, pending_http_ws = ws }
+                                self.streams[idx] = {
+                                    var ru = st
+                                    ru.pending_http_ws = ws
+                                    ru
+                                }
                             }
                         }
                     }
@@ -738,155 +1060,11 @@ impl ComponentRuntime {
                 }
             }
         }
-        if str_contains(fn_name, "[future-new-") {
-            let packed = self.new_future_pair()?
-            return Ok(Some([Value.i64(packed.wrapping_as(Int64))]))
-        }
-        if str_contains(fn_name, "[future-read-") {
-            let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let ptr = args[1].lo.wrapping_as(UInt32)
-            let fidx = match self.live_handle_idx_of(h, HandleKind.FutureRead) {
-                Some(v) => v
-                None => return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
-            }
-            let f = self.futures[fidx]
-            if f.ready {
-                if len(f.val_bytes) > 0 {
-                    discard inst.memories[0].write_bytes_at(ptr.as(UInt64), f.val_bytes, 0, len(f.val_bytes), -1)?
-                }
-                else { discard inst.memories[0].store_u8(ptr.as(UInt64), 0u64, f.val_byte, -1)? }
-                return Ok(Some([Value.i32(CM_STATUS_COMPLETED.as(Int32))]))
-            }
-            if !f.write_open { return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))])) }
-            self.futures[fidx] = CmFuture { ..f, has_pending_read = true, pending_read_ptr = ptr, read_cancelled = false }
-            return Ok(Some([Value.i32(CM_BLOCKED.wrapping_as(Int32))]))
-        }
-        if str_contains(fn_name, "[future-write-") {
-            let h = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let fidx = match self.live_handle_idx_of(h, HandleKind.FutureWrite) {
-                Some(v) => v
-                None => return Ok(Some([Value.i32(CM_STATUS_DROPPED.as(Int32))]))
-            }
-            let v = inst.memories[0].load_u8((args[1].lo.wrapping_as(UInt32)).as(UInt64), 0u64, -1)?
-            discard self.resolve_future(fidx, v, inst)?
-            return Ok(Some([Value.i32(CM_STATUS_COMPLETED.as(Int32))]))
-        }
-        // P1-11: Terminal state transition on future cancellation (clears pending read & purges queued events!).
-        if str_contains(fn_name, "[future-cancel-") {
-            let h = if args.len() > 0 { (args[0].lo.wrapping_as(UInt32)).as(Int) } else { 0 }
-            if let Some(he) = self.handle_entry(h) {
-                let k = he.kind
-                let fidx = he.idx
-                if k == HandleKind.FutureRead && fidx >= 0 && fidx < self.futures.len() {
-                    let f = self.futures[fidx]
-                    self.futures[fidx] = CmFuture { ..f, has_pending_read = false, read_cancelled = true }
-                    self.purge_waitset_events(f.read_ws, h)
-                } else if k == HandleKind.FutureWrite && fidx >= 0 && fidx < self.futures.len() {
-                    let f = self.futures[fidx]
-                    self.futures[fidx] = CmFuture { ..f, write_open = false }
-                    self.purge_waitset_events(f.write_ws, h)
-                }
-            }
-            return Ok(Some([Value.i32(CM_STATUS_CANCELLED.as(Int32))]))
-        }
-        if str_contains(fn_name, "[future-drop-") {
-            let h = if args.len() > 0 { (args[0].lo.wrapping_as(UInt32)).as(Int) } else { 0 }
-            if let Some(he) = self.handle_entry(h) {
-                if he.alive {
-                    let k = he.kind
-                    let fidx = he.idx
-                    if k == HandleKind.FutureRead && fidx >= 0 && fidx < self.futures.len() {
-                        let f = self.futures[fidx]
-                        self.futures[fidx] = CmFuture { ..f, read_open = false, has_pending_read = false }
-                        self.purge_waitset_events(f.read_ws, h)
-                    } else if k == HandleKind.FutureWrite && fidx >= 0 && fidx < self.futures.len() {
-                        let f = self.futures[fidx]
-                        self.futures[fidx] = CmFuture { ..f, write_open = false, has_pending_read = false }
-                        if f.has_pending_read && !f.ready && !f.read_cancelled && f.read_open {
-                            self.push_event(f.read_ws, CM_EVENT_FUTURE_READ, f.read_handle, CM_STATUS_DROPPED)
-                        }
-                    }
-                    self.mark_handle_dead(h)
-                }
-            }
-            return Ok(Some([]))
-        }
-        if str_contains(fn_name, "[resource-drop]") {
-            let h = if args.len() > 0 { (args[0].lo.wrapping_as(UInt32)).as(Int) } else { 0 }
-            if let Some(he) = self.handle_entry(h) {
-                if he.alive {
-                    var ci = 1
-                    while ci < self.handles.len() {
-                        if self.handles[ci].alive {
-                            if let Some(p) = self.handles[ci].parent {
-                                if p == h {
-                                    return Err(WasmError.component_err("cannot drop resource while child handle is still alive"))
-                                }
-                            }
-                        }
-                        ci += 1
-                    }
-                    self.mark_handle_dead(h)
-                    let k = he.kind
-                    let idx = he.idx
-                    if k == HandleKind.TcpSock && idx >= 0 && idx < self.sockets_tcp.len() { self.release_tcp_ref(idx) }
-                    else if k == HandleKind.UdpSock && idx >= 0 && idx < self.sockets_udp.len()
-                        && self.sockets_udp[idx].has_sock {
-                        let um = self.sockets_udp[idx]
-                        self.udp_socks[um.sock_idx].close()
-                        self.sockets_udp[idx] = CmUdpMeta { ..um, has_sock = false }
-                    } else if k == HandleKind.HttpReq && idx >= 0 && idx < self.http_reqs.len() {
-                        let req = self.http_reqs[idx]
-                        if !req.body_taken {
-                            if let Some(st_idx) = self.handle_idx_of(req.p3_body_stream_h, HandleKind.StreamRead) {
-                                self.streams[st_idx] = CmStream { ..self.streams[st_idx], read_open = false }
-                            }
-                        }
-                    } else if k == HandleKind.HttpResp && idx >= 0 && idx < self.http_resps.len() {
-                        let resp = self.http_resps[idx]
-                        if !resp.body_taken {
-                            if let Some(st_idx) = self.handle_idx_of(resp.p3_body_stream_h, HandleKind.StreamRead) {
-                                self.streams[st_idx] = CmStream { ..self.streams[st_idx], read_open = false }
-                            }
-                        }
-                    } else if k == HandleKind.FsDesc && idx >= 0 && idx < self.fs_descs.len() && self.fs_descs[idx].open
-                        && self.fs_descs[idx].host_fd.is_valid() {
-                        discard fs.close_fd(self.fs_descs[idx].host_fd.raw())
-                        self.fs_descs[idx] = CmFsDesc { ..self.fs_descs[idx], open = false, host_fd = INVALID_FD }
-                    }
-                }
-            }
-            return Ok(Some([]))
-        }
-        if fn_name == "[subtask-drop]" || fn_name == "[subtask-cancel]" {
-            let h = if args.len() > 0 { (args[0].lo.wrapping_as(UInt32)).as(Int) } else { 0 }
-            if let Some(idx) = self.handle_idx_of(h, HandleKind.Subtask) {
-                if idx < 0 {
-                    let tidx = -1 - idx
-                    if tidx >= 0 && tidx < self.timers.len() {
-                        self.timers[tidx] = CmTimerSubtask { ..self.timers[tidx], active = false }
-                    }
-                } else if idx >= 0 && idx < self.streams.len() && self.streams[idx].pending_http_subtask == h {
-                    // Item 15: Deactivate cancelled/dropped pending HTTP subtask so closing its writer cannot fire it!
-                    self.streams[idx] = CmStream {
-                        ..self.streams[idx],
-                        pending_http_subtask = 0,
-                        pending_http_req_idx = -1,
-                        pending_http_retptr = 0u32,
-                        pending_http_ws = 0,
-                        pending_http_done = false,
-                    }
-                }
-                self.purge_all_waitset_events(h)
-                if fn_name == "[subtask-drop]" {
-                    self.mark_handle_dead(h)
-                }
-            }
-            return Ok(Some(if fn_name == "[subtask-cancel]" { [Value.i32(0i32)] } else { [] }))
-        }
-        Ok(None)
+        self.dispatch_cm_futures_and_drops(fn_name, args, inst)
     }
+}
 
+impl ComponentRuntime {
     fn dispatch_wasi_cli(
         inout self,
         base_mod Text,
@@ -919,7 +1097,7 @@ impl ComponentRuntime {
                 self.retire_transferred_stream_read_handle(rh)
                 let dst_s = if is_err { StreamSinkKind.Stderr } else { StreamSinkKind.Stdout }
                 if !self.start_host_stream_pump(sidx, dst_s, -1, 0, false, -1, fidx, inst)? {
-                    self.streams[sidx] = CmStream { ..self.streams[sidx], sink = dst_s, buf = Bytes.new(0), read_pos = 0, linked_future_idx = fidx }
+                    self.streams[sidx].sink = dst_s; self.streams[sidx].buf = Bytes.new(0); self.streams[sidx].read_pos = 0; self.streams[sidx].linked_future_idx = fidx
                     if !st.write_open { discard self.resolve_future(fidx, 0u8, inst)? }
                 }
             } else {
@@ -1002,7 +1180,9 @@ impl ComponentRuntime {
         }
         Ok(None)
     }
+}
 
+impl ComponentRuntime {
     pub fn dispatch(
         inout self,
         mod_name Text,

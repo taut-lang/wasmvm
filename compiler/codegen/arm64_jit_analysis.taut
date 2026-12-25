@@ -365,9 +365,11 @@ pure fn flush_local_aliases(inout buf WritableCodeBuf, inout vstack List[VSlot],
     while i < vstack.len() {
         let s = vstack[i]
         if (s.kind == VK_LOCAL && s.reg == lidx) || (s.kind == VK_SHIFTED && target_hr >= 0 && s.reg == target_hr) {
-            let dst = canonical_slot(i, if s.is64 { 1 } else { 0 }, false, plan)
-            emit_move_slot_to_target(buf, s, dst, plan)
-            vstack[i] = VSlot { ..dst, ubound = s.ubound, nonnull = s.nonnull }
+            var dst_u = canonical_slot(i, if s.is64 { 1 } else { 0 }, false, plan)
+            emit_move_slot_to_target(buf, s, dst_u, plan)
+            dst_u.ubound = s.ubound
+            dst_u.nonnull = s.nonnull
+            vstack[i] = dst_u
         } else if s.kind == VK_F32_LOCAL && s.reg == lidx {
             let dst = canonical_slot(i, 2, false, plan)
             emit_move_slot_to_target(buf, s, dst, plan)
@@ -805,4 +807,422 @@ pure fn single_bit_index32(v UInt32) Int {
         b += 1
     }
     b
+}
+
+record PlanScanResult {
+    is_leaf Bool
+    has_loops Bool
+    has_v128 Bool
+    has_multival_blk Bool
+    has_inlined_leaf Bool
+    val_class List[Int]
+    local_nonnull List[Bool]
+    freq List[Int]
+    local_const_mask List[Int]
+}
+
+record PlanHoistResult {
+    hoisted_vals List[UInt32]
+    hoisted_regs List[Int]
+    hoisted_moffs List[UInt64]
+    hoisted_moff_regs List[Int]
+    hoisted_globals List[Int]
+    hoisted_global_regs List[Int]
+    hoisted_global_nonnull List[Bool]
+    hoisted_global_len_regs List[Int]
+    hoisted_global_data_regs List[Int]
+    hoisted_global_e0_regs List[Int]
+    hoisted_global_e1_regs List[Int]
+    hoisted_v128_idx List[Int]
+    hoisted_v128_regs List[Int]
+    hoisted_f64_vals List[UInt64]
+    hoisted_f64_regs List[Int]
+}
+
+pure fn plan_scan_func_metrics(
+    vm ValidatedModule,
+    vf ValidatedFunc,
+    nparams Int,
+    param_types List[ValType],
+    mem0_guarded Bool,
+    allow_inline Bool,
+) PlanScanResult {
+    let raw = vm.raw()
+    let nlocals = nparams + vf.body.local_types.len()
+    let code = vf.body.code
+    var is_leaf = true
+    var has_loops = false
+    var has_v128 = false
+    let nres = raw.types[vf.body.type_idx.raw()].func_ty.results.len()
+    var has_multival_blk = nres >= 2
+    var has_inlined_leaf = false
+
+    var val_class List[Int] = []
+    var local_nonnull List[Bool] = []
+    var freq List[Int] = []
+    var local_const_mask List[Int] = []
+    var i = 0
+    while i < nlocals {
+        let vt = if i < nparams { param_types[i] } else { vf.body.local_types[i - nparams] }
+        let vk = vt.kind
+        let vc = if vk.match(.F64) { 1 }
+        else if vk.match(.V128) {
+            has_v128 = true
+            2
+        }
+        else if vk.match(.F32) { 3 }
+        else { 0 }
+        val_class.push(vc)
+        local_nonnull.push(vk.match(.Ref) && !vt.ref_ty.nullable)
+        freq.push(if i < nparams { 2 } else { 0 })
+        local_const_mask.push(-2)
+        i += 1
+    }
+
+    var blk_is_loop List[Bool] = []
+    var loop_d = 0
+    var loop_w = 1
+    var ci = 0
+    let clen = code.len()
+    while ci < clen {
+        let op = code[ci].op
+        if op == OP_LOOP {
+            has_loops = true
+            blk_is_loop.push(true)
+            loop_d += 1
+            loop_w = if loop_d == 1 { 16 } else if loop_d == 2 { 256 } else if loop_d == 3 { 4096 } else { 65536 }
+            if code[ci].imm_a >= 0i64 { has_multival_blk = true }
+        } else if op == OP_BLOCK || op == OP_IF {
+            blk_is_loop.push(false)
+            if code[ci].imm_a >= 0i64 { has_multival_blk = true }
+        } else if op == OP_END {
+            if let Some(was_l) = blk_is_loop.pop() {
+                if was_l && loop_d > 0 {
+                    loop_d -= 1
+                    loop_w = if loop_d == 0 { 1 } else if loop_d == 1 { 16 } else if loop_d == 2 { 256 } else if loop_d == 3 { 4096 } else { 65536 }
+                }
+            }
+        } else if op == OP_LOCAL_GET {
+            let lidx = code[ci].imm_a.as(Int)
+            if lidx >= 0 && lidx < nlocals { freq[lidx] = freq[lidx] + loop_w }
+        } else if op == OP_LOCAL_SET || op == OP_LOCAL_TEE {
+            let lidx = code[ci].imm_a.as(Int)
+            if lidx >= 0 && lidx < nlocals {
+                freq[lidx] = freq[lidx] + loop_w
+                if lidx >= nparams && val_class[lidx] == 0 {
+                    if ci >= 2 && code[ci - 1].op == OP_I32_AND && code[ci - 2].op == OP_I32_CONST {
+                        let mv = ((code[ci - 2].imm_a.wrapping_as(UInt64)).wrapping_as(UInt32)).as(Int)
+                        if mv >= 0 && low_bitmask_imms(mv) >= 0 {
+                            if local_const_mask[lidx] == -2 { local_const_mask[lidx] = mv }
+                            else if local_const_mask[lidx] != mv { local_const_mask[lidx] = -1 }
+                        } else { local_const_mask[lidx] = -1 }
+                    } else { local_const_mask[lidx] = -1 }
+                }
+            }
+        } else if op == OP_CALL {
+            let c_local = (code[ci].imm_a.as(Int)) - raw.num_imported_funcs
+            if allow_inline && is_inlinable_leaf(vm, c_local, mem0_guarded) {
+                has_inlined_leaf = true
+            } else {
+                is_leaf = false
+            }
+        } else if is_call_clobber_op(vm, op, code[ci].imm_a, mem0_guarded, allow_inline) {
+            is_leaf = false
+        } else if (op.as(Int)) >= (OP_BASE_FD.as(Int)) && (op.as(Int)) < (OP_BASE_FE.as(Int)) {
+            has_v128 = true
+        }
+        ci += 1
+    }
+    var lmi = 0
+    while lmi < nlocals {
+        if local_const_mask[lmi] < 0 { local_const_mask[lmi] = -1 }
+        lmi += 1
+    }
+    PlanScanResult {
+        is_leaf = is_leaf,
+        has_loops = has_loops,
+        has_v128 = has_v128,
+        has_multival_blk = has_multival_blk,
+        has_inlined_leaf = has_inlined_leaf,
+        val_class = val_class,
+        local_nonnull = local_nonnull,
+        freq = freq,
+        local_const_mask = local_const_mask,
+    }
+}
+
+pure fn plan_try_hoist_u32(
+    cv UInt32,
+    gpr_pool List[Int],
+    inout g_used Int,
+    inout hoisted_vals List[UInt32],
+    inout hoisted_regs List[Int],
+) {
+    if g_used >= gpr_pool.len() { return }
+    var si = 0
+    while si < hoisted_vals.len() {
+        if hoisted_vals[si] == cv { return }
+        si += 1
+    }
+    hoisted_vals.push(cv)
+    hoisted_regs.push(gpr_pool[g_used])
+    g_used += 1
+}
+
+pure fn plan_try_hoist_moff(
+    mo UInt64,
+    in_loop Bool,
+    gpr_pool List[Int],
+    inout g_used Int,
+    inout hoisted_moffs List[UInt64],
+    inout hoisted_moff_regs List[Int],
+    inout cand_moffs List[UInt64],
+    inout cand_moff_cnt List[Int],
+) {
+    if g_used >= gpr_pool.len() { return }
+    var mi = 0
+    while mi < hoisted_moffs.len() {
+        if hoisted_moffs[mi] == mo { return }
+        mi += 1
+    }
+    if in_loop {
+        hoisted_moffs.push(mo)
+        hoisted_moff_regs.push(gpr_pool[g_used])
+        g_used += 1
+        return
+    }
+    var cidx = -1
+    var ci_m = 0
+    while ci_m < cand_moffs.len() {
+        if cand_moffs[ci_m] == mo {
+            cidx = ci_m
+            break
+        }
+        ci_m += 1
+    }
+    if cidx < 0 {
+        cand_moffs.push(mo)
+        cand_moff_cnt.push(1)
+    } else {
+        cand_moff_cnt[cidx] = cand_moff_cnt[cidx] + 1
+        if cand_moff_cnt[cidx] >= 2 {
+            hoisted_moffs.push(mo)
+            hoisted_moff_regs.push(gpr_pool[g_used])
+            g_used += 1
+        }
+    }
+}
+
+pure fn plan_hoist_invariants(
+    vm ValidatedModule,
+    vf ValidatedFunc,
+    mem0_guarded Bool,
+    allow_inline Bool,
+    gpr_pool List[Int],
+    fp_pool List[Int],
+    g_used_in Int,
+    f_used_in Int,
+) PlanHoistResult {
+    let raw = vm.raw()
+    let funcs = vm.funcs()
+    let code = vf.body.code
+    let clen = code.len()
+    var g_used = g_used_in
+    var f_used = f_used_in
+
+    var hoisted_vals List[UInt32] = []
+    var hoisted_regs List[Int] = []
+    var hoisted_moffs List[UInt64] = []
+    var hoisted_moff_regs List[Int] = []
+    var cand_moffs List[UInt64] = []
+    var cand_moff_cnt List[Int] = []
+    var hoisted_globals List[Int] = []
+    var hoisted_global_regs List[Int] = []
+    var hoisted_global_nonnull List[Bool] = []
+    var hoisted_global_len_regs List[Int] = []
+    var hoisted_global_data_regs List[Int] = []
+    var hoisted_global_e0_regs List[Int] = []
+    var hoisted_global_e1_regs List[Int] = []
+    var hoisted_v128_idx List[Int] = []
+    var hoisted_v128_regs List[Int] = []
+    var hoisted_f64_vals List[UInt64] = []
+    var hoisted_f64_regs List[Int] = []
+    let op_vconst = ((OP_BASE_FD.as(Int)) + 12).as(UInt16)
+
+    if g_used < gpr_pool.len() || f_used < fp_pool.len() {
+        var hc_blk List[Bool] = []
+        var loop_depth = 0
+        var hi = 0
+        while hi < clen && (g_used < gpr_pool.len() || f_used < fp_pool.len()) {
+            let cop = code[hi].op
+            if cop == OP_LOOP {
+                hc_blk.push(true)
+                loop_depth += 1
+            } else if cop == OP_BLOCK || cop == OP_IF {
+                hc_blk.push(false)
+            } else if cop == OP_END {
+                if let Some(was_l) = hc_blk.pop() {
+                    if was_l && loop_depth > 0 { loop_depth -= 1 }
+                }
+            } else if g_used < gpr_pool.len() && mem0_guarded && cop >= OP_I32_LOAD && cop <= OP_I64_STORE32 {
+                let mo = code[hi].imm_a.wrapping_as(UInt64)
+                if mo > 4095u64 && mo <= 0xFFFFFFFFu64 && ((code[hi].imm_b >> 8) & 0xFFFFFFFFi64) == 0i64 {
+                    plan_try_hoist_moff(
+                        mo, loop_depth > 0, gpr_pool, g_used,
+                        hoisted_moffs, hoisted_moff_regs, cand_moffs, cand_moff_cnt
+                    )
+                }
+            } else if loop_depth > 0 && g_used < gpr_pool.len() && cop == OP_I32_CONST {
+                let cv = (code[hi].imm_a.wrapping_as(UInt64)).wrapping_as(UInt32)
+                let ci_val = cv.as(Int)
+                let nxt = if hi + 1 < clen { code[hi + 1].op } else { OP_NOP }
+                let is_neg_imm12 = ci_val >= 4294963201
+                    && (nxt == OP_I32_ADD || nxt == OP_I32_SUB || (nxt >= OP_I32_EQ && nxt <= OP_I32_GE_U))
+                let (bm_r, _) = encode_bitmask32(cv)
+                let is_bitmask_op = bm_r >= 0 && nxt.match(OP_I32_AND | OP_I32_OR | OP_I32_XOR)
+                let is_mul_const = nxt == OP_I32_MUL && ci_val > 2 && ci_val != 3 && ci_val != 4 && ci_val != 5
+                    && ci_val != 8 && ci_val != 9 && ci_val != 10 && ci_val != 16 && ci_val != 17
+                let is_atomic_rhs = nxt.match(OP_I32_ATOMIC_RMW_ADD | OP_I32_ATOMIC_RMW_OR | OP_I32_ATOMIC_RMW_XOR |
+                    OP_I32_ATOMIC_RMW_SUB | OP_I32_ATOMIC_RMW_AND | OP_I32_ATOMIC_RMW_XCHG)
+                var is_select_const = false
+                if ci_val != 0 {
+                    var sk_i = 1
+                    while sk_i <= 6 && hi + sk_i < clen {
+                        let sop = code[hi + sk_i].op
+                        if sop == OP_SELECT || sop == OP_SELECT_T {
+                            is_select_const = true
+                            break
+                        }
+                        if sop.match(OP_LOOP | OP_BLOCK | OP_END | OP_BR | OP_BR_IF) { break }
+                        sk_i += 1
+                    }
+                }
+                if (ci_val > 4095 && !is_neg_imm12 && !is_bitmask_op) || is_mul_const || is_atomic_rhs
+                    || is_select_const {
+                    plan_try_hoist_u32(cv, gpr_pool, g_used, hoisted_vals, hoisted_regs)
+                }
+            } else if g_used < gpr_pool.len() && cop == OP_CALL {
+                let c_local = (code[hi].imm_a.as(Int)) - raw.num_imported_funcs
+                if allow_inline && is_inlinable_leaf(vm, c_local, mem0_guarded) {
+                    let lcode = funcs[c_local].body.code
+                    var li_c = 0
+                    while li_c < lcode.len() && g_used < gpr_pool.len() {
+                        let lop = lcode[li_c].op
+                        if loop_depth > 0 && lop == OP_I32_CONST {
+                            let cv = (lcode[li_c].imm_a.wrapping_as(UInt64)).wrapping_as(UInt32)
+                            let ci_val = cv.as(Int)
+                            let (bm_r, _) = encode_bitmask32(cv)
+                            if ci_val > 4095 && bm_r < 0 && ci_val < 4294963201 {
+                                plan_try_hoist_u32(cv, gpr_pool, g_used, hoisted_vals, hoisted_regs)
+                            }
+                        } else if mem0_guarded && lop >= OP_I32_LOAD && lop <= OP_I64_LOAD32_U {
+                            let mo = lcode[li_c].imm_a.wrapping_as(UInt64)
+                            if mo > 4095u64 && mo <= 0xFFFFFFFFu64 {
+                                plan_try_hoist_moff(
+                                    mo, true, gpr_pool, g_used,
+                                    hoisted_moffs, hoisted_moff_regs, cand_moffs, cand_moff_cnt
+                                )
+                            }
+                        }
+                        li_c += 1
+                    }
+                }
+            } else if loop_depth > 0 && g_used < gpr_pool.len() && cop == OP_GLOBAL_GET {
+                let gidx = code[hi].imm_a.as(Int)
+                let lg = gidx - raw.num_imported_globals
+                if lg >= 0 && lg < raw.globals.len() && !raw.globals[lg].ty.mutable {
+                    let gvt = raw.globals[lg].ty.val_ty
+                    if !gvt.kind.match(.F32) && !gvt.kind.match(.F64) && !gvt.kind.match(.V128) {
+                        var seen = false
+                        var si = 0
+                        while si < hoisted_globals.len() {
+                            if hoisted_globals[si] == gidx {
+                                seen = true
+                                break
+                            }
+                            si += 1
+                        }
+                        if !seen {
+                            let is_nn = gvt.kind.match(.Ref) && !gvt.ref_ty.nullable
+                            let gti = gvt.ref_ty.heap.type_idx.raw()
+                            let is_arr = is_nn && gti >= 0 && gti < raw.types.len()
+                                && raw.types[gti].comp_kind.match(.Array)
+                            let is_imm_arr = is_arr && !raw.types[gti].elem_field.mutable
+                            hoisted_globals.push(gidx)
+                            hoisted_global_regs.push(gpr_pool[g_used])
+                            hoisted_global_nonnull.push(is_nn)
+                            g_used += 1
+                            if is_arr && g_used + 1 < gpr_pool.len() {
+                                hoisted_global_len_regs.push(gpr_pool[g_used])
+                                hoisted_global_data_regs.push(gpr_pool[g_used + 1])
+                                g_used += 2
+                            } else {
+                                hoisted_global_len_regs.push(-1)
+                                hoisted_global_data_regs.push(-1)
+                            }
+                            if is_imm_arr && g_used + 1 < gpr_pool.len() {
+                                hoisted_global_e0_regs.push(gpr_pool[g_used])
+                                hoisted_global_e1_regs.push(gpr_pool[g_used + 1])
+                                g_used += 2
+                            } else {
+                                hoisted_global_e0_regs.push(-1)
+                                hoisted_global_e1_regs.push(-1)
+                            }
+                        }
+                    }
+                }
+            } else if loop_depth > 0 && f_used < fp_pool.len() && cop == op_vconst {
+                let vidx = code[hi].imm_a.as(Int)
+                var seen = false
+                var si = 0
+                while si < hoisted_v128_idx.len() {
+                    if hoisted_v128_idx[si] == vidx {
+                        seen = true
+                        break
+                    }
+                    si += 1
+                }
+                if !seen {
+                    hoisted_v128_idx.push(vidx)
+                    hoisted_v128_regs.push(fp_pool[f_used])
+                    f_used += 1
+                }
+            } else if loop_depth > 0 && f_used < fp_pool.len() && cop == OP_F64_CONST {
+                let fv = code[hi].imm_a.wrapping_as(UInt64)
+                var seen = false
+                var si = 0
+                while si < hoisted_f64_vals.len() {
+                    if hoisted_f64_vals[si] == fv {
+                        seen = true
+                        break
+                    }
+                    si += 1
+                }
+                if !seen {
+                    hoisted_f64_vals.push(fv)
+                    hoisted_f64_regs.push(fp_pool[f_used])
+                    f_used += 1
+                }
+            }
+            hi += 1
+        }
+    }
+
+    PlanHoistResult {
+        hoisted_vals = hoisted_vals,
+        hoisted_regs = hoisted_regs,
+        hoisted_moffs = hoisted_moffs,
+        hoisted_moff_regs = hoisted_moff_regs,
+        hoisted_globals = hoisted_globals,
+        hoisted_global_regs = hoisted_global_regs,
+        hoisted_global_nonnull = hoisted_global_nonnull,
+        hoisted_global_len_regs = hoisted_global_len_regs,
+        hoisted_global_data_regs = hoisted_global_data_regs,
+        hoisted_global_e0_regs = hoisted_global_e0_regs,
+        hoisted_global_e1_regs = hoisted_global_e1_regs,
+        hoisted_v128_idx = hoisted_v128_idx,
+        hoisted_v128_regs = hoisted_v128_regs,
+        hoisted_f64_vals = hoisted_f64_vals,
+        hoisted_f64_regs = hoisted_f64_regs,
+    }
 }
