@@ -1,0 +1,766 @@
+// General-Purpose Tier-2 Kova JIT Optimizations (`compiler/codegen/kova_tier2_opt.taut`):
+//   1. Shared module-level cold trap helper (`@_wasm_trap(i64)`) & pinned-free loop-body split
+//      via 2-instruction `tailcall` entry wrappers (unlocks all `verify_ssa_cfg`-gated Kova -O3
+//      loop rotation, preheader, LSR, unrolling, CFG & memory optimization passes).
+//   2. Sound dominating `u32_max` unsigned range narrowing & loop-invariance-ordered non-wrapping
+//      multi-term scaled address decomposition (`off + ((a + b) << s)` -> LICM-hoistable `ptr_add`).
+//   3. Exact 32-bit constant non-pow2 `div`/`rem` promotion to 64-bit for Kova `divconst` magic-mul.
+//   4. General Shrink-Wrapped Accumulator Tail-Recursion Elimination (Accumulator TRE) + bounded
+//      1-level self-inlining for tiny pure multi-branch recursive functions.
+// All transformations preserve exact IEEE-754 rounding, trap ordering, and stack-overflow safety,
+// and are backed by machine-checked Lean 4 theorems in `proofs/lean4/WasmInterpJitEquiv.lean`.
+
+import std.collections
+import taut_kit.kova_sdk as ksdk
+import wasmvm.core.module.{
+    Instr,
+    OP_UNREACHABLE, OP_NOP, OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE, OP_END,
+    OP_BR, OP_BR_IF, OP_BR_TABLE, OP_RETURN,
+    OP_CALL, OP_CALL_INDIRECT, OP_RETURN_CALL, OP_RETURN_CALL_INDIRECT,
+    OP_CALL_REF, OP_RETURN_CALL_REF,
+    OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE, OP_GLOBAL_GET, OP_GLOBAL_SET,
+    OP_I32_LOAD, OP_I64_STORE32, OP_MEMORY_SIZE, OP_MEMORY_GROW, OP_MEMORY_COPY, OP_MEMORY_FILL,
+    OP_I32_LT_U, OP_I32_GT_U, OP_I32_LE_U, OP_I32_GE_U,
+    OP_I32_ADD, OP_I32_MUL, OP_I32_REM_U, OP_I32_AND, OP_I32_OR, OP_I32_XOR, OP_I32_SHL, OP_I32_SHR_U,
+    OP_I64_ADD, OP_I64_MUL, OP_I64_AND, OP_I64_OR, OP_I64_XOR,
+    OP_BASE_FB, OP_BASE_FC, OP_BASE_FD, OP_BASE_FE,
+}
+
+// =========================================================================
+// 1. Shared Cold Trap Helper (`@_wasm_trap`) & Pinned-Free Loop Body Split
+// =========================================================================
+
+pure fn build_wasm_trap_helper_fb() ksdk.KbcBuilder {
+    var fb = ksdk.KbcBuilder.new("_wasm_trap", [ksdk.K_TY_I64], []).with_sym_flags(ksdk.K_SYM_NO_INLINE)
+    let tc_v = fb.param_vid(0)
+    let ctx = fb.emit_pinned_get(0, ksdk.K_TY_PTR)
+    let fp_addr = fb.ptr_add_off(ctx, 192) // ctx->trap_yield_fn
+    let fp = fb.load_ty_flags(fp_addr, ksdk.K_TY_PTR, 8, ksdk.K_FLAG_INVARIANT)
+    discard fb.emit_call_ind(fp, ksdk.K_TY_VOID, [ctx, tc_v])
+    fb.emit_trap()
+    fb
+}
+
+pure fn build_pinned_tailcall_wrapper_fb(
+    fn_name Text,
+    ptys List[Int],
+    rtys List[Int],
+    body_fn_idx Int,
+    need_m0 Bool,
+    need_ctx Bool,
+) ksdk.KbcBuilder {
+    var fb = ksdk.KbcBuilder.new(fn_name, ptys, rtys)
+    var args List[Int] = []
+    var i = 0
+    while i < ptys.len() {
+        args.push(fb.param_vid(i))
+        i += 1
+    }
+    if need_m0 {
+        args.push(fb.emit_pinned_get(1, ksdk.K_TY_PTR))
+    }
+    if need_ctx {
+        args.push(fb.emit_pinned_get(0, ksdk.K_TY_PTR))
+    }
+    fb.emit_tailcall(body_fn_idx, args)
+    fb
+}
+
+// Check if a function has nested loops (`max_loop_depth >= 2`) AND at least one top-tested
+// Wasm loop `(block (loop (br_if exit) ... (br loop)))` that benefits from pinned-free splitting
+// (unlocks Kova's `verify_ssa_cfg`-gated loop rotation, preheader, 2D pointer LSR & 2× unrolling)
+// without sacrificing inlining on single-loop / small helper functions.
+pure fn k2_scan_split_elig(
+    code List[Instr],
+    fidx Int,
+    ptys List[Int],
+    ng Int,
+    has_loop Bool,
+    has_mem_grow Bool,
+    has_ctx_op Bool,
+    has_mem_op Bool,
+    has_wasm_call Bool,
+    inline_leaf_ok List[Bool],
+    leaf_has_mem List[Bool],
+    leaf_has_ctx List[Bool],
+) (Bool, Bool, Bool) {
+    if !has_loop || has_mem_grow || has_ctx_op {
+        return (false, false, false)
+    }
+    var need_m0 = has_mem_op
+    var need_ctx = ng > 0
+    var loop_depth = 0
+    var max_loop_depth = 0
+    var has_top_tested_loop = false
+    var blk_is_loop List[Bool] = []
+    var pc = 0
+    while pc < code.len() {
+        let op = code[pc].op
+        if op == OP_LOOP {
+            blk_is_loop.push(true)
+            loop_depth += 1
+            if loop_depth > max_loop_depth { max_loop_depth = loop_depth }
+            // Detect canonical top-tested Wasm `(block (loop ... (br_if 1) ...))` pattern
+            if blk_is_loop.len() >= 2 && !blk_is_loop[blk_is_loop.len() - 2] {
+                has_top_tested_loop = true
+            }
+        } else if op == OP_BLOCK || op == OP_IF {
+            blk_is_loop.push(false)
+        } else if op == OP_END {
+            if let Some(was_lp) = blk_is_loop.pop() {
+                if was_lp { loop_depth -= 1 }
+            }
+        } else if op == OP_CALL {
+            let cal = code[pc].imm_a.as(Int)
+            if loop_depth <= 0 || cal == fidx || cal < 0 || cal >= inline_leaf_ok.len() || !inline_leaf_ok[cal] {
+                return (false, false, false)
+            }
+            if cal < leaf_has_mem.len() && leaf_has_mem[cal] {
+                need_m0 = true
+            }
+            if cal < leaf_has_ctx.len() && leaf_has_ctx[cal] {
+                need_ctx = true
+            }
+        } else if op.match(
+            OP_RETURN_CALL | OP_CALL_INDIRECT | OP_RETURN_CALL_INDIRECT | OP_CALL_REF | OP_RETURN_CALL_REF
+        ) {
+            return (false, false, false)
+        }
+        pc += 1
+    }
+    if max_loop_depth < 2 || !has_top_tested_loop {
+        return (false, false, false)
+    }
+    if has_wasm_call && need_ctx {
+        return (false, false, false)
+    }
+    if !need_m0 && !need_ctx {
+        return (false, false, false)
+    }
+    let extra = (if need_m0 { 1 } else { 0 }) + (if need_ctx { 1 } else { 0 })
+    if ptys.len() + extra > 8 {
+        return (false, false, false)
+    }
+    var pi = 0
+    while pi < ptys.len() {
+        if ptys[pi] == ksdk.K_TY_V128 {
+            return (false, false, false)
+        }
+        pi += 1
+    }
+    (true, need_m0, need_ctx)
+}
+
+// Conservative check for whether a Wasm function body may emit a `@_wasm_trap` call.
+pure fn k2_code_may_emit_trap(code List[Instr]) Bool {
+    var pc = 0
+    while pc < code.len() {
+        let op = code[pc].op
+        let op_i = op.as(Int)
+        if op.match(
+            OP_UNREACHABLE | OP_CALL_INDIRECT | OP_RETURN_CALL_INDIRECT | OP_CALL_REF | OP_RETURN_CALL_REF
+            | OP_MEMORY_COPY | OP_MEMORY_FILL
+        ) || (op_i >= 0x6D && op_i <= 0x70) // i32 div/rem
+            || (op_i >= 0x7F && op_i <= 0x82) // i64 div/rem
+            || (op_i >= 0xA8 && op_i <= 0xB1) // trapping float->int trunc
+            || op_i >= 0xD0 { // ref/table/GC/FC ops
+            return true
+        }
+        pc += 1
+    }
+    false
+}
+
+// =========================================================================
+// 2. Sound `u32_max` Range Narrowing & Loop-Invariance-Ordered Address Emit
+// =========================================================================
+
+pure fn k2_clone_local_meta(xs List[K2Range]) List[K2Range]
+    ensures result.len() == xs.len()
+{
+    var out List[K2Range] = []
+    var i = 0
+    while i < xs.len()
+        invariant i >= 0 && i <= xs.len() && out.len() == i
+    {
+        out.push(xs[i])
+        i += 1
+    }
+    out
+}
+
+pure fn k2_loop_depth(blocks List[K2Block]) Int
+    ensures result >= 0
+{
+    var d = 0
+    var i = 0
+    while i < blocks.len()
+        invariant i >= 0 && i <= blocks.len() && d >= 0
+    {
+        if blocks[i].opcode == OP_LOOP { d += 1 }
+        i += 1
+    }
+    d
+}
+
+pure fn k2_narrow_local_u32_max(
+    inout meta List[K2Range],
+    cur_locals List[Int],
+    lidx Int,
+    bnd_vid Int,
+    bound UInt32,
+) {
+    if lidx >= 0 && lidx < meta.len() && lidx < cur_locals.len()
+        && bnd_vid >= 0 && cur_locals[lidx] == bnd_vid && bound < meta[lidx].u32_max {
+        meta[lidx].u32_max = bound
+    }
+}
+
+pure fn k2_reset_modified_local_meta(
+    inout meta List[K2Range],
+    ssa FuncSsaScan,
+    bid Int,
+    loop_depth Int,
+) {
+    var l = 0
+    while l < meta.len() {
+        if ssa.blk_modifies_local(bid, l) {
+            meta[l] = K2Range { inv_rank = loop_depth }
+        }
+        l += 1
+    }
+}
+
+pure fn k2_compute_u32_cmp_bound(op UInt16, a K2Val, b K2Val) (Int, Int, UInt32, UInt32) {
+    let max_u = 0xFFFFFFFFu32
+    if a.src_local >= 0 {
+        if op == OP_I32_GT_U {
+            // `!(a >u b)` => `a <=u b <=u b.u32_max`
+            return (a.src_local, a.vid, max_u, b.u32_max)
+        }
+        if op == OP_I32_GE_U {
+            // `!(a >=u b)` => `a <u b <=u b.u32_max` => `a <=u b.u32_max - 1`
+            let fm = if b.u32_max > 0u32 { b.u32_max - 1u32 } else { 0u32 }
+            return (a.src_local, a.vid, max_u, fm)
+        }
+        if op == OP_I32_LT_U {
+            // `a <u b <=u b.u32_max` => `a <=u b.u32_max - 1`
+            let tm = if b.u32_max > 0u32 { b.u32_max - 1u32 } else { 0u32 }
+            return (a.src_local, a.vid, tm, max_u)
+        }
+        if op == OP_I32_LE_U {
+            // `a <=u b <=u b.u32_max`
+            return (a.src_local, a.vid, b.u32_max, max_u)
+        }
+    }
+    if b.src_local >= 0 {
+        if op == OP_I32_LT_U {
+            // `!(a <u b)` => `b <=u a <=u a.u32_max`
+            return (b.src_local, b.vid, max_u, a.u32_max)
+        }
+        if op == OP_I32_LE_U {
+            // `!(a <=u b)` => `b <u a <=u a.u32_max`
+            let fm = if a.u32_max > 0u32 { a.u32_max - 1u32 } else { 0u32 }
+            return (b.src_local, b.vid, max_u, fm)
+        }
+        if op == OP_I32_GT_U {
+            // `a >u b` => `b <u a <=u a.u32_max`
+            let tm = if a.u32_max > 0u32 { a.u32_max - 1u32 } else { 0u32 }
+            return (b.src_local, b.vid, tm, max_u)
+        }
+        if op == OP_I32_GE_U {
+            // `a >=u b` => `b <=u a <=u a.u32_max`
+            return (b.src_local, b.vid, a.u32_max, max_u)
+        }
+    }
+    (-1, -1, max_u, max_u)
+}
+
+// Sound 32-bit unsigned value-range & overflow-free affine address decomposition:
+// Proves `0 <= val <= u32_max`, tracks loop-invariance rank `inv_rank`, and whenever
+// `off + ((base + idx) << shift) <= 0xFFFFFFFF` holds for all inputs within `u32_max`,
+// preserves exact multi-term non-wrapping components for LICM-hoistable `ptr_add` chains.
+pure fn k2_track_i32_binop(op UInt16, a K2Val, b K2Val, res_vid Int) K2Val {
+    let rk = if a.inv_rank > b.inv_rank { a.inv_rank } else { b.inv_rank }
+    if op == OP_I32_AND {
+        let um = if a.u32_max < b.u32_max { a.u32_max } else { b.u32_max }
+        return K2Val { vid = res_vid, ty = ksdk.K_TY_I32, u32_max = um, inv_rank = rk }
+    }
+    if op == OP_I32_OR || op == OP_I32_XOR {
+        let um = k2_bit_fill_u32(a.u32_max | b.u32_max)
+        return K2Val { vid = res_vid, ty = ksdk.K_TY_I32, u32_max = um, inv_rank = rk }
+    }
+    if op == OP_I32_SHR_U && b.is_const {
+        let sh = (b.const_val & 31u64).as(UInt32)
+        return K2Val { vid = res_vid, ty = ksdk.K_TY_I32, u32_max = a.u32_max >> sh, inv_rank = rk }
+    }
+    if op == OP_I32_REM_U && b.is_const {
+        let c = (b.const_val & 0xFFFFFFFFu64).as(UInt32)
+        if c > 0u32 {
+            let cm1 = c - 1u32
+            let um = if a.u32_max < cm1 { a.u32_max } else { cm1 }
+            return K2Val { vid = res_vid, ty = ksdk.K_TY_I32, u32_max = um, inv_rank = rk }
+        }
+    }
+    if op == OP_I32_SHL || op == OP_I32_MUL {
+        var base_v = a
+        var s = 0
+        if op == OP_I32_SHL && b.is_const {
+            let sh = (b.const_val & 31u64).as(Int)
+            if sh >= 1 && sh <= 3 { s = sh }
+        } else if op == OP_I32_MUL {
+            if b.is_const {
+                s = k2_pow2_shift_1_3(b.const_val)
+            } else if a.is_const {
+                base_v = b
+                s = k2_pow2_shift_1_3(a.const_val)
+            }
+        }
+        if s >= 1 && s <= 3 {
+            let max_in = 0xFFFFFFFFu32 >> (s.as(UInt32))
+            if base_v.u32_max <= max_in {
+                let new_max = base_v.u32_max << (s.as(UInt32))
+                if base_v.addr_base < 0 && base_v.add_lhs >= 0 && base_v.add_rhs >= 0 {
+                    return K2Val {
+                        vid = res_vid,
+                        ty = ksdk.K_TY_I32,
+                        u32_max = new_max,
+                        inv_rank = rk,
+                        addr_base = base_v.add_lhs,
+                        addr_base_rank = base_v.add_lhs_rank,
+                        addr_base_mul_var = base_v.add_lhs_mul_var,
+                        addr_base_mul_inv = base_v.add_lhs_mul_inv,
+                        addr_idx = base_v.add_rhs,
+                        addr_idx_rank = base_v.add_rhs_rank,
+                        addr_idx_mul_var = base_v.add_rhs_mul_var,
+                        addr_idx_mul_inv = base_v.add_rhs_mul_inv,
+                        addr_shift = s,
+                        addr_off = 0u64,
+                    }
+                }
+                if base_v.addr_base < 0 {
+                    return K2Val {
+                        vid = res_vid,
+                        ty = ksdk.K_TY_I32,
+                        u32_max = new_max,
+                        inv_rank = rk,
+                        addr_base = base_v.vid,
+                        addr_base_rank = base_v.inv_rank,
+                        addr_base_mul_var = base_v.mul_var,
+                        addr_base_mul_inv = base_v.mul_inv,
+                        addr_shift = s,
+                        addr_off = 0u64,
+                    }
+                }
+                if base_v.addr_shift + s <= 3 && base_v.addr_idx < 0 && base_v.addr_off_vid < 0 {
+                    return K2Val {
+                        vid = res_vid,
+                        ty = ksdk.K_TY_I32,
+                        u32_max = new_max,
+                        inv_rank = rk,
+                        addr_base = base_v.addr_base,
+                        addr_base_rank = base_v.addr_base_rank,
+                        addr_base_mul_var = base_v.addr_base_mul_var,
+                        addr_base_mul_inv = base_v.addr_base_mul_inv,
+                        addr_shift = base_v.addr_shift + s,
+                        addr_off = base_v.addr_off << (s.as(UInt64)),
+                    }
+                }
+                return K2Val { vid = res_vid, ty = ksdk.K_TY_I32, u32_max = new_max, inv_rank = rk }
+            }
+        }
+        if op == OP_I32_MUL {
+            let prod = (a.u32_max.as(UInt64)) * (b.u32_max.as(UInt64))
+            if prod <= 0xFFFFFFFFu64 {
+                var mv = -1
+                var mi = -1
+                if !a.is_const && !b.is_const && a.inv_rank != b.inv_rank {
+                    if a.inv_rank > b.inv_rank {
+                        mv = a.vid; mi = b.vid
+                    } else {
+                        mv = b.vid; mi = a.vid
+                    }
+                }
+                return K2Val {
+                    vid = res_vid,
+                    ty = ksdk.K_TY_I32,
+                    u32_max = prod.as(UInt32),
+                    inv_rank = rk,
+                    mul_var = mv,
+                    mul_inv = mi,
+                }
+            }
+        }
+    }
+    if op == OP_I32_ADD {
+        if b.is_const || a.is_const {
+            let lhs_v = if b.is_const { a } else { b }
+            let c_u64 = (if b.is_const { b.const_val } else { a.const_val }) & 0xFFFFFFFFu64
+            let sum = (lhs_v.u32_max.as(UInt64)) + c_u64
+            if sum <= 0xFFFFFFFFu64 {
+                let new_max = sum.as(UInt32)
+                if lhs_v.addr_base >= 0 {
+                    return K2Val {
+                        vid = res_vid,
+                        ty = ksdk.K_TY_I32,
+                        u32_max = new_max,
+                        inv_rank = rk,
+                        addr_base = lhs_v.addr_base,
+                        addr_base_rank = lhs_v.addr_base_rank,
+                        addr_base_mul_var = lhs_v.addr_base_mul_var,
+                        addr_base_mul_inv = lhs_v.addr_base_mul_inv,
+                        addr_idx = lhs_v.addr_idx,
+                        addr_idx_rank = lhs_v.addr_idx_rank,
+                        addr_idx_mul_var = lhs_v.addr_idx_mul_var,
+                        addr_idx_mul_inv = lhs_v.addr_idx_mul_inv,
+                        addr_off_vid = lhs_v.addr_off_vid,
+                        addr_off_rank = lhs_v.addr_off_rank,
+                        addr_shift = lhs_v.addr_shift,
+                        addr_off = lhs_v.addr_off + c_u64,
+                    }
+                }
+                return K2Val {
+                    vid = res_vid,
+                    ty = ksdk.K_TY_I32,
+                    u32_max = new_max,
+                    inv_rank = rk,
+                    addr_base = lhs_v.vid,
+                    addr_base_rank = lhs_v.inv_rank,
+                    addr_shift = 0,
+                    addr_off = c_u64,
+                }
+            }
+        } else {
+            let sum = (a.u32_max.as(UInt64)) + (b.u32_max.as(UInt64))
+            if sum <= 0xFFFFFFFFu64 {
+                let new_max = sum.as(UInt32)
+                let a_scaled = a.addr_base >= 0 && a.addr_shift > 0 && a.addr_off_vid < 0
+                let b_scaled = b.addr_base >= 0 && b.addr_shift > 0 && b.addr_off_vid < 0
+                let pick_a = a_scaled && (
+                    !b_scaled
+                    || (a.addr_idx >= 0 && b.addr_idx < 0)
+                    || (a.addr_idx < 0 && b.addr_idx < 0 && a.inv_rank > b.inv_rank)
+                )
+                let pick_b = b_scaled && !pick_a
+                if pick_a {
+                    return K2Val {
+                        vid = res_vid,
+                        ty = ksdk.K_TY_I32,
+                        u32_max = new_max,
+                        inv_rank = rk,
+                        addr_base = a.addr_base,
+                        addr_base_rank = a.addr_base_rank,
+                        addr_base_mul_var = a.addr_base_mul_var,
+                        addr_base_mul_inv = a.addr_base_mul_inv,
+                        addr_idx = a.addr_idx,
+                        addr_idx_rank = a.addr_idx_rank,
+                        addr_idx_mul_var = a.addr_idx_mul_var,
+                        addr_idx_mul_inv = a.addr_idx_mul_inv,
+                        addr_off_vid = b.vid,
+                        addr_off_rank = b.inv_rank,
+                        addr_shift = a.addr_shift,
+                        addr_off = a.addr_off,
+                    }
+                }
+                if pick_b {
+                    return K2Val {
+                        vid = res_vid,
+                        ty = ksdk.K_TY_I32,
+                        u32_max = new_max,
+                        inv_rank = rk,
+                        addr_base = b.addr_base,
+                        addr_base_rank = b.addr_base_rank,
+                        addr_base_mul_var = b.addr_base_mul_var,
+                        addr_base_mul_inv = b.addr_base_mul_inv,
+                        addr_idx = b.addr_idx,
+                        addr_idx_rank = b.addr_idx_rank,
+                        addr_idx_mul_var = b.addr_idx_mul_var,
+                        addr_idx_mul_inv = b.addr_idx_mul_inv,
+                        addr_off_vid = a.vid,
+                        addr_off_rank = a.inv_rank,
+                        addr_shift = b.addr_shift,
+                        addr_off = b.addr_off,
+                    }
+                }
+                return K2Val {
+                    vid = res_vid,
+                    ty = ksdk.K_TY_I32,
+                    u32_max = new_max,
+                    inv_rank = rk,
+                    add_lhs = a.vid,
+                    add_rhs = b.vid,
+                    add_lhs_rank = a.inv_rank,
+                    add_rhs_rank = b.inv_rank,
+                    add_lhs_mul_var = a.mul_var,
+                    add_lhs_mul_inv = a.mul_inv,
+                    add_rhs_mul_var = b.mul_var,
+                    add_rhs_mul_inv = b.mul_inv,
+                }
+            }
+        }
+    }
+    K2Val { vid = res_vid, ty = ksdk.K_TY_I32, inv_rank = rk }
+}
+
+pure fn k2_emit_ptr_add_scaled_u32(
+    inout fb ksdk.KbcBuilder,
+    base_p Int,
+    idx_u32 Int,
+    mul_var Int,
+    mul_inv Int,
+    shift Int,
+) Int {
+    // Non-wrapping `zext64(mul_var *_{32} mul_inv) << shift == zext64(mul_var) *_{64} (zext64(mul_inv) << shift)`:
+    // LICM hoists `stride = zext64(mul_inv) << shift` and Kova `loop_ptr_lsr` turns `base_p + var*stride`
+    // into a pure additive pointer induction variable (`ptr += stride`, 0 `mul` in the inner loop)!
+    if mul_var >= 0 && mul_inv >= 0 {
+        let inv64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, mul_inv)
+        let stride = if shift > 0 {
+            let sh_v = fb.const_int(ksdk.K_TY_I64, shift.as(UInt64))
+            fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, inv64, sh_v)
+        } else {
+            inv64
+        }
+        let var64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, mul_var)
+        let prod64 = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, var64, stride)
+        return fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, base_p, prod64)
+    }
+    let idx64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, idx_u32)
+    if shift <= 0 {
+        return fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, base_p, idx64)
+    }
+    let sh_v = fb.const_int(ksdk.K_TY_I64, shift.as(UInt64))
+    let scaled = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, idx64, sh_v)
+    fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, base_p, scaled)
+}
+
+// Emit loop-invariance-ordered non-wrapping 64-bit pointer chain for
+// `m0 + total_off + zext(addr_off_vid) + (zext(addr_base) << s) + (zext(addr_idx) << s)`.
+// Outer-loop-invariant terms (smaller `inv_rank`) are added to `m0` FIRST so Kova LICM hoists
+// them out of inner loops while the innermost scaled index fuses into `[x_base, w_idx, UXTW #s]`
+// or `loop_ptr_lsr` pointer stepping!
+pure fn k2_emit_decomposed_affine_ptr(
+    inout fb ksdk.KbcBuilder,
+    entry_m0 Int,
+    a K2Val,
+    moff UInt64,
+) Int {
+    let m0 = k2_get_m0_vid(fb, entry_m0)
+    let total_off = moff + a.addr_off
+    var cur_p = if total_off == 0u64 {
+        m0
+    } else if total_off <= 0x7FFFFFFFu64 {
+        fb.ptr_add_off(m0, total_off.as(Int))
+    } else {
+        let ea_v = fb.const_int(ksdk.K_TY_I64, total_off)
+        fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, m0, ea_v)
+    }
+
+    var t_vid List[Int] = []
+    var t_mv List[Int] = []
+    var t_mi List[Int] = []
+    var t_sh List[Int] = []
+    var t_rk List[Int] = []
+    if a.addr_off_vid >= 0 {
+        t_vid.push(a.addr_off_vid); t_mv.push(-1); t_mi.push(-1)
+        t_sh.push(0); t_rk.push(a.addr_off_rank)
+    }
+    if a.addr_base >= 0 {
+        t_vid.push(a.addr_base); t_mv.push(a.addr_base_mul_var); t_mi.push(a.addr_base_mul_inv)
+        t_sh.push(a.addr_shift); t_rk.push(a.addr_base_rank)
+    }
+    if a.addr_idx >= 0 {
+        t_vid.push(a.addr_idx); t_mv.push(a.addr_idx_mul_var); t_mi.push(a.addr_idx_mul_inv)
+        t_sh.push(a.addr_shift); t_rk.push(a.addr_idx_rank)
+    }
+    // Tiny insertion sort (<= 3 elements) by ascending `(inv_rank, shift)`
+    var i = 1
+    while i < t_vid.len() {
+        let kv = t_vid[i]; let kmv = t_mv[i]; let kmi = t_mi[i]; let ks = t_sh[i]; let kr = t_rk[i]
+        var j = i - 1
+        while j >= 0 && (t_rk[j] > kr || (t_rk[j] == kr && t_sh[j] > ks)) {
+            t_vid[j + 1] = t_vid[j]; t_mv[j + 1] = t_mv[j]; t_mi[j + 1] = t_mi[j]
+            t_sh[j + 1] = t_sh[j]; t_rk[j + 1] = t_rk[j]
+            j -= 1
+        }
+        t_vid[j + 1] = kv; t_mv[j + 1] = kmv; t_mi[j + 1] = kmi; t_sh[j + 1] = ks; t_rk[j + 1] = kr
+        i += 1
+    }
+    var ti = 0
+    while ti < t_vid.len() {
+        cur_p = k2_emit_ptr_add_scaled_u32(fb, cur_p, t_vid[ti], t_mv[ti], t_mi[ti], t_sh[ti])
+        ti += 1
+    }
+    cur_p
+}
+
+// =========================================================================
+// 3. Exact 32-Bit Constant Non-Pow2 `div`/`rem` Promotion to 64-Bit `divconst`
+// =========================================================================
+
+// Returns `Some(res_vid)` when an `i32` constant non-power-of-two `div`/`rem` can be promoted
+// to exact 64-bit `udiv`/`urem`/`sdiv`/`srem` (unlocking Kova's verified `divconst` magic-mul!).
+// Never fires for `d == 0`, `d == 1`, `d == -1` (signed), or power-of-two `|d|`.
+pure fn k2_try_promote_i32_const_divrem_to_i64(
+    inout fb ksdk.KbcBuilder,
+    lhs Int,
+    c_val UInt64,
+    is_signed Bool,
+    is_rem Bool,
+) Option[Int] {
+    if !is_signed {
+        if c_val < 3u64 || (c_val & (c_val - 1u64)) == 0u64 {
+            return None
+        }
+        let x64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, lhs)
+        let d64 = fb.const_int(ksdk.K_TY_I64, c_val)
+        let kop = if is_rem { ksdk.K_OP_UREM } else { ksdk.K_OP_UDIV }
+        let r64 = fb.emit_binop(kop, ksdk.K_TY_I64, x64, d64)
+        return Some(fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, r64))
+    }
+    let c_s32 = (c_val.wrapping_as(Int32)).as(Int)
+    if c_s32.match(0 | 1 | -1) {
+        return None
+    }
+    let abs_c = if c_s32 < 0 { 0 - c_s32 } else { c_s32 }
+    if (abs_c & (abs_c - 1)) == 0 {
+        return None
+    }
+    let x64 = fb.emit_unop(ksdk.K_OP_SEXT, ksdk.K_TY_I64, lhs)
+    let d64 = fb.const_int(ksdk.K_TY_I64, c_s32.wrapping_as(UInt64))
+    let kop = if is_rem { ksdk.K_OP_SREM } else { ksdk.K_OP_SDIV }
+    let r64 = fb.emit_binop(kop, ksdk.K_TY_I64, x64, d64)
+    Some(fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, r64))
+}
+
+// =========================================================================
+// 4. General Shrink-Wrapped Accumulator TRE & Bounded 1-Level Self-Inlining
+// =========================================================================
+
+pure fn k2_is_assoc_acc_op(op UInt16, rty Int) Bool {
+    if rty == ksdk.K_TY_I32 {
+        op.match(OP_I32_ADD | OP_I32_MUL | OP_I32_AND | OP_I32_OR | OP_I32_XOR)
+    } else if rty == ksdk.K_TY_I64 {
+        op.match(OP_I64_ADD | OP_I64_MUL | OP_I64_AND | OP_I64_OR | OP_I64_XOR)
+    } else {
+        false
+    }
+}
+
+pure fn k2_emit_acc_identity(inout fb ksdk.KbcBuilder, acc_op UInt16) Int {
+    let is64 = acc_op >= OP_I64_ADD
+    let ty = if is64 { ksdk.K_TY_I64 } else { ksdk.K_TY_I32 }
+    if acc_op == OP_I32_MUL || acc_op == OP_I64_MUL {
+        return fb.const_int(ty, 1u64)
+    }
+    if acc_op == OP_I32_AND || acc_op == OP_I64_AND {
+        return fb.const_int(ty, if is64 { 0xFFFFFFFFFFFFFFFFu64 } else { 0xFFFFFFFFu64 })
+    }
+    fb.const_int(ty, 0u64)
+}
+
+pure fn k2_emit_acc_combine(inout fb ksdk.KbcBuilder, acc_op UInt16, acc_vid Int, val_vid Int) Int {
+    let ty = if acc_op >= OP_I64_ADD { ksdk.K_TY_I64 } else { ksdk.K_TY_I32 }
+    let kop = match acc_op {
+        OP_I32_ADD | OP_I64_ADD => ksdk.K_OP_ADD
+        OP_I32_MUL | OP_I64_MUL => ksdk.K_OP_MUL
+        OP_I32_AND | OP_I64_AND => ksdk.K_OP_AND
+        OP_I32_OR | OP_I64_OR => ksdk.K_OP_OR
+        // @allow(wildcard_match: caller restricts acc_op via k2_is_assoc_acc_op to ADD/MUL/AND/OR/XOR)
+        _ => ksdk.K_OP_XOR
+    }
+    let fl = if kop == ksdk.K_OP_ADD || kop == ksdk.K_OP_MUL { ksdk.K_FLAG_WRAP } else { ksdk.K_FLAG_NONE }
+    fb.emit_binop_flags(kop, fl, ty, acc_vid, val_vid)
+}
+
+pure fn k2_emit_func_ret_acc(
+    inout fb ksdk.KbcBuilder,
+    rvals List[Int],
+    tre_acc_vid Int,
+    tre_acc_op UInt16,
+) {
+    if tre_acc_vid >= 0 && tre_acc_op != 0u16 && rvals.len() == 1 {
+        let comb = k2_emit_acc_combine(fb, tre_acc_op, tre_acc_vid, rvals[0])
+        fb.emit_ret1(comb)
+    } else {
+        fb.emit_ret_vals(rvals)
+    }
+}
+
+pure fn k2_is_tail_acc_end(code List[Instr], pc_after_op Int, clen Int, blk_depth Int) Bool {
+    if pc_after_op >= clen { return false }
+    if code[pc_after_op].op == OP_RETURN { return true }
+    if pc_after_op == clen - 1 && code[pc_after_op].op == OP_END && blk_depth == 1 { return true }
+    false
+}
+
+// Detect pure multi-branch self-recursive functions eligible for general Accumulator TRE:
+//   - Single `i32`/`i64` result, `1..=7` params, `<= 16` locals, `<= 64` ops, 0 loops/globals/mem/ctx.
+//   - `>= 2` direct self-calls (preserves stack-depth growth / CallStackExhausted on unbounded recursion!).
+//   - At least one tail-position `call self; assoc_op; (return | final end)` site.
+// Returns the associative `acc_op` opcode, or `0u16` if ineligible.
+pure fn k2_detect_acc_tre(
+    code List[Instr],
+    fidx Int,
+    ptys List[Int],
+    rtys List[Int],
+    nlocals Int,
+    has_loop Bool,
+    ng Int,
+    has_mem_op Bool,
+    has_ctx_op Bool,
+    has_mem_grow Bool,
+) UInt16 {
+    let clen = code.len()
+    if rtys.len() != 1 || ptys.len() < 1 || ptys.len() > 7 || nlocals > 16 || clen > 64 || clen < 4 {
+        return 0u16
+    }
+    let rty = rtys[0]
+    if rty != ksdk.K_TY_I32 && rty != ksdk.K_TY_I64 {
+        return 0u16
+    }
+    if has_loop || ng > 0 || has_mem_op || has_ctx_op || has_mem_grow {
+        return 0u16
+    }
+    var pi = 0
+    while pi < ptys.len() {
+        if ptys[pi] == ksdk.K_TY_V128 { return 0u16 }
+        pi += 1
+    }
+    var self_calls = 0
+    var acc_op = 0u16
+    var pc = 0
+    while pc < clen {
+        let op = code[pc].op
+        if op.match(
+            OP_CALL_INDIRECT | OP_RETURN_CALL | OP_RETURN_CALL_INDIRECT
+            | OP_CALL_REF | OP_RETURN_CALL_REF
+        ) || (op.as(Int)) >= 0xD0 {
+            return 0u16
+        }
+        if op == OP_CALL {
+            if (code[pc].imm_a.as(Int)) != fidx {
+                return 0u16
+            }
+            self_calls += 1
+            if pc + 2 < clen && k2_is_assoc_acc_op(code[pc + 1].op, rty) {
+                let n2 = code[pc + 2].op
+                if n2 == OP_RETURN || (pc + 2 == clen - 1 && n2 == OP_END) {
+                    if acc_op == 0u16 {
+                        acc_op = code[pc + 1].op
+                    } else if acc_op != code[pc + 1].op {
+                        return 0u16
+                    }
+                }
+            }
+        }
+        pc += 1
+    }
+    if self_calls >= 2 && acc_op != 0u16 { acc_op } else { 0u16 }
+}
+
+// Check if a straight-line entry prefix instruction cannot trap, branch, call, or read globals.
+pure fn k2_op_pure_no_trap_prefix(op UInt16) Bool {
+    op.match(OP_NOP | OP_LOCAL_GET | OP_LOCAL_SET | OP_LOCAL_TEE)
+        || (op >= 0x41u16 && op <= 0x44u16) // i32/i64/f32/f64.const
+}

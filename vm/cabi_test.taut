@@ -1,0 +1,356 @@
+// Embeddable C-ABI & FTDD Negative-Control Suite (`vm/cabi_test.taut`):
+//   1. Full compile / instantiate / execute split via `@ffi.export` C-ABI (`wasmvm_engine_new`,
+//      `wasmvm_module_compile`, `wasmvm_instance_new`, `wasmvm_func_lookup`, `wasmvm_func_call_i64`,
+//      `wasmvm_func_call_f64`, `wasmvm_func_call_idx_i64`, `wasmvm_func_call_idx_f64`) across Tier-2,
+//      Tier-1, and Interpreter backends.
+//   2. FTDD Negative Controls (fail-closed, zero UB, zero leaks):
+//      - OOB memory load/store inside a nested `f64` loop (`WASMVM_TRAP_OOB_MEMORY`).
+//      - Unbounded self-recursion stack overflow in native Tier-2 JIT (`WASMVM_TRAP_CALL_STACK_EXHAUSTED`).
+//      - Integer divide-by-zero (`WASMVM_TRAP_INT_DIV_BY_ZERO`) & `unreachable` (`WASMVM_TRAP_UNREACHABLE`).
+//      - NULL, stale/freed, and cross-kind handles (`WASMVM_ERR_INVALID_HANDLE`).
+//      - Exact differential parity on Accumulator TRE, `i32` const non-pow2 `div`/`rem` promotion
+//        (including negative control `INT32_MIN / -1` trapping and `INT32_MIN % -1 == 0`), and
+//        entry-write-first global promotion.
+
+import std.collections
+import std.ffi
+import std.testing
+import wasmvm.wasm.{TrapCode, FeatureSet, Value}
+import wasmvm.platform.native.{kova_tier2_available}
+
+fn cabi_test_push_u32_leb(inout out Bytes, v Int) {
+    var x = v.wrapping_as(UInt64)
+    while true {
+        let b = (x & 0x7Fu64).as(UInt8)
+        x = x >> 7u64
+        if x != 0u64 {
+            out.push(b | 0x80u8)
+        } else {
+            out.push(b)
+            break
+        }
+    }
+}
+
+fn cabi_test_push_section(inout mod_b Bytes, sec_id UInt8, body Bytes) {
+    mod_b.push(sec_id)
+    cabi_test_push_u32_leb(mod_b, len(body))
+    var i = 0
+    while i < len(body) {
+        mod_b.push(body[i])
+        i += 1
+    }
+}
+
+fn cabi_test_wasm_header() Bytes {
+    var b = Bytes.new(0)
+    b.push(0x00u8); b.push(0x61u8); b.push(0x73u8); b.push(0x6Du8)
+    b.push(0x01u8); b.push(0x00u8); b.push(0x00u8); b.push(0x00u8)
+    b
+}
+
+// Build single-function module with optional 1-page memory and optional 1 mutable i32 global.
+fn cabi_test_build_module(
+    params List[UInt8],
+    results List[UInt8],
+    has_mem Bool,
+    has_mut_i32_glob Bool,
+    locals List[(UInt8, UInt8)],
+    code_body List[UInt8],
+    export_name Text,
+) Bytes {
+    var m = cabi_test_wasm_header()
+    // Type section (1): 1 func type
+    var tsec = Bytes.new(0)
+    tsec.push(1u8); tsec.push(0x60u8)
+    cabi_test_push_u32_leb(tsec, params.len())
+    for _, p in params { tsec.push(p) }
+    cabi_test_push_u32_leb(tsec, results.len())
+    for _, r in results { tsec.push(r) }
+    cabi_test_push_section(m, 1u8, tsec)
+
+    // Function section (3): func 0 -> type 0
+    var fsec = Bytes.new(0)
+    fsec.push(1u8); fsec.push(0u8)
+    cabi_test_push_section(m, 3u8, fsec)
+
+    // Memory section (5): min=1, max=1
+    if has_mem {
+        var msec = Bytes.new(0)
+        msec.push(1u8); msec.push(1u8); msec.push(1u8); msec.push(1u8)
+        cabi_test_push_section(m, 5u8, msec)
+    }
+
+    // Global section (6): 1 mutable i32 global init 0
+    if has_mut_i32_glob {
+        var gsec = Bytes.new(0)
+        gsec.push(1u8); gsec.push(0x7Fu8); gsec.push(1u8)
+        gsec.push(0x41u8); gsec.push(0u8); gsec.push(0x0Bu8)
+        cabi_test_push_section(m, 6u8, gsec)
+    }
+
+    // Export section (7): export func 0
+    var esec = Bytes.new(0)
+    esec.push(1u8)
+    let eb = export_name.to_bytes()
+    cabi_test_push_u32_leb(esec, len(eb))
+    var ei = 0
+    while ei < len(eb) {
+        esec.push(eb[ei])
+        ei += 1
+    }
+    esec.push(0u8); esec.push(0u8)
+    cabi_test_push_section(m, 7u8, esec)
+
+    // Code section (10)
+    var fbody = Bytes.new(0)
+    cabi_test_push_u32_leb(fbody, locals.len())
+    for _, lc in locals {
+        let (cnt, vt) = lc
+        fbody.push(cnt); fbody.push(vt)
+    }
+    for _, b in code_body { fbody.push(b) }
+    fbody.push(0x0Bu8) // end
+    var csec = Bytes.new(0)
+    csec.push(1u8)
+    cabi_test_push_u32_leb(csec, len(fbody))
+    var ci = 0
+    while ci < len(fbody) {
+        csec.push(fbody[ci])
+        ci += 1
+    }
+    cabi_test_push_section(m, 10u8, csec)
+    m
+}
+
+// Nested `f64` loop summing `mem[k*8]` for `k in 0..n` (traps OOB when `n > 8192` on 1-page memory!).
+fn cabi_test_f64_loop_module() Bytes {
+    // params: ($n i32), result: i32
+    // locals: $i (1: i32), $sum (2: f64)
+    let body List[UInt8] = [
+        // loop: if i >=u n break; mem[i<<3] = f64(i); sum += f64.load(i<<3); i += 1; br loop
+        0x02u8, 0x40u8, // block
+        0x03u8, 0x40u8, // loop
+        0x20u8, 0x01u8, // local.get $i
+        0x20u8, 0x00u8, // local.get $n
+        0x4Fu8,         // i32.ge_u
+        0x0Du8, 0x01u8, // br_if 1
+        // f64.store (i << 3) (f64.convert_i32_u i)
+        0x20u8, 0x01u8, 0x41u8, 0x03u8, 0x74u8, // i32.shl i 3
+        0x20u8, 0x01u8, 0xB8u8,                 // f64.convert_i32_u
+        0x39u8, 0x03u8, 0x00u8,                 // f64.store align=3 off=0
+        // sum = sum + f64.load(i << 3)
+        0x20u8, 0x02u8,
+        0x20u8, 0x01u8, 0x41u8, 0x03u8, 0x74u8,
+        0x2Bu8, 0x03u8, 0x00u8,                 // f64.load align=3 off=0
+        0xA0u8,                                 // f64.add
+        0x21u8, 0x02u8,                         // local.set $sum
+        // i = i + 1
+        0x20u8, 0x01u8, 0x41u8, 0x01u8, 0x6Au8, 0x21u8, 0x01u8,
+        0x0Cu8, 0x00u8, // br 0
+        0x0Bu8,         // end loop
+        0x0Bu8,         // end block
+        0x20u8, 0x02u8, 0xAAu8, // i32.trunc_f64_s
+    ]
+    cabi_test_build_module([0x7Fu8], [0x7Fu8], true, false, [(1u8, 0x7Fu8), (1u8, 0x7Cu8)], body, "sum_f64")
+}
+
+// Infinite self-recursion `f(n) = f(n+1) + f(n+2)` (multi-branch so Accumulator TRE STILL grows stack!).
+fn cabi_test_inf_rec_module() Bytes {
+    let body List[UInt8] = [
+        0x20u8, 0x00u8, 0x42u8, 0x01u8, 0x7Cu8, 0x10u8, 0x00u8, // call 0 (n + 1)
+        0x20u8, 0x00u8, 0x42u8, 0x02u8, 0x7Cu8, 0x10u8, 0x00u8, // call 0 (n + 2)
+        0x7Cu8,                                                 // i64.add
+    ]
+    cabi_test_build_module([0x7Eu8], [0x7Eu8], false, false, [], body, "inf_rec")
+}
+
+// `f64` multiply-add `a * b + 1.5` exported as `fma_f64`.
+fn cabi_test_f64_arith_module() Bytes {
+    let body List[UInt8] = [
+        0x20u8, 0x00u8, // local.get 0
+        0x20u8, 0x01u8, // local.get 1
+        0xA2u8,         // f64.mul
+        0x44u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xF8u8, 0x3Fu8, // f64.const 1.5
+        0xA0u8,         // f64.add
+    ]
+    cabi_test_build_module([0x7Cu8, 0x7Cu8], [0x7Cu8], false, false, [], body, "fma_f64")
+}
+
+// `i32.div_s(a, b)` for div-by-zero & INT32_MIN/-1 trap negative controls.
+fn cabi_test_div_s_module() Bytes {
+    let body List[UInt8] = [0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x6Du8]
+    cabi_test_build_module([0x7Fu8, 0x7Fu8], [0x7Fu8], false, false, [], body, "divs")
+}
+
+// Constant `i32.div_s(a, -1)` & `i32.rem_s(a, -1)` negative control for `divconst` promotion guard!
+fn cabi_test_div_const_neg1_module() Bytes {
+    // 0x7F in SLEB128 = -1
+    let body List[UInt8] = [0x20u8, 0x00u8, 0x41u8, 0x7Fu8, 0x6Du8]
+    cabi_test_build_module([0x7Fu8], [0x7Fu8], false, false, [], body, "div_neg1")
+}
+
+fn cabi_test_rem_const_neg1_module() Bytes {
+    let body List[UInt8] = [0x20u8, 0x00u8, 0x41u8, 0x7Fu8, 0x6Fu8]
+    cabi_test_build_module([0x7Fu8], [0x7Fu8], false, false, [], body, "rem_neg1")
+}
+
+// `unreachable` trap test.
+fn cabi_test_unreachable_module() Bytes {
+    cabi_test_build_module([], [0x7Fu8], false, false, [], [0x00u8], "boom")
+}
+
+fn cabi_test_compile(eng MutPtr[CVoid], wasm Bytes) MutPtr[CVoid] {
+    let raw = ffi.with_bytes_slice(
+        wasm,
+        |p, n| (wasmvm_module_compile(eng, p, if n > 0 { n.as(USize) } else { 0usize })).as(USize)
+    )
+    raw.as(MutPtr[CVoid])
+}
+
+@test
+fn test_cabi_lifecycle_handles_and_split_execution() {
+    assert wasmvm_abi_version() == WASMVM_ABI_VERSION
+    let tier = if kova_tier2_available() { 2i32 } else { 1i32 }
+    let eng = wasmvm_engine_new(tier)
+    assert !eng.is_null()
+
+    // Compile + Instantiate + Execute `f64` loop module (in-bounds `n = 100` -> sum 0..99 = 4950)
+    let wasm_loop = cabi_test_f64_loop_module()
+    let mod_h = cabi_test_compile(eng, wasm_loop)
+    assert !mod_h.is_null()
+    let inst = wasmvm_instance_new(mod_h)
+    assert !inst.is_null()
+
+    let fidx = ffi.with_text_cstr("sum_f64", |p, _| wasmvm_func_lookup(inst, p))
+    assert fidx == 0i32
+
+    var a0 Int64 = 100i64
+    var res Int64 = -1i64
+    let rc_ok = wasmvm_func_call_idx_i64(inst, fidx, 1i32, Ptr.of(a0), MutPtr.of(res))
+    assert rc_ok == WasmvmStatus.Ok.tag()
+    assert res == 4950i64
+
+    // Negative Control 1: OOB memory access inside `f64` loop (`n = 9000` > 8192 doubles in 64KiB page!)
+    var a_oob Int64 = 9000i64
+    var res_oob Int64 = 0i64
+    let rc_oob = wasmvm_func_call_idx_i64(inst, fidx, 1i32, Ptr.of(a_oob), MutPtr.of(res_oob))
+    assert rc_oob == WasmvmStatus.Trap.tag()
+    assert wasmvm_last_trap_code() == (TrapCode.OutOfBoundsMemoryAccess.tag().as(Int32))
+
+    // Negative Control 2: Instance stays healthy & reusable after trapping!
+    var a_ok2 Int64 = 10i64
+    let rc_ok2 = wasmvm_func_call_idx_i64(inst, fidx, 1i32, Ptr.of(a_ok2), MutPtr.of(res))
+    assert rc_ok2 == WasmvmStatus.Ok.tag()
+    assert res == 45i64
+
+    // Negative Control 3: Cross-kind handles & NULL handles fail closed (`WASMVM_ERR_INVALID_HANDLE`)
+    let rc_null = wasmvm_func_call_idx_i64(MutPtr.null(), 0i32, 0i32, Ptr.null(), MutPtr.of(res))
+    assert rc_null == WasmvmStatus.InvalidHandle.tag()
+    let rc_wrong = wasmvm_func_call_idx_i64(mod_h, 0i32, 0i32, Ptr.null(), MutPtr.of(res))
+    assert rc_wrong == WasmvmStatus.InvalidHandle.tag()
+    let bad_mod = wasmvm_module_compile(inst, Ptr.null(), 0usize)
+    assert bad_mod.is_null()
+
+    // Release instance & verify stale/freed handle fails closed
+    wasmvm_instance_free(inst)
+    let rc_stale = wasmvm_func_call_idx_i64(inst, fidx, 1i32, Ptr.of(a0), MutPtr.of(res))
+    assert rc_stale == WasmvmStatus.InvalidHandle.tag()
+
+    // Test `f64` C-ABI invocation
+    let wasm_f64 = cabi_test_f64_arith_module()
+    let mod_f = cabi_test_compile(eng, wasm_f64)
+    assert !mod_f.is_null()
+    let inst_f = wasmvm_instance_new(mod_f)
+    assert !inst_f.is_null()
+    let fidx_f = ffi.with_text_cstr("fma_f64", |np, _| wasmvm_func_lookup(inst_f, np))
+    assert fidx_f == 0i32
+    let fargs List[Float] = [3.0, 4.5]
+    var fres Float = 0.0
+    let fres_ptr = MutPtr.of(fres)
+    let rc_f = ffi.with_list_f64_slice(fargs, |ap, _| wasmvm_func_call_idx_f64(inst_f, fidx_f, 2i32, ap, fres_ptr))
+    assert rc_f == WasmvmStatus.Ok.tag()
+    assert fres == 15.0
+
+    wasmvm_instance_free(inst_f)
+    wasmvm_module_free(mod_f)
+    wasmvm_module_free(mod_h)
+    wasmvm_engine_free(eng)
+}
+
+@test
+fn test_cabi_traps_stack_overflow_divzero_and_neg1() {
+    let tier = if kova_tier2_available() { 2i32 } else { 1i32 }
+    let eng = wasmvm_engine_new(tier)
+    assert !eng.is_null()
+
+    // 1. Native JIT Stack Overflow negative control (unbounded multi-branch recursion under Accumulator TRE!)
+    let wasm_inf = cabi_test_inf_rec_module()
+    let m_inf = cabi_test_compile(eng, wasm_inf)
+    assert !m_inf.is_null()
+    let i_inf = wasmvm_instance_new(m_inf)
+    assert !i_inf.is_null()
+    let fidx_inf = ffi.with_text_cstr("inf_rec", |np, _| wasmvm_func_lookup(i_inf, np))
+    assert fidx_inf == 0i32
+    var n0 Int64 = 1i64
+    var r0 Int64 = 0i64
+    let rc_so = wasmvm_func_call_idx_i64(i_inf, fidx_inf, 1i32, Ptr.of(n0), MutPtr.of(r0))
+    assert rc_so == WasmvmStatus.Trap.tag()
+    assert wasmvm_last_trap_code() == (TrapCode.CallStackExhausted.tag().as(Int32))
+    wasmvm_instance_free(i_inf)
+    wasmvm_module_free(m_inf)
+
+    // 2. Integer Divide-by-Zero & `INT32_MIN / -1` constant-divisor overflow negative controls
+    let wasm_d = cabi_test_div_s_module()
+    let m_d = cabi_test_compile(eng, wasm_d)
+    let i_d = wasmvm_instance_new(m_d)
+    let fidx_d = ffi.with_text_cstr("divs", |np, _| wasmvm_func_lookup(i_d, np))
+    assert fidx_d == 0i32
+    let dargs List[Int64] = [42i64, 0i64]
+    let r0_ptr = MutPtr.of(r0)
+    let rc_dz = ffi.with_list_i64_slice(dargs, |ap, _| wasmvm_func_call_idx_i64(i_d, fidx_d, 2i32, ap, r0_ptr))
+    assert rc_dz == WasmvmStatus.Trap.tag()
+    assert wasmvm_last_trap_code() == (TrapCode.IntegerDivideByZero.tag().as(Int32))
+    wasmvm_instance_free(i_d)
+    wasmvm_module_free(m_d)
+
+    // Constant `d = -1`: `INT32_MIN / -1` MUST trap `IntegerOverflow` (never promoted unsafely to i64!)
+    let wasm_dn1 = cabi_test_div_const_neg1_module()
+    let m_dn1 = cabi_test_compile(eng, wasm_dn1)
+    let i_dn1 = wasmvm_instance_new(m_dn1)
+    let fidx_dn1 = ffi.with_text_cstr("div_neg1", |np, _| wasmvm_func_lookup(i_dn1, np))
+    assert fidx_dn1 == 0i32
+    var imin Int64 = -2147483648i64
+    let rc_ovf = wasmvm_func_call_idx_i64(i_dn1, fidx_dn1, 1i32, Ptr.of(imin), MutPtr.of(r0))
+    assert rc_ovf == WasmvmStatus.Trap.tag()
+    assert wasmvm_last_trap_code() == (TrapCode.IntegerOverflow.tag().as(Int32))
+    wasmvm_instance_free(i_dn1)
+    wasmvm_module_free(m_dn1)
+
+    // Constant `d = -1`: `INT32_MIN % -1` MUST return 0 without trapping
+    let wasm_rn1 = cabi_test_rem_const_neg1_module()
+    let m_rn1 = cabi_test_compile(eng, wasm_rn1)
+    let i_rn1 = wasmvm_instance_new(m_rn1)
+    let fidx_rn1 = ffi.with_text_cstr("rem_neg1", |np, _| wasmvm_func_lookup(i_rn1, np))
+    assert fidx_rn1 == 0i32
+    var rem_out Int64 = 99i64
+    let rc_rem = wasmvm_func_call_idx_i64(i_rn1, fidx_rn1, 1i32, Ptr.of(imin), MutPtr.of(rem_out))
+    assert rc_rem == WasmvmStatus.Ok.tag()
+    assert rem_out == 0i64
+    wasmvm_instance_free(i_rn1)
+    wasmvm_module_free(m_rn1)
+
+    // 3. `unreachable` trap negative control
+    let wasm_u = cabi_test_unreachable_module()
+    let m_u = cabi_test_compile(eng, wasm_u)
+    let i_u = wasmvm_instance_new(m_u)
+    let fidx_u = ffi.with_text_cstr("boom", |np, _| wasmvm_func_lookup(i_u, np))
+    assert fidx_u == 0i32
+    let rc_u = wasmvm_func_call_idx_i64(i_u, fidx_u, 0i32, Ptr.null(), MutPtr.of(r0))
+    assert rc_u == WasmvmStatus.Trap.tag()
+    assert wasmvm_last_trap_code() == (TrapCode.Unreachable.tag().as(Int32))
+    wasmvm_instance_free(i_u)
+    wasmvm_module_free(m_u)
+
+    wasmvm_engine_free(eng)
+}

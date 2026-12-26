@@ -55,6 +55,41 @@ extern "C" fn mmap(addr MutPtr[CVoid], length USize, prot CInt, flags CInt, fd C
 extern "C" fn mprotect(addr MutPtr[CVoid], length USize, prot CInt) CInt
 @target(os = "macos")
 extern "C" fn munmap(addr MutPtr[CVoid], length USize) CInt
+@target(os = "macos")
+extern "C" fn sys_icache_invalidate(start MutPtr[CVoid], length USize)
+@target(os = "macos", arch = "aarch64")
+extern "C" fn pthread_jit_write_protect_np(enabled CInt)
+
+@target(os = "macos", arch = "aarch64")
+fn _ctx_publish_code_os(src Ptr[UInt8], byte_len Int, mapped Int) Int {
+    // PROT_READ|PROT_WRITE|PROT_EXEC = 7; MAP_PRIVATE|MAP_ANON|MAP_JIT = 0x1802 (6146)
+    let p = unsafe { mmap(0.as(MutPtr[CVoid]), mapped.wrapping_as(USize), 7i32, 6146i32, -1i32, 0isize).as(Int) }
+    if p == 0 || (p.as(ISize)) == (-1isize) { return 0 }
+    unsafe {
+        pthread_jit_write_protect_np(0i32)
+        discard mem.memcpy(p.as(MutPtr[UInt8]), src, byte_len)
+        pthread_jit_write_protect_np(1i32)
+        sys_icache_invalidate(p.as(MutPtr[CVoid]), mapped.wrapping_as(USize))
+    }
+    p
+}
+
+@target(os = "macos", arch = "x86_64")
+fn _ctx_publish_code_os(src Ptr[UInt8], byte_len Int, mapped Int) Int {
+    var p = unsafe { mmap(0.as(MutPtr[CVoid]), mapped.wrapping_as(USize), 3i32, 6146i32, -1i32, 0isize).as(Int) }
+    if p == 0 || (p.as(ISize)) == (-1isize) {
+        p = unsafe { mmap(0.as(MutPtr[CVoid]), mapped.wrapping_as(USize), 3i32, 4098i32, -1i32, 0isize).as(Int) }
+    }
+    if p == 0 || (p.as(ISize)) == (-1isize) { return 0 }
+    unsafe { discard mem.memcpy(p.as(MutPtr[UInt8]), src, byte_len) }
+    let rc = unsafe { mprotect(p.as(MutPtr[CVoid]), mapped.wrapping_as(USize), 5i32) }
+    if rc != 0i32 {
+        _ctx_munmap(p, mapped)
+        return 0
+    }
+    unsafe { sys_icache_invalidate(p.as(MutPtr[CVoid]), mapped.wrapping_as(USize)) }
+    p
+}
 
 @target(os = "macos")
 @mem.no_heap
@@ -75,6 +110,12 @@ fn _ctx_mmap_rw(length Int) Int {
 @mem.no_heap
 fn _ctx_mprotect_rw(base Int, length Int) Bool {
     unsafe { mprotect(base.as(MutPtr[CVoid]), length.wrapping_as(USize), 3i32) == 0i32 }
+}
+
+@target(os = "macos")
+@mem.no_heap
+fn _ctx_mprotect_none(base Int, length Int) Bool {
+    unsafe { mprotect(base.as(MutPtr[CVoid]), length.wrapping_as(USize), 0i32) == 0i32 }
 }
 
 @target(os = "macos")
@@ -115,11 +156,34 @@ fn _ctx_mprotect_rw(base Int, length Int) Bool {
 
 @target(os = "linux")
 @mem.no_heap
+fn _ctx_mprotect_none(base Int, length Int) Bool {
+    unsafe { mprotect(base.as(MutPtr[CVoid]), length.wrapping_as(USize), 0i32) == 0i32 }
+}
+
+@target(os = "linux")
+@mem.no_heap
 fn _ctx_munmap(base Int, length Int) {
     if base != 0 && length > 0 {
         unsafe { discard munmap(base.as(MutPtr[CVoid]), length.as(USize)) }
     }
 }
+
+@target(os = "linux")
+fn _ctx_publish_code_os(src Ptr[UInt8], byte_len Int, mapped Int) Int {
+    let p = unsafe { mmap(0.as(MutPtr[CVoid]), mapped.wrapping_as(USize), 3i32, 34i32, -1i32, 0isize).as(Int) }
+    if p == 0 || (p.as(ISize)) == (-1isize) { return 0 }
+    unsafe { discard mem.memcpy(p.as(MutPtr[UInt8]), src, byte_len) }
+    let rc = unsafe { mprotect(p.as(MutPtr[CVoid]), mapped.wrapping_as(USize), 5i32) }
+    if rc != 0i32 {
+        _ctx_munmap(p, mapped)
+        return 0
+    }
+    p
+}
+
+@target(os = "windows")
+@mem.no_heap
+fn _ctx_publish_code_os(_src Ptr[UInt8], _byte_len Int, _mapped Int) Int { 0 }
 
 @target(os = "windows")
 @mem.no_heap
@@ -130,6 +194,9 @@ fn _ctx_mmap_rw(_length Int) Int { 0 }
 @target(os = "windows")
 @mem.no_heap
 fn _ctx_mprotect_rw(_base Int, _length Int) Bool { false }
+@target(os = "windows")
+@mem.no_heap
+fn _ctx_mprotect_none(_base Int, _length Int) Bool { false }
 @target(os = "windows")
 @mem.no_heap
 fn _ctx_munmap(_base Int, _length Int) {}
@@ -282,6 +349,7 @@ fn ctx_ensure_fiber_stacks(ctx Int) Bool {
     if _ctx_get_i64(ctx, CTX_OFF_JIT_STACK) == 0 {
         let js = _ctx_mmap_rw(CTX_JIT_STACK_BYTES)
         if js == 0 { return false }
+        discard _ctx_mprotect_none(js, 65536) // bottom 64 KiB guard page for fiber CallStackExhausted
         _ctx_set_i64(ctx, CTX_OFF_JIT_STACK, js)
     }
     true
@@ -639,4 +707,45 @@ pub fn native_mem_read_slice(ctx_addr CtxAddr, src Int, cnt Int) Bytes {
             0
     })
     out
+}
+
+// --- Raw W^X Code Publication & Unmanaged Native Call Helpers for `libwasmvm` C-ABI ---
+
+pub fn ctx_code_publish_raw(bytes Bytes) (CodePtr, Int) {
+    let n = len(bytes)
+    if n <= 0 { return (CodePtr.from_usize(0usize), 0) }
+    let page = 16384
+    let mapped = ((n + page - 1) / page) * page
+    let base = ffi.with_bytes_slice(bytes, |ptr, _sz| _ctx_publish_code_os(ptr, n, mapped))
+    if base == 0 { return (CodePtr.from_usize(0usize), 0) }
+    (CodePtr.from_usize(base.wrapping_as(USize)), mapped)
+}
+
+@mem.no_heap
+pub fn ctx_code_unpublish_raw(base CodePtr, mapped Int) {
+    if !base.is_null() && mapped > 0 {
+        _ctx_munmap(base.as_int(), mapped)
+    }
+}
+
+pub fn ctx_call2_raw(entry CodePtr, a0 UInt64, a1 UInt64, ctx_addr CtxAddr, uses_pinned Bool) UInt64 {
+    if uses_pinned {
+        unsafe { taut_wasm_jit_call2_pinned(entry, a0, a1, ctx_addr) }
+    } else {
+        unsafe { taut_wasm_jit_call2(entry, a0, a1, ctx_addr) }
+    }
+}
+
+@mem.no_heap
+pub fn ctx_clear_trap_raw(ctx_addr CtxAddr) {
+    ctx_clear_trap(ctx_addr.as_int())
+}
+
+@mem.no_heap
+pub fn ctx_get_trap_raw(ctx_addr CtxAddr) UInt64 {
+    ctx_get_trap(ctx_addr.as_int())
+}
+
+pub fn ctx_destroy_raw(ctx_addr CtxAddr) {
+    ctx_destroy(ctx_addr)
 }
