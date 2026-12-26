@@ -1,36 +1,56 @@
-// Embeddable C-ABI Static/Shared Library Surface (`libwasmvm.a` / `include/wasmvm.h`).
+// Embeddable C-ABI Static/Shared Library Surface (`libwasmvm.a` / `include/wasmvm.h`, ABI v101).
 // Designed for zero-overhead host embedding in C, C++, Rust (`wasmi-labs/wasmi-benchmarks`),
 // Go, Swift, and Python via `taut build --lib static --backend kova --opt O3 vm -o libwasmvm.a`.
 //
 // Safety & Architectural Invariants (`AGENTS.md` §3, `A-10` Pillar 4):
-// - Zero bare-`Int` internal handles: every raw FFI handle is immediately wrapped into a
-//   typed nominal handle (`EngineHandle` / `ModuleHandle` / `InstanceHandle`) with distinct
-//   type-tag + 24-bit generation + slot index so NULL, freed, or cross-kind handles fail closed!
-// - All off-heap allocation, deallocation, C-string copying, and typed struct field reads/writes
-//   delegate to contracted `RtAddr` scalar primitives + `T.type.offset_of(...)` (`D-76`) in
-//   `wasmvm.platform.native`, leaving ONLY `@static_global`/`@thread_local` handle/error state in `unsafe`.
+// - Zero bare-`Int` internal handles: every raw FFI handle is wrapped into a typed nominal handle
+//   (`EngineHandle` / `ModuleHandle` / `InstanceHandle` / `LinkerHandle`) carrying kind-tag +
+//   24-bit monotonic generation + slot index so NULL, freed, or cross-kind handles fail closed.
+// - All off-heap allocation, C-string copying, and typed field access delegate to contracted
+//   `RtAddr` primitives in `wasmvm.platform.native`, leaving ONLY `@static_global`/`@thread_local`
+//   handle/error state in `unsafe`.
 // - Zero Taut RC objects retained globally across C-ABI calls: all persistent handle payloads
-//   are pure `@ffi.repr(C)` scalar structs, guaranteeing `live == 0` under both Kova and LLVM AOT,
-//   zero per-call heap allocations on `wasmvm_func_call_idx_i64` (~10 ns host->Wasm dispatch!),
-//   and deterministic W^X code + 8 GiB guard-page cleanup on `wasmvm_instance_free`.
+//   are pure `@ffi.repr(C)` scalar structs, guaranteeing `live == 0` under both Kova and LLVM AOT.
 
 import std.collections
 import std.ffi
-import wasmvm.wasm.{WasmError, TrapCode, Value, ValKind, FuncIdx, CodePtr, CtxAddr}
+import std.mem
+import wasmvm.wasm.{TrapCode, ValKind, FuncIdx, CodePtr, CtxAddr}
 import wasmvm.core.module.{ValidatedModule}
-import wasmvm.compiler.codegen.{CompiledNativeModule}
-import wasmvm.engine.execute.{call_func}
+import wasmvm.engine.execute.{LinkImports, instantiate_with_imports_no_start}
 import wasmvm.engine.nativeexec.{NativeInstance}
 import wasmvm.platform.native.{
-    RtAddr, rt_read_bytes_raw, rt_cstr_eq_len,
+    RtAddr, rt_read_bytes_raw, rt_cstr_eq_len, rt_sext_i32,
     ctx_code_unpublish_raw, ctx_call2_raw, ctx_clear_trap_raw, ctx_get_trap_raw, ctx_destroy_raw,
+}
+
+// Explicit narrow-width C-ABI parameter normalization (DEF-290):
+// Under AAPCS64 & SysV x86-64, C/Rust callers pass `int32_t`/`uint32_t` in the low 32 bits
+// (`w0`/`edi`) with zeroed or unspecified upper 32 bits, while Stage-0 Kova lowers `@ffi.export`
+// `Int32`/`UInt32` parameters as raw 64-bit `i64` KIR params without prologue sign/zero extension.
+// Masking to 32 bits and explicitly sign-extending guarantees correct 32-bit semantics even at `-O3`.
+@inline
+@mem.no_heap
+pure fn cabi_norm_i32(v Int32) Int
+    ensures result >= -2147483648 && result <= 2147483647
+{
+    let u = v.wrapping_as(Int) & 0xFFFFFFFF
+    (u ^ 0x80000000) - 2147483648
+}
+
+@inline
+@mem.no_heap
+pure fn cabi_norm_u32(v UInt32) UInt64
+    ensures result <= 4294967295u64
+{
+    (v.wrapping_as(Int) & 0xFFFFFFFF).wrapping_as(UInt64)
 }
 
 // =========================================================================
 // Nominal Handle Types & Wire Status Codes (Zero Bare-Int Handle Confusion)
 // =========================================================================
 
-pub const WASMVM_ABI_VERSION Int32 = 100i32
+pub const WASMVM_ABI_VERSION Int32 = 101i32
 
 @ffi.repr(Int32)
 @derive(FromRepr, Name)
@@ -44,6 +64,8 @@ pub enum WasmvmStatus {
     Trap = -6
     TypeMismatch = -7
     OutOfMemory = -8
+    OutOfBounds = -9
+    BufferTooSmall = -10
 }
 
 @ffi.repr(UInt8)
@@ -52,10 +74,11 @@ enum HandleKind {
     Engine = 1
     Module = 2
     Instance = 3
+    Linker = 4
 }
 
 // Encoded 64-bit opaque handle layout (non-zero when valid):
-//   bits [63:56] = HandleKind tag (`1=Engine`, `2=Module`, `3=Instance`)
+//   bits [63:56] = HandleKind tag (`1=Engine`, `2=Module`, `3=Instance`, `4=Linker`)
 //   bits [55:32] = 24-bit monotonic generation (`>= 1`)
 //   bits [31:0]  = 1-based slot index (`slot_idx + 1`)
 @derive(Eq)
@@ -66,6 +89,9 @@ pub type ModuleHandle = USize
 
 @derive(Eq)
 pub type InstanceHandle = USize
+
+@derive(Eq)
+pub type LinkerHandle = USize
 
 pure fn pack_handle_raw(kind HandleKind, gen UInt32, slot Int) USize
     requires slot >= 0 && slot < 16777216
@@ -123,14 +149,25 @@ impl InstanceHandle {
     pure fn unpack(self) Option[(Int, UInt32)] { unpack_handle_raw(self.raw(), HandleKind.Instance) }
 }
 
+impl LinkerHandle {
+    pub pure fn null() LinkerHandle { LinkerHandle.from(0usize) }
+    pub pure fn from_raw(p MutPtr[CVoid]) LinkerHandle { LinkerHandle.from(p.as(USize)) }
+    pub pure fn as_ptr(self) MutPtr[CVoid] { self.raw().as(MutPtr[CVoid]) }
+    pure fn pack(gen UInt32, slot Int) LinkerHandle
+        requires slot >= 0 && slot < 16777216
+    {
+        LinkerHandle.from(pack_handle_raw(HandleKind.Linker, gen, slot))
+    }
+    pure fn unpack(self) Option[(Int, UInt32)] { unpack_handle_raw(self.raw(), HandleKind.Linker) }
+}
+
 // =========================================================================
 // Unmanaged `@ffi.repr(C)` Handle Table & Payload Structs (Zero Retained RC)
 // =========================================================================
 
-// Value-kind tag encoded into `CabiFuncMeta` (mirrors `ValKind`).
 @ffi.repr(UInt8)
 @derive(FromRepr)
-enum CabiValTag {
+pub enum CabiValTag {
     Other = 0
     I32 = 1
     I64 = 2
@@ -164,8 +201,6 @@ record CabiEngine {
     tier_mode Int32
 }
 
-// Compile-time constant byte offsets for L0-fast `RtAddr` alignment proofs
-// (verified 1:1 against `Cabi*.type.offset_of(...)` & `Cabi*.type.size` in `cabi_test.taut`).
 const CABI_ENG_OFF_BACKEND Int = 0
 const CABI_ENG_OFF_TIER_MODE Int = 4
 
@@ -185,6 +220,9 @@ const CABI_MOD_OFF_WASM_LEN Int = 16
 @ffi.repr(C)
 record CabiFuncMeta {
     entry_off Int64
+    wrap_off Int64
+    param_tags_ptr MutPtr[UInt8]
+    ret_tags_ptr MutPtr[UInt8]
     supported Int32
     param_cnt Int32
     ret_cnt Int32
@@ -196,13 +234,16 @@ record CabiFuncMeta {
 
 // @allow(prefer_ffi_repr_enum: CabiFuncMeta @ffi.repr(C) byte offsets verified against CabiFuncMeta.type.offset_of)
 const CABI_FM_OFF_ENTRY_OFF Int = 0
-const CABI_FM_OFF_SUPPORTED Int = 8
-const CABI_FM_OFF_PARAM_CNT Int = 12
-const CABI_FM_OFF_RET_CNT Int = 16
-const CABI_FM_OFF_P0_TAG Int = 20
-const CABI_FM_OFF_P1_TAG Int = 21
-const CABI_FM_OFF_RET_TAG Int = 22
-const CABI_FM_OFF_PAD0 Int = 23
+const CABI_FM_OFF_WRAP_OFF Int = 8
+const CABI_FM_OFF_PARAM_TAGS Int = 16
+const CABI_FM_OFF_RET_TAGS Int = 24
+const CABI_FM_OFF_SUPPORTED Int = 32
+const CABI_FM_OFF_PARAM_CNT Int = 36
+const CABI_FM_OFF_RET_CNT Int = 40
+const CABI_FM_OFF_P0_TAG Int = 44
+const CABI_FM_OFF_P1_TAG Int = 45
+const CABI_FM_OFF_RET_TAG Int = 46
+const CABI_FM_OFF_PAD0 Int = 47
 
 @ffi.repr(C)
 record CabiExportEntry {
@@ -226,10 +267,14 @@ record CabiInstance {
     func_count Int32
     funcs_ptr MutPtr[CabiFuncMeta]
     exports_len Int32
-    pad0 Int32
+    mem_exports_len Int32
     exports_ptr MutPtr[CabiExportEntry]
+    mem_exports_ptr MutPtr[CabiExportEntry]
     wasm_ptr MutPtr[UInt8]
     wasm_len Int64
+    host_tbl_ptr MutPtr[CabiHostTable]
+    interp_state_ptr MutPtr[CabiInterpState]
+    pad0 Int64
 }
 
 // @allow(prefer_ffi_repr_enum: CabiInstance @ffi.repr(C) byte offsets verified against CabiInstance.type.offset_of)
@@ -242,10 +287,14 @@ const CABI_INST_OFF_NUM_IMPORTED Int = 32
 const CABI_INST_OFF_FUNC_COUNT Int = 36
 const CABI_INST_OFF_FUNCS_PTR Int = 40
 const CABI_INST_OFF_EXPORTS_LEN Int = 48
-const CABI_INST_OFF_PAD0 Int = 52
+const CABI_INST_OFF_MEM_EXPORTS_LEN Int = 52
 const CABI_INST_OFF_EXPORTS_PTR Int = 56
-const CABI_INST_OFF_WASM_PTR Int = 64
-const CABI_INST_OFF_WASM_LEN Int = 72
+const CABI_INST_OFF_MEM_EXPORTS_PTR Int = 64
+const CABI_INST_OFF_WASM_PTR Int = 72
+const CABI_INST_OFF_WASM_LEN Int = 80
+const CABI_INST_OFF_HOST_TBL_PTR Int = 88
+const CABI_INST_OFF_INTERP_STATE_PTR Int = 96
+const CABI_INST_OFF_PAD0 Int = 104
 
 @thread_local
 var g_cabi_err_ptr MutPtr[UInt8] = null_ptr()
@@ -355,38 +404,42 @@ fn cabi_slot_alloc(kind HandleKind, payload MutPtr[CVoid]) Option[USize] {
     }
 }
 
-fn cabi_slot_lookup(raw USize, kind HandleKind) Option[(Int, MutPtr[CVoid])] {
+fn cabi_slot_access(raw USize, kind HandleKind, take Bool) Option[(Int, MutPtr[CVoid])] {
     let (slot, gen) = unpack_handle_raw(raw, kind)?
     unsafe {
         if slot < 0 || slot >= g_cabi_cap || g_cabi_slots.is_null() { return None }
         let s = g_cabi_slots.add(slot).read()
         if s.alive == 1u8 && s.kind == kind.tag() && s.gen == gen && !s.ptr.is_null() {
+            if take {
+                g_cabi_slots.add(slot).write(CabiHandleSlot {
+                        alive = 0u8,
+                        kind = 0u8,
+                        pad0 = 0u16,
+                        gen = 0u32,
+                        ptr = MutPtr.null(),
+                })
+                g_cabi_alive -= 1
+                if g_cabi_alive <= 0 {
+                    g_cabi_alive = 0
+                    if !g_cabi_slots.is_null() {
+                        cabi_free_raw(g_cabi_slots.as(MutPtr[CVoid]))
+                        g_cabi_slots = MutPtr.null()
+                    }
+                    g_cabi_cap = 0
+                }
+            }
             return Some((slot, s.ptr))
         }
     }
     None
 }
 
+fn cabi_slot_lookup(raw USize, kind HandleKind) Option[(Int, MutPtr[CVoid])] {
+    cabi_slot_access(raw, kind, false)
+}
+
 fn cabi_slot_take(raw USize, kind HandleKind) Option[MutPtr[CVoid]] {
-    let (slot, payload) = cabi_slot_lookup(raw, kind)?
-    unsafe {
-        g_cabi_slots.add(slot).write(CabiHandleSlot {
-                alive = 0u8,
-                kind = 0u8,
-                pad0 = 0u16,
-                gen = 0u32,
-                ptr = MutPtr.null(),
-        })
-        g_cabi_alive -= 1
-        if g_cabi_alive <= 0 {
-            g_cabi_alive = 0
-            if !g_cabi_slots.is_null() {
-                cabi_free_raw(g_cabi_slots.as(MutPtr[CVoid]))
-                g_cabi_slots = MutPtr.null()
-            }
-            g_cabi_cap = 0
-        }
-    }
+    let (_, payload) = cabi_slot_access(raw, kind, true)?
     Some(payload)
 }
 
@@ -402,208 +455,6 @@ fn cabi_make_engine(backend Int32, tier_mode Int32) Engine {
     Engine.new(EngineConfig.core3().with_backend(bk).with_tier(tm).with_cache(false))
 }
 
-fn cabi_coerce_i64_arg(v Int64, k ValKind) Option[Value] {
-    k.match {
-        .I32 => Some(Value.i32(v.wrapping_as(Int32)))
-        .I64 => Some(Value.i64(v))
-        .F32 | .F64 | .V128 | .Ref | .Unknown => None
-    }
-}
-
-fn cabi_extract_i64_res(vals List[Value]) Option[Int64] {
-    if vals.len() == 0 { return Some(0i64) }
-    if vals.len() != 1 { return None }
-    let v = vals[0]
-    v.kind.match {
-        .I32 => Some((v.as_i32()).as(Int64))
-        .I64 => Some(v.as_i64())
-        .F32 | .F64 | .V128 | .Ref | .Unknown => None
-    }
-}
-
-fn cabi_coerce_f64_arg(v Float, k ValKind) Option[Value] {
-    k.match {
-        .F64 => Some(Value.f64_bits((v.to_bits()).wrapping_as(UInt64)))
-        .F32 => Some(Value.f32_bits(((v.as!(Float32)).to_bits()).wrapping_as(UInt32)))
-        .I32 | .I64 | .V128 | .Ref | .Unknown => None
-    }
-}
-
-fn cabi_extract_f64_res(vals List[Value]) Option[Float] {
-    if vals.len() == 0 { return Some(0.0) }
-    if vals.len() != 1 { return None }
-    let v = vals[0]
-    v.kind.match {
-        .F64 => Some(Float.from_bits(v.lo.wrapping_as(Int)))
-        .F32 => Some((Float32.from_bits((v.lo & 0xFFFFFFFFu64).as(Int))).as(Float))
-        .I32 | .I64 | .V128 | .Ref | .Unknown => None
-    }
-}
-
-fn cabi_interp_exec_i64(
-    wasm_ptr Ptr[UInt8],
-    wasm_len Int,
-    fidx FuncIdx,
-    argc_i Int,
-    args_ptr Ptr[Int64],
-    out_res MutPtr[Int64],
-) Int32 {
-    let raw_bytes = match rt_read_bytes_raw(wasm_ptr, wasm_len) {
-        Some(b) => b
-        None => {
-            cabi_set_err("wasmvm: missing module bytes for interpreter execution", TrapCode.None)
-            return WasmvmStatus.InstantiateError.tag()
-        }
-    }
-    let eng = Engine.new(EngineConfig.core3().with_backend(BackendKind.Interpreter).with_cache(false))
-    let vm = match eng.compile(raw_bytes) {
-        Ok(m) => m
-        Err(e) => {
-            cabi_set_err(e.display(), e.trap)
-            return WasmvmStatus.CompileError.tag()
-        }
-    }
-    let local_idx = fidx.local_offset(vm.num_imported_funcs())
-    if local_idx < 0 || local_idx >= vm.func_count() {
-        cabi_set_err("wasmvm: function index out of bounds", TrapCode.None)
-        return WasmvmStatus.NotFound.tag()
-    }
-    let ft = vm.types()[vm.funcs()[local_idx].body.type_idx.raw()].func_ty
-    if ft.params.len() != argc_i || ft.results.len() > 1 {
-        cabi_set_err("wasmvm: arity mismatch in wasmvm_func_call_i64", TrapCode.None)
-        return WasmvmStatus.TypeMismatch.tag()
-    }
-    let args_a = RtAddr.from_usize(args_ptr.as(USize))
-    if argc_i < 0 || argc_i > 16 || (argc_i > 0 && args_a.raw() == 0usize) {
-        cabi_set_err("wasmvm: null args buffer in wasmvm_func_call_i64", TrapCode.None)
-        return WasmvmStatus.InvalidArg.tag()
-    }
-    var vals List[Value] = []
-    var pi = 0
-    while pi < argc_i
-        invariant pi >= 0 && pi <= 16
-    {
-        let av = args_a.read_i64_at(pi << 3).wrapping_as(Int64)
-        match cabi_coerce_i64_arg(av, ft.params[pi].kind) {
-            Some(v) => vals.push(v)
-            None => {
-                cabi_set_err("wasmvm: non-integer param in wasmvm_func_call_i64", TrapCode.None)
-                return WasmvmStatus.TypeMismatch.tag()
-            }
-        }
-        pi += 1
-    }
-    var inst = match eng.instantiate_interpreter(vm) {
-        Ok(i) => i
-        Err(e) => {
-            cabi_set_err(e.display(), e.trap)
-            return WasmvmStatus.InstantiateError.tag()
-        }
-    }
-    match call_func(inst, fidx, vals) {
-        Ok(out_vals) => {
-            match cabi_extract_i64_res(out_vals) {
-                Some(v64) => {
-                    let out_a = RtAddr.from_usize(out_res.as(USize))
-                    if out_a.raw() != 0usize { out_a.write_i64_at(0, v64.wrapping_as(Int)) }
-                    cabi_clear_err()
-                    WasmvmStatus.Ok.tag()
-                }
-                None => {
-                    cabi_set_err("wasmvm: non-integer result in wasmvm_func_call_i64", TrapCode.None)
-                    WasmvmStatus.TypeMismatch.tag()
-                }
-            }
-        }
-        Err(e) => {
-            cabi_set_err(e.display(), e.trap)
-            WasmvmStatus.Trap.tag()
-        }
-    }
-}
-
-fn cabi_interp_exec_f64(
-    wasm_ptr Ptr[UInt8],
-    wasm_len Int,
-    fidx FuncIdx,
-    argc_i Int,
-    args_ptr Ptr[Float],
-    out_res MutPtr[Float],
-) Int32 {
-    let raw_bytes = match rt_read_bytes_raw(wasm_ptr, wasm_len) {
-        Some(b) => b
-        None => {
-            cabi_set_err("wasmvm: missing module bytes for f64 execution", TrapCode.None)
-            return WasmvmStatus.InstantiateError.tag()
-        }
-    }
-    let eng = Engine.new(EngineConfig.core3().with_backend(BackendKind.Interpreter).with_cache(false))
-    let vm = match eng.compile(raw_bytes) {
-        Ok(m) => m
-        Err(e) => {
-            cabi_set_err(e.display(), e.trap)
-            return WasmvmStatus.CompileError.tag()
-        }
-    }
-    let local_idx = fidx.local_offset(vm.num_imported_funcs())
-    if local_idx < 0 || local_idx >= vm.func_count() {
-        cabi_set_err("wasmvm: function index out of bounds", TrapCode.None)
-        return WasmvmStatus.NotFound.tag()
-    }
-    let ft = vm.types()[vm.funcs()[local_idx].body.type_idx.raw()].func_ty
-    if ft.params.len() != argc_i || ft.results.len() > 1 {
-        cabi_set_err("wasmvm: arity mismatch in wasmvm_func_call_f64", TrapCode.None)
-        return WasmvmStatus.TypeMismatch.tag()
-    }
-    let args_a = RtAddr.from_usize(args_ptr.as(USize))
-    if argc_i < 0 || argc_i > 16 || (argc_i > 0 && args_a.raw() == 0usize) {
-        cabi_set_err("wasmvm: null args buffer in wasmvm_func_call_f64", TrapCode.None)
-        return WasmvmStatus.InvalidArg.tag()
-    }
-    var vals List[Value] = []
-    var pi = 0
-    while pi < argc_i
-        invariant pi >= 0 && pi <= 16
-    {
-        let fv = args_a.read_f64_at(pi << 3)
-        match cabi_coerce_f64_arg(fv, ft.params[pi].kind) {
-            Some(v) => vals.push(v)
-            None => {
-                cabi_set_err("wasmvm: non-float param in wasmvm_func_call_f64", TrapCode.None)
-                return WasmvmStatus.TypeMismatch.tag()
-            }
-        }
-        pi += 1
-    }
-    var inst = match eng.instantiate_interpreter(vm) {
-        Ok(i) => i
-        Err(e) => {
-            cabi_set_err(e.display(), e.trap)
-            return WasmvmStatus.InstantiateError.tag()
-        }
-    }
-    match call_func(inst, fidx, vals) {
-        Ok(out_vals) => {
-            match cabi_extract_f64_res(out_vals) {
-                Some(f64v) => {
-                    let out_a = RtAddr.from_usize(out_res.as(USize))
-                    if out_a.raw() != 0usize { out_a.write_f64_at(0, f64v) }
-                    cabi_clear_err()
-                    WasmvmStatus.Ok.tag()
-                }
-                None => {
-                    cabi_set_err("wasmvm: non-float result in wasmvm_func_call_f64", TrapCode.None)
-                    WasmvmStatus.TypeMismatch.tag()
-                }
-            }
-        }
-        Err(e) => {
-            cabi_set_err(e.display(), e.trap)
-            WasmvmStatus.Trap.tag()
-        }
-    }
-}
-
 fn cabi_build_exports(vm ValidatedModule) (MutPtr[CabiExportEntry], Int32) {
     let exports = vm.exports()
     var cnt = 0
@@ -616,7 +467,7 @@ fn cabi_build_exports(vm ValidatedModule) (MutPtr[CabiExportEntry], Int32) {
     let esz = CabiExportEntry.type.size
     let arr = cabi_malloc_bytes(cnt * esz).as(MutPtr[CabiExportEntry])
     let arr_a = RtAddr.from_usize(arr.as(USize))
-    if arr_a.raw() == 0usize { return (MutPtr.null(), 0i32) }
+    if arr_a.is_null() { return (MutPtr.null(), 0i32) }
     var wi = 0
     i = 0
     while i < exports.len() && wi < cnt
@@ -625,7 +476,7 @@ fn cabi_build_exports(vm ValidatedModule) (MutPtr[CabiExportEntry], Int32) {
         if exports[i].kind.match(.Func) {
             let (nbuf, nlen) = RtAddr.c_alloc_copy_cstr(exports[i].name)
             let slot = arr_a.offset(wi * esz)
-            if slot.raw() != 0usize {
+            if !slot.is_null() {
                 slot.write_usize_at(CABI_EXP_OFF_NAME_PTR, nbuf.as(USize))
                 slot.write_i32_at(CABI_EXP_OFF_NAME_LEN, nlen.wrapping_as(Int32))
                 slot.write_i32_at(CABI_EXP_OFF_FUNC_IDX, exports[i].index.wrapping_as(Int32))
@@ -639,7 +490,7 @@ fn cabi_build_exports(vm ValidatedModule) (MutPtr[CabiExportEntry], Int32) {
 
 fn cabi_free_exports(arr MutPtr[CabiExportEntry], cnt Int32) {
     let arr_a = RtAddr.from_usize(arr.as(USize))
-    if arr_a.raw() == 0usize { return }
+    if arr_a.is_null() { return }
     let esz = CabiExportEntry.type.size
     let n = cnt.as(Int)
     var i = 0
@@ -647,7 +498,7 @@ fn cabi_free_exports(arr MutPtr[CabiExportEntry], cnt Int32) {
         invariant i >= 0
     {
         let slot = arr_a.offset(i * esz)
-        if slot.raw() != 0usize {
+        if !slot.is_null() {
             let np = slot.read_usize_at(CABI_EXP_OFF_NAME_PTR).as(MutPtr[CVoid])
             cabi_free_raw(np)
         }
@@ -659,30 +510,58 @@ fn cabi_free_exports(arr MutPtr[CabiExportEntry], cnt Int32) {
 fn cabi_fill_func_meta(
     vm ValidatedModule,
     fmeta_ptr MutPtr[CabiFuncMeta],
-    fcount Int,
+    total_funcs Int,
     has_native Bool,
     supported List[Bool],
     entry_offs List[Int],
+    wrap_offs List[Int],
 ) {
     let fmeta_a = RtAddr.from_usize(fmeta_ptr.as(USize))
-    if fmeta_a.raw() == 0usize { return }
+    if fmeta_a.is_null() { return }
     let fsz = CabiFuncMeta.type.size
     var fi = 0
-    while fi < fcount
+    while fi < total_funcs
         invariant fi >= 0
     {
-        let ft = vm.types()[vm.funcs()[fi].body.type_idx.raw()].func_ty
+        let tidx = vm.func_type_index(FuncIdx.from(fi)).raw()
+        let ft = vm.types()[tidx].func_ty
+        let np = ft.params.len()
+        let nr = ft.results.len()
         let sup = if has_native && fi < supported.len() && supported[fi] { 1i32 } else { 0i32 }
-        let eoff = if has_native && fi < entry_offs.len() { entry_offs[fi] } else { 0 }
-        let p0t = if ft.params.len() >= 1 { cabi_val_tag(ft.params[0].kind) } else { 0u8 }
-        let p1t = if ft.params.len() >= 2 { cabi_val_tag(ft.params[1].kind) } else { 0u8 }
-        let rt = if ft.results.len() >= 1 { cabi_val_tag(ft.results[0].kind) } else { 0u8 }
+        let eoff = if has_native && fi < entry_offs.len() { entry_offs[fi] } else { -1 }
+        let woff = if has_native && fi < wrap_offs.len() { wrap_offs[fi] } else { -1 }
+        let p0t = if np >= 1 { cabi_val_tag(ft.params[0].kind) } else { 0u8 }
+        let p1t = if np >= 2 { cabi_val_tag(ft.params[1].kind) } else { 0u8 }
+        let rt = if nr >= 1 { cabi_val_tag(ft.results[0].kind) } else { 0u8 }
+        let pbuf = if np > 0 { RtAddr.c_alloc(np) } else { RtAddr.null() }
+        if !pbuf.is_null() {
+            var pi = 0
+            while pi < np
+                invariant pi >= 0 && pi <= np
+            {
+                pbuf.write_u8_at(pi, cabi_val_tag(ft.params[pi].kind))
+                pi += 1
+            }
+        }
+        let rbuf = if nr > 0 { RtAddr.c_alloc(nr) } else { RtAddr.null() }
+        if !rbuf.is_null() {
+            var ri = 0
+            while ri < nr
+                invariant ri >= 0 && ri <= nr
+            {
+                rbuf.write_u8_at(ri, cabi_val_tag(ft.results[ri].kind))
+                ri += 1
+            }
+        }
         let slot = fmeta_a.offset(fi * fsz)
-        if slot.raw() != 0usize {
+        if !slot.is_null() {
             slot.write_i64_at(CABI_FM_OFF_ENTRY_OFF, eoff)
+            slot.write_i64_at(CABI_FM_OFF_WRAP_OFF, woff)
+            slot.write_usize_at(CABI_FM_OFF_PARAM_TAGS, pbuf.as_usize())
+            slot.write_usize_at(CABI_FM_OFF_RET_TAGS, rbuf.as_usize())
             slot.write_i32_at(CABI_FM_OFF_SUPPORTED, sup)
-            slot.write_i32_at(CABI_FM_OFF_PARAM_CNT, ft.params.len().wrapping_as(Int32))
-            slot.write_i32_at(CABI_FM_OFF_RET_CNT, ft.results.len().wrapping_as(Int32))
+            slot.write_i32_at(CABI_FM_OFF_PARAM_CNT, np.wrapping_as(Int32))
+            slot.write_i32_at(CABI_FM_OFF_RET_CNT, nr.wrapping_as(Int32))
             slot.write_u8_at(CABI_FM_OFF_P0_TAG, p0t)
             slot.write_u8_at(CABI_FM_OFF_P1_TAG, p1t)
             slot.write_u8_at(CABI_FM_OFF_RET_TAG, rt)
@@ -692,20 +571,210 @@ fn cabi_fill_func_meta(
     }
 }
 
+fn cabi_free_func_meta(fmeta_ptr MutPtr[CabiFuncMeta], total_funcs Int32) {
+    let fmeta_a = RtAddr.from_usize(fmeta_ptr.as(USize))
+    if fmeta_a.is_null() { return }
+    let fsz = CabiFuncMeta.type.size
+    let n = total_funcs.as(Int)
+    var i = 0
+    while i < n
+        invariant i >= 0
+    {
+        let slot = fmeta_a.offset(i * fsz)
+        if !slot.is_null() {
+            cabi_free_raw(slot.read_usize_at(CABI_FM_OFF_PARAM_TAGS).as(MutPtr[CVoid]))
+            cabi_free_raw(slot.read_usize_at(CABI_FM_OFF_RET_TAGS).as(MutPtr[CVoid]))
+        }
+        i += 1
+    }
+    cabi_free_raw(fmeta_ptr.as(MutPtr[CVoid]))
+}
+
 fn cabi_cleanup_inst_resources(
     exp_ptr MutPtr[CabiExportEntry],
     exp_len Int32,
+    mexp_ptr MutPtr[CabiExportEntry],
+    mexp_len Int32,
     wcopy_ptr MutPtr[UInt8],
     fmeta_ptr MutPtr[CabiFuncMeta],
+    total_funcs Int32,
     ctx_raw USize,
     code_base USize,
     code_mapped Int64,
+    ht_ptr MutPtr[CabiHostTable],
+    istate_ptr MutPtr[CabiInterpState],
 ) {
     cabi_free_exports(exp_ptr, exp_len)
+    cabi_free_exports(mexp_ptr, mexp_len)
     cabi_free_raw(wcopy_ptr.as(MutPtr[CVoid]))
-    cabi_free_raw(fmeta_ptr.as(MutPtr[CVoid]))
+    cabi_free_func_meta(fmeta_ptr, total_funcs)
+    cabi_free_host_table(ht_ptr)
+    cabi_interp_state_free(istate_ptr)
     if ctx_raw != 0usize { ctx_destroy_raw(CtxAddr.from_usize(ctx_raw)) }
     if code_base != 0usize { ctx_code_unpublish_raw(CodePtr.from_usize(code_base), code_mapped.as(Int)) }
+}
+
+// =========================================================================
+// Unified Module Instantiation (Used by `wasmvm_instance_new` & `_with_linker`)
+// =========================================================================
+
+fn cabi_instantiate_impl(module_raw MutPtr[CVoid], lnk_a RtAddr) MutPtr[CVoid] {
+    let mh = ModuleHandle.from_raw(module_raw)
+    let mp_a = match cabi_slot_lookup(mh.raw(), HandleKind.Module) {
+        Some((_, p)) => RtAddr.from_usize(p.as(USize))
+        None => {
+            cabi_set_err("wasmvm_instance_new: invalid module handle", TrapCode.None)
+            return InstanceHandle.null().as_ptr()
+        }
+    }
+    if mp_a.is_null() { return InstanceHandle.null().as_ptr() }
+    let mc_backend = mp_a.read_i32_at(CABI_MOD_OFF_BACKEND)
+    let mc_tier = mp_a.read_i32_at(CABI_MOD_OFF_TIER_MODE)
+    let mc_wptr = mp_a.read_usize_at(CABI_MOD_OFF_WASM_PTR).as(Ptr[UInt8])
+    let mc_wlen = mp_a.read_i64_at(CABI_MOD_OFF_WASM_LEN)
+    let raw_bytes = match rt_read_bytes_raw(mc_wptr, mc_wlen) {
+        Some(b) => b
+        None => {
+            cabi_set_err("wasmvm_instance_new: corrupted module bytes", TrapCode.None)
+            return InstanceHandle.null().as_ptr()
+        }
+    }
+    let eng = cabi_make_engine(mc_backend, mc_tier)
+    let vm = match eng.compile(raw_bytes) {
+        Ok(m) => m
+        Err(e) => {
+            cabi_set_err(e.display(), e.trap)
+            return InstanceHandle.null().as_ptr()
+        }
+    }
+    let ht_ptr = match cabi_resolve_host_table(vm, lnk_a) {
+        Ok(ht) => ht
+        Err(msg) => {
+            cabi_set_err(msg, TrapCode.None)
+            return InstanceHandle.null().as_ptr()
+        }
+    }
+
+    let n_imps = vm.num_imported_funcs()
+    let total_funcs = n_imps + vm.func_count()
+    let fmeta_ptr = if total_funcs > 0 {
+        cabi_malloc_bytes(total_funcs * CabiFuncMeta.type.size).as(MutPtr[CabiFuncMeta])
+    } else {
+        MutPtr.null()
+    }
+    if total_funcs > 0 && fmeta_ptr.is_null() {
+        cabi_free_host_table(ht_ptr)
+        cabi_set_err("wasmvm_instance_new: out of memory", TrapCode.ResourceLimit)
+        return InstanceHandle.null().as_ptr()
+    }
+
+    var use_native = 0i32
+    var uses_pinned = 0i32
+    var code_base = 0usize
+    var code_mapped = 0i64
+    var ctx_raw = 0usize
+    var istate_ptr MutPtr[CabiInterpState] = MutPtr.null()
+
+    if mc_backend != 2i32 {
+        let host_disp = if n_imps > 0 { cabi_native_host_dispatch_addr() } else { 0usize }
+        match NativeInstance.instantiate_cabi_raw(vm, raw_bytes, mc_tier.as(Int), host_disp, ht_ptr.as(USize)) {
+            Ok((meta, cbase, cmapped, caddr, pinned)) => {
+                use_native = 1i32
+                uses_pinned = if pinned { 1i32 } else { 0i32 }
+                code_base = cbase.as_int().wrapping_as(USize)
+                code_mapped = cmapped.wrapping_as(Int64)
+                ctx_raw = caddr.as_int().wrapping_as(USize)
+                cabi_fill_func_meta(
+                    vm, fmeta_ptr, total_funcs, true, meta.supported, meta.func_entry_offsets, meta.func_wrap_offsets
+                )
+            }
+            Err(e) => {
+                if mc_backend == 1i32 || !e.kind.match(.NativeUnavailable) {
+                    cabi_free_raw(fmeta_ptr.as(MutPtr[CVoid]))
+                    cabi_free_host_table(ht_ptr)
+                    cabi_set_err(e.display(), e.trap)
+                    return InstanceHandle.null().as_ptr()
+                }
+            }
+        }
+    }
+    if use_native == 0i32 {
+        var inst = match instantiate_with_imports_no_start(vm, eng.config.store_config, LinkImports.empty()) {
+            Ok(i) => i
+            Err(e) => {
+                cabi_free_raw(fmeta_ptr.as(MutPtr[CVoid]))
+                cabi_free_host_table(ht_ptr)
+                cabi_set_err(e.display(), e.trap)
+                return InstanceHandle.null().as_ptr()
+            }
+        }
+        let mod_raw = vm.raw()
+        if mod_raw.has_start && !inst.start_executed {
+            inst.start_executed = true
+            if let Err(e) = cabi_interp_run_with_hosts(inst, mod_raw.start_func, [], ht_ptr, MutPtr.null()) {
+                cabi_free_raw(fmeta_ptr.as(MutPtr[CVoid]))
+                cabi_free_host_table(ht_ptr)
+                cabi_set_err(e.display(), e.trap)
+                return InstanceHandle.null().as_ptr()
+            }
+        }
+        istate_ptr = match cabi_interp_state_create(inst) {
+            Some(s) => s
+            None => {
+                cabi_free_raw(fmeta_ptr.as(MutPtr[CVoid]))
+                cabi_free_host_table(ht_ptr)
+                cabi_set_err("wasmvm_instance_new: out of memory allocating interpreter state", TrapCode.ResourceLimit)
+                return InstanceHandle.null().as_ptr()
+            }
+        }
+        cabi_fill_func_meta(vm, fmeta_ptr, total_funcs, false, [], [], [])
+    }
+
+    let (exp_ptr, exp_len) = cabi_build_exports(vm)
+    let (mexp_ptr, mexp_len) = cabi_build_mem_exports(vm)
+    let (wcopy_ptr, wcopy_len) = RtAddr.c_alloc_copy_bytes(raw_bytes)
+    let ip = cabi_malloc_bytes(CabiInstance.type.size).as(MutPtr[CabiInstance])
+    let ip_a = RtAddr.from_usize(ip.as(USize))
+    if ip_a.is_null() {
+        cabi_cleanup_inst_resources(
+            exp_ptr, exp_len, mexp_ptr, mexp_len, wcopy_ptr, fmeta_ptr, total_funcs.wrapping_as(Int32),
+            ctx_raw, code_base, code_mapped, ht_ptr, istate_ptr
+        )
+        cabi_set_err("wasmvm_instance_new: out of memory", TrapCode.ResourceLimit)
+        return InstanceHandle.null().as_ptr()
+    }
+    ip_a.write_i32_at(CABI_INST_OFF_USE_NATIVE, use_native)
+    ip_a.write_i32_at(CABI_INST_OFF_USES_PINNED, uses_pinned)
+    ip_a.write_usize_at(CABI_INST_OFF_CODE_BASE, code_base)
+    ip_a.write_i64_at(CABI_INST_OFF_CODE_MAPPED, code_mapped.wrapping_as(Int))
+    ip_a.write_usize_at(CABI_INST_OFF_CTX_RAW, ctx_raw)
+    ip_a.write_i32_at(CABI_INST_OFF_NUM_IMPORTED, n_imps.wrapping_as(Int32))
+    ip_a.write_i32_at(CABI_INST_OFF_FUNC_COUNT, total_funcs.wrapping_as(Int32))
+    ip_a.write_usize_at(CABI_INST_OFF_FUNCS_PTR, fmeta_ptr.as(USize))
+    ip_a.write_i32_at(CABI_INST_OFF_EXPORTS_LEN, exp_len)
+    ip_a.write_i32_at(CABI_INST_OFF_MEM_EXPORTS_LEN, mexp_len)
+    ip_a.write_usize_at(CABI_INST_OFF_EXPORTS_PTR, exp_ptr.as(USize))
+    ip_a.write_usize_at(CABI_INST_OFF_MEM_EXPORTS_PTR, mexp_ptr.as(USize))
+    ip_a.write_usize_at(CABI_INST_OFF_WASM_PTR, wcopy_ptr.as(USize))
+    ip_a.write_i64_at(CABI_INST_OFF_WASM_LEN, wcopy_len.wrapping_as(Int))
+    ip_a.write_usize_at(CABI_INST_OFF_HOST_TBL_PTR, ht_ptr.as(USize))
+    ip_a.write_usize_at(CABI_INST_OFF_INTERP_STATE_PTR, istate_ptr.as(USize))
+    ip_a.write_i64_at(CABI_INST_OFF_PAD0, 0)
+    match cabi_slot_alloc(HandleKind.Instance, ip.as(MutPtr[CVoid])) {
+        Some(raw_h) => {
+            cabi_clear_err()
+            InstanceHandle.from(raw_h).as_ptr()
+        }
+        None => {
+            cabi_cleanup_inst_resources(
+                exp_ptr, exp_len, mexp_ptr, mexp_len, wcopy_ptr, fmeta_ptr, total_funcs.wrapping_as(Int32),
+                ctx_raw, code_base, code_mapped, ht_ptr, istate_ptr
+            )
+            cabi_free_raw(ip.as(MutPtr[CVoid]))
+            cabi_set_err("wasmvm_instance_new: handle table capacity exceeded", TrapCode.ResourceLimit)
+            InstanceHandle.null().as_ptr()
+        }
+    }
 }
 
 // =========================================================================
@@ -721,11 +790,12 @@ pub fn wasmvm_abi_version() Int32 {
 @ffi.export("wasmvm_engine_new")
 pub fn wasmvm_engine_new(tier_mode Int32) MutPtr[CVoid] {
     cabi_clear_err()
-    let backend = if tier_mode < 0i32 { 2i32 } else { 0i32 }
-    let tm = if tier_mode == 1i32 || tier_mode == 2i32 { tier_mode } else { 0i32 }
+    let tm_raw = cabi_norm_i32(tier_mode)
+    let backend = if tm_raw < 0 { 2i32 } else { 0i32 }
+    let tm = if tm_raw == 1 || tm_raw == 2 { tm_raw.wrapping_as(Int32) } else { 0i32 }
     let ep = cabi_malloc_bytes(CabiEngine.type.size).as(MutPtr[CabiEngine])
     let ep_a = RtAddr.from_usize(ep.as(USize))
-    if ep_a.raw() == 0usize {
+    if ep_a.is_null() {
         cabi_set_err("wasmvm_engine_new: out of memory", TrapCode.ResourceLimit)
         return EngineHandle.null().as_ptr()
     }
@@ -739,6 +809,24 @@ pub fn wasmvm_engine_new(tier_mode Int32) MutPtr[CVoid] {
             EngineHandle.null().as_ptr()
         }
     }
+}
+
+// Returns `WASMVM_TIER_*` (-1 = interpreter, 0 = auto, 1 = tier1, 2 = tier2),
+// or `WASMVM_ERR_INVALID_HANDLE` (-2) on NULL/freed/cross-kind handles.
+@ffi.export("wasmvm_engine_tier")
+pub fn wasmvm_engine_tier(engine_raw MutPtr[CVoid]) Int32 {
+    let eh = EngineHandle.from_raw(engine_raw)
+    let ep_a = match cabi_slot_lookup(eh.raw(), HandleKind.Engine) {
+        Some((_, p)) => RtAddr.from_usize(p.as(USize))
+        None => {
+            cabi_set_err("wasmvm_engine_tier: invalid engine handle", TrapCode.None)
+            return WasmvmStatus.InvalidHandle.tag()
+        }
+    }
+    if ep_a.is_null() { return WasmvmStatus.InvalidHandle.tag() }
+    let backend = ep_a.read_i32_at(CABI_ENG_OFF_BACKEND)
+    cabi_clear_err()
+    if backend == 2i32 { -1i32 } else { ep_a.read_i32_at(CABI_ENG_OFF_TIER_MODE) }
 }
 
 @ffi.export("wasmvm_engine_free")
@@ -760,7 +848,7 @@ pub fn wasmvm_module_compile(engine_raw MutPtr[CVoid], wasm_ptr Ptr[UInt8], wasm
         }
     }
     let ep_a = RtAddr.from_usize(ep.as(USize))
-    if ep_a.raw() == 0usize { return ModuleHandle.null().as_ptr() }
+    if ep_a.is_null() { return ModuleHandle.null().as_ptr() }
     let e_backend = ep_a.read_i32_at(CABI_ENG_OFF_BACKEND)
     let e_tier = ep_a.read_i32_at(CABI_ENG_OFF_TIER_MODE)
     let n_u64 = wasm_len.as(UInt64)
@@ -781,13 +869,13 @@ pub fn wasmvm_module_compile(engine_raw MutPtr[CVoid], wasm_ptr Ptr[UInt8], wasm
         return ModuleHandle.null().as_ptr()
     }
     let (copy_ptr, copy_len) = RtAddr.c_alloc_copy_bytes(raw_bytes)
-    if len(raw_bytes) > 0 && copy_ptr.is_null() {
+    if raw_bytes.len() > 0 && copy_ptr.is_null() {
         cabi_set_err("wasmvm_module_compile: out of memory", TrapCode.ResourceLimit)
         return ModuleHandle.null().as_ptr()
     }
     let mp = cabi_malloc_bytes(CabiModule.type.size).as(MutPtr[CabiModule])
     let mp_a = RtAddr.from_usize(mp.as(USize))
-    if mp_a.raw() == 0usize {
+    if mp_a.is_null() {
         cabi_free_raw(copy_ptr.as(MutPtr[CVoid]))
         cabi_set_err("wasmvm_module_compile: out of memory", TrapCode.ResourceLimit)
         return ModuleHandle.null().as_ptr()
@@ -815,7 +903,7 @@ pub fn wasmvm_module_free(module_raw MutPtr[CVoid]) {
     let mh = ModuleHandle.from_raw(module_raw)
     if let Some(payload) = cabi_slot_take(mh.raw(), HandleKind.Module) {
         let mp_a = RtAddr.from_usize(payload.as(USize))
-        if mp_a.raw() != 0usize {
+        if !mp_a.is_null() {
             let wp = mp_a.read_usize_at(CABI_MOD_OFF_WASM_PTR).as(MutPtr[CVoid])
             cabi_free_raw(wp)
         }
@@ -825,113 +913,7 @@ pub fn wasmvm_module_free(module_raw MutPtr[CVoid]) {
 
 @ffi.export("wasmvm_instance_new")
 pub fn wasmvm_instance_new(module_raw MutPtr[CVoid]) MutPtr[CVoid] {
-    let mh = ModuleHandle.from_raw(module_raw)
-    let mp_a = match cabi_slot_lookup(mh.raw(), HandleKind.Module) {
-        Some((_, p)) => RtAddr.from_usize(p.as(USize))
-        None => {
-            cabi_set_err("wasmvm_instance_new: invalid module handle", TrapCode.None)
-            return InstanceHandle.null().as_ptr()
-        }
-    }
-    if mp_a.raw() == 0usize { return InstanceHandle.null().as_ptr() }
-    let mc_backend = mp_a.read_i32_at(CABI_MOD_OFF_BACKEND)
-    let mc_tier = mp_a.read_i32_at(CABI_MOD_OFF_TIER_MODE)
-    let mc_wptr = mp_a.read_usize_at(CABI_MOD_OFF_WASM_PTR).as(Ptr[UInt8])
-    let mc_wlen = mp_a.read_i64_at(CABI_MOD_OFF_WASM_LEN)
-    let raw_bytes = match rt_read_bytes_raw(mc_wptr, mc_wlen) {
-        Some(b) => b
-        None => {
-            cabi_set_err("wasmvm_instance_new: corrupted module bytes", TrapCode.None)
-            return InstanceHandle.null().as_ptr()
-        }
-    }
-    let eng = cabi_make_engine(mc_backend, mc_tier)
-    let vm = match eng.compile(raw_bytes) {
-        Ok(m) => m
-        Err(e) => {
-            cabi_set_err(e.display(), e.trap)
-            return InstanceHandle.null().as_ptr()
-        }
-    }
-
-    var use_native = 0i32
-    var uses_pinned = 0i32
-    var code_base = 0usize
-    var code_mapped = 0i64
-    var ctx_raw = 0usize
-    let fcount = vm.func_count()
-    let fmeta_ptr = if fcount > 0 {
-        cabi_malloc_bytes(fcount * CabiFuncMeta.type.size).as(MutPtr[CabiFuncMeta])
-    } else {
-        MutPtr.null()
-    }
-    if fcount > 0 && fmeta_ptr.is_null() {
-        cabi_set_err("wasmvm_instance_new: out of memory", TrapCode.ResourceLimit)
-        return InstanceHandle.null().as_ptr()
-    }
-
-    if mc_backend != 2i32 {
-        match NativeInstance.instantiate_raw_for_cabi(vm, raw_bytes, mc_tier.as(Int)) {
-            Ok((meta, cbase, cmapped, caddr, pinned)) => {
-                use_native = 1i32
-                uses_pinned = if pinned { 1i32 } else { 0i32 }
-                code_base = cbase.as_int().wrapping_as(USize)
-                code_mapped = cmapped.wrapping_as(Int64)
-                ctx_raw = caddr.as_int().wrapping_as(USize)
-                cabi_fill_func_meta(vm, fmeta_ptr, fcount, true, meta.supported, meta.func_entry_offsets)
-            }
-            Err(e) => {
-                if mc_backend == 1i32 || !e.kind.match(.NativeUnavailable) {
-                    cabi_free_raw(fmeta_ptr.as(MutPtr[CVoid]))
-                    cabi_set_err(e.display(), e.trap)
-                    return InstanceHandle.null().as_ptr()
-                }
-            }
-        }
-    }
-    if use_native == 0i32 {
-        if let Err(e) = eng.instantiate_interpreter(vm) {
-            cabi_free_raw(fmeta_ptr.as(MutPtr[CVoid]))
-            cabi_set_err(e.display(), e.trap)
-            return InstanceHandle.null().as_ptr()
-        }
-        cabi_fill_func_meta(vm, fmeta_ptr, fcount, false, [], [])
-    }
-
-    let (exp_ptr, exp_len) = cabi_build_exports(vm)
-    let (wcopy_ptr, wcopy_len) = RtAddr.c_alloc_copy_bytes(raw_bytes)
-    let ip = cabi_malloc_bytes(CabiInstance.type.size).as(MutPtr[CabiInstance])
-    let ip_a = RtAddr.from_usize(ip.as(USize))
-    if ip_a.raw() == 0usize {
-        cabi_cleanup_inst_resources(exp_ptr, exp_len, wcopy_ptr, fmeta_ptr, ctx_raw, code_base, code_mapped)
-        cabi_set_err("wasmvm_instance_new: out of memory", TrapCode.ResourceLimit)
-        return InstanceHandle.null().as_ptr()
-    }
-    ip_a.write_i32_at(CABI_INST_OFF_USE_NATIVE, use_native)
-    ip_a.write_i32_at(CABI_INST_OFF_USES_PINNED, uses_pinned)
-    ip_a.write_usize_at(CABI_INST_OFF_CODE_BASE, code_base)
-    ip_a.write_i64_at(CABI_INST_OFF_CODE_MAPPED, code_mapped.wrapping_as(Int))
-    ip_a.write_usize_at(CABI_INST_OFF_CTX_RAW, ctx_raw)
-    ip_a.write_i32_at(CABI_INST_OFF_NUM_IMPORTED, vm.num_imported_funcs().wrapping_as(Int32))
-    ip_a.write_i32_at(CABI_INST_OFF_FUNC_COUNT, fcount.wrapping_as(Int32))
-    ip_a.write_usize_at(CABI_INST_OFF_FUNCS_PTR, fmeta_ptr.as(USize))
-    ip_a.write_i32_at(CABI_INST_OFF_EXPORTS_LEN, exp_len)
-    ip_a.write_i32_at(CABI_INST_OFF_PAD0, 0i32)
-    ip_a.write_usize_at(CABI_INST_OFF_EXPORTS_PTR, exp_ptr.as(USize))
-    ip_a.write_usize_at(CABI_INST_OFF_WASM_PTR, wcopy_ptr.as(USize))
-    ip_a.write_i64_at(CABI_INST_OFF_WASM_LEN, wcopy_len.wrapping_as(Int))
-    match cabi_slot_alloc(HandleKind.Instance, ip.as(MutPtr[CVoid])) {
-        Some(raw_h) => {
-            cabi_clear_err()
-            InstanceHandle.from(raw_h).as_ptr()
-        }
-        None => {
-            cabi_cleanup_inst_resources(exp_ptr, exp_len, wcopy_ptr, fmeta_ptr, ctx_raw, code_base, code_mapped)
-            cabi_free_raw(ip.as(MutPtr[CVoid]))
-            cabi_set_err("wasmvm_instance_new: handle table capacity exceeded", TrapCode.ResourceLimit)
-            InstanceHandle.null().as_ptr()
-        }
-    }
+    cabi_instantiate_impl(module_raw, RtAddr.null())
 }
 
 @ffi.export("wasmvm_instance_free")
@@ -939,15 +921,23 @@ pub fn wasmvm_instance_free(inst_raw MutPtr[CVoid]) {
     let ih = InstanceHandle.from_raw(inst_raw)
     if let Some(payload) = cabi_slot_take(ih.raw(), HandleKind.Instance) {
         let ip_a = RtAddr.from_usize(payload.as(USize))
-        if ip_a.raw() != 0usize {
+        if !ip_a.is_null() {
             let exp_ptr = ip_a.read_usize_at(CABI_INST_OFF_EXPORTS_PTR).as(MutPtr[CabiExportEntry])
             let exp_len = ip_a.read_i32_at(CABI_INST_OFF_EXPORTS_LEN)
+            let mexp_ptr = ip_a.read_usize_at(CABI_INST_OFF_MEM_EXPORTS_PTR).as(MutPtr[CabiExportEntry])
+            let mexp_len = ip_a.read_i32_at(CABI_INST_OFF_MEM_EXPORTS_LEN)
             let wasm_ptr = ip_a.read_usize_at(CABI_INST_OFF_WASM_PTR).as(MutPtr[UInt8])
             let funcs_ptr = ip_a.read_usize_at(CABI_INST_OFF_FUNCS_PTR).as(MutPtr[CabiFuncMeta])
+            let fcount = ip_a.read_i32_at(CABI_INST_OFF_FUNC_COUNT)
             let ctx_raw = ip_a.read_usize_at(CABI_INST_OFF_CTX_RAW)
             let code_base = ip_a.read_usize_at(CABI_INST_OFF_CODE_BASE)
             let code_mapped = ip_a.read_i64_at(CABI_INST_OFF_CODE_MAPPED).wrapping_as(Int64)
-            cabi_cleanup_inst_resources(exp_ptr, exp_len, wasm_ptr, funcs_ptr, ctx_raw, code_base, code_mapped)
+            let ht_ptr = ip_a.read_usize_at(CABI_INST_OFF_HOST_TBL_PTR).as(MutPtr[CabiHostTable])
+            let istate_ptr = ip_a.read_usize_at(CABI_INST_OFF_INTERP_STATE_PTR).as(MutPtr[CabiInterpState])
+            cabi_cleanup_inst_resources(
+                exp_ptr, exp_len, mexp_ptr, mexp_len, wasm_ptr, funcs_ptr, fcount,
+                ctx_raw, code_base, code_mapped, ht_ptr, istate_ptr
+            )
         }
         cabi_free_raw(payload)
     }
@@ -969,10 +959,10 @@ pub fn wasmvm_func_lookup(inst_raw MutPtr[CVoid], name_cstr Ptr[UInt8]) Int32 {
             return WasmvmStatus.InvalidHandle.tag()
         }
     }
-    if ip_a.raw() == 0usize { return WasmvmStatus.InvalidHandle.tag() }
+    if ip_a.is_null() { return WasmvmStatus.InvalidHandle.tag() }
     let n = ip_a.read_i32_at(CABI_INST_OFF_EXPORTS_LEN).as(Int)
     let exp_a = RtAddr.from_usize(ip_a.read_usize_at(CABI_INST_OFF_EXPORTS_PTR))
-    if exp_a.raw() == 0usize {
+    if exp_a.is_null() {
         cabi_set_err("wasmvm_func_lookup: export not found", TrapCode.None)
         return WasmvmStatus.NotFound.tag()
     }
@@ -982,7 +972,7 @@ pub fn wasmvm_func_lookup(inst_raw MutPtr[CVoid], name_cstr Ptr[UInt8]) Int32 {
         invariant i >= 0
     {
         let slot = exp_a.offset(i * esz)
-        if slot.raw() != 0usize {
+        if !slot.is_null() {
             let np = slot.read_usize_at(CABI_EXP_OFF_NAME_PTR).as(Ptr[UInt8])
             let nl = slot.read_i32_at(CABI_EXP_OFF_NAME_LEN).as(Int)
             if rt_cstr_eq_len(name_cstr, np, nl) {
@@ -1006,7 +996,9 @@ pub fn wasmvm_func_call_idx_i64(
     out_res MutPtr[Int64],
 ) Int32 {
     let ih = InstanceHandle.from_raw(inst_raw)
-    if func_idx < 0i32 || argc < 0i32 || argc > 16i32 || (argc > 0i32 && args.is_null()) {
+    let fidx_i = cabi_norm_i32(func_idx)
+    let argc_i = cabi_norm_i32(argc)
+    if fidx_i < 0 || argc_i < 0 || argc_i > 16 || (argc_i > 0 && args.is_null()) {
         cabi_set_err("wasmvm_func_call_idx_i64: invalid argument", TrapCode.None)
         return WasmvmStatus.InvalidArg.tag()
     }
@@ -1017,31 +1009,29 @@ pub fn wasmvm_func_call_idx_i64(
             return WasmvmStatus.InvalidHandle.tag()
         }
     }
-    if ip_a.raw() == 0usize { return WasmvmStatus.InvalidHandle.tag() }
-    let num_imp = ip_a.read_i32_at(CABI_INST_OFF_NUM_IMPORTED).as(Int)
+    if ip_a.is_null() { return WasmvmStatus.InvalidHandle.tag() }
     let fcount = ip_a.read_i32_at(CABI_INST_OFF_FUNC_COUNT).as(Int)
-    let local_idx = func_idx.as(Int) - num_imp
     let funcs_a = RtAddr.from_usize(ip_a.read_usize_at(CABI_INST_OFF_FUNCS_PTR))
-    if local_idx < 0 || local_idx >= fcount || funcs_a.raw() == 0usize {
+    if fidx_i < 0 || fidx_i >= fcount || funcs_a.is_null() {
         cabi_set_err("wasmvm_func_call_idx_i64: function index out of bounds", TrapCode.None)
         return WasmvmStatus.NotFound.tag()
     }
-    let fm_a = funcs_a.offset(local_idx * CabiFuncMeta.type.size)
-    if fm_a.raw() == 0usize { return WasmvmStatus.NotFound.tag() }
+    let fm_a = funcs_a.offset(fidx_i * CabiFuncMeta.type.size)
+    if fm_a.is_null() { return WasmvmStatus.NotFound.tag() }
     let fm_param_cnt = fm_a.read_i32_at(CABI_FM_OFF_PARAM_CNT)
     let fm_ret_cnt = fm_a.read_i32_at(CABI_FM_OFF_RET_CNT)
-    if fm_param_cnt != argc || fm_ret_cnt > 1i32 {
+    if fm_param_cnt.as(Int) != argc_i || fm_ret_cnt > 1i32 {
         cabi_set_err("wasmvm_func_call_idx_i64: arity mismatch", TrapCode.None)
         return WasmvmStatus.TypeMismatch.tag()
     }
 
     // Zero-alloc direct native JIT fast path for `(<=2 integer params) -> (<=1 integer result)`!
-    let argc_i = argc.as(Int)
     let t_i32 = CabiValTag.I32.tag()
     let t_i64 = CabiValTag.I64.tag()
     let use_native = ip_a.read_i32_at(CABI_INST_OFF_USE_NATIVE)
     let fm_supported = fm_a.read_i32_at(CABI_FM_OFF_SUPPORTED)
-    if use_native != 0i32 && fm_supported != 0i32 && argc_i <= 2 {
+    let entry_off = fm_a.read_i64_at(CABI_FM_OFF_ENTRY_OFF)
+    if use_native != 0i32 && fm_supported != 0i32 && entry_off >= 0 && argc_i <= 2 {
         let fm_p0 = fm_a.read_u8_at(CABI_FM_OFF_P0_TAG)
         let fm_p1 = fm_a.read_u8_at(CABI_FM_OFF_P1_TAG)
         let fm_ret = fm_a.read_u8_at(CABI_FM_OFF_RET_TAG)
@@ -1050,12 +1040,10 @@ pub fn wasmvm_func_call_idx_i64(
         let ret_ok = fm_ret_cnt == 0i32 || fm_ret == t_i32 || fm_ret == t_i64
         if p0_ok && p1_ok && ret_ok {
             let args_a = RtAddr.from_usize(args.as(USize))
-            let a0 = if argc_i >= 1 && args_a.raw() != 0usize { args_a.read_u64_at(0) } else { 0u64 }
-            let a1 = if argc_i >= 2 && args_a.raw() != 0usize { args_a.read_u64_at(8) } else { 0u64 }
+            let a0 = if argc_i >= 1 && !args_a.is_null() { args_a.read_u64_at(0) } else { 0u64 }
+            let a1 = if argc_i >= 2 && !args_a.is_null() { args_a.read_u64_at(8) } else { 0u64 }
             let ctx_addr = CtxAddr.from_usize(ip_a.read_usize_at(CABI_INST_OFF_CTX_RAW))
-            let entry_off = fm_a.read_i64_at(CABI_FM_OFF_ENTRY_OFF)
-            let entry = CodePtr.from_usize(ip_a.read_usize_at(CABI_INST_OFF_CODE_BASE))
-            .offset_by(entry_off)
+            let entry = CodePtr.from_usize(ip_a.read_usize_at(CABI_INST_OFF_CODE_BASE)).offset_by(entry_off)
             let uses_pinned = ip_a.read_i32_at(CABI_INST_OFF_USES_PINNED) != 0i32
             ctx_clear_trap_raw(ctx_addr)
             let raw_u64 = ctx_call2_raw(entry, a0, a1, ctx_addr, uses_pinned)
@@ -1068,20 +1056,71 @@ pub fn wasmvm_func_call_idx_i64(
             let out_v = if fm_ret_cnt == 0i32 {
                 0
             } else if fm_ret == t_i32 {
-                (raw_u64.wrapping_as(Int32)).as(Int)
+                rt_sext_i32(raw_u64.wrapping_as(Int))
             } else {
                 raw_u64.wrapping_as(Int)
             }
             let out_a = RtAddr.from_usize(out_res.as(USize))
-            if out_a.raw() != 0usize { out_a.write_i64_at(0, out_v) }
+            if !out_a.is_null() { out_a.write_i64_at(0, out_v) }
             cabi_clear_err()
             return WasmvmStatus.Ok.tag()
         }
     }
 
-    let wp = ip_a.read_usize_at(CABI_INST_OFF_WASM_PTR).as(Ptr[UInt8])
-    let wl = ip_a.read_i64_at(CABI_INST_OFF_WASM_LEN)
-    cabi_interp_exec_i64(wp, wl, FuncIdx.from(func_idx.as(Int)), argc_i, args, out_res)
+    // General path (supports >2 integer params, interpreter persistence, and host callbacks)
+    let pt_a = RtAddr.from_usize(fm_a.read_usize_at(CABI_FM_OFF_PARAM_TAGS))
+    let fm_ret = fm_a.read_u8_at(CABI_FM_OFF_RET_TAG)
+    if fm_ret_cnt == 1i32 && fm_ret != t_i32 && fm_ret != t_i64 {
+        cabi_set_err("wasmvm_func_call_idx_i64: non-integer result", TrapCode.None)
+        return WasmvmStatus.TypeMismatch.tag()
+    }
+    let args_a = RtAddr.from_usize(args.as(USize))
+    if argc_i > 0 && args_a.is_null() {
+        cabi_set_err("wasmvm_func_call_idx_i64: null args buffer", TrapCode.None)
+        return WasmvmStatus.InvalidArg.tag()
+    }
+    var ak = Bytes.new(0)
+    var ab List[UInt64] = []
+    var pi = 0
+    while pi < argc_i
+        invariant pi >= 0 && pi <= argc_i
+    {
+        let ptag = if !pt_a.is_null() { pt_a.read_u8_at(pi) } else { 0u8 }
+        if ptag != t_i32 && ptag != t_i64 {
+            cabi_set_err("wasmvm_func_call_idx_i64: non-integer param", TrapCode.None)
+            return WasmvmStatus.TypeMismatch.tag()
+        }
+        let av = args_a.read_i64_at(pi << 3)
+        ak.push(ptag)
+        ab.push(if ptag == t_i32 { (av.wrapping_as(UInt32)).as(UInt64) } else { av.wrapping_as(UInt64) })
+        pi += 1
+    }
+    var out_b UInt64 = 0u64
+    var out_k UInt8 = 0u8
+    var out_n Int32 = 0i32
+    let out_k_ptr = MutPtr.of(out_k)
+    let out_b_ptr = MutPtr.of(out_b)
+    let out_n_ptr = MutPtr.of(out_n)
+    let fidx_norm = fidx_i.wrapping_as(Int32)
+    let argc_norm = argc_i.wrapping_as(Int32)
+    let rc = ffi.with_bytes_slice(ak, |kp, _| {
+            ffi.with_list_u64_slice(ab, |bp, _| {
+                    wasmvm_func_call_idx_vals(
+                        inst_raw, fidx_norm, argc_norm, kp, bp, fm_ret_cnt, out_k_ptr, out_b_ptr, out_n_ptr
+                    )
+            })
+    })
+    if rc != WasmvmStatus.Ok.tag() { return rc }
+    let out_v = if fm_ret_cnt == 0i32 {
+        0
+    } else if fm_ret == t_i32 {
+        rt_sext_i32(out_b.wrapping_as(Int))
+    } else {
+        out_b.wrapping_as(Int)
+    }
+    let out_a = RtAddr.from_usize(out_res.as(USize))
+    if !out_a.is_null() { out_a.write_i64_at(0, out_v) }
+    WasmvmStatus.Ok.tag()
 }
 
 @ffi.export("wasmvm_func_call_i64")
@@ -1092,9 +1131,10 @@ pub fn wasmvm_func_call_i64(
     args Ptr[Int64],
     out_res MutPtr[Int64],
 ) Int32 {
+    let argc_norm = cabi_norm_i32(argc).wrapping_as(Int32)
     let fidx = wasmvm_func_lookup(inst_raw, name_cstr)
-    if fidx < 0i32 { return fidx }
-    wasmvm_func_call_idx_i64(inst_raw, fidx, argc, args, out_res)
+    if cabi_norm_i32(fidx) < 0 { return fidx }
+    wasmvm_func_call_idx_i64(inst_raw, fidx, argc_norm, args, out_res)
 }
 
 @ffi.export("wasmvm_func_call_idx_f64")
@@ -1106,7 +1146,9 @@ pub fn wasmvm_func_call_idx_f64(
     out_res MutPtr[Float],
 ) Int32 {
     let ih = InstanceHandle.from_raw(inst_raw)
-    if func_idx < 0i32 || argc < 0i32 || argc > 16i32 || (argc > 0i32 && args.is_null()) {
+    let fidx_i = cabi_norm_i32(func_idx)
+    let argc_i = cabi_norm_i32(argc)
+    if fidx_i < 0 || argc_i < 0 || argc_i > 16 || (argc_i > 0 && args.is_null()) {
         cabi_set_err("wasmvm_func_call_idx_f64: invalid argument", TrapCode.None)
         return WasmvmStatus.InvalidArg.tag()
     }
@@ -1117,10 +1159,80 @@ pub fn wasmvm_func_call_idx_f64(
             return WasmvmStatus.InvalidHandle.tag()
         }
     }
-    if ip_a.raw() == 0usize { return WasmvmStatus.InvalidHandle.tag() }
-    let wp = ip_a.read_usize_at(CABI_INST_OFF_WASM_PTR).as(Ptr[UInt8])
-    let wl = ip_a.read_i64_at(CABI_INST_OFF_WASM_LEN)
-    cabi_interp_exec_f64(wp, wl, FuncIdx.from(func_idx.as(Int)), argc.as(Int), args, out_res)
+    if ip_a.is_null() { return WasmvmStatus.InvalidHandle.tag() }
+    let fcount = ip_a.read_i32_at(CABI_INST_OFF_FUNC_COUNT).as(Int)
+    let funcs_a = RtAddr.from_usize(ip_a.read_usize_at(CABI_INST_OFF_FUNCS_PTR))
+    if fidx_i < 0 || fidx_i >= fcount || funcs_a.is_null() {
+        cabi_set_err("wasmvm_func_call_idx_f64: function index out of bounds", TrapCode.None)
+        return WasmvmStatus.NotFound.tag()
+    }
+    let fm_a = funcs_a.offset(fidx_i * CabiFuncMeta.type.size)
+    if fm_a.is_null() { return WasmvmStatus.NotFound.tag() }
+    let fm_param_cnt = fm_a.read_i32_at(CABI_FM_OFF_PARAM_CNT)
+    let fm_ret_cnt = fm_a.read_i32_at(CABI_FM_OFF_RET_CNT)
+    if fm_param_cnt.as(Int) != argc_i || fm_ret_cnt > 1i32 {
+        cabi_set_err("wasmvm_func_call_idx_f64: arity mismatch", TrapCode.None)
+        return WasmvmStatus.TypeMismatch.tag()
+    }
+    let t_f32 = CabiValTag.F32.tag()
+    let t_f64 = CabiValTag.F64.tag()
+    let fm_ret = fm_a.read_u8_at(CABI_FM_OFF_RET_TAG)
+    if fm_ret_cnt == 1i32 && fm_ret != t_f32 && fm_ret != t_f64 {
+        cabi_set_err("wasmvm_func_call_idx_f64: non-float result", TrapCode.None)
+        return WasmvmStatus.TypeMismatch.tag()
+    }
+    let pt_a = RtAddr.from_usize(fm_a.read_usize_at(CABI_FM_OFF_PARAM_TAGS))
+    let args_a = RtAddr.from_usize(args.as(USize))
+    if argc_i > 0 && args_a.is_null() {
+        cabi_set_err("wasmvm_func_call_idx_f64: null args buffer", TrapCode.None)
+        return WasmvmStatus.InvalidArg.tag()
+    }
+    var ak = Bytes.new(0)
+    var ab List[UInt64] = []
+    var pi = 0
+    while pi < argc_i
+        invariant pi >= 0 && pi <= argc_i
+    {
+        let ptag = if !pt_a.is_null() { pt_a.read_u8_at(pi) } else { 0u8 }
+        if ptag != t_f32 && ptag != t_f64 {
+            cabi_set_err("wasmvm_func_call_idx_f64: non-float param", TrapCode.None)
+            return WasmvmStatus.TypeMismatch.tag()
+        }
+        let fv = args_a.read_f64_at(pi << 3)
+        ak.push(ptag)
+        if ptag == t_f32 {
+            ab.push(((fv.as!(Float32)).to_bits()).wrapping_as(UInt32).as(UInt64))
+        } else {
+            ab.push((fv.to_bits()).wrapping_as(UInt64))
+        }
+        pi += 1
+    }
+    var out_b UInt64 = 0u64
+    var out_k UInt8 = 0u8
+    var out_n Int32 = 0i32
+    let out_k_ptr = MutPtr.of(out_k)
+    let out_b_ptr = MutPtr.of(out_b)
+    let out_n_ptr = MutPtr.of(out_n)
+    let fidx_norm = fidx_i.wrapping_as(Int32)
+    let argc_norm = argc_i.wrapping_as(Int32)
+    let rc = ffi.with_bytes_slice(ak, |kp, _| {
+            ffi.with_list_u64_slice(ab, |bp, _| {
+                    wasmvm_func_call_idx_vals(
+                        inst_raw, fidx_norm, argc_norm, kp, bp, fm_ret_cnt, out_k_ptr, out_b_ptr, out_n_ptr
+                    )
+            })
+    })
+    if rc != WasmvmStatus.Ok.tag() { return rc }
+    let f64v = if fm_ret_cnt == 0i32 {
+        0.0
+    } else if fm_ret == t_f32 {
+        (Float32.from_bits((out_b & 0xFFFFFFFFu64).as(Int))).as(Float)
+    } else {
+        Float.from_bits(out_b.wrapping_as(Int))
+    }
+    let out_a = RtAddr.from_usize(out_res.as(USize))
+    if !out_a.is_null() { out_a.write_f64_at(0, f64v) }
+    WasmvmStatus.Ok.tag()
 }
 
 @ffi.export("wasmvm_func_call_f64")
@@ -1131,22 +1243,32 @@ pub fn wasmvm_func_call_f64(
     args Ptr[Float],
     out_res MutPtr[Float],
 ) Int32 {
+    let argc_norm = cabi_norm_i32(argc).wrapping_as(Int32)
     let fidx = wasmvm_func_lookup(inst_raw, name_cstr)
-    if fidx < 0i32 { return fidx }
-    wasmvm_func_call_idx_f64(inst_raw, fidx, argc, args, out_res)
+    if cabi_norm_i32(fidx) < 0 { return fidx }
+    wasmvm_func_call_idx_f64(inst_raw, fidx, argc_norm, args, out_res)
 }
 
-@ffi.export("wasmvm_last_trap_code")
-pub fn wasmvm_last_trap_code() Int32 {
-    unsafe { g_cabi_last_trap }
-}
-
-@ffi.export("wasmvm_last_error")
-pub fn wasmvm_last_error() Ptr[UInt8] {
+fn cabi_read_last_error(out_trap MutPtr[Int32]) Ptr[UInt8] {
     unsafe {
+        if !out_trap.is_null() {
+            out_trap.write(g_cabi_last_trap)
+        }
         if !g_cabi_err_ptr.is_null() {
             return g_cabi_err_ptr.as(Ptr[UInt8])
         }
         c""
     }
+}
+
+@ffi.export("wasmvm_last_trap_code")
+pub fn wasmvm_last_trap_code() Int32 {
+    var code = 0i32
+    discard cabi_read_last_error(MutPtr.of(code))
+    code
+}
+
+@ffi.export("wasmvm_last_error")
+pub fn wasmvm_last_error() Ptr[UInt8] {
+    cabi_read_last_error(MutPtr.null())
 }

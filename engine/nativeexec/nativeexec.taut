@@ -7,10 +7,12 @@ import wasmvm.platform.native.{
     PublishedCode, NativeCtx, RtAddr, host_arch,
     ctx_code_publish_raw, ctx_code_unpublish_raw, ctx_call2_raw,
     ctx_clear_trap_raw, ctx_get_trap_raw, ctx_destroy_raw,
+    ctx_ensure_vstack_raw, ctx_set_host_dispatch_raw,
 }
 import wasmvm.compiler.codegen.{
-    CompiledNativeModule, compile_module_arm64_ex, compile_module_amd64,
-    compile_module_kova_tier2_native, should_auto_tier2, compute_canon_type_ids,
+    CompiledNativeModule, CompiledCabiNative, compile_module_arm64_ex, compile_module_arm64_cabi,
+    compile_module_amd64, compile_module_kova_tier2_native, compile_module_kova_tier2_cabi,
+    cabi_native_from_legacy, should_auto_tier2, compute_canon_type_ids,
 }
 
 @linear
@@ -341,6 +343,169 @@ impl NativeInstance {
                 ctx_addr,
                 uses_pinned
             )
+            let tc = ctx_get_trap_raw(ctx_addr)
+            if tc != 0u64 {
+                ctx_destroy_raw(ctx_addr)
+                ctx_code_unpublish_raw(code_base, code_mapped)
+                let trap = TrapCode.from_int(tc.wrapping_as(Int)) ?? TrapCode.Unreachable
+                return Err(WasmError.trap_err(trap, -1, f"native start trap: {trap.name()}"))
+            }
+        }
+        Ok((meta, code_base, code_mapped, ctx_addr, uses_pinned))
+    }
+
+    // Extended unmanaged native instantiation for `libwasmvm` ABI v101:
+    // Supports host function imports (`host_yield_fn`, `host_tbl_ptr`) and universal multi-value
+    // C-ABI wrappers (`CompiledCabiNative.func_wrap_offsets`) across Tier-1 ARM64 & Tier-2 Kova!
+    pub fn instantiate_cabi_raw(
+        vm ValidatedModule,
+        wasm_bytes Bytes,
+        tier_mode Int,
+        host_yield_fn USize,
+        host_tbl_ptr USize,
+    ) Result[(CompiledCabiNative, CodePtr, Int, CtxAddr, Bool), WasmError] {
+        discard check_native_module_eligibility(vm)?
+        let raw = vm.raw()
+        if raw.num_imported_mems > 0 || raw.num_imported_tables > 0 || raw.num_imported_globals > 0 {
+            return Err(WasmError.native_unavailable("native C-ABI JIT supports function imports only"))
+        }
+
+        let arch = host_arch()
+        let n_imps = vm.num_imported_funcs()
+        let try_t2 = tier_mode == 2 || (tier_mode == 0 && should_auto_tier2(vm, arch))
+        var uses_pinned = false
+        var use_local_table_idx = false
+        let (meta, pub_code_init) = if try_t2 {
+            match compile_module_kova_tier2_cabi(vm, 4) {
+                Ok((m2, c2)) => {
+                    uses_pinned = true
+                    (m2, c2)
+                }
+                Err(e2) => {
+                    if tier_mode == 2 { return Err(e2) }
+                    if arch == 1 {
+                        compile_module_arm64_cabi(vm)?
+                    } else if arch == 2 && n_imps == 0 {
+                        use_local_table_idx = true
+                        let (ml, cl) = compile_module_amd64(vm)?
+                        (cabi_native_from_legacy(ml, 0), cl)
+                    } else {
+                        return Err(e2)
+                    }
+                }
+            }
+        } else if arch == 1 {
+            match compile_module_arm64_cabi(vm) {
+                Ok(v) => v
+                Err(e1) => {
+                    if n_imps > 0 { return Err(e1) }
+                    use_local_table_idx = true
+                    let (ml, cl) = compile_module_arm64_ex(vm, false)?
+                    (cabi_native_from_legacy(ml, 0), cl)
+                }
+            }
+        } else if arch == 2 && n_imps == 0 {
+            use_local_table_idx = true
+            let (ml, cl) = compile_module_amd64(vm)?
+            (cabi_native_from_legacy(ml, 0), cl)
+        } else {
+            return Err(WasmError.native_unavailable("native C-ABI JIT unavailable for target/imports"))
+        }
+
+        var pub_code = pub_code_init
+        let csz = pub_code.byte_size()
+        let src_addr = RtAddr.from_ptr(pub_code.base_addr().raw())
+        if csz <= 0 || src_addr.is_null() {
+            pub_code.unpublish()
+            return Err(WasmError.native_unavailable("empty published code buffer"))
+        }
+        let code_raw = src_addr.read_to_bytes(0, csz)
+        pub_code.unpublish()
+
+        let (code_base, code_mapped) = ctx_code_publish_raw(code_raw)
+        if code_base.is_null() {
+            return Err(WasmError.native_unavailable("raw W^X code publication failed"))
+        }
+
+        let has_mem = raw.memories.len() > 0
+        let page_bytes = if has_mem { raw.memories[0].limits.page_bytes() } else { 65536 }
+        let mem_bytes = if has_mem { raw.memories[0].limits.min * page_bytes } else { 0 }
+        let mem_max_bytes = if has_mem {
+            if raw.memories[0].limits.has_max {
+                raw.memories[0].limits.max * page_bytes
+            } else {
+                65536 * page_bytes
+            }
+        } else {
+            0
+        }
+        var need_gc = false
+        var ti = 0
+        while ti < raw.types.len() {
+            if raw.types[ti].comp_kind.match(.Struct | .Array) {
+                need_gc = true
+                break
+            }
+            ti += 1
+        }
+
+        let num_globals = raw.globals.len()
+        var ctx = match NativeCtx.new_ex(mem_bytes, mem_max_bytes, page_bytes, num_globals, need_gc) {
+            Ok(c) => c
+            Err(e) => {
+                ctx_code_unpublish_raw(code_base, code_mapped)
+                return Err(e)
+            }
+        }
+
+        if n_imps > 0 {
+            if !ctx_ensure_vstack_raw(ctx.raw_addr()) {
+                ctx.close()
+                ctx_code_unpublish_raw(code_base, code_mapped)
+                return Err(WasmError.resource_limit("failed to allocate vstack for host imports"))
+            }
+            ctx_set_host_dispatch_raw(ctx.raw_addr(), host_yield_fn, host_tbl_ptr)
+        }
+
+        if let Err(e) = init_native_globals(vm, ctx) {
+            ctx.close()
+            ctx_code_unpublish_raw(code_base, code_mapped)
+            return Err(e)
+        }
+        var _ts List[Int] = []
+        var _tc List[Int] = []
+        var _tid List[Int] = []
+        if let Err(e) = init_native_table0_ex(
+            vm, use_local_table_idx, meta.func_internal_offsets, meta.supported, use_local_table_idx,
+            compute_canon_type_ids(vm), code_base, ctx, false, _ts, _tc, _tid
+        ) {
+            ctx.close()
+            ctx_code_unpublish_raw(code_base, code_mapped)
+            return Err(e)
+        }
+        if let Err(e) = init_native_active_data_plain(vm, wasm_bytes, mem_bytes, ctx) {
+            ctx.close()
+            ctx_code_unpublish_raw(code_base, code_mapped)
+            return Err(e)
+        }
+
+        let ctx_addr = ctx.into_raw_addr()
+        if raw.has_start {
+            let sf = raw.start_func.raw()
+            let sf_off = if sf >= 0 && sf < meta.func_wrap_offsets.len() && meta.func_wrap_offsets[sf] >= 0 {
+                meta.func_wrap_offsets[sf]
+            } else if sf >= 0 && sf < meta.func_entry_offsets.len() && meta.func_entry_offsets[sf] >= 0 {
+                meta.func_entry_offsets[sf]
+            } else {
+                -1
+            }
+            if sf_off < 0 {
+                ctx_destroy_raw(ctx_addr)
+                ctx_code_unpublish_raw(code_base, code_mapped)
+                return Err(WasmError.native_unavailable("start function not compiled for native backend"))
+            }
+            ctx_clear_trap_raw(ctx_addr)
+            discard ctx_call2_raw(code_base.offset_by(sf_off), 0u64, 0u64, ctx_addr, uses_pinned)
             let tc = ctx_get_trap_raw(ctx_addr)
             if tc != 0u64 {
                 ctx_destroy_raw(ctx_addr)
