@@ -1,0 +1,467 @@
+// Pure-Taut Kova Tier-2 C-ABI Module Compiler (`compiler/codegen/kova_tier2_cabi.taut`).
+// Compiles validated WebAssembly modules (including host function imports) into a single
+// Kova Tier-2 -O3 native executable with:
+//   - Zero-relocation host-import bridges (`0..num_imported_funcs-1`, 0..N params & results)
+//   - Direct fast-path entries for `(<=2 int params) -> (<=1 int result)` functions
+//   - Universal C-ABI val wrappers `(args_bits*, rets_bits*) -> 0` for arbitrary `i32`/`i64`/`f32`/`f64`
+//     multi-arg and multi-result calls on ARM64 and x86-64 with zero per-call heap allocations.
+
+import std.collections
+import taut_kit.kova_sdk as ksdk
+import wasmvm.wasm.{WasmError, ValKind, ValType, FuncIdx}
+import wasmvm.core.module.{
+    ValidatedModule,
+    OP_END, OP_CALL, OP_RETURN_CALL, OP_CALL_INDIRECT, OP_RETURN_CALL_INDIRECT,
+    OP_CALL_REF, OP_RETURN_CALL_REF, OP_GLOBAL_GET, OP_GLOBAL_SET,
+    OP_I32_LOAD, OP_I64_STORE32, OP_MEMORY_SIZE, OP_MEMORY_GROW, OP_MEMORY_COPY, OP_MEMORY_FILL,
+    OP_TABLE_GET, OP_TABLE_SET, OP_TABLE_SIZE, OP_TABLE_GROW, OP_TABLE_FILL, OP_TABLE_COPY, OP_TABLE_INIT,
+    OP_ARRAY_NEW_FIXED, OP_BASE_FB, OP_BASE_FD,
+}
+import wasmvm.platform.native.{WritableCodeBuf, PublishedCode, kova_tier2_available, kova_host_target_id, kova_tier2_compile_kbc}
+
+/// Compiled native module layout for the embeddable `libwasmvm` C-ABI (`0..total_fns-1`).
+pub record CompiledCabiNative {
+    pub func_entry_offsets List[Int]
+    pub func_wrap_offsets List[Int]
+    pub func_internal_offsets List[Int]
+    pub supported List[Bool]
+    pub code_bytes Int
+}
+
+pure fn cabi_is_scalar_valkind(k ValKind) Bool {
+    k.match(.I32 | .I64 | .F32 | .F64)
+}
+
+pure fn cabi_is_int_valkind(k ValKind) Bool {
+    k.match(.I32 | .I64)
+}
+
+pure fn cabi_sig_is_scalar(params List[ValType], results List[ValType]) Bool {
+    var i = 0
+    while i < params.len() {
+        if !cabi_is_scalar_valkind(params[i].kind) { return false }
+        i += 1
+    }
+    var j = 0
+    while j < results.len() {
+        if !cabi_is_scalar_valkind(results[j].kind) { return false }
+        j += 1
+    }
+    true
+}
+
+pure fn cabi_sig_is_fast_int2(params List[ValType], results List[ValType]) Bool {
+    if params.len() > 2 || results.len() > 1 { return false }
+    var i = 0
+    while i < params.len() {
+        if !cabi_is_int_valkind(params[i].kind) { return false }
+        i += 1
+    }
+    if results.len() == 1 && !cabi_is_int_valkind(results[0].kind) { return false }
+    true
+}
+
+pure fn cabi_exported_func_mask(vm ValidatedModule, total_fns Int) List[Bool] {
+    var mask = List.filled(total_fns, total_fns <= 64)
+    if total_fns <= 64 { return mask }
+    let exports = vm.exports()
+    var i = 0
+    while i < exports.len() {
+        let ex = exports[i]
+        if ex.kind.match(.Func) && ex.index >= 0 && ex.index < total_fns {
+            mask[ex.index] = true
+        }
+        i += 1
+    }
+    let raw = vm.raw()
+    if raw.has_start {
+        let sf = raw.start_func.raw()
+        if sf >= 0 && sf < total_fns { mask[sf] = true }
+    }
+    mask
+}
+
+// Host-import bridge supporting 0..N params and 0..M results (fitting target register ABI).
+pure fn build_cabi_import_bridge_fb(imp_idx Int, ptys List[Int], rtys List[Int]) ksdk.KbcBuilder {
+    var fb = ksdk.KbcBuilder.new(f"imp_{imp_idx}", ptys, rtys)
+    let ctx = fb.emit_pinned_get(0, ksdk.K_TY_PTR)
+    let vbase = k2_load_ctx_inv(fb, ctx, 152, ksdk.K_TY_PTR)
+    var i = 0
+    while i < ptys.len() {
+        let p_i = fb.param_vid(i)
+        let pv = k2_emit_val_to_u64_bits(fb, p_i, ptys[i])
+        let vp = fb.ptr_add_off(vbase, i * 8)
+        fb.store_ty(vp, pv, 8)
+        i += 1
+    }
+    let vsp = fb.ptr_add_off(vbase, ptys.len() * 8)
+    let yfn = k2_load_ctx_inv(fb, ctx, 184, ksdk.K_TY_PTR)
+    let c_imp = fb.const_int(ksdk.K_TY_I64, imp_idx.wrapping_as(UInt64))
+    let c_na = fb.const_int(ksdk.K_TY_I64, ptys.len().as(UInt64))
+    let c_nr = fb.const_int(ksdk.K_TY_I64, rtys.len().as(UInt64))
+    discard fb.emit_call_ind(yfn, ksdk.K_TY_PTR, [ctx, c_imp, c_na, c_nr, vsp])
+    let m0_new = fb.load_ty(ctx, ksdk.K_TY_PTR, 8)
+    fb.emit_pinned_set(1, m0_new)
+    if rtys.len() == 0 {
+        fb.emit_ret_void()
+    } else if rtys.len() == 1 {
+        let raw_r = fb.load_ty(vbase, ksdk.K_TY_I64, 8)
+        let rv = k2_emit_u64_bits_to_val(fb, raw_r, rtys[0])
+        fb.emit_ret1(rv)
+    } else {
+        var rvs List[Int] = []
+        var ri = 0
+        while ri < rtys.len() {
+            let rp = fb.ptr_add_off(vbase, ri * 8)
+            let raw_r = fb.load_ty(rp, ksdk.K_TY_I64, 8)
+            rvs.push(k2_emit_u64_bits_to_val(fb, raw_r, rtys[ri]))
+            ri += 1
+        }
+        fb.emit_ret_vals(rvs)
+    }
+    fb
+}
+
+// Universal C-ABI entry trampoline `(args_bits_ptr: ptr, rets_bits_ptr: ptr) -> i64` calling `fidx`.
+pure fn build_cabi_val_wrapper_fb(fidx Int, ptys List[Int], rtys List[Int]) ksdk.KbcBuilder {
+    var fb = ksdk.KbcBuilder.new(f"cabi_w_{fidx}", [ksdk.K_TY_PTR, ksdk.K_TY_PTR], [ksdk.K_TY_I64])
+    let args_ptr = fb.param_vid(0)
+    let rets_ptr = fb.param_vid(1)
+    var cargs List[Int] = []
+    var i = 0
+    while i < ptys.len() {
+        let ap = fb.ptr_add_off(args_ptr, i * 8)
+        let raw_a = fb.load_ty(ap, ksdk.K_TY_I64, 8)
+        cargs.push(k2_emit_u64_bits_to_val(fb, raw_a, ptys[i]))
+        i += 1
+    }
+    let rty0 = if rtys.len() > 0 { rtys[0] } else { ksdk.K_TY_VOID }
+    let rv = fb.emit_call(fidx, rty0, cargs)
+    let rvals = k2_emit_call_ret_vals(fb, rv, rtys)
+    var j = 0
+    while j < rtys.len() {
+        let bits_j = k2_emit_val_to_u64_bits(fb, rvals[j].vid, rtys[j])
+        let rp = fb.ptr_add_off(rets_ptr, j * 8)
+        fb.store_ty(rp, bits_j, 8)
+        j += 1
+    }
+    let z = fb.const_int(ksdk.K_TY_I64, 0u64)
+    fb.emit_ret1(z)
+    fb
+}
+
+pure fn k2_cabi_scan_globals(
+    vm ValidatedModule,
+    allow_v128 Bool,
+) Result[(List[Int], List[Bool], List[Bool], List[Int]), WasmError] {
+    let raw = vm.raw()
+    var glob_tys List[Int] = []
+    var glob_muts List[Bool] = []
+    var glob_nonnull List[Bool] = []
+    var glob_arr_lens List[Int] = []
+    var gi = 0
+    while gi < raw.globals.len() {
+        let gd = raw.globals[gi]
+        let gt = gd.ty
+        if k2_global_is_funcref_unsupported(vm, gi) {
+            return Err(WasmError.native_unavailable("funcref global unsupported in Tier-2"))
+        }
+        let kt = wasm_valkind_to_kir(gt.val_ty.kind, allow_v128, true)
+        if kt < 0 { return Err(WasmError.native_unavailable("unsupported global type")) }
+        glob_tys.push(kt)
+        glob_muts.push(gt.mutable)
+        glob_nonnull.push(gt.val_ty.kind.match(.Ref) && !gt.val_ty.ref_ty.nullable)
+        var static_len = -1
+        if !gt.mutable && gd.init_expr.len() >= 2 {
+            let last_i = gd.init_expr.len() - 1
+            if gd.init_expr[last_i].op == OP_END && gd.init_expr[last_i - 1].op == OP_ARRAY_NEW_FIXED {
+                let cnt = gd.init_expr[last_i - 1].imm_b.as(Int)
+                if cnt >= 0 { static_len = cnt }
+            }
+        }
+        glob_arr_lens.push(static_len)
+        gi += 1
+    }
+    Ok((glob_tys, glob_muts, glob_nonnull, glob_arr_lens))
+}
+
+pure fn k2_cabi_scan_inline_leaves(
+    vm ValidatedModule,
+    n_imps Int,
+    total_fns Int,
+    all_param_tys List[List[Int]],
+    all_ret_tys List[List[Int]],
+) (Bool, List[Bool], List[Bool], List[Bool]) {
+    let funcs = vm.funcs()
+    let n_defs = funcs.len()
+    var table_is_const = true
+    var call_counts = List.filled(total_fns, 0)
+    var cf = 0
+    while cf < n_defs {
+        let fcode = funcs[cf].body.code
+        var cc = 0
+        while cc < fcode.len() {
+            let op = fcode[cc].op
+            if op.match(OP_TABLE_SET | OP_TABLE_GROW | OP_TABLE_FILL | OP_TABLE_COPY | OP_TABLE_INIT) {
+                table_is_const = false
+            }
+            if op == OP_CALL || op == OP_RETURN_CALL {
+                let cal = fcode[cc].imm_a.as(Int)
+                if cal >= 0 && cal < total_fns {
+                    call_counts[cal] = call_counts[cal] + 1
+                }
+            }
+            cc += 1
+        }
+        cf += 1
+    }
+    var inline_leaf_ok = List.filled(total_fns, false)
+    var leaf_has_mem = List.filled(total_fns, false)
+    var leaf_has_ctx = List.filled(total_fns, false)
+    var lf = 0
+    while lf < n_defs {
+        let fidx_l = n_imps + lf
+        let vf_l = funcs[lf]
+        let fcode = vf_l.body.code
+        let nloc_l = all_param_tys[fidx_l].len() + vf_l.body.local_types.len()
+        if call_counts[fidx_l] >= 1 && call_counts[fidx_l] <= 2 && fcode.len() <= 512 && nloc_l <= 32 {
+            var clean = true
+            var l_mem = false
+            var l_ctx = false
+            for _, pt in all_param_tys[fidx_l] { if pt == ksdk.K_TY_V128 { clean = false } }
+            for _, rt in all_ret_tys[fidx_l] { if rt == ksdk.K_TY_V128 { clean = false } }
+            for _, lt in vf_l.body.local_types { if lt.kind.match(.V128) { clean = false } }
+            var lc = 0
+            while clean && lc < fcode.len() {
+                let lop = fcode[lc].op
+                if lop.match(
+                    OP_CALL | OP_RETURN_CALL | OP_CALL_INDIRECT | OP_RETURN_CALL_INDIRECT
+                    | OP_CALL_REF | OP_RETURN_CALL_REF | OP_GLOBAL_GET | OP_GLOBAL_SET
+                    | OP_MEMORY_GROW | OP_MEMORY_COPY | OP_MEMORY_FILL
+                    | OP_TABLE_SET | OP_TABLE_GROW | OP_TABLE_FILL | OP_TABLE_COPY | OP_TABLE_INIT
+                ) || (lop.as(Int)) >= (OP_BASE_FD.as(Int)) {
+                    clean = false
+                    break
+                }
+                if lop >= OP_I32_LOAD && lop <= OP_I64_STORE32 {
+                    l_mem = true
+                } else if lop.match(OP_MEMORY_SIZE | OP_TABLE_GET | OP_TABLE_SIZE)
+                    || (lop.as(Int)) >= (OP_BASE_FB.as(Int)) {
+                    l_ctx = true
+                }
+                lc += 1
+            }
+            if clean {
+                inline_leaf_ok[fidx_l] = true
+                leaf_has_mem[fidx_l] = l_mem
+                leaf_has_ctx[fidx_l] = l_ctx
+            }
+        }
+        lf += 1
+    }
+    (table_is_const, inline_leaf_ok, leaf_has_mem, leaf_has_ctx)
+}
+
+pure fn build_wasm_module_kbc_cabi(
+    vm ValidatedModule,
+    target_id Int,
+) Result[(Bytes, List[Int], Int), WasmError] {
+    let raw = vm.raw()
+    let funcs = vm.funcs()
+    if raw.memories.len() > 1 || raw.num_imported_mems > 0 || raw.num_imported_tables > 0
+        || raw.num_imported_globals > 0 {
+        return Err(WasmError.native_unavailable("Kova Tier-2 requires <= 1 defined memory and only function imports"))
+    }
+    if raw.memories.len() == 1 {
+        let ml = raw.memories[0].limits
+        if ml.is_memory64 || ml.is_shared || ml.page_size_log2 != 16 {
+            return Err(WasmError.native_unavailable("Kova Tier-2 requires standard 64KiB Wasm32 memory"))
+        }
+    }
+    if raw.tables.len() > 1 {
+        return Err(WasmError.native_unavailable("Kova Tier-2 supports <= 1 table"))
+    }
+
+    let is_aarch64 = k2_target_is_aarch64(target_id)
+    let allow_v128 = k2_target_supports_v128(target_id)
+    let canon_ids = compute_canon_type_ids(vm)
+    let n_imps = raw.num_imported_funcs
+    let n_defs = funcs.len()
+    let total_fns = n_imps + n_defs
+
+    var all_param_tys List[List[Int]] = []
+    var all_ret_tys List[List[Int]] = []
+    var want_wrap = cabi_exported_func_mask(vm, total_fns)
+    var fi = 0
+    while fi < total_fns {
+        let tidx = vm.func_type_index(FuncIdx.from(fi)).raw()
+        if tidx < 0 || tidx >= raw.types.len() {
+            return Err(WasmError.native_unavailable("invalid func type index"))
+        }
+        let ft = raw.types[tidx].func_ty
+        let is_imp = fi < n_imps
+        let fn_v128 = !is_imp && allow_v128
+        let fn_ref = !is_imp
+        let pt = match wasm_tys_to_kir(ft.params, fn_v128, fn_ref) {
+            Some(v) => v
+            None => return Err(WasmError.native_unavailable("unsupported param type"))
+        }
+        let rt = match wasm_tys_to_kir(ft.results, fn_v128, fn_ref) {
+            Some(v) => v
+            None => return Err(WasmError.native_unavailable("unsupported ret type"))
+        }
+        if !k2_rets_fit_target_abi(rt, target_id) {
+            return Err(WasmError.native_unavailable("multi-value return unsupported in Tier-2"))
+        }
+        if want_wrap[fi] && !cabi_sig_is_scalar(ft.params, ft.results) {
+            want_wrap[fi] = false
+        }
+        all_param_tys.push(pt)
+        all_ret_tys.push(rt)
+        fi += 1
+    }
+
+    let (glob_tys, glob_muts, glob_nonnull, glob_arr_lens) = k2_cabi_scan_globals(vm, allow_v128)?
+    let (table_is_const, inline_leaf_ok, leaf_has_mem, leaf_has_ctx) = k2_cabi_scan_inline_leaves(
+        vm, n_imps, total_fns, all_param_tys, all_ret_tys
+    )
+
+    var modb = ksdk.KbcModuleBuilder.new("wasm_t2_cabi").with_pinned_regs(2)
+    var ii = 0
+    while ii < n_imps {
+        discard modb.add_func(build_cabi_import_bridge_fb(ii, all_param_tys[ii], all_ret_tys[ii]))
+        ii += 1
+    }
+
+    var split_flags List[Bool] = []
+    var split_m0 List[Bool] = []
+    var split_ctx List[Bool] = []
+    var ssa_scans List[FuncSsaScan] = []
+    var split_needs_trap = false
+    var pi_s = 0
+    while pi_s < n_defs {
+        let fidx_s = n_imps + pi_s
+        let vf_s = funcs[pi_s]
+        let nloc_s = all_param_tys[fidx_s].len() + vf_s.body.local_types.len()
+        let ssa_s = scan_func_ssa_info(vf_s.body.code, nloc_s, glob_muts)
+        let (do_split, need_m0, need_ctx) = k2_scan_split_elig(
+            vf_s.body.code, fidx_s, all_param_tys[fidx_s], ssa_s.gslots.len(),
+            ssa_s.has_loop, ssa_s.has_mem_grow, ssa_s.has_ctx_op,
+            ssa_s.has_mem_op, ssa_s.has_wasm_call,
+            inline_leaf_ok, leaf_has_mem, leaf_has_ctx
+        )
+        split_flags.push(do_split)
+        split_m0.push(need_m0)
+        split_ctx.push(need_ctx)
+        ssa_scans.push(ssa_s)
+        if do_split && k2_code_may_emit_trap(vf_s.body.code) { split_needs_trap = true }
+        pi_s += 1
+    }
+
+    let trap_fn_idx = if split_needs_trap { total_fns } else { -1 }
+    let split_base_idx = if split_needs_trap { total_fns + 1 } else { total_fns }
+    var split_bodies List[ksdk.KbcBuilder] = []
+    var di = 0
+    while di < n_defs {
+        let fidx_d = n_imps + di
+        if split_flags[di] {
+            let body_idx = split_base_idx + split_bodies.len()
+            let wrap_fb = build_pinned_tailcall_wrapper_fb(
+                f"f{fidx_d}", all_param_tys[fidx_d], all_ret_tys[fidx_d], body_idx, split_m0[di], split_ctx[di]
+            )
+            discard modb.add_func(wrap_fb)
+            let body_fb = lower_wasm_func_to_kbc(
+                vm, di, target_id, canon_ids, all_param_tys, all_ret_tys, glob_tys, glob_muts,
+                glob_nonnull, glob_arr_lens, table_is_const, inline_leaf_ok, is_aarch64, allow_v128,
+                f"f{fidx_d}_body", trap_fn_idx, split_m0[di], split_ctx[di], true, ssa_scans[di]
+            )?
+            split_bodies.push(body_fb)
+        } else {
+            let fb = lower_wasm_func_to_kbc(
+                vm, di, target_id, canon_ids, all_param_tys, all_ret_tys, glob_tys, glob_muts,
+                glob_nonnull, glob_arr_lens, table_is_const, inline_leaf_ok, is_aarch64, allow_v128,
+                f"f{fidx_d}", -1, false, false, false, ssa_scans[di]
+            )?
+            discard modb.add_func(fb)
+        }
+        di += 1
+    }
+
+    if split_needs_trap {
+        discard modb.add_func(build_wasm_trap_helper_fb())
+    }
+    var sbi = 0
+    while sbi < split_bodies.len() {
+        discard modb.add_func(split_bodies[sbi])
+        sbi += 1
+    }
+
+    var wrap_kbc_idx = List.filled(total_fns, -1)
+    var cur_kbc = split_base_idx + split_bodies.len()
+    var wi = 0
+    while wi < total_fns {
+        if want_wrap[wi] {
+            discard modb.add_func(build_cabi_val_wrapper_fb(wi, all_param_tys[wi], all_ret_tys[wi]))
+            wrap_kbc_idx[wi] = cur_kbc
+            cur_kbc += 1
+        }
+        wi += 1
+    }
+
+    let kbc = match modb.encode() {
+        Ok(b) => b
+        Err(msg) => return Err(WasmError.native_unavailable(msg))
+    }
+    Ok((kbc, wrap_kbc_idx, cur_kbc))
+}
+
+/// Compiles a validated module (with optional host imports) via Kova Tier-2 Optimizing JIT for C-ABI.
+pub fn compile_module_kova_tier2_cabi(
+    vm ValidatedModule,
+    opt_level Int,
+) Result[(CompiledCabiNative, PublishedCode), WasmError] {
+    if !kova_tier2_available() {
+        return Err(WasmError.native_unavailable("libkova Tier-2 JIT unavailable"))
+    }
+    let tid = kova_host_target_id()
+    if tid <= 0 {
+        return Err(WasmError.native_unavailable("unsupported host target for Kova Tier-2"))
+    }
+    let eff_opt = effective_tier2_opt_level(vm, opt_level)
+    let (kbc, wrap_kbc_idx, total_kbc_fns) = build_wasm_module_kbc_cabi(vm, tid)?
+    let compiled = kova_tier2_compile_kbc(kbc, tid, eff_opt)?
+    let total_fns = vm.num_imported_funcs() + vm.func_count()
+    if compiled.funcs.len() != total_kbc_fns || total_fns > total_kbc_fns {
+        return Err(WasmError.native_unavailable("KJIT C-ABI function count mismatch"))
+    }
+    let code_sz = compiled.code.len()
+    let pub_code = WritableCodeBuf.from_bytes(compiled.code).seal_and_publish()?
+
+    let mod_types = vm.types()
+    var entry_offs List[Int] = []
+    var wrap_offs List[Int] = []
+    var internal_offs List[Int] = []
+    var supported List[Bool] = []
+    var fi = 0
+    while fi < total_fns {
+        let f_off = compiled.funcs[fi].code_off
+        internal_offs.push(f_off)
+        let tidx = vm.func_type_index(FuncIdx.from(fi)).raw()
+        let ft = mod_types[tidx].func_ty
+        let fast_ok = cabi_sig_is_fast_int2(ft.params, ft.results)
+        supported.push(fast_ok)
+        entry_offs.push(if fast_ok { f_off } else { -1 })
+        let wki = wrap_kbc_idx[fi]
+        wrap_offs.push(if wki >= 0 && wki < compiled.funcs.len() { compiled.funcs[wki].code_off } else { -1 })
+        fi += 1
+    }
+
+    let meta = CompiledCabiNative {
+        func_entry_offsets = entry_offs,
+        func_wrap_offsets = wrap_offs,
+        func_internal_offsets = internal_offs,
+        supported = supported,
+        code_bytes = code_sz,
+    }
+    Ok((meta, pub_code))
+}

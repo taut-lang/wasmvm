@@ -1,0 +1,602 @@
+// Exported Linear Memory Read/Write C-ABI & Unmanaged Persistent Interpreter State (`vm/cabi_memory.taut`).
+// Implements `wasmvm_memory_size`, `wasmvm_memory_read`, `wasmvm_memory_write` with:
+//   - Overflow-proof 64-bit unsigned bounds checking (`off_u64 > mem_u64 || len_u64 > mem_u64 - off_u64`)
+//   - Zero-copy O(1) direct `ctx->mem0_base` access for native JIT instances
+//   - Persistent unmanaged `@ffi.repr(C)` memory/global/table state for Interpreter instances
+//     (zero retained Taut RC objects -> `live == 0`, full mutation coherence across calls).
+
+import std.collections
+import std.ffi
+import wasmvm.wasm.{TrapCode, CtxAddr}
+import wasmvm.core.module.{ValidatedModule}
+import wasmvm.engine.state.{Instance}
+import wasmvm.platform.native.{RtAddr, rt_cstr_eq_len, ctx_mem0_base_raw, native_mem_len}
+
+@ffi.repr(C)
+record CabiInterpMem {
+    data_ptr MutPtr[UInt8]
+    byte_len Int64
+}
+
+const CABI_IMEM_OFF_DATA_PTR Int = 0
+const CABI_IMEM_OFF_BYTE_LEN Int = 8
+
+@ffi.repr(C)
+record CabiInterpGlobal {
+    lo UInt64
+    hi UInt64
+}
+
+const CABI_IGLOB_OFF_LO Int = 0
+const CABI_IGLOB_OFF_HI Int = 8
+
+@ffi.repr(C)
+record CabiInterpTable {
+    elems_ptr MutPtr[UInt64]
+    elem_len Int64
+}
+
+const CABI_ITBL_OFF_ELEMS_PTR Int = 0
+const CABI_ITBL_OFF_ELEM_LEN Int = 8
+
+@ffi.repr(C)
+record CabiInterpState {
+    mem_count Int32
+    glob_count Int32
+    table_count Int32
+    pad0 Int32
+    mems_ptr MutPtr[CabiInterpMem]
+    globs_ptr MutPtr[CabiInterpGlobal]
+    tables_ptr MutPtr[CabiInterpTable]
+}
+
+// @allow(prefer_ffi_repr_enum: CabiInterpState @ffi.repr(C) byte offsets verified against CabiInterpState.type.offset_of)
+const CABI_IST_OFF_MEM_COUNT Int = 0
+const CABI_IST_OFF_GLOB_COUNT Int = 4
+const CABI_IST_OFF_TABLE_COUNT Int = 8
+const CABI_IST_OFF_PAD0 Int = 12
+const CABI_IST_OFF_MEMS_PTR Int = 16
+const CABI_IST_OFF_GLOBS_PTR Int = 24
+const CABI_IST_OFF_TABLES_PTR Int = 32
+
+// =========================================================================
+// Exported Memory Table Construction & Lookup
+// =========================================================================
+
+fn cabi_build_mem_exports(vm ValidatedModule) (MutPtr[CabiExportEntry], Int32) {
+    let exports = vm.exports()
+    var cnt = 0
+    var i = 0
+    while i < exports.len() {
+        if exports[i].kind.match(.Memory) { cnt += 1 }
+        i += 1
+    }
+    if cnt == 0 { return (MutPtr.null(), 0i32) }
+    let esz = CabiExportEntry.type.size
+    let arr = cabi_malloc_bytes(cnt * esz).as(MutPtr[CabiExportEntry])
+    let arr_a = RtAddr.from_usize(arr.as(USize))
+    if arr_a.is_null() { return (MutPtr.null(), 0i32) }
+    var wi = 0
+    i = 0
+    while i < exports.len() && wi < cnt
+        invariant wi >= 0
+    {
+        if exports[i].kind.match(.Memory) {
+            let (nbuf, nlen) = RtAddr.c_alloc_copy_cstr(exports[i].name)
+            let slot = arr_a.offset(wi * esz)
+            if !slot.is_null() {
+                slot.write_usize_at(CABI_EXP_OFF_NAME_PTR, nbuf.as(USize))
+                slot.write_i32_at(CABI_EXP_OFF_NAME_LEN, nlen.wrapping_as(Int32))
+                slot.write_i32_at(CABI_EXP_OFF_FUNC_IDX, exports[i].index.wrapping_as(Int32))
+            }
+            wi += 1
+        }
+        i += 1
+    }
+    (arr, wi.wrapping_as(Int32))
+}
+
+fn cabi_lookup_mem_export(ip_a RtAddr, name_cstr Ptr[UInt8]) Option[Int] {
+    if ip_a.is_null() || name_cstr.is_null() { return None }
+    let n = ip_a.read_i32_at(CABI_INST_OFF_MEM_EXPORTS_LEN).as(Int)
+    let exp_a = RtAddr.from_usize(ip_a.read_usize_at(CABI_INST_OFF_MEM_EXPORTS_PTR))
+    if exp_a.is_null() || n <= 0 { return None }
+    let esz = CabiExportEntry.type.size
+    var i = 0
+    while i < n
+        invariant i >= 0
+    {
+        let slot = exp_a.offset(i * esz)
+        if !slot.is_null() {
+            let np = slot.read_usize_at(CABI_EXP_OFF_NAME_PTR).as(Ptr[UInt8])
+            let nl = slot.read_i32_at(CABI_EXP_OFF_NAME_LEN).as(Int)
+            if rt_cstr_eq_len(name_cstr, np, nl) {
+                return Some(slot.read_i32_at(CABI_EXP_OFF_FUNC_IDX).as(Int))
+            }
+        }
+        i += 1
+    }
+    None
+}
+
+// =========================================================================
+// Unmanaged Persistent Interpreter State (Snapshot / Sync / Free)
+// =========================================================================
+
+fn cabi_interp_state_free(st MutPtr[CabiInterpState]) {
+    let st_a = RtAddr.from_usize(st.as(USize))
+    if st_a.is_null() { return }
+    let mc = st_a.read_i32_at(CABI_IST_OFF_MEM_COUNT).as(Int)
+    let mems_a = RtAddr.from_usize(st_a.read_usize_at(CABI_IST_OFF_MEMS_PTR))
+    if !mems_a.is_null() {
+        let msz = CabiInterpMem.type.size
+        var mi = 0
+        while mi < mc
+            invariant mi >= 0
+        {
+            let mslot = mems_a.offset(mi * msz)
+            if !mslot.is_null() {
+                cabi_free_raw(mslot.read_usize_at(CABI_IMEM_OFF_DATA_PTR).as(MutPtr[CVoid]))
+            }
+            mi += 1
+        }
+        cabi_free_raw(mems_a.as_mut_ptr())
+    }
+    cabi_free_raw(st_a.read_usize_at(CABI_IST_OFF_GLOBS_PTR).as(MutPtr[CVoid]))
+    let tc = st_a.read_i32_at(CABI_IST_OFF_TABLE_COUNT).as(Int)
+    let tbls_a = RtAddr.from_usize(st_a.read_usize_at(CABI_IST_OFF_TABLES_PTR))
+    if !tbls_a.is_null() {
+        let tsz = CabiInterpTable.type.size
+        var ti = 0
+        while ti < tc
+            invariant ti >= 0
+        {
+            let tslot = tbls_a.offset(ti * tsz)
+            if !tslot.is_null() {
+                cabi_free_raw(tslot.read_usize_at(CABI_ITBL_OFF_ELEMS_PTR).as(MutPtr[CVoid]))
+            }
+            ti += 1
+        }
+        cabi_free_raw(tbls_a.as_mut_ptr())
+    }
+    cabi_free_raw(st.as(MutPtr[CVoid]))
+}
+
+fn cabi_interp_state_create(inst Instance) Option[MutPtr[CabiInterpState]] {
+    let st = cabi_malloc_bytes(CabiInterpState.type.size).as(MutPtr[CabiInterpState])
+    let st_a = RtAddr.from_usize(st.as(USize))
+    if st_a.is_null() { return None }
+    let mc = inst.memories.len()
+    let gc = inst.globals.len()
+    let tc = inst.tables.len()
+    st_a.write_i32_at(CABI_IST_OFF_MEM_COUNT, mc.wrapping_as(Int32))
+    st_a.write_i32_at(CABI_IST_OFF_GLOB_COUNT, gc.wrapping_as(Int32))
+    st_a.write_i32_at(CABI_IST_OFF_TABLE_COUNT, tc.wrapping_as(Int32))
+    st_a.write_i32_at(CABI_IST_OFF_PAD0, 0i32)
+    st_a.write_usize_at(CABI_IST_OFF_MEMS_PTR, 0usize)
+    st_a.write_usize_at(CABI_IST_OFF_GLOBS_PTR, 0usize)
+    st_a.write_usize_at(CABI_IST_OFF_TABLES_PTR, 0usize)
+
+    if mc > 0 {
+        let msz = CabiInterpMem.type.size
+        let mems_a = RtAddr.c_alloc(mc * msz)
+        if mems_a.is_null() {
+            cabi_interp_state_free(st)
+            return None
+        }
+        var mi = 0
+        while mi < mc
+            invariant mi >= 0 && mi <= mc
+        {
+            let mslot = mems_a.offset(mi * msz)
+            let d = inst.memories[mi].data
+            let (dp, dlen) = RtAddr.c_alloc_copy_bytes(d)
+            if d.len() > 0 && dp.is_null() {
+                while mi < mc {
+                    let rem = mems_a.offset(mi * msz)
+                    if !rem.is_null() {
+                        rem.write_usize_at(CABI_IMEM_OFF_DATA_PTR, 0usize)
+                        rem.write_i64_at(CABI_IMEM_OFF_BYTE_LEN, 0)
+                    }
+                    mi += 1
+                }
+                st_a.write_usize_at(CABI_IST_OFF_MEMS_PTR, mems_a.as_usize())
+                cabi_interp_state_free(st)
+                return None
+            }
+            if !mslot.is_null() {
+                mslot.write_usize_at(CABI_IMEM_OFF_DATA_PTR, dp.as(USize))
+                mslot.write_i64_at(CABI_IMEM_OFF_BYTE_LEN, dlen.wrapping_as(Int))
+            }
+            mi += 1
+        }
+        st_a.write_usize_at(CABI_IST_OFF_MEMS_PTR, mems_a.as_usize())
+    }
+
+    if gc > 0 {
+        let gsz = CabiInterpGlobal.type.size
+        let globs_a = RtAddr.c_alloc(gc * gsz)
+        if globs_a.is_null() {
+            cabi_interp_state_free(st)
+            return None
+        }
+        var gi = 0
+        while gi < gc
+            invariant gi >= 0 && gi <= gc
+        {
+            let gslot = globs_a.offset(gi * gsz)
+            if !gslot.is_null() {
+                gslot.write_u64_at(CABI_IGLOB_OFF_LO, inst.globals[gi].lo)
+                gslot.write_u64_at(CABI_IGLOB_OFF_HI, inst.globals[gi].hi)
+            }
+            gi += 1
+        }
+        st_a.write_usize_at(CABI_IST_OFF_GLOBS_PTR, globs_a.as_usize())
+    }
+
+    if tc > 0 {
+        let tsz = CabiInterpTable.type.size
+        let tbls_a = RtAddr.c_alloc(tc * tsz)
+        if tbls_a.is_null() {
+            cabi_interp_state_free(st)
+            return None
+        }
+        var ti = 0
+        while ti < tc
+            invariant ti >= 0 && ti <= tc
+        {
+            let tslot = tbls_a.offset(ti * tsz)
+            let elems = inst.tables[ti].elems
+            let elen = if elems.len() > 1048576 { 1048576 } else { elems.len() }
+            let eb = if elen > 0 { RtAddr.c_alloc(elen * 8) } else { RtAddr.null() }
+            if !eb.is_null() {
+                var ei = 0
+                while ei < elen
+                    invariant ei >= 0 && ei <= elen && ei <= 1048576
+                {
+                    eb.write_u64_at(ei << 3, elems[ei])
+                    ei += 1
+                }
+            }
+            if !tslot.is_null() {
+                tslot.write_usize_at(CABI_ITBL_OFF_ELEMS_PTR, eb.as_usize())
+                tslot.write_i64_at(CABI_ITBL_OFF_ELEM_LEN, if eb.is_null() { 0 } else { elen })
+            }
+            ti += 1
+        }
+        st_a.write_usize_at(CABI_IST_OFF_TABLES_PTR, tbls_a.as_usize())
+    }
+
+    Some(st)
+}
+
+fn cabi_interp_sync_mems_in(inout inst Instance, st MutPtr[CabiInterpState]) {
+    let st_a = RtAddr.from_usize(st.as(USize))
+    if st_a.is_null() { return }
+    let mc = st_a.read_i32_at(CABI_IST_OFF_MEM_COUNT).as(Int)
+    let mems_a = RtAddr.from_usize(st_a.read_usize_at(CABI_IST_OFF_MEMS_PTR))
+    if mems_a.is_null() { return }
+    let msz = CabiInterpMem.type.size
+    var mi = 0
+    while mi < mc && mi < inst.memories.len()
+        invariant mi >= 0
+    {
+        let mslot = mems_a.offset(mi * msz)
+        if !mslot.is_null() {
+            let dp = RtAddr.from_usize(mslot.read_usize_at(CABI_IMEM_OFF_DATA_PTR))
+            let blen = mslot.read_i64_at(CABI_IMEM_OFF_BYTE_LEN)
+            if blen == 0 {
+                inst.memories[mi].data = Bytes.new(0)
+            } else if blen > 0 && !dp.is_null() {
+                inst.memories[mi].data = dp.read_to_bytes(0, blen)
+            }
+        }
+        mi += 1
+    }
+}
+
+fn cabi_interp_sync_mems_out(inst Instance, st MutPtr[CabiInterpState]) {
+    let st_a = RtAddr.from_usize(st.as(USize))
+    if st_a.is_null() { return }
+    let mc = st_a.read_i32_at(CABI_IST_OFF_MEM_COUNT).as(Int)
+    let mems_a = RtAddr.from_usize(st_a.read_usize_at(CABI_IST_OFF_MEMS_PTR))
+    if mems_a.is_null() { return }
+    let msz = CabiInterpMem.type.size
+    var mi = 0
+    while mi < mc && mi < inst.memories.len()
+        invariant mi >= 0
+    {
+        let mslot = mems_a.offset(mi * msz)
+        if !mslot.is_null() {
+            let d = inst.memories[mi].data
+            let new_len = d.len()
+            let cur_len = mslot.read_i64_at(CABI_IMEM_OFF_BYTE_LEN)
+            var dp = RtAddr.from_usize(mslot.read_usize_at(CABI_IMEM_OFF_DATA_PTR))
+            if new_len != cur_len {
+                dp.c_free()
+                let (np, nlen) = RtAddr.c_alloc_copy_bytes(d)
+                mslot.write_usize_at(CABI_IMEM_OFF_DATA_PTR, np.as(USize))
+                mslot.write_i64_at(CABI_IMEM_OFF_BYTE_LEN, nlen.wrapping_as(Int))
+            } else if new_len > 0 && !dp.is_null() {
+                dp.copy_from_bytes(0, d, 0, new_len)
+            }
+        }
+        mi += 1
+    }
+}
+
+fn cabi_interp_state_sync_in(inout inst Instance, st MutPtr[CabiInterpState]) {
+    let st_a = RtAddr.from_usize(st.as(USize))
+    if st_a.is_null() { return }
+    cabi_interp_sync_mems_in(inst, st)
+    let gc = st_a.read_i32_at(CABI_IST_OFF_GLOB_COUNT).as(Int)
+    let globs_a = RtAddr.from_usize(st_a.read_usize_at(CABI_IST_OFF_GLOBS_PTR))
+    if !globs_a.is_null() {
+        let gsz = CabiInterpGlobal.type.size
+        var gi = 0
+        while gi < gc && gi < inst.globals.len()
+            invariant gi >= 0
+        {
+            let gslot = globs_a.offset(gi * gsz)
+            if !gslot.is_null() {
+                inst.globals[gi].lo = gslot.read_u64_at(CABI_IGLOB_OFF_LO)
+                inst.globals[gi].hi = gslot.read_u64_at(CABI_IGLOB_OFF_HI)
+            }
+            gi += 1
+        }
+    }
+    let tc = st_a.read_i32_at(CABI_IST_OFF_TABLE_COUNT).as(Int)
+    let tbls_a = RtAddr.from_usize(st_a.read_usize_at(CABI_IST_OFF_TABLES_PTR))
+    if !tbls_a.is_null() {
+        let tsz = CabiInterpTable.type.size
+        var ti = 0
+        while ti < tc && ti < inst.tables.len()
+            invariant ti >= 0
+        {
+            let tslot = tbls_a.offset(ti * tsz)
+            if !tslot.is_null() {
+                let eb = RtAddr.from_usize(tslot.read_usize_at(CABI_ITBL_OFF_ELEMS_PTR))
+                let elen_raw = tslot.read_i64_at(CABI_ITBL_OFF_ELEM_LEN)
+                let elen = if elen_raw > 1048576 { 1048576 } else { elen_raw }
+                if elen >= 0 {
+                    var xs List[UInt64] = []
+                    var ei = 0
+                    while ei < elen && !eb.is_null()
+                        invariant ei >= 0 && ei <= elen && ei <= 1048576
+                    {
+                        xs.push(eb.read_u64_at(ei << 3))
+                        ei += 1
+                    }
+                    inst.tables[ti].elems = xs
+                }
+            }
+            ti += 1
+        }
+    }
+}
+
+fn cabi_interp_state_sync_out(inst Instance, st MutPtr[CabiInterpState]) {
+    let st_a = RtAddr.from_usize(st.as(USize))
+    if st_a.is_null() { return }
+    cabi_interp_sync_mems_out(inst, st)
+    let gc = st_a.read_i32_at(CABI_IST_OFF_GLOB_COUNT).as(Int)
+    let globs_a = RtAddr.from_usize(st_a.read_usize_at(CABI_IST_OFF_GLOBS_PTR))
+    if !globs_a.is_null() {
+        let gsz = CabiInterpGlobal.type.size
+        var gi = 0
+        while gi < gc && gi < inst.globals.len()
+            invariant gi >= 0
+        {
+            let gslot = globs_a.offset(gi * gsz)
+            if !gslot.is_null() {
+                gslot.write_u64_at(CABI_IGLOB_OFF_LO, inst.globals[gi].lo)
+                gslot.write_u64_at(CABI_IGLOB_OFF_HI, inst.globals[gi].hi)
+            }
+            gi += 1
+        }
+    }
+    let tc = st_a.read_i32_at(CABI_IST_OFF_TABLE_COUNT).as(Int)
+    let tbls_a = RtAddr.from_usize(st_a.read_usize_at(CABI_IST_OFF_TABLES_PTR))
+    if !tbls_a.is_null() {
+        let tsz = CabiInterpTable.type.size
+        var ti = 0
+        while ti < tc && ti < inst.tables.len()
+            invariant ti >= 0
+        {
+            let tslot = tbls_a.offset(ti * tsz)
+            if !tslot.is_null() {
+                let elems = inst.tables[ti].elems
+                let new_n = if elems.len() > 1048576 { 1048576 } else { elems.len() }
+                let cur_n = tslot.read_i64_at(CABI_ITBL_OFF_ELEM_LEN)
+                var eb = RtAddr.from_usize(tslot.read_usize_at(CABI_ITBL_OFF_ELEMS_PTR))
+                if new_n != cur_n {
+                    eb.c_free()
+                    eb = if new_n > 0 { RtAddr.c_alloc(new_n * 8) } else { RtAddr.null() }
+                    tslot.write_usize_at(CABI_ITBL_OFF_ELEMS_PTR, eb.as_usize())
+                    tslot.write_i64_at(CABI_ITBL_OFF_ELEM_LEN, if eb.is_null() { 0 } else { new_n })
+                }
+                if !eb.is_null() {
+                    var ei = 0
+                    while ei < new_n
+                        invariant ei >= 0 && ei <= new_n && ei <= 1048576
+                    {
+                        eb.write_u64_at(ei << 3, elems[ei])
+                        ei += 1
+                    }
+                }
+            }
+            ti += 1
+        }
+    }
+}
+
+// =========================================================================
+// Resolve Live `(base_addr, byte_len)` for an Exported Memory
+// =========================================================================
+
+fn cabi_resolve_exported_mem_slice(ip_a RtAddr, name_cstr Ptr[UInt8]) Result[(RtAddr, Int), Int32] {
+    if ip_a.is_null() {
+        cabi_set_err("wasmvm: invalid instance handle", TrapCode.None)
+        return Err(WasmvmStatus.InvalidHandle.tag())
+    }
+    let mem_idx = match cabi_lookup_mem_export(ip_a, name_cstr) {
+        Some(idx) => idx
+        None => {
+            cabi_set_err("wasmvm: exported memory not found", TrapCode.None)
+            return Err(WasmvmStatus.NotFound.tag())
+        }
+    }
+    let use_native = ip_a.read_i32_at(CABI_INST_OFF_USE_NATIVE)
+    if use_native != 0i32 {
+        if mem_idx != 0 {
+            cabi_set_err("wasmvm: memory index out of bounds on native instance", TrapCode.None)
+            return Err(WasmvmStatus.NotFound.tag())
+        }
+        let ctx_addr = CtxAddr.from_usize(ip_a.read_usize_at(CABI_INST_OFF_CTX_RAW))
+        return Ok((ctx_mem0_base_raw(ctx_addr), native_mem_len(ctx_addr)))
+    }
+    let st_a = RtAddr.from_usize(ip_a.read_usize_at(CABI_INST_OFF_INTERP_STATE_PTR))
+    if st_a.is_null() {
+        cabi_set_err("wasmvm: missing interpreter state for memory access", TrapCode.None)
+        return Err(WasmvmStatus.NotFound.tag())
+    }
+    let mc = st_a.read_i32_at(CABI_IST_OFF_MEM_COUNT).as(Int)
+    let mems_a = RtAddr.from_usize(st_a.read_usize_at(CABI_IST_OFF_MEMS_PTR))
+    if mem_idx < 0 || mem_idx >= mc || mems_a.is_null() {
+        cabi_set_err("wasmvm: memory index out of bounds", TrapCode.None)
+        return Err(WasmvmStatus.NotFound.tag())
+    }
+    let mslot = mems_a.offset(mem_idx * CabiInterpMem.type.size)
+    if mslot.is_null() {
+        return Err(WasmvmStatus.NotFound.tag())
+    }
+    let base = RtAddr.from_usize(mslot.read_usize_at(CABI_IMEM_OFF_DATA_PTR))
+    let mlen = mslot.read_i64_at(CABI_IMEM_OFF_BYTE_LEN)
+    Ok((base, mlen))
+}
+
+pure fn cabi_mem_range_in_bounds(offset UInt32, byte_len USize, mem_bytes Int) Bool {
+    if mem_bytes < 0 { return false }
+    let off_u64 = offset.as(UInt64)
+    let len_u64 = byte_len.as(UInt64)
+    let mem_u64 = mem_bytes.as(UInt64)
+    off_u64 <= mem_u64 && len_u64 <= mem_u64 - off_u64
+}
+
+// =========================================================================
+// Exported C-ABI Memory Entry Points (`@ffi.export`, mirrored in `include/wasmvm.h`)
+// =========================================================================
+
+@ffi.export("wasmvm_memory_size")
+pub fn wasmvm_memory_size(inst_raw MutPtr[CVoid], name_cstr Ptr[UInt8], out_bytes MutPtr[USize]) Int32 {
+    let ih = InstanceHandle.from_raw(inst_raw)
+    if name_cstr.is_null() || out_bytes.is_null() {
+        cabi_set_err("wasmvm_memory_size: null export_name or out_bytes", TrapCode.None)
+        return WasmvmStatus.InvalidArg.tag()
+    }
+    let ip_a = match cabi_slot_lookup(ih.raw(), HandleKind.Instance) {
+        Some((_, p)) => RtAddr.from_usize(p.as(USize))
+        None => {
+            cabi_set_err("wasmvm_memory_size: invalid instance handle", TrapCode.None)
+            return WasmvmStatus.InvalidHandle.tag()
+        }
+    }
+    let (_, mlen) = match cabi_resolve_exported_mem_slice(ip_a, name_cstr) {
+        Ok(v) => v
+        Err(st) => return st
+    }
+    let out_a = RtAddr.from_usize(out_bytes.as(USize))
+    if !out_a.is_null() {
+        out_a.write_usize_at(0, if mlen > 0 { mlen.as(USize) } else { 0usize })
+    }
+    cabi_clear_err()
+    WasmvmStatus.Ok.tag()
+}
+
+@ffi.export("wasmvm_memory_read")
+pub fn wasmvm_memory_read(
+    inst_raw MutPtr[CVoid],
+    name_cstr Ptr[UInt8],
+    offset UInt32,
+    dst MutPtr[UInt8],
+    byte_len USize,
+) Int32 {
+    let ih = InstanceHandle.from_raw(inst_raw)
+    let len_u64 = byte_len.as(UInt64)
+    if name_cstr.is_null() || (len_u64 > 0u64 && dst.is_null()) {
+        cabi_set_err("wasmvm_memory_read: invalid argument", TrapCode.None)
+        return WasmvmStatus.InvalidArg.tag()
+    }
+    let ip_a = match cabi_slot_lookup(ih.raw(), HandleKind.Instance) {
+        Some((_, p)) => RtAddr.from_usize(p.as(USize))
+        None => {
+            cabi_set_err("wasmvm_memory_read: invalid instance handle", TrapCode.None)
+            return WasmvmStatus.InvalidHandle.tag()
+        }
+    }
+    let (base, mlen) = match cabi_resolve_exported_mem_slice(ip_a, name_cstr) {
+        Ok(v) => v
+        Err(st) => return st
+    }
+    if !cabi_mem_range_in_bounds(offset, byte_len, mlen) {
+        cabi_set_err("wasmvm_memory_read: out of bounds memory access", TrapCode.OutOfBoundsMemoryAccess)
+        return WasmvmStatus.OutOfBounds.tag()
+    }
+    if len_u64 > 0u64 {
+        if base.is_null() {
+            cabi_set_err("wasmvm_memory_read: unallocated linear memory", TrapCode.OutOfBoundsMemoryAccess)
+            return WasmvmStatus.OutOfBounds.tag()
+        }
+        let off_i = offset.as(Int)
+        let cnt_i = len_u64.wrapping_as(Int)
+        if off_i >= 0 && cnt_i > 0 {
+            base.copy_to_ptr(off_i, dst, cnt_i)
+        }
+    }
+    cabi_clear_err()
+    WasmvmStatus.Ok.tag()
+}
+
+@ffi.export("wasmvm_memory_write")
+pub fn wasmvm_memory_write(
+    inst_raw MutPtr[CVoid],
+    name_cstr Ptr[UInt8],
+    offset UInt32,
+    src Ptr[UInt8],
+    byte_len USize,
+) Int32 {
+    let ih = InstanceHandle.from_raw(inst_raw)
+    let len_u64 = byte_len.as(UInt64)
+    if name_cstr.is_null() || (len_u64 > 0u64 && src.is_null()) {
+        cabi_set_err("wasmvm_memory_write: invalid argument", TrapCode.None)
+        return WasmvmStatus.InvalidArg.tag()
+    }
+    let ip_a = match cabi_slot_lookup(ih.raw(), HandleKind.Instance) {
+        Some((_, p)) => RtAddr.from_usize(p.as(USize))
+        None => {
+            cabi_set_err("wasmvm_memory_write: invalid instance handle", TrapCode.None)
+            return WasmvmStatus.InvalidHandle.tag()
+        }
+    }
+    let (base, mlen) = match cabi_resolve_exported_mem_slice(ip_a, name_cstr) {
+        Ok(v) => v
+        Err(st) => return st
+    }
+    if !cabi_mem_range_in_bounds(offset, byte_len, mlen) {
+        cabi_set_err("wasmvm_memory_write: out of bounds memory access", TrapCode.OutOfBoundsMemoryAccess)
+        return WasmvmStatus.OutOfBounds.tag()
+    }
+    if len_u64 > 0u64 {
+        if base.is_null() {
+            cabi_set_err("wasmvm_memory_write: unallocated linear memory", TrapCode.OutOfBoundsMemoryAccess)
+            return WasmvmStatus.OutOfBounds.tag()
+        }
+        let off_i = offset.as(Int)
+        let cnt_i = len_u64.wrapping_as(Int)
+        if off_i >= 0 && cnt_i > 0 {
+            base.copy_from_ptr(off_i, src, cnt_i)
+        }
+    }
+    cabi_clear_err()
+    WasmvmStatus.Ok.tag()
+}

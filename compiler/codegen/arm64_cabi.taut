@@ -1,0 +1,274 @@
+// Pure-Taut ARM64 Tier-1 C-ABI Module Compiler (`compiler/codegen/arm64_cabi.taut`).
+// Compiles validated WebAssembly modules (including host function imports) into a sealed W^X
+// ARM64 executable with:
+//   - Host-import yield thunks (`0..num_imported_funcs-1`, 0..264 params & 0..257 results)
+//   - Unified `fiber_traps = true` unwind via `ctx->trap_yield_fn` (`in_nested_call = 1`)
+//   - Universal C-ABI val wrappers `(x0=args_bits*, x1=rets_bits*, x2=ctx) -> 0` for any scalar mix
+//   - Zero-overhead 2-int fast-path wrappers `(x0=a0, x1=a1, x2=ctx) -> x0`.
+
+import std.collections
+import wasmvm.wasm.{WasmError, FuncIdx}
+import wasmvm.core.module.{ValidatedModule}
+import wasmvm.platform.native.{WritableCodeBuf, PublishedCode}
+
+pure fn emit_arm64_cabi_val_wrapper(
+    inout buf WritableCodeBuf,
+    target_off Int,
+    np Int,
+    nr Int,
+) Result[Int, WasmError] {
+    while (buf.len() & 15) != 0 { buf.emit_u32_le(a64_nop()) }
+    let w_off = buf.len()
+    buf.emit_u32_le(a64_ldp_stp64(3, false, 29, 30, 31, -6)) // STP x29, x30, [sp, #-48]!
+    buf.emit_u32_le(a64_ldp_stp64(2, false, 19, 21, 31, 2))  // STP x19, x21, [sp, #16]
+    buf.emit_u32_le(a64_ldp_stp64(2, false, 22, 23, 31, 4))  // STP x22, x23, [sp, #32]
+    buf.emit_u32_le(a64_mov_reg(true, 21, 2))                // x21 = ctx
+    buf.emit_u32_le(a64_ldst_uimm(3, 1, 19, 21, 0))          // x19 = ctx->mem0_base
+    buf.emit_u32_le(a64_mov_reg(true, 22, 1))                // x22 = rets_bits_ptr
+    buf.emit_u32_le(a64_mov_reg(true, 23, 0))                // x23 = args_bits_ptr
+    if np > 8 {
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 17, 21, 14))     // x17 = ctx->scratch_buf ([x21, #112])
+        var k = 8
+        while k < np
+            invariant k >= 8
+        {
+            let si = k - 8
+            if si >= 256 || k >= 4096 {
+                return Err(WasmError.native_unavailable("ARM64 C-ABI wrapper param spill exceeds scratch_buf"))
+            }
+            buf.emit_u32_le(a64_ldst_uimm(3, 1, 14, 23, k))
+            buf.emit_u32_le(a64_ldst_uimm(3, 0, 14, 17, si))
+            k += 1
+        }
+    }
+    let reg_n = if np < 8 { np } else { 8 }
+    var rk = 0
+    while rk < reg_n {
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, rk & 31, 23, rk))
+        rk += 1
+    }
+    let bl_pos = buf.len()
+    let rel = (target_off - bl_pos) / 4
+    if rel < -33554432 || rel > 33554431 {
+        return Err(WasmError.native_unavailable("ARM64 C-ABI wrapper branch offset out of range"))
+    }
+    buf.emit_u32_le(a64_b(true, rel))
+    if nr >= 1 {
+        buf.emit_u32_le(a64_ldst_uimm(3, 0, 0, 22, 0))       // rets_bits[0] = x0
+    }
+    if nr >= 2 {
+        buf.emit_u32_le(a64_ldst_uimm(3, 1, 17, 21, 14))     // x17 = ctx->scratch_buf
+        var ri = 1
+        while ri < nr
+            invariant ri >= 1
+        {
+            let si = ri - 1
+            if si >= 256 || ri >= 4096 {
+                return Err(WasmError.native_unavailable("ARM64 C-ABI wrapper result spill exceeds scratch_buf"))
+            }
+            buf.emit_u32_le(a64_ldst_uimm(3, 1, 14, 17, si))
+            buf.emit_u32_le(a64_ldst_uimm(3, 0, 14, 22, ri))
+            ri += 1
+        }
+    }
+    buf.emit_u32_le(a64_movz(true, 0, 0, 0))                 // return 0
+    buf.emit_u32_le(a64_ldp_stp64(2, true, 22, 23, 31, 4))
+    buf.emit_u32_le(a64_ldp_stp64(2, true, 19, 21, 31, 2))
+    buf.emit_u32_le(a64_ldp_stp64(1, true, 29, 30, 31, 6))
+    buf.emit_u32_le(a64_ret())
+    Ok(w_off)
+}
+
+pure fn emit_arm64_cabi_fast2_wrapper(
+    inout buf WritableCodeBuf,
+    target_off Int,
+) Result[Int, WasmError] {
+    while (buf.len() & 15) != 0 { buf.emit_u32_le(a64_nop()) }
+    let e_off = buf.len()
+    buf.emit_u32_le(a64_ldp_stp64(3, false, 29, 30, 31, -4)) // STP x29, x30, [sp, #-32]!
+    buf.emit_u32_le(a64_ldp_stp64(2, false, 19, 21, 31, 2))  // STP x19, x21, [sp, #16]
+    buf.emit_u32_le(a64_mov_reg(true, 21, 2))                // x21 = ctx
+    buf.emit_u32_le(a64_ldst_uimm(3, 1, 19, 21, 0))          // x19 = ctx->mem0_base
+    let bl_pos = buf.len()
+    let rel = (target_off - bl_pos) / 4
+    if rel < -33554432 || rel > 33554431 {
+        return Err(WasmError.native_unavailable("ARM64 C-ABI fast2 wrapper branch offset out of range"))
+    }
+    buf.emit_u32_le(a64_b(true, rel))
+    buf.emit_u32_le(a64_ldp_stp64(2, true, 19, 21, 31, 2))
+    buf.emit_u32_le(a64_ldp_stp64(1, true, 29, 30, 31, 4))
+    buf.emit_u32_le(a64_ret())
+    Ok(e_off)
+}
+
+/// Compiles a validated module (with optional host imports) via ARM64 Tier-1 JIT for C-ABI.
+pub fn compile_module_arm64_cabi(vm ValidatedModule) Result[(CompiledCabiNative, PublishedCode), WasmError] {
+    let raw = vm.raw()
+    let n_imps = raw.num_imported_funcs
+    let nfuncs = vm.func_count()
+    let total_fns = n_imps + nfuncs
+    if raw.memories.len() + raw.num_imported_mems > 1
+        || raw.num_imported_mems > 0 || raw.num_imported_tables > 0 || raw.num_imported_globals > 0 {
+        return Err(WasmError.native_unavailable("ARM64 C-ABI JIT requires <= 1 defined memory and only func imports"))
+    }
+    if raw.memories.len() == 1 {
+        let mlim = raw.memories[0].limits
+        if mlim.is_memory64 || mlim.is_shared || mlim.page_size_log2 != 16 {
+            return Err(WasmError.native_unavailable("ARM64 C-ABI JIT requires standard 64KiB Wasm32 memory"))
+        }
+    }
+    if raw.tables.len() > 1 {
+        return Err(WasmError.native_unavailable("ARM64 C-ABI JIT supports <= 1 table"))
+    }
+
+    let canon_ids = compute_canon_type_ids(vm)
+    var buf = WritableCodeBuf.with_capacity(16384 + nfuncs * 512)
+    var func_offs List[Int] = []
+    var call_patches List[CallPatch] = []
+    let mem0_min_bytes = if raw.memories.len() > 0 {
+        raw.memories[0].limits.min * raw.memories[0].limits.page_bytes()
+    } else {
+        0
+    }
+
+    // 1. Emit host-import thunks `0..n_imps-1`
+    var imp_i = 0
+    while imp_i < n_imps {
+        while (buf.len() & 15) != 0 { buf.emit_u32_le(a64_nop()) }
+        func_offs.push(buf.len())
+        let tidx = vm.func_type_index(FuncIdx.from(imp_i)).raw()
+        let ft = raw.types[tidx].func_ty
+        let np = ft.params.len()
+        let nr = ft.results.len()
+        if np > 264 || nr > 257 {
+            buf.discard_buf()
+            return Err(WasmError.native_unavailable("ARM64 C-ABI import signature exceeds register+scratch limits"))
+        }
+        emit_wasi_import_thunk(buf, imp_i, np, nr)
+        imp_i += 1
+    }
+
+    // 2. Compile every defined function with unified register ABI & `fiber_traps = true`
+    var fi = 0
+    while fi < nfuncs {
+        while (buf.len() & 15) != 0 { buf.emit_u32_le(a64_nop()) }
+        match compile_func_arm64(
+            vm, fi, mem0_min_bytes, true, false, false, true, true, false,
+            canon_ids, buf, func_offs, call_patches
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                buf.discard_buf()
+                return Err(WasmError.native_unavailable(f"ARM64 C-ABI JIT unsupported opcode in func {fi}"))
+            }
+            Err(e) => {
+                buf.discard_buf()
+                return Err(e)
+            }
+        }
+        fi += 1
+    }
+
+    // 3. Patch direct `BL` / tail `B` calls across both import thunks and defined functions
+    var cpi = 0
+    while cpi < call_patches.len() {
+        let cp = call_patches[cpi]
+        let cf = cp.callee_fidx.raw()
+        if cf < 0 || cf >= func_offs.len() {
+            buf.discard_buf()
+            return Err(WasmError.native_unavailable("invalid call target in ARM64 C-ABI JIT"))
+        }
+        let rel = (func_offs[cf] - cp.patch_byte) / 4
+        if rel < -33554432 || rel > 33554431 {
+            buf.discard_buf()
+            return Err(WasmError.native_unavailable("ARM64 C-ABI JIT direct call offset out of range"))
+        }
+        buf.patch_u32_le(cp.patch_byte, a64_b(!cp.is_tail, rel))
+        cpi += 1
+    }
+
+    // 4. Emit universal val wrappers & 2-int fast-path wrappers
+    let want_wrap = cabi_exported_func_mask(vm, total_fns)
+    let mod_types = vm.types()
+    var entry_offs List[Int] = []
+    var wrap_offs List[Int] = []
+    var supported List[Bool] = []
+    var wi = 0
+    while wi < total_fns {
+        let tidx = vm.func_type_index(FuncIdx.from(wi)).raw()
+        let ft = mod_types[tidx].func_ty
+        let np = ft.params.len()
+        let nr = ft.results.len()
+        if want_wrap[wi] && cabi_sig_is_scalar(ft.params, ft.results) && np <= 264 && nr <= 257 {
+            match emit_arm64_cabi_val_wrapper(buf, func_offs[wi], np, nr) {
+                Ok(wo) => wrap_offs.push(wo)
+                Err(e) => {
+                    buf.discard_buf()
+                    return Err(e)
+                }
+            }
+        } else {
+            wrap_offs.push(-1)
+        }
+        if cabi_sig_is_fast_int2(ft.params, ft.results) {
+            match emit_arm64_cabi_fast2_wrapper(buf, func_offs[wi]) {
+                Ok(eo) => {
+                    entry_offs.push(eo)
+                    supported.push(true)
+                }
+                Err(e) => {
+                    buf.discard_buf()
+                    return Err(e)
+                }
+            }
+        } else {
+            entry_offs.push(-1)
+            supported.push(false)
+        }
+        wi += 1
+    }
+
+    let total_bytes = buf.len()
+    if total_bytes == 0 { buf.emit_u32_le(a64_ret()) }
+    let pub_code = buf.seal_and_publish()?
+    let meta = CompiledCabiNative {
+        func_entry_offsets = entry_offs,
+        func_wrap_offsets = wrap_offs,
+        func_internal_offsets = func_offs,
+        supported = supported,
+        code_bytes = total_bytes,
+    }
+    Ok((meta, pub_code))
+}
+
+/// Adapts a legacy 0-import `CompiledNativeModule` (e.g. AMD64 Tier-1) into `CompiledCabiNative`.
+pub pure fn cabi_native_from_legacy(meta CompiledNativeModule, num_imported Int) CompiledCabiNative {
+    var entry_offs List[Int] = []
+    var wrap_offs List[Int] = []
+    var internal_offs List[Int] = []
+    var supported List[Bool] = []
+    var ii = 0
+    while ii < num_imported {
+        entry_offs.push(-1)
+        wrap_offs.push(-1)
+        internal_offs.push(-1)
+        supported.push(false)
+        ii += 1
+    }
+    var di = 0
+    while di < meta.func_entry_offsets.len() {
+        let sup = di < meta.supported.len() && meta.supported[di]
+        entry_offs.push(if sup { meta.func_entry_offsets[di] } else { -1 })
+        wrap_offs.push(-1)
+        internal_offs.push(if di < meta.func_internal_offsets.len() { meta.func_internal_offsets[di] } else { -1 })
+        supported.push(sup)
+        di += 1
+    }
+    CompiledCabiNative {
+        func_entry_offsets = entry_offs,
+        func_wrap_offsets = wrap_offs,
+        func_internal_offsets = internal_offs,
+        supported = supported,
+        code_bytes = meta.code_bytes,
+    }
+}

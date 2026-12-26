@@ -1,0 +1,914 @@
+// Embeddable C-ABI v101 FTDD Test Suite (`vm/cabi_linker_memory_test.taut`):
+//   1. Multi-type (`i32`/`i64`/`f32`/`f64`) & multi-result `wasmvm_func_call_*_vals` across Interp/Tier-1/Tier-2
+//   2. Exported linear memory `wasmvm_memory_{size,read,write}` + `memory.grow` + `u32::MAX`/`usize::MAX` OOB guards
+//   3. Host import linker `wasmvm_linker_*` + `wasmvm_instance_new_with_linker` + lifetime decoupling + traps
+//   4. Explicit native-tier proof (`use_native`/`uses_pinned`), `(start)` host import calls, & multi-result imports.
+
+import std.collections
+import std.ffi
+import std.mem
+import std.testing
+import wasmvm.wasm.{TrapCode}
+import wasmvm.platform.native.{RtAddr, host_arch, kova_tier2_available}
+
+fn cabi_test_push_str(inout out Bytes, s Text) {
+    let b = s.to_bytes()
+    cabi_test_push_u32_leb(out, b.len())
+    var i = 0
+    while i < b.len() {
+        out.push(b[i])
+        i += 1
+    }
+}
+
+fn cabi_test_tiers() List[Int32] {
+    if kova_tier2_available() {
+        [-1i32, 1i32, 2i32]
+    } else {
+        [-1i32, 1i32]
+    }
+}
+
+// Module with:
+//   - func 0 `mix4(i32, i64, f32, f64) -> (i32, i64, f32, f64)`
+//   - func 1 `noop() -> ()` (increments mutable i32 global 0 to verify side effects)
+//   - func 2 `get_cnt() -> i32`
+fn cabi_test_multi_val_module() Bytes {
+    var m = cabi_test_wasm_header()
+    var tsec = Bytes.new(0)
+    tsec.push(3u8)
+    tsec.push(0x60u8); tsec.push(4u8); tsec.push(0x7Fu8); tsec.push(0x7Eu8); tsec.push(0x7Du8); tsec.push(0x7Cu8)
+    tsec.push(4u8); tsec.push(0x7Fu8); tsec.push(0x7Eu8); tsec.push(0x7Du8); tsec.push(0x7Cu8)
+    tsec.push(0x60u8); tsec.push(0u8); tsec.push(0u8)
+    tsec.push(0x60u8); tsec.push(0u8); tsec.push(1u8); tsec.push(0x7Fu8)
+    cabi_test_push_section(m, 1u8, tsec)
+
+    var fsec = Bytes.new(0)
+    fsec.push(3u8); fsec.push(0u8); fsec.push(1u8); fsec.push(2u8)
+    cabi_test_push_section(m, 3u8, fsec)
+
+    var gsec = Bytes.new(0)
+    gsec.push(1u8); gsec.push(0x7Fu8); gsec.push(1u8); gsec.push(0x41u8); gsec.push(0u8); gsec.push(0x0Bu8)
+    cabi_test_push_section(m, 6u8, gsec)
+
+    var esec = Bytes.new(0)
+    esec.push(3u8)
+    cabi_test_push_str(esec, "mix4"); esec.push(0u8); esec.push(0u8)
+    cabi_test_push_str(esec, "noop"); esec.push(0u8); esec.push(1u8)
+    cabi_test_push_str(esec, "get_cnt"); esec.push(0u8); esec.push(2u8)
+    cabi_test_push_section(m, 7u8, esec)
+
+    let b0 List[UInt8] = [
+        0x00u8,
+        0x20u8, 0x00u8, 0x41u8, 0x07u8, 0x6Au8,
+        0x20u8, 0x01u8, 0x42u8, 0x03u8, 0x7Eu8,
+        0x20u8, 0x02u8, 0x43u8, 0x00u8, 0x00u8, 0xA0u8, 0x3Fu8, 0x92u8,
+        0x20u8, 0x03u8, 0x44u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x40u8, 0xA2u8,
+        0x0Bu8,
+    ]
+    let b1 List[UInt8] = [
+        0x00u8, 0x23u8, 0x00u8, 0x41u8, 0x01u8, 0x6Au8, 0x24u8, 0x00u8, 0x0Bu8,
+    ]
+    let b2 List[UInt8] = [
+        0x00u8, 0x23u8, 0x00u8, 0x0Bu8,
+    ]
+    var csec = Bytes.new(0)
+    csec.push(3u8)
+    cabi_test_push_u32_leb(csec, b0.len())
+    for _, x in b0 { csec.push(x) }
+    cabi_test_push_u32_leb(csec, b1.len())
+    for _, x in b1 { csec.push(x) }
+    cabi_test_push_u32_leb(csec, b2.len())
+    for _, x in b2 { csec.push(x) }
+    cabi_test_push_section(m, 10u8, csec)
+    m
+}
+
+// Module with exported 1-page memory `"memory"` (max=4):
+//   - `sum_bytes(ptr: i32, n: i32) -> i32`
+//   - `write_magic(ptr: i32)` (writes 0xDEADBEEF LE at ptr)
+//   - `grow_one() -> i32` (grows memory by 1 page)
+fn cabi_test_memory_module() Bytes {
+    var m = cabi_test_wasm_header()
+    var tsec = Bytes.new(0)
+    tsec.push(3u8)
+    tsec.push(0x60u8); tsec.push(2u8); tsec.push(0x7Fu8); tsec.push(0x7Fu8); tsec.push(1u8); tsec.push(0x7Fu8)
+    tsec.push(0x60u8); tsec.push(1u8); tsec.push(0x7Fu8); tsec.push(0u8)
+    tsec.push(0x60u8); tsec.push(0u8); tsec.push(1u8); tsec.push(0x7Fu8)
+    cabi_test_push_section(m, 1u8, tsec)
+
+    var fsec = Bytes.new(0)
+    fsec.push(3u8); fsec.push(0u8); fsec.push(1u8); fsec.push(2u8)
+    cabi_test_push_section(m, 3u8, fsec)
+
+    var msec = Bytes.new(0)
+    msec.push(1u8); msec.push(1u8); msec.push(1u8); msec.push(4u8)
+    cabi_test_push_section(m, 5u8, msec)
+
+    var esec = Bytes.new(0)
+    esec.push(4u8)
+    cabi_test_push_str(esec, "memory"); esec.push(2u8); esec.push(0u8)
+    cabi_test_push_str(esec, "sum_bytes"); esec.push(0u8); esec.push(0u8)
+    cabi_test_push_str(esec, "write_magic"); esec.push(0u8); esec.push(1u8)
+    cabi_test_push_str(esec, "grow_one"); esec.push(0u8); esec.push(2u8)
+    cabi_test_push_section(m, 7u8, esec)
+
+    let b0 List[UInt8] = [
+        0x01u8, 0x02u8, 0x7Fu8,
+        0x02u8, 0x40u8,
+        0x03u8, 0x40u8,
+        0x20u8, 0x02u8, 0x20u8, 0x01u8, 0x4Fu8, 0x0Du8, 0x01u8,
+        0x20u8, 0x03u8,
+        0x20u8, 0x00u8, 0x20u8, 0x02u8, 0x6Au8, 0x2Du8, 0x00u8, 0x00u8,
+        0x6Au8, 0x21u8, 0x03u8,
+        0x20u8, 0x02u8, 0x41u8, 0x01u8, 0x6Au8, 0x21u8, 0x02u8,
+        0x0Cu8, 0x00u8,
+        0x0Bu8, 0x0Bu8,
+        0x20u8, 0x03u8,
+        0x0Bu8,
+    ]
+    let b1 List[UInt8] = [
+        0x00u8,
+        0x20u8, 0x00u8,
+        0x41u8, 0xEFu8, 0xFDu8, 0xB6u8, 0xF5u8, 0x7Du8,
+        0x36u8, 0x02u8, 0x00u8,
+        0x0Bu8,
+    ]
+    let b2 List[UInt8] = [
+        0x00u8, 0x41u8, 0x01u8, 0x40u8, 0x00u8, 0x0Bu8,
+    ]
+    var csec = Bytes.new(0)
+    csec.push(3u8)
+    cabi_test_push_u32_leb(csec, b0.len())
+    for _, x in b0 { csec.push(x) }
+    cabi_test_push_u32_leb(csec, b1.len())
+    for _, x in b1 { csec.push(x) }
+    cabi_test_push_u32_leb(csec, b2.len())
+    for _, x in b2 { csec.push(x) }
+    cabi_test_push_section(m, 10u8, csec)
+    m
+}
+
+// Module with 3 host function imports (`clock_ms`, `mix`, `maybe_trap`) + re-exported import.
+fn cabi_test_host_import_module() Bytes {
+    var m = cabi_test_wasm_header()
+    var tsec = Bytes.new(0)
+    tsec.push(4u8)
+    tsec.push(0x60u8); tsec.push(0u8); tsec.push(1u8); tsec.push(0x7Eu8)
+    tsec.push(0x60u8); tsec.push(2u8); tsec.push(0x7Fu8); tsec.push(0x7Cu8); tsec.push(1u8); tsec.push(0x7Cu8)
+    tsec.push(0x60u8); tsec.push(1u8); tsec.push(0x7Fu8); tsec.push(1u8); tsec.push(0x7Fu8)
+    tsec.push(0x60u8); tsec.push(2u8); tsec.push(0x7Fu8); tsec.push(0x7Cu8); tsec.push(2u8); tsec.push(0x7Eu8); tsec.push(0x7Cu8)
+    cabi_test_push_section(m, 1u8, tsec)
+
+    var isec = Bytes.new(0)
+    isec.push(3u8)
+    cabi_test_push_str(isec, "env"); cabi_test_push_str(isec, "clock_ms"); isec.push(0u8); isec.push(0u8)
+    cabi_test_push_str(isec, "env"); cabi_test_push_str(isec, "mix"); isec.push(0u8); isec.push(1u8)
+    cabi_test_push_str(isec, "env"); cabi_test_push_str(isec, "maybe_trap"); isec.push(0u8); isec.push(2u8)
+    cabi_test_push_section(m, 2u8, isec)
+
+    var fsec = Bytes.new(0)
+    fsec.push(2u8); fsec.push(3u8); fsec.push(2u8)
+    cabi_test_push_section(m, 3u8, fsec)
+
+    var esec = Bytes.new(0)
+    esec.push(3u8)
+    cabi_test_push_str(esec, "direct_clock"); esec.push(0u8); esec.push(0u8)
+    cabi_test_push_str(esec, "run_host"); esec.push(0u8); esec.push(3u8)
+    cabi_test_push_str(esec, "call_trap"); esec.push(0u8); esec.push(4u8)
+    cabi_test_push_section(m, 7u8, esec)
+
+    let b3 List[UInt8] = [
+        0x02u8, 0x01u8, 0x7Eu8, 0x01u8, 0x7Cu8,
+        0x10u8, 0x00u8, 0x21u8, 0x02u8,
+        0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x10u8, 0x01u8,
+        0x21u8, 0x03u8,
+        0x10u8, 0x00u8, 0x20u8, 0x02u8, 0x7Du8,
+        0x20u8, 0x03u8,
+        0x0Bu8,
+    ]
+    let b4 List[UInt8] = [
+        0x00u8, 0x20u8, 0x00u8, 0x10u8, 0x02u8, 0x0Bu8,
+    ]
+    var csec = Bytes.new(0)
+    csec.push(2u8)
+    cabi_test_push_u32_leb(csec, b3.len())
+    for _, x in b3 { csec.push(x) }
+    cabi_test_push_u32_leb(csec, b4.len())
+    for _, x in b4 { csec.push(x) }
+    cabi_test_push_section(m, 10u8, csec)
+    m
+}
+
+@mem.no_heap
+fn cabi_test_host_clock_cb(
+    ud MutPtr[CVoid],
+    _np Int32,
+    _pbits Ptr[UInt64],
+    nr Int32,
+    rbits MutPtr[UInt64],
+) Int32 {
+    let ud_a = RtAddr.from_usize(ud.as(USize))
+    let rb_a = RtAddr.from_usize(rbits.as(USize))
+    if ud_a.is_null() || nr != 1i32 || rb_a.is_null() { return WasmvmStatus.Trap.tag() }
+    let cur = ud_a.read_i64_at(0)
+    ud_a.write_i64_at(0, cur + 17)
+    rb_a.write_u64_at(0, cur.wrapping_as(UInt64))
+    0i32
+}
+
+@mem.no_heap
+fn cabi_test_host_mix_cb(
+    _ud MutPtr[CVoid],
+    np Int32,
+    pbits Ptr[UInt64],
+    nr Int32,
+    rbits MutPtr[UInt64],
+) Int32 {
+    let pb_a = RtAddr.from_usize(pbits.as(USize))
+    let rb_a = RtAddr.from_usize(rbits.as(USize))
+    if np != 2i32 || nr != 1i32 || pb_a.is_null() || rb_a.is_null() { return WasmvmStatus.Trap.tag() }
+    let xi = (pb_a.read_u64_at(0).wrapping_as(Int32)).as(Int)
+    let yf = Float.from_bits(pb_a.read_u64_at(8).wrapping_as(Int))
+    let out = yf * 2.0 + (xi.as(Float))
+    rb_a.write_u64_at(0, out.to_bits().wrapping_as(UInt64))
+    0i32
+}
+
+@mem.no_heap
+fn cabi_test_host_maybe_trap_cb(
+    _ud MutPtr[CVoid],
+    np Int32,
+    pbits Ptr[UInt64],
+    nr Int32,
+    rbits MutPtr[UInt64],
+) Int32 {
+    let pb_a = RtAddr.from_usize(pbits.as(USize))
+    let rb_a = RtAddr.from_usize(rbits.as(USize))
+    if np != 1i32 || nr != 1i32 || pb_a.is_null() || rb_a.is_null() { return WasmvmStatus.Trap.tag() }
+    let xi = pb_a.read_u64_at(0).wrapping_as(Int32)
+    if xi == -1i32 { return WasmvmStatus.Trap.tag() }
+    if xi == -2i32 { return TrapCode.IntegerDivideByZero.tag().as(Int32) }
+    rb_a.write_u64_at(0, ((xi + 1i32).wrapping_as(UInt32)).as(UInt64))
+    0i32
+}
+
+@test
+fn test_cabi_vals_multi_type_and_multi_result_parity() {
+    let wasm = cabi_test_multi_val_module()
+    let tiers = cabi_test_tiers()
+    for _, tier in tiers {
+        let eng = wasmvm_engine_new(tier)
+        assert !eng.is_null()
+        let mod_h = cabi_test_compile(eng, wasm)
+        assert !mod_h.is_null()
+        let inst = wasmvm_instance_new(mod_h)
+        assert !inst.is_null()
+
+        let f_mix = ffi.with_text_cstr("mix4", |p, _| wasmvm_func_lookup(inst, p))
+        let f_noop = ffi.with_text_cstr("noop", |p, _| wasmvm_func_lookup(inst, p))
+        let f_cnt = ffi.with_text_cstr("get_cnt", |p, _| wasmvm_func_lookup(inst, p))
+        assert f_mix == 0i32 && f_noop == 1i32 && f_cnt == 2i32
+
+        var ak = Bytes.new(0)
+        ak.push(CabiValTag.I32.tag()); ak.push(CabiValTag.I64.tag())
+        ak.push(CabiValTag.F32.tag()); ak.push(CabiValTag.F64.tag())
+        let f32_in = (2.5f32.to_bits()).wrapping_as(UInt32).as(UInt64)
+        let f64_in = (3.5.to_bits()).wrapping_as(UInt64)
+        let ab List[UInt64] = [35u64, 10000000000u64, f32_in, f64_in]
+        let ok_buf = RtAddr.c_alloc(4)
+        let ob_buf = RtAddr.c_alloc(32)
+        assert !ok_buf.is_null() && !ob_buf.is_null()
+        var out_n Int32 = -1i32
+        let out_n_ptr = MutPtr.of(out_n)
+        let rc = ffi.with_bytes_slice(ak, |kp, _| {
+                ffi.with_list_u64_slice(ab, |bp, _| {
+                        wasmvm_func_call_idx_vals(
+                            inst, f_mix, 4i32, kp, bp, 4i32,
+                            ok_buf.as_usize().as(MutPtr[UInt8]), ob_buf.as_usize().as(MutPtr[UInt64]), out_n_ptr
+                        )
+                })
+        })
+        assert rc == WasmvmStatus.Ok.tag()
+        assert out_n == 4i32
+        assert ok_buf.read_u8_at(0) == CabiValTag.I32.tag()
+        assert ok_buf.read_u8_at(1) == CabiValTag.I64.tag()
+        assert ok_buf.read_u8_at(2) == CabiValTag.F32.tag()
+        assert ok_buf.read_u8_at(3) == CabiValTag.F64.tag()
+        assert ob_buf.read_u64_at(0) == 42u64
+        assert ob_buf.read_u64_at(8) == 30000000000u64
+        assert ob_buf.read_u64_at(16) == (3.75f32.to_bits()).wrapping_as(UInt32).as(UInt64)
+        assert ob_buf.read_u64_at(24) == (8.75.to_bits()).wrapping_as(UInt64)
+
+        var void_n Int32 = 99i32
+        assert wasmvm_func_call_idx_vals(
+            inst, f_noop, 0i32, Ptr.null(), Ptr.null(), 0i32, MutPtr.null(), MutPtr.null(), MutPtr.of(void_n)
+        ) == WasmvmStatus.Ok.tag()
+        assert void_n == 0i32
+        assert wasmvm_func_call_idx_vals(
+            inst, f_noop, 0i32, Ptr.null(), Ptr.null(), 0i32, MutPtr.null(), MutPtr.null(), MutPtr.null()
+        ) == WasmvmStatus.Ok.tag()
+        var cnt_bits UInt64 = 0u64
+        var cnt_n Int32 = 0i32
+        assert wasmvm_func_call_idx_vals(
+            inst, f_cnt, 0i32, Ptr.null(), Ptr.null(), 1i32, MutPtr.null(), MutPtr.of(cnt_bits), MutPtr.of(cnt_n)
+        ) == WasmvmStatus.Ok.tag()
+        assert cnt_n == 1i32 && cnt_bits == 2u64
+
+        // Negative Control 1: `max_results < 4` -> `WASMVM_ERR_BUFFER_TOO_SMALL` and writes required arity 4
+        var req_n Int32 = 0i32
+        let req_n_ptr = MutPtr.of(req_n)
+        let rc_small = ffi.with_bytes_slice(ak, |kp, _| {
+                ffi.with_list_u64_slice(ab, |bp, _| {
+                        wasmvm_func_call_idx_vals(
+                            inst, f_mix, 4i32, kp, bp, 2i32,
+                            ok_buf.as_usize().as(MutPtr[UInt8]), ob_buf.as_usize().as(MutPtr[UInt64]), req_n_ptr
+                        )
+                })
+        })
+        assert rc_small == WasmvmStatus.BufferTooSmall.tag()
+        assert req_n == 4i32
+
+        // Negative Control 2: type mismatch -> `WASMVM_ERR_TYPE_MISMATCH`
+        var bad_ak = Bytes.new(0)
+        bad_ak.push(CabiValTag.I64.tag()); bad_ak.push(CabiValTag.I64.tag())
+        bad_ak.push(CabiValTag.F32.tag()); bad_ak.push(CabiValTag.F64.tag())
+        let rc_tm = ffi.with_bytes_slice(bad_ak, |kp, _| {
+                ffi.with_list_u64_slice(ab, |bp, _| {
+                        wasmvm_func_call_idx_vals(
+                            inst, f_mix, 4i32, kp, bp, 4i32,
+                            ok_buf.as_usize().as(MutPtr[UInt8]), ob_buf.as_usize().as(MutPtr[UInt64]), out_n_ptr
+                        )
+                })
+        })
+        assert rc_tm == WasmvmStatus.TypeMismatch.tag()
+
+        // Negative Control 3 & 4: NULL `out_bits` for non-void & unknown export
+        assert wasmvm_func_call_idx_vals(
+            inst, f_cnt, 0i32, Ptr.null(), Ptr.null(), 1i32, MutPtr.null(), MutPtr.null(), MutPtr.null()
+        ) == WasmvmStatus.InvalidArg.tag()
+        let rc_nf = ffi.with_text_cstr("no_such_export", |np, _| {
+                wasmvm_func_call_vals(
+                    inst,
+                    np,
+                    0i32,
+                    Ptr.null(),
+                    Ptr.null(),
+                    0i32,
+                    MutPtr.null(),
+                    MutPtr.null(),
+                    MutPtr.null()
+                )
+        })
+        assert rc_nf == WasmvmStatus.NotFound.tag()
+
+        ok_buf.c_free()
+        ob_buf.c_free()
+        wasmvm_instance_free(inst)
+        wasmvm_module_free(mod_h)
+        wasmvm_engine_free(eng)
+    }
+}
+
+@test
+fn test_cabi_memory_read_write_and_oob_guards() {
+    let wasm = cabi_test_memory_module()
+    let tiers = cabi_test_tiers()
+    for _, tier in tiers {
+        let eng = wasmvm_engine_new(tier)
+        assert !eng.is_null()
+        let mod_h = cabi_test_compile(eng, wasm)
+        assert !mod_h.is_null()
+        let inst = wasmvm_instance_new(mod_h)
+        assert !inst.is_null()
+
+        var mem_sz USize = 0usize
+        let sz_ptr = MutPtr.of(mem_sz)
+        assert ffi.with_text_cstr("memory", |np, _| wasmvm_memory_size(inst, np, sz_ptr)) == WasmvmStatus.Ok.tag()
+        assert mem_sz == 65536usize
+
+        var payload = Bytes.new(0)
+        var k = 1
+        while k <= 8 {
+            payload.push(k.as(UInt8))
+            k += 1
+        }
+        let rc_w = ffi.with_text_cstr("memory", |np, _| {
+                ffi.with_bytes_slice(payload, |sp, sn| {
+                        wasmvm_memory_write(inst, np, 1024u32, sp, if sn > 0 { sn.as(USize) } else { 0usize })
+                })
+        })
+        assert rc_w == WasmvmStatus.Ok.tag()
+
+        let rbuf = RtAddr.c_alloc(8)
+        assert !rbuf.is_null()
+        let rc_r = ffi.with_text_cstr("memory", |np, _| {
+                wasmvm_memory_read(inst, np, 1024u32, rbuf.as_usize().as(MutPtr[UInt8]), 8usize)
+        })
+        assert rc_r == WasmvmStatus.Ok.tag()
+        var ri = 0
+        while ri < 8 {
+            assert rbuf.read_u8_at(ri) == ((ri + 1).as(UInt8))
+            ri += 1
+        }
+        rbuf.c_free()
+
+        let sargs List[Int64] = [1024i64, 8i64]
+        var sres Int64 = 0i64
+        let sres_ptr = MutPtr.of(sres)
+        let rc_sum = ffi.with_text_cstr("sum_bytes", |np, _| {
+                ffi.with_list_i64_slice(sargs, |ap, _| wasmvm_func_call_i64(inst, np, 2i32, ap, sres_ptr))
+        })
+        assert rc_sum == WasmvmStatus.Ok.tag()
+        assert sres == 36i64
+
+        var woff Int64 = 2048i64
+        let woff_ptr = Ptr.of(woff)
+        assert ffi.with_text_cstr("write_magic", |np, _| {
+                wasmvm_func_call_i64(inst, np, 1i32, woff_ptr, MutPtr.null())
+        }) == WasmvmStatus.Ok.tag()
+        let mbuf = RtAddr.c_alloc(4)
+        assert !mbuf.is_null()
+        assert ffi.with_text_cstr("memory", |np, _| {
+                wasmvm_memory_read(inst, np, 2048u32, mbuf.as_usize().as(MutPtr[UInt8]), 4usize)
+        }) == WasmvmStatus.Ok.tag()
+        assert mbuf.read_u32_le_at(0) == 0xDEADBEEFu32
+        mbuf.c_free()
+
+        var old_p Int64 = -1i64
+        let old_p_ptr = MutPtr.of(old_p)
+        assert ffi.with_text_cstr("grow_one", |np, _| {
+                wasmvm_func_call_i64(inst, np, 0i32, Ptr.null(), old_p_ptr)
+        }) == WasmvmStatus.Ok.tag()
+        assert old_p == 1i64
+        assert ffi.with_text_cstr("memory", |np, _| wasmvm_memory_size(inst, np, sz_ptr)) == WasmvmStatus.Ok.tag()
+        assert mem_sz == 131072usize
+
+        let gbuf = RtAddr.c_alloc(4)
+        assert !gbuf.is_null()
+        gbuf.write_u32_le_at(0, 0xCAFEBABEu32)
+        assert ffi.with_text_cstr("memory", |np, _| {
+                wasmvm_memory_write(inst, np, 70000u32, gbuf.as_usize().as(Ptr[UInt8]), 4usize)
+        }) == WasmvmStatus.Ok.tag()
+        gbuf.write_u32_le_at(0, 0u32)
+        assert ffi.with_text_cstr("memory", |np, _| {
+                wasmvm_memory_read(inst, np, 70000u32, gbuf.as_usize().as(MutPtr[UInt8]), 4usize)
+        }) == WasmvmStatus.Ok.tag()
+        assert gbuf.read_u32_le_at(0) == 0xCAFEBABEu32
+
+        // Edge & adversarial `u32::MAX` / `usize::MAX` OOB wraparound guards
+        assert ffi.with_text_cstr(
+            "memory",
+            |np,
+            _| wasmvm_memory_read(inst, np, 131072u32, MutPtr.null(), 0usize)
+        ) == WasmvmStatus.Ok.tag()
+        assert ffi.with_text_cstr(
+            "memory",
+            |np,
+            _| wasmvm_memory_read(inst, np, 131072u32, gbuf.as_usize().as(MutPtr[UInt8]), 1usize)
+        ) == WasmvmStatus.OutOfBounds.tag()
+        assert ffi.with_text_cstr(
+            "memory",
+            |np,
+            _| wasmvm_memory_write(inst, np, 131070u32, gbuf.as_usize().as(Ptr[UInt8]), 4usize)
+        ) == WasmvmStatus.OutOfBounds.tag()
+        assert ffi.with_text_cstr(
+            "memory",
+            |np,
+            _| wasmvm_memory_read(inst, np, 0xFFFFFFFFu32, gbuf.as_usize().as(MutPtr[UInt8]), 1usize)
+        ) == WasmvmStatus.OutOfBounds.tag()
+        assert ffi.with_text_cstr(
+            "memory",
+            |np,
+            _| wasmvm_memory_write(inst, np, 0xFFFFFFFFu32, Ptr.null(), 0usize)
+        ) == WasmvmStatus.OutOfBounds.tag()
+        assert ffi.with_text_cstr(
+            "memory",
+            |np,
+            _| wasmvm_memory_read(inst, np, 16u32, gbuf.as_usize().as(MutPtr[UInt8]), 0xFFFFFFFFFFFFFFFFusize)
+        ) == WasmvmStatus.OutOfBounds.tag()
+        assert ffi.with_text_cstr(
+            "sum_bytes",
+            |np,
+            _| wasmvm_memory_size(inst, np, sz_ptr)
+        ) == WasmvmStatus.NotFound.tag()
+        assert ffi.with_text_cstr(
+            "missing_mem",
+            |np,
+            _| wasmvm_memory_size(inst, np, sz_ptr)
+        ) == WasmvmStatus.NotFound.tag()
+        assert ffi.with_text_cstr(
+            "memory",
+            |np,
+            _| wasmvm_memory_read(inst, np, 0u32, MutPtr.null(), 4usize)
+        ) == WasmvmStatus.InvalidArg.tag()
+        assert ffi.with_text_cstr(
+            "memory",
+            |np,
+            _| wasmvm_memory_size(mod_h, np, sz_ptr)
+        ) == WasmvmStatus.InvalidHandle.tag()
+
+        gbuf.c_free()
+        wasmvm_instance_free(inst)
+        assert ffi.with_text_cstr(
+            "memory",
+            |np,
+            _| wasmvm_memory_size(inst, np, sz_ptr)
+        ) == WasmvmStatus.InvalidHandle.tag()
+        wasmvm_module_free(mod_h)
+        wasmvm_engine_free(eng)
+    }
+}
+
+@test
+fn test_cabi_linker_host_imports_and_traps() {
+    let wasm = cabi_test_host_import_module()
+    let tiers = cabi_test_tiers()
+    let cb_clock = unsafe { c_fn_ptr(cabi_test_host_clock_cb).as(Ptr[CVoid]) }
+    let cb_mix = unsafe { c_fn_ptr(cabi_test_host_mix_cb).as(Ptr[CVoid]) }
+    let cb_trap = unsafe { c_fn_ptr(cabi_test_host_maybe_trap_cb).as(Ptr[CVoid]) }
+
+    for _, tier in tiers {
+        let eng = wasmvm_engine_new(tier)
+        assert !eng.is_null()
+        let mod_h = cabi_test_compile(eng, wasm)
+        assert !mod_h.is_null()
+
+        assert wasmvm_instance_new(mod_h).is_null()
+        assert wasmvm_linker_new(MutPtr.null()).is_null()
+        assert wasmvm_linker_new(mod_h).is_null()
+        assert wasmvm_instance_new_with_linker(mod_h, MutPtr.null()).is_null()
+        assert wasmvm_instance_new_with_linker(mod_h, eng).is_null()
+
+        let bad_lnk = wasmvm_linker_new(eng)
+        assert !bad_lnk.is_null()
+        assert wasmvm_instance_new_with_linker(mod_h, bad_lnk).is_null()
+        var bad_tag UInt8 = 99u8
+        let bad_tag_ptr = Ptr.of(bad_tag)
+        assert ffi.with_text_cstr("env", |mp, _| {
+                ffi.with_text_cstr("clock_ms", |fp, _| {
+                        wasmvm_linker_define_func(
+                            bad_lnk,
+                            mp,
+                            fp,
+                            0i32,
+                            Ptr.null(),
+                            1i32,
+                            bad_tag_ptr,
+                            cb_clock,
+                            MutPtr.null()
+                        )
+                })
+        }) == WasmvmStatus.InvalidArg.tag()
+        var wrong_rt UInt8 = CabiValTag.I32.tag()
+        let wrong_rt_ptr = Ptr.of(wrong_rt)
+        assert ffi.with_text_cstr("env", |mp, _| {
+                ffi.with_text_cstr("clock_ms", |fp, _| {
+                        wasmvm_linker_define_func(
+                            bad_lnk,
+                            mp,
+                            fp,
+                            0i32,
+                            Ptr.null(),
+                            1i32,
+                            wrong_rt_ptr,
+                            cb_clock,
+                            MutPtr.null()
+                        )
+                })
+        }) == WasmvmStatus.Ok.tag()
+        assert wasmvm_instance_new_with_linker(mod_h, bad_lnk).is_null()
+        wasmvm_linker_free(bad_lnk)
+        assert wasmvm_instance_new_with_linker(mod_h, bad_lnk).is_null()
+
+        let lnk = wasmvm_linker_new(eng)
+        assert !lnk.is_null()
+        let tick_box = RtAddr.c_alloc(8)
+        assert !tick_box.is_null()
+        tick_box.write_i64_at(0, 1000)
+
+        var k_i64 UInt8 = CabiValTag.I64.tag()
+        var k_f64 UInt8 = CabiValTag.F64.tag()
+        var k_i32 UInt8 = CabiValTag.I32.tag()
+        let k_i64_p = Ptr.of(k_i64)
+        let k_f64_p = Ptr.of(k_f64)
+        let k_i32_p = Ptr.of(k_i32)
+        var mix_pk = Bytes.new(0)
+        mix_pk.push(CabiValTag.I32.tag()); mix_pk.push(CabiValTag.F64.tag())
+
+        assert ffi.with_text_cstr("env", |mp, _| {
+                ffi.with_text_cstr("clock_ms", |fp, _| {
+                        wasmvm_linker_define_func(
+                            lnk,
+                            mp,
+                            fp,
+                            0i32,
+                            Ptr.null(),
+                            1i32,
+                            k_i64_p,
+                            cb_clock,
+                            tick_box.as_mut_ptr()
+                        )
+                })
+        }) == WasmvmStatus.Ok.tag()
+        assert ffi.with_text_cstr("env", |mp, _| {
+                ffi.with_text_cstr("mix", |fp, _| {
+                        ffi.with_bytes_slice(mix_pk, |pkp, _| {
+                                wasmvm_linker_define_func(lnk, mp, fp, 2i32, pkp, 1i32, k_f64_p, cb_mix, MutPtr.null())
+                        })
+                })
+        }) == WasmvmStatus.Ok.tag()
+        assert ffi.with_text_cstr("env", |mp, _| {
+                ffi.with_text_cstr("maybe_trap", |fp, _| {
+                        wasmvm_linker_define_func(lnk, mp, fp, 1i32, k_i32_p, 1i32, k_i32_p, cb_trap, MutPtr.null())
+                })
+        }) == WasmvmStatus.Ok.tag()
+
+        let inst = wasmvm_instance_new_with_linker(mod_h, lnk)
+        assert !inst.is_null()
+        wasmvm_linker_free(lnk)
+
+        let ab List[UInt64] = [5u64, 3.25.to_bits().wrapping_as(UInt64)]
+        let ob = RtAddr.c_alloc(16)
+        let ok = RtAddr.c_alloc(2)
+        assert !ob.is_null() && !ok.is_null()
+        var rn Int32 = 0i32
+        let rn_p = MutPtr.of(rn)
+        let rc_rh = ffi.with_text_cstr("run_host", |ep, _| {
+                ffi.with_bytes_slice(mix_pk, |kp, _| {
+                        ffi.with_list_u64_slice(ab, |bp, _| {
+                                wasmvm_func_call_vals(
+                                    inst, ep, 2i32, kp, bp, 2i32,
+                                    ok.as_usize().as(MutPtr[UInt8]), ob.as_usize().as(MutPtr[UInt64]), rn_p
+                                )
+                        })
+                })
+        })
+        assert rc_rh == WasmvmStatus.Ok.tag()
+        assert rn == 2i32
+        assert ok.read_u8_at(0) == CabiValTag.I64.tag()
+        assert ok.read_u8_at(1) == CabiValTag.F64.tag()
+        assert ob.read_u64_at(0) == 17u64
+        assert ob.read_u64_at(8) == 11.5.to_bits().wrapping_as(UInt64)
+        assert tick_box.read_i64_at(0) == 1034
+
+        var dc_out UInt64 = 0u64
+        let dc_p = MutPtr.of(dc_out)
+        assert ffi.with_text_cstr("direct_clock", |ep, _| {
+                wasmvm_func_call_vals(inst, ep, 0i32, Ptr.null(), Ptr.null(), 1i32, MutPtr.null(), dc_p, MutPtr.null())
+        }) == WasmvmStatus.Ok.tag()
+        assert dc_out == 1034u64
+
+        let f_ct = ffi.with_text_cstr("call_trap", |ep, _| wasmvm_func_lookup(inst, ep))
+        assert f_ct >= 0i32
+        var arg_ok Int64 = 10i64
+        var res_ct Int64 = 0i64
+        assert wasmvm_func_call_idx_i64(inst, f_ct, 1i32, Ptr.of(arg_ok), MutPtr.of(res_ct)) == WasmvmStatus.Ok.tag()
+        assert res_ct == 11i64
+
+        var arg_t1 Int64 = -1i64
+        assert wasmvm_func_call_idx_i64(inst, f_ct, 1i32, Ptr.of(arg_t1), MutPtr.of(res_ct)) == WasmvmStatus.Trap.tag()
+        assert wasmvm_last_trap_code() == (TrapCode.Unreachable.tag().as(Int32))
+
+        var arg_t2 Int64 = -2i32.as(Int64)
+        assert wasmvm_func_call_idx_i64(inst, f_ct, 1i32, Ptr.of(arg_t2), MutPtr.of(res_ct)) == WasmvmStatus.Trap.tag()
+        assert wasmvm_last_trap_code() == (TrapCode.IntegerDivideByZero.tag().as(Int32))
+
+        var arg_rec Int64 = 41i64
+        assert wasmvm_func_call_idx_i64(inst, f_ct, 1i32, Ptr.of(arg_rec), MutPtr.of(res_ct)) == WasmvmStatus.Ok.tag()
+        assert res_ct == 42i64
+
+        ob.c_free()
+        ok.c_free()
+        tick_box.c_free()
+        wasmvm_instance_free(inst)
+        wasmvm_module_free(mod_h)
+        wasmvm_engine_free(eng)
+    }
+}
+
+fn cabi_test_start_and_divmod_module() Bytes {
+    var m = cabi_test_wasm_header()
+    var tsec = Bytes.new(0)
+    tsec.push(3u8)
+    tsec.push(0x60u8); tsec.push(1u8); tsec.push(0x7Fu8); tsec.push(1u8); tsec.push(0x7Fu8)
+    tsec.push(0x60u8); tsec.push(2u8); tsec.push(0x7Fu8); tsec.push(0x7Fu8); tsec.push(2u8); tsec.push(0x7Fu8); tsec.push(0x7Fu8)
+    tsec.push(0x60u8); tsec.push(0u8); tsec.push(0u8)
+    cabi_test_push_section(m, 1u8, tsec)
+
+    var isec = Bytes.new(0)
+    isec.push(2u8)
+    cabi_test_push_str(isec, "env"); cabi_test_push_str(isec, "on_start"); isec.push(0u8); isec.push(0u8)
+    cabi_test_push_str(isec, "env"); cabi_test_push_str(isec, "divmod"); isec.push(0u8); isec.push(1u8)
+    cabi_test_push_section(m, 2u8, isec)
+
+    var fsec = Bytes.new(0)
+    fsec.push(2u8); fsec.push(2u8); fsec.push(1u8)
+    cabi_test_push_section(m, 3u8, fsec)
+
+    var gsec = Bytes.new(0)
+    gsec.push(1u8); gsec.push(0x7Fu8); gsec.push(1u8); gsec.push(0x41u8); gsec.push(0u8); gsec.push(0x0Bu8)
+    cabi_test_push_section(m, 6u8, gsec)
+
+    var esec = Bytes.new(0)
+    esec.push(1u8)
+    cabi_test_push_str(esec, "call_divmod"); esec.push(0u8); esec.push(3u8)
+    cabi_test_push_section(m, 7u8, esec)
+
+    var ssec = Bytes.new(0)
+    ssec.push(2u8)
+    cabi_test_push_section(m, 8u8, ssec)
+
+    let b2 List[UInt8] = [0x00u8, 0x41u8, 0x2Au8, 0x10u8, 0x00u8, 0x24u8, 0x00u8, 0x0Bu8]
+    let b3 List[UInt8] = [
+        0x01u8, 0x01u8, 0x7Fu8,
+        0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x10u8, 0x01u8,
+        0x21u8, 0x02u8,
+        0x23u8, 0x00u8, 0x6Au8,
+        0x20u8, 0x02u8,
+        0x0Bu8,
+    ]
+    var csec = Bytes.new(0)
+    csec.push(2u8)
+    cabi_test_push_u32_leb(csec, b2.len())
+    for _, x in b2 { csec.push(x) }
+    cabi_test_push_u32_leb(csec, b3.len())
+    for _, x in b3 { csec.push(x) }
+    cabi_test_push_section(m, 10u8, csec)
+    m
+}
+
+@mem.no_heap
+fn cabi_test_on_start_cb(
+    ud MutPtr[CVoid],
+    np Int32,
+    pbits Ptr[UInt64],
+    nr Int32,
+    rbits MutPtr[UInt64],
+) Int32 {
+    let ud_a = RtAddr.from_usize(ud.as(USize))
+    let pb_a = RtAddr.from_usize(pbits.as(USize))
+    let rb_a = RtAddr.from_usize(rbits.as(USize))
+    if ud_a.is_null() || pb_a.is_null() || rb_a.is_null() || np != 1i32 || nr != 1i32 { return -6i32 }
+    let mode = ud_a.read_i64_at(0)
+    if mode < 0 { return TrapCode.Unreachable.tag().as(Int32) }
+    let x = (pb_a.read_u64_at(0).wrapping_as(Int32)).as(Int)
+    ud_a.write_i64_at(0, mode + 1)
+    rb_a.write_u64_at(0, ((x + 100).wrapping_as(UInt32)).as(UInt64))
+    0i32
+}
+
+@mem.no_heap
+fn cabi_test_divmod_cb(
+    _ud MutPtr[CVoid],
+    np Int32,
+    pbits Ptr[UInt64],
+    nr Int32,
+    rbits MutPtr[UInt64],
+) Int32 {
+    let pb_a = RtAddr.from_usize(pbits.as(USize))
+    let rb_a = RtAddr.from_usize(rbits.as(USize))
+    if pb_a.is_null() || rb_a.is_null() || np != 2i32 || nr != 2i32 { return -6i32 }
+    let a = (pb_a.read_u64_at(0).wrapping_as(Int32)).as(Int)
+    let b = (pb_a.read_u64_at(8).wrapping_as(Int32)).as(Int)
+    if b == 0 { return TrapCode.IntegerDivideByZero.tag().as(Int32) }
+    rb_a.write_u64_at(0, ((a / b).wrapping_as(UInt32)).as(UInt64))
+    rb_a.write_u64_at(8, ((a % b).wrapping_as(UInt32)).as(UInt64))
+    0i32
+}
+
+@test
+fn test_cabi_native_tier_proof_start_and_multiret_import() {
+    let wasm = cabi_test_start_and_divmod_module()
+    let tiers = cabi_test_tiers()
+    let cb_start = unsafe { c_fn_ptr(cabi_test_on_start_cb).as(Ptr[CVoid]) }
+    let cb_divmod = unsafe { c_fn_ptr(cabi_test_divmod_cb).as(Ptr[CVoid]) }
+    var k_i32 UInt8 = CabiValTag.I32.tag()
+    let k_i32_p = Ptr.of(k_i32)
+    var k2 = Bytes.new(0)
+    k2.push(CabiValTag.I32.tag()); k2.push(CabiValTag.I32.tag())
+
+    for _, tier in tiers {
+        let eng = wasmvm_engine_new(tier)
+        let mod_h = cabi_test_compile(eng, wasm)
+        let lnk = wasmvm_linker_new(eng)
+        let flag = RtAddr.c_alloc(8)
+        assert !flag.is_null()
+
+        flag.write_i64_at(0, -1)
+        assert ffi.with_text_cstr("env", |mp, _| {
+                ffi.with_text_cstr("on_start", |fp, _| {
+                        wasmvm_linker_define_func(
+                            lnk,
+                            mp,
+                            fp,
+                            1i32,
+                            k_i32_p,
+                            1i32,
+                            k_i32_p,
+                            cb_start,
+                            flag.as_mut_ptr()
+                        )
+                })
+        }) == WasmvmStatus.Ok.tag()
+        assert ffi.with_text_cstr("env", |mp, _| {
+                ffi.with_text_cstr("on_start", |fp, _| {
+                        wasmvm_linker_define_func(
+                            lnk,
+                            mp,
+                            fp,
+                            1i32,
+                            k_i32_p,
+                            1i32,
+                            k_i32_p,
+                            cb_start,
+                            flag.as_mut_ptr()
+                        )
+                })
+        }) == WasmvmStatus.Ok.tag()
+        assert ffi.with_text_cstr("env", |mp, _| {
+                ffi.with_text_cstr("divmod", |fp, _| {
+                        ffi.with_bytes_slice(k2, |kp, _| {
+                                wasmvm_linker_define_func(lnk, mp, fp, 2i32, kp, 2i32, kp, cb_divmod, MutPtr.null())
+                        })
+                })
+        }) == WasmvmStatus.Ok.tag()
+
+        assert wasmvm_instance_new_with_linker(mod_h, lnk).is_null()
+        assert wasmvm_last_trap_code() == (TrapCode.Unreachable.tag().as(Int32))
+
+        flag.write_i64_at(0, 10)
+        let inst = wasmvm_instance_new_with_linker(mod_h, lnk)
+        assert !inst.is_null()
+        assert flag.read_i64_at(0) == 11
+
+        if let Some((_, p)) = cabi_slot_lookup(InstanceHandle.from_raw(inst).raw(), HandleKind.Instance) {
+            let ip_a = RtAddr.from_usize(p.as(USize))
+            assert !ip_a.is_null()
+            let un = ip_a.read_i32_at(CABI_INST_OFF_USE_NATIVE)
+            let up = ip_a.read_i32_at(CABI_INST_OFF_USES_PINNED)
+            if tier == -1i32 {
+                assert un == 0i32
+            } else if tier == 2i32 {
+                assert un == 1i32 && up == 1i32
+            } else if tier == 1i32 && host_arch() == 1 {
+                assert un == 1i32 && up == 0i32
+            }
+        }
+
+        let ab List[UInt64] = [29u64, 6u64]
+        let ob = RtAddr.c_alloc(16)
+        assert !ob.is_null()
+        var rn Int32 = 0i32
+        let rn_p = MutPtr.of(rn)
+        let rc = ffi.with_text_cstr("call_divmod", |ep, _| {
+                ffi.with_bytes_slice(k2, |kp, _| {
+                        ffi.with_list_u64_slice(ab, |bp, _| {
+                                wasmvm_func_call_vals(
+                                    inst,
+                                    ep,
+                                    2i32,
+                                    kp,
+                                    bp,
+                                    2i32,
+                                    MutPtr.null(),
+                                    ob.as_usize().as(MutPtr[UInt64]),
+                                    rn_p
+                                )
+                        })
+                })
+        })
+        assert rc == WasmvmStatus.Ok.tag()
+        assert rn == 2i32
+        assert ob.read_u64_at(0) == 146u64
+        assert ob.read_u64_at(8) == 5u64
+
+        let ab_z List[UInt64] = [29u64, 0u64]
+        let rc_z = ffi.with_text_cstr("call_divmod", |ep, _| {
+                ffi.with_bytes_slice(k2, |kp, _| {
+                        ffi.with_list_u64_slice(ab_z, |bp, _| {
+                                wasmvm_func_call_vals(
+                                    inst,
+                                    ep,
+                                    2i32,
+                                    kp,
+                                    bp,
+                                    2i32,
+                                    MutPtr.null(),
+                                    ob.as_usize().as(MutPtr[UInt64]),
+                                    rn_p
+                                )
+                        })
+                })
+        })
+        assert rc_z == WasmvmStatus.Trap.tag()
+        assert wasmvm_last_trap_code() == (TrapCode.IntegerDivideByZero.tag().as(Int32))
+
+        ob.c_free()
+        flag.c_free()
+        wasmvm_instance_free(inst)
+        wasmvm_linker_free(lnk)
+        wasmvm_module_free(mod_h)
+        wasmvm_engine_free(eng)
+    }
+}
