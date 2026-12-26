@@ -14,13 +14,36 @@
 
 import std.collections
 import std.ffi
+import std.mem
 import wasmvm.wasm.{TrapCode, ValKind, FuncIdx, CodePtr, CtxAddr}
 import wasmvm.core.module.{ValidatedModule}
 import wasmvm.engine.execute.{LinkImports, instantiate_with_imports_no_start}
 import wasmvm.engine.nativeexec.{NativeInstance}
 import wasmvm.platform.native.{
-    RtAddr, rt_read_bytes_raw, rt_cstr_eq_len,
+    RtAddr, rt_read_bytes_raw, rt_cstr_eq_len, rt_sext_i32,
     ctx_code_unpublish_raw, ctx_call2_raw, ctx_clear_trap_raw, ctx_get_trap_raw, ctx_destroy_raw,
+}
+
+// Explicit narrow-width C-ABI parameter normalization (DEF-290):
+// Under AAPCS64 & SysV x86-64, C/Rust callers pass `int32_t`/`uint32_t` in the low 32 bits
+// (`w0`/`edi`) with zeroed or unspecified upper 32 bits, while Stage-0 Kova lowers `@ffi.export`
+// `Int32`/`UInt32` parameters as raw 64-bit `i64` KIR params without prologue sign/zero extension.
+// Masking to 32 bits and explicitly sign-extending guarantees correct 32-bit semantics even at `-O3`.
+@inline
+@mem.no_heap
+pure fn cabi_norm_i32(v Int32) Int
+    ensures result >= -2147483648 && result <= 2147483647
+{
+    let u = v.wrapping_as(Int) & 0xFFFFFFFF
+    (u ^ 0x80000000) - 2147483648
+}
+
+@inline
+@mem.no_heap
+pure fn cabi_norm_u32(v UInt32) UInt64
+    ensures result <= 4294967295u64
+{
+    (v.wrapping_as(Int) & 0xFFFFFFFF).wrapping_as(UInt64)
 }
 
 // =========================================================================
@@ -767,8 +790,9 @@ pub fn wasmvm_abi_version() Int32 {
 @ffi.export("wasmvm_engine_new")
 pub fn wasmvm_engine_new(tier_mode Int32) MutPtr[CVoid] {
     cabi_clear_err()
-    let backend = if tier_mode < 0i32 { 2i32 } else { 0i32 }
-    let tm = if tier_mode == 1i32 || tier_mode == 2i32 { tier_mode } else { 0i32 }
+    let tm_raw = cabi_norm_i32(tier_mode)
+    let backend = if tm_raw < 0 { 2i32 } else { 0i32 }
+    let tm = if tm_raw == 1 || tm_raw == 2 { tm_raw.wrapping_as(Int32) } else { 0i32 }
     let ep = cabi_malloc_bytes(CabiEngine.type.size).as(MutPtr[CabiEngine])
     let ep_a = RtAddr.from_usize(ep.as(USize))
     if ep_a.is_null() {
@@ -785,6 +809,24 @@ pub fn wasmvm_engine_new(tier_mode Int32) MutPtr[CVoid] {
             EngineHandle.null().as_ptr()
         }
     }
+}
+
+// Returns `WASMVM_TIER_*` (-1 = interpreter, 0 = auto, 1 = tier1, 2 = tier2),
+// or `WASMVM_ERR_INVALID_HANDLE` (-2) on NULL/freed/cross-kind handles.
+@ffi.export("wasmvm_engine_tier")
+pub fn wasmvm_engine_tier(engine_raw MutPtr[CVoid]) Int32 {
+    let eh = EngineHandle.from_raw(engine_raw)
+    let ep_a = match cabi_slot_lookup(eh.raw(), HandleKind.Engine) {
+        Some((_, p)) => RtAddr.from_usize(p.as(USize))
+        None => {
+            cabi_set_err("wasmvm_engine_tier: invalid engine handle", TrapCode.None)
+            return WasmvmStatus.InvalidHandle.tag()
+        }
+    }
+    if ep_a.is_null() { return WasmvmStatus.InvalidHandle.tag() }
+    let backend = ep_a.read_i32_at(CABI_ENG_OFF_BACKEND)
+    cabi_clear_err()
+    if backend == 2i32 { -1i32 } else { ep_a.read_i32_at(CABI_ENG_OFF_TIER_MODE) }
 }
 
 @ffi.export("wasmvm_engine_free")
@@ -954,7 +996,9 @@ pub fn wasmvm_func_call_idx_i64(
     out_res MutPtr[Int64],
 ) Int32 {
     let ih = InstanceHandle.from_raw(inst_raw)
-    if func_idx < 0i32 || argc < 0i32 || argc > 16i32 || (argc > 0i32 && args.is_null()) {
+    let fidx_i = cabi_norm_i32(func_idx)
+    let argc_i = cabi_norm_i32(argc)
+    if fidx_i < 0 || argc_i < 0 || argc_i > 16 || (argc_i > 0 && args.is_null()) {
         cabi_set_err("wasmvm_func_call_idx_i64: invalid argument", TrapCode.None)
         return WasmvmStatus.InvalidArg.tag()
     }
@@ -967,7 +1011,6 @@ pub fn wasmvm_func_call_idx_i64(
     }
     if ip_a.is_null() { return WasmvmStatus.InvalidHandle.tag() }
     let fcount = ip_a.read_i32_at(CABI_INST_OFF_FUNC_COUNT).as(Int)
-    let fidx_i = func_idx.as(Int)
     let funcs_a = RtAddr.from_usize(ip_a.read_usize_at(CABI_INST_OFF_FUNCS_PTR))
     if fidx_i < 0 || fidx_i >= fcount || funcs_a.is_null() {
         cabi_set_err("wasmvm_func_call_idx_i64: function index out of bounds", TrapCode.None)
@@ -977,13 +1020,12 @@ pub fn wasmvm_func_call_idx_i64(
     if fm_a.is_null() { return WasmvmStatus.NotFound.tag() }
     let fm_param_cnt = fm_a.read_i32_at(CABI_FM_OFF_PARAM_CNT)
     let fm_ret_cnt = fm_a.read_i32_at(CABI_FM_OFF_RET_CNT)
-    if fm_param_cnt != argc || fm_ret_cnt > 1i32 {
+    if fm_param_cnt.as(Int) != argc_i || fm_ret_cnt > 1i32 {
         cabi_set_err("wasmvm_func_call_idx_i64: arity mismatch", TrapCode.None)
         return WasmvmStatus.TypeMismatch.tag()
     }
 
     // Zero-alloc direct native JIT fast path for `(<=2 integer params) -> (<=1 integer result)`!
-    let argc_i = argc.as(Int)
     let t_i32 = CabiValTag.I32.tag()
     let t_i64 = CabiValTag.I64.tag()
     let use_native = ip_a.read_i32_at(CABI_INST_OFF_USE_NATIVE)
@@ -1014,7 +1056,7 @@ pub fn wasmvm_func_call_idx_i64(
             let out_v = if fm_ret_cnt == 0i32 {
                 0
             } else if fm_ret == t_i32 {
-                (raw_u64.wrapping_as(Int32)).as(Int)
+                rt_sext_i32(raw_u64.wrapping_as(Int))
             } else {
                 raw_u64.wrapping_as(Int)
             }
@@ -1059,10 +1101,12 @@ pub fn wasmvm_func_call_idx_i64(
     let out_k_ptr = MutPtr.of(out_k)
     let out_b_ptr = MutPtr.of(out_b)
     let out_n_ptr = MutPtr.of(out_n)
+    let fidx_norm = fidx_i.wrapping_as(Int32)
+    let argc_norm = argc_i.wrapping_as(Int32)
     let rc = ffi.with_bytes_slice(ak, |kp, _| {
             ffi.with_list_u64_slice(ab, |bp, _| {
                     wasmvm_func_call_idx_vals(
-                        inst_raw, func_idx, argc, kp, bp, fm_ret_cnt, out_k_ptr, out_b_ptr, out_n_ptr
+                        inst_raw, fidx_norm, argc_norm, kp, bp, fm_ret_cnt, out_k_ptr, out_b_ptr, out_n_ptr
                     )
             })
     })
@@ -1070,7 +1114,7 @@ pub fn wasmvm_func_call_idx_i64(
     let out_v = if fm_ret_cnt == 0i32 {
         0
     } else if fm_ret == t_i32 {
-        (out_b.wrapping_as(Int32)).as(Int)
+        rt_sext_i32(out_b.wrapping_as(Int))
     } else {
         out_b.wrapping_as(Int)
     }
@@ -1087,9 +1131,10 @@ pub fn wasmvm_func_call_i64(
     args Ptr[Int64],
     out_res MutPtr[Int64],
 ) Int32 {
+    let argc_norm = cabi_norm_i32(argc).wrapping_as(Int32)
     let fidx = wasmvm_func_lookup(inst_raw, name_cstr)
-    if fidx < 0i32 { return fidx }
-    wasmvm_func_call_idx_i64(inst_raw, fidx, argc, args, out_res)
+    if cabi_norm_i32(fidx) < 0 { return fidx }
+    wasmvm_func_call_idx_i64(inst_raw, fidx, argc_norm, args, out_res)
 }
 
 @ffi.export("wasmvm_func_call_idx_f64")
@@ -1101,7 +1146,9 @@ pub fn wasmvm_func_call_idx_f64(
     out_res MutPtr[Float],
 ) Int32 {
     let ih = InstanceHandle.from_raw(inst_raw)
-    if func_idx < 0i32 || argc < 0i32 || argc > 16i32 || (argc > 0i32 && args.is_null()) {
+    let fidx_i = cabi_norm_i32(func_idx)
+    let argc_i = cabi_norm_i32(argc)
+    if fidx_i < 0 || argc_i < 0 || argc_i > 16 || (argc_i > 0 && args.is_null()) {
         cabi_set_err("wasmvm_func_call_idx_f64: invalid argument", TrapCode.None)
         return WasmvmStatus.InvalidArg.tag()
     }
@@ -1114,7 +1161,6 @@ pub fn wasmvm_func_call_idx_f64(
     }
     if ip_a.is_null() { return WasmvmStatus.InvalidHandle.tag() }
     let fcount = ip_a.read_i32_at(CABI_INST_OFF_FUNC_COUNT).as(Int)
-    let fidx_i = func_idx.as(Int)
     let funcs_a = RtAddr.from_usize(ip_a.read_usize_at(CABI_INST_OFF_FUNCS_PTR))
     if fidx_i < 0 || fidx_i >= fcount || funcs_a.is_null() {
         cabi_set_err("wasmvm_func_call_idx_f64: function index out of bounds", TrapCode.None)
@@ -1124,7 +1170,7 @@ pub fn wasmvm_func_call_idx_f64(
     if fm_a.is_null() { return WasmvmStatus.NotFound.tag() }
     let fm_param_cnt = fm_a.read_i32_at(CABI_FM_OFF_PARAM_CNT)
     let fm_ret_cnt = fm_a.read_i32_at(CABI_FM_OFF_RET_CNT)
-    if fm_param_cnt != argc || fm_ret_cnt > 1i32 {
+    if fm_param_cnt.as(Int) != argc_i || fm_ret_cnt > 1i32 {
         cabi_set_err("wasmvm_func_call_idx_f64: arity mismatch", TrapCode.None)
         return WasmvmStatus.TypeMismatch.tag()
     }
@@ -1137,7 +1183,6 @@ pub fn wasmvm_func_call_idx_f64(
     }
     let pt_a = RtAddr.from_usize(fm_a.read_usize_at(CABI_FM_OFF_PARAM_TAGS))
     let args_a = RtAddr.from_usize(args.as(USize))
-    let argc_i = argc.as(Int)
     if argc_i > 0 && args_a.is_null() {
         cabi_set_err("wasmvm_func_call_idx_f64: null args buffer", TrapCode.None)
         return WasmvmStatus.InvalidArg.tag()
@@ -1168,10 +1213,12 @@ pub fn wasmvm_func_call_idx_f64(
     let out_k_ptr = MutPtr.of(out_k)
     let out_b_ptr = MutPtr.of(out_b)
     let out_n_ptr = MutPtr.of(out_n)
+    let fidx_norm = fidx_i.wrapping_as(Int32)
+    let argc_norm = argc_i.wrapping_as(Int32)
     let rc = ffi.with_bytes_slice(ak, |kp, _| {
             ffi.with_list_u64_slice(ab, |bp, _| {
                     wasmvm_func_call_idx_vals(
-                        inst_raw, func_idx, argc, kp, bp, fm_ret_cnt, out_k_ptr, out_b_ptr, out_n_ptr
+                        inst_raw, fidx_norm, argc_norm, kp, bp, fm_ret_cnt, out_k_ptr, out_b_ptr, out_n_ptr
                     )
             })
     })
@@ -1196,9 +1243,10 @@ pub fn wasmvm_func_call_f64(
     args Ptr[Float],
     out_res MutPtr[Float],
 ) Int32 {
+    let argc_norm = cabi_norm_i32(argc).wrapping_as(Int32)
     let fidx = wasmvm_func_lookup(inst_raw, name_cstr)
-    if fidx < 0i32 { return fidx }
-    wasmvm_func_call_idx_f64(inst_raw, fidx, argc, args, out_res)
+    if cabi_norm_i32(fidx) < 0 { return fidx }
+    wasmvm_func_call_idx_f64(inst_raw, fidx, argc_norm, args, out_res)
 }
 
 fn cabi_read_last_error(out_trap MutPtr[Int32]) Ptr[UInt8] {

@@ -120,8 +120,10 @@ int32_t wasmvm_abi_version(void);
 int32_t taut_wasmvm_version_major(void);
 int32_t taut_wasmvm_version_minor(void);
 
-/* Engine lifecycle. Returns NULL on failure. */
+/* Engine lifecycle & tier probe. Returns NULL on failure; `wasmvm_engine_tier` returns
+ * `WASMVM_TIER_*` (-1..2) or `WASMVM_ERR_INVALID_HANDLE` (-2) on invalid/freed handles. */
 wasmvm_engine_t *wasmvm_engine_new(int32_t tier_mode);
+int32_t wasmvm_engine_tier(wasmvm_engine_t *engine);
 void wasmvm_engine_free(wasmvm_engine_t *engine);
 
 /* Decode & validate a core WebAssembly module binary. Returns NULL on error (see `wasmvm_last_error`). */
