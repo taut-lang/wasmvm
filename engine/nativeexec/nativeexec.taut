@@ -1,9 +1,13 @@
 // Native Execution Engine Driver: Bridges ValidatedModule, NativeCtx, and PublishedCode (Linear Typestate!).
 // Uses 8 GiB hardware guard-page linear memory + direct bump-pointer WasmGC slabs + zero-cgo C-ABI entry!
 
-import wasmvm.wasm.{WasmError, TrapCode, CompKind, FuncIdx, GlobalIdx, MemAddr}
+import wasmvm.wasm.{WasmError, TrapCode, CompKind, FuncIdx, GlobalIdx, MemAddr, CodePtr, CtxAddr}
 import wasmvm.core.module.{ValidatedModule}
-import wasmvm.platform.native.{PublishedCode, NativeCtx, host_arch}
+import wasmvm.platform.native.{
+    PublishedCode, NativeCtx, RtAddr, host_arch,
+    ctx_code_publish_raw, ctx_code_unpublish_raw, ctx_call2_raw,
+    ctx_clear_trap_raw, ctx_get_trap_raw, ctx_destroy_raw,
+}
 import wasmvm.compiler.codegen.{
     CompiledNativeModule, compile_module_arm64_ex, compile_module_amd64,
     compile_module_kova_tier2_native, should_auto_tier2, compute_canon_type_ids,
@@ -219,5 +223,132 @@ impl NativeInstance {
         let NativeInstance { ctx, code, .. } = self
         ctx.close()
         code.unpublish()
+    }
+
+    // Raw unmanaged native instantiation for the `libwasmvm` C-ABI (`@ffi.repr(C)` handle table).
+    // Returns `(meta, code_base, code_mapped, ctx_addr, uses_pinned)` with zero retained Taut RC objects;
+    // caller releases deterministically via `ctx_destroy_raw(ctx_addr)` + `ctx_code_unpublish_raw(code_base, code_mapped)`.
+    pub fn instantiate_raw_for_cabi(
+        vm ValidatedModule,
+        wasm_bytes Bytes,
+        tier_mode Int,
+    ) Result[(CompiledNativeModule, CodePtr, Int, CtxAddr, Bool), WasmError] {
+        discard check_native_module_eligibility(vm)?
+
+        let arch = host_arch()
+        let try_t2 = tier_mode == 2 || (tier_mode == 0 && should_auto_tier2(vm, arch))
+        var uses_pinned = false
+        let (meta, pub_code_init) = if try_t2 {
+            match compile_module_kova_tier2_native(vm, 4) {
+                Ok((m2, c2)) => {
+                    uses_pinned = true
+                    (m2, c2)
+                }
+                Err(e2) => {
+                    if tier_mode == 2 { return Err(e2) }
+                    if arch == 2 { compile_module_amd64(vm)? } else { compile_module_arm64_ex(vm, false)? }
+                }
+            }
+        } else if arch == 2 {
+            compile_module_amd64(vm)?
+        } else {
+            compile_module_arm64_ex(vm, false)?
+        }
+
+        // Copy sealed machine code into unmanaged W^X mapping and release `PublishedCode` immediately.
+        var pub_code = pub_code_init
+        let csz = pub_code.byte_size()
+        let src_addr = RtAddr.from_ptr(pub_code.base_addr().raw())
+        if csz <= 0 || src_addr.is_null() {
+            pub_code.unpublish()
+            return Err(WasmError.native_unavailable("empty published code buffer"))
+        }
+        let code_raw = src_addr.read_to_bytes(0, csz)
+        pub_code.unpublish()
+
+        let (code_base, code_mapped) = ctx_code_publish_raw(code_raw)
+        if code_base.is_null() {
+            return Err(WasmError.native_unavailable("raw W^X code publication failed"))
+        }
+
+        let raw = vm.raw()
+        let has_mem = raw.memories.len() > 0
+        let page_bytes = if has_mem { raw.memories[0].limits.page_bytes() } else { 65536 }
+        let mem_bytes = if has_mem { raw.memories[0].limits.min * page_bytes } else { 0 }
+        let mem_max_bytes = if has_mem {
+            if raw.memories[0].limits.has_max {
+                raw.memories[0].limits.max * page_bytes
+            } else {
+                65536 * page_bytes
+            }
+        } else {
+            0
+        }
+        var need_gc = false
+        var ti = 0
+        while ti < raw.types.len() {
+            if raw.types[ti].comp_kind.match(.Struct | .Array) {
+                need_gc = true
+                break
+            }
+            ti += 1
+        }
+
+        let num_globals = raw.globals.len()
+        var ctx = match NativeCtx.new_ex(mem_bytes, mem_max_bytes, page_bytes, num_globals, need_gc) {
+            Ok(c) => c
+            Err(e) => {
+                ctx_code_unpublish_raw(code_base, code_mapped)
+                return Err(e)
+            }
+        }
+
+        if let Err(e) = init_native_globals(vm, ctx) {
+            ctx.close()
+            ctx_code_unpublish_raw(code_base, code_mapped)
+            return Err(e)
+        }
+        var _ts List[Int] = []
+        var _tc List[Int] = []
+        var _tid List[Int] = []
+        if let Err(e) = init_native_table0_ex(
+            vm, true, meta.func_internal_offsets, meta.supported, !uses_pinned,
+            compute_canon_type_ids(vm), code_base, ctx, false, _ts, _tc, _tid
+        ) {
+            ctx.close()
+            ctx_code_unpublish_raw(code_base, code_mapped)
+            return Err(e)
+        }
+        if let Err(e) = init_native_active_data_plain(vm, wasm_bytes, mem_bytes, ctx) {
+            ctx.close()
+            ctx_code_unpublish_raw(code_base, code_mapped)
+            return Err(e)
+        }
+
+        let ctx_addr = ctx.into_raw_addr()
+        if raw.has_start {
+            let sf_local = raw.start_func.local_offset(vm.num_imported_funcs())
+            if sf_local < 0 || sf_local >= meta.func_entry_offsets.len() || !meta.supported[sf_local] {
+                ctx_destroy_raw(ctx_addr)
+                ctx_code_unpublish_raw(code_base, code_mapped)
+                return Err(WasmError.native_unavailable("start function not compiled for native backend"))
+            }
+            ctx_clear_trap_raw(ctx_addr)
+            discard ctx_call2_raw(
+                code_base.offset_by(meta.func_entry_offsets[sf_local]),
+                0u64,
+                0u64,
+                ctx_addr,
+                uses_pinned
+            )
+            let tc = ctx_get_trap_raw(ctx_addr)
+            if tc != 0u64 {
+                ctx_destroy_raw(ctx_addr)
+                ctx_code_unpublish_raw(code_base, code_mapped)
+                let trap = TrapCode.from_int(tc.wrapping_as(Int)) ?? TrapCode.Unreachable
+                return Err(WasmError.trap_err(trap, -1, f"native start trap: {trap.name()}"))
+            }
+        }
+        Ok((meta, code_base, code_mapped, ctx_addr, uses_pinned))
     }
 }

@@ -32,6 +32,15 @@ fn find_func_export_idx(inst Instance, export_name Text) FuncIdx {
     NO_FUNC
 }
 
+fn join_spawned_threads(inout spawned List[sync.Thread]) {
+    var i = 0
+    while i < spawned.len() {
+        discard spawned[i].join()
+        i += 1
+    }
+    spawned = []
+}
+
 fn wasi_thread_worker_entry(
     shm_raw Int,
     tid Int,
@@ -41,7 +50,7 @@ fn wasi_thread_worker_entry(
     mem_has_max Int,
     mem_page_log2 Int,
 ) Int {
-    let shm_handle = SharedMemHandle.from_int(shm_raw)
+    let shm_handle = SharedMemHandle.from_usize(shm_raw.wrapping_as(USize))
     let mod_bytes = shm_handle.copy_module_bytes()
     let feats = FeatureSet.core3().with(FEAT_THREADS)
     let unval_r = decode_module(mod_bytes, feats, DecodeLimits.standard())
@@ -103,13 +112,18 @@ fn wasi_thread_worker_entry(
         }
     }
     var proc = WasiP1Process.new(WasiP1Config.sandboxed())
+    var spawned List[sync.Thread] = []
     discard proc.run_export_shared(
         inst, "wasi_thread_start",
         [Value.i32(tid.wrapping_as(Int32)), Value.i32(arg_i32.wrapping_as(Int32))],
         shm_handle, mem_min, mem_max, mem_has_max, mem_page_log2,
+        spawned,
     )
     proc.close_all_fds()
+    // Release active-thread concurrency slot BEFORE joining child workers so `max_threads`
+    // is never starved by exited parents; main still waits for all descendants via `wait_all_workers()` + tree join!
     shm_handle.thread_done()
+    join_spawned_threads(spawned)
     0
 }
 
@@ -125,6 +139,7 @@ impl WasiP1Process {
         mem_has_max Int,
         mem_page_log2 Int,
         close_on_done Bool,
+        inout spawned List[sync.Thread],
     ) Result[(Bool, Int), WasmError] {
         var session = ExecSession.start(inst, func_idx, args)?
         var host_res List[Value] = []
@@ -166,7 +181,14 @@ impl WasiP1Process {
                         let mx_cap = mem_max
                         let hm_cap = mem_has_max
                         let pl_cap = mem_page_log2
-                        discard sync.thread_start(|| wasi_thread_worker_entry(h_cap, t_cap, a_cap, mn_cap, mx_cap, hm_cap, pl_cap))
+                        let th = sync.thread_start(|| wasi_thread_worker_entry(h_cap, t_cap, a_cap, mn_cap, mx_cap, hm_cap, pl_cap))
+                        if !th.id().is_valid() {
+                            // Fail closed: roll back active-thread count so `wait_all_workers()` never deadlocks!
+                            shm_handle.thread_done()
+                            host_res = [Value.i32(-1i32)]
+                            continue
+                        }
+                        spawned.push(th)
                         host_res = [Value.i32(tid.wrapping_as(Int32))]
                         continue
                     }
@@ -253,6 +275,7 @@ impl WasiP1Process {
         mem_max Int,
         mem_has_max Int,
         mem_page_log2 Int,
+        inout spawned List[sync.Thread],
     ) Result[Int, WasmError] {
         let entry_idx = find_func_export_idx(inst, export_name)
         if !entry_idx.is_valid() {
@@ -271,7 +294,8 @@ impl WasiP1Process {
                 mem_max,
                 mem_has_max,
                 mem_page_log2,
-                false
+                false,
+                spawned,
             )?
             if start_exited {
                 self.close_all_fds()
@@ -287,7 +311,8 @@ impl WasiP1Process {
             mem_max,
             mem_has_max,
             mem_page_log2,
-            true
+            true,
+            spawned,
         )?
         Ok(ec)
     }
@@ -298,7 +323,10 @@ impl WasiP1Process {
         export_name Text,
         args List[Value]
     ) Result[Int, WasmError] {
-        self.run_export_shared(inst, export_name, args, NULL_SHARED_MEM_HANDLE, 0, 0, 0, 16)
+        var spawned List[sync.Thread] = []
+        let res = self.run_export_shared(inst, export_name, args, NULL_SHARED_MEM_HANDLE, 0, 0, 0, 16, spawned)
+        join_spawned_threads(spawned)
+        res
     }
 
     pub fn run_start(inout self, inout inst Instance) Result[Int, WasmError] {
@@ -679,6 +707,7 @@ pub fn run_wasi_threads(
     }
     var inst = instantiate_with_imports_no_start(vm, StoreConfig.standard(), imps)?
     var proc = WasiP1Process.new(wasi_cfg)
+    var spawned List[sync.Thread] = []
     let hm_int = if mem_lim.has_max { 1 } else { 0 }
     let res = proc.run_export_shared(
         inst,
@@ -688,15 +717,18 @@ pub fn run_wasi_threads(
         mem_lim.min,
         mem_lim.max,
         hm_int,
-        mem_lim.page_size_log2
+        mem_lim.page_size_log2,
+        spawned,
     )
-    // Main thread finished or exited -> signal all workers to stop, wait for clean join, then close owned memory!
+    // Main thread finished or exited -> signal all workers to stop, wait for completion, join every OS thread,
+    // then close owned shared memory (zero OS thread leaks, zero teardown UAF!).
     let main_code = match res {
         Ok(c) => c
         Err(_) => 1
     }
     shm_h.request_exit(main_code)
     shm_h.wait_all_workers()
+    join_spawned_threads(spawned)
     let final_code = shm_h.exit_code()
     inst.memories[0].close()
     match res {
