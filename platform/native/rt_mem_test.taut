@@ -1,0 +1,196 @@
+// platform/native/rt_mem_test.taut — FTDD Unit Tests, Negative Controls & A-10 Confinement/S061 Ratchets.
+//
+// Verifies:
+//   1. Contracted `RtAddr` scalar, unaligned LE, overlap-safe `copy_within`, C-string/Bytes, and atomic ops.
+//   2. Automated A-10 Pillar 4 `unsafe {` Confinement Ratchet across ALL non-test `.taut` files in `wasmvm`:
+//      - Total `unsafe {` across ALL production files <= 66 (down from 264 pre-A10!).
+//      - Total `unsafe {` outside contracted Mem/FFI kernels (`rt_mem.taut`, `posix_fs.taut`) <= 15.
+//      - `engine/memory/shared_mem.taut` and `engine/nativeexec/nativeexec.taut` MUST stay at `0 unsafe {`.
+//   3. Automated `S061` Anti-Overflow Filename Ratchet banning ANY new `*_helpers.taut`, `*_ext.taut`,
+//      `*_extra.taut`, `*_part2.taut`, or `*_aux.taut` non-test files outside the frozen legacy allowlist.
+
+import std.collections
+import std.ffi
+import std.os.fs as fs
+import std.sync as sync
+import std.testing
+import std.text
+
+const RATCHET_MAX_TOTAL_UNSAFE Int = 65
+const RATCHET_MAX_OUTSIDE_UNSAFE Int = 15
+
+pure fn is_ident_ch(b Int) Bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+pure fn count_unsafe_blocks(src Text) Int {
+    let n = src.len()
+    var cnt = 0
+    var i = 0
+    while i + 6 < n {
+        if src.byte_at(i) == 117
+            && src.byte_at(i + 1) == 110
+            && src.byte_at(i + 2) == 115
+            && src.byte_at(i + 3) == 97
+            && src.byte_at(i + 4) == 102
+            && src.byte_at(i + 5) == 101 {
+            let prev_ok = i == 0 || !is_ident_ch(src.byte_at(i - 1))
+            if prev_ok {
+                var j = i + 6
+                while j < n && src.byte_at(j).match(32 | 9 | 10 | 13) {
+                    j += 1
+                }
+                if j < n && src.byte_at(j) == 123 {
+                    cnt += 1
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    cnt
+}
+
+pure fn has_banned_overflow_suffix(rel_path Text) Bool {
+    rel_path.ends_with("_helpers.taut")
+        || rel_path.ends_with("_ext.taut")
+        || rel_path.ends_with("_extra.taut")
+        || rel_path.ends_with("_part2.taut")
+        || rel_path.ends_with("_aux.taut")
+}
+
+pure fn is_legacy_s061_grandfathered(rel_path Text) Bool {
+    rel_path.match(
+        "compiler/codegen/arm64_jit_ext.taut"
+        | "compiler/codegen/kova_tier2_ext.taut"
+        | "engine/execute/interp_helpers.taut"
+        | "wasi/preview23/abi_helpers.taut"
+    )
+}
+
+pure fn is_contracted_mem_ffi_kernel(rel_path Text) Bool {
+    rel_path.match("platform/native/rt_mem.taut" | "platform/native/posix_fs.taut")
+}
+
+fn collect_prod_taut_files(dir Text, prefix Text, inout out List[Text]) {
+    let entries = fs.read_dir(dir)
+    for _, name in entries {
+        if name.starts_with(".") || name.match("build" | "target" | "bin" | "vendor-clones") {
+            continue
+        }
+        let full = if dir == "." { name } else { f"{dir}/{name}" }
+        let rel = if prefix.is_empty() { name } else { f"{prefix}/{name}" }
+        if fs.is_dir(full) {
+            collect_prod_taut_files(full, rel, out)
+        } else if name.ends_with(".taut") && !name.ends_with("_test.taut") {
+            out.push(rel)
+        }
+    }
+}
+
+@test
+fn test_rt_addr_scalar_unaligned_bulk_and_atomics() {
+    assert NULL_RT_ADDR.is_null()
+    assert !NULL_RT_ADDR.is_valid()
+    assert rt_read_bytes_raw(Ptr.null(), 4).is_none()
+    assert rt_read_bytes_raw(Ptr.null(), -1).is_none()
+    assert !rt_cstr_eq_len(Ptr.null(), Ptr.null(), 0)
+
+    let buf = RtAddr.alloc_zeroed(128)
+    assert buf.is_valid()
+    assert buf.read_i64_at(0) == 0
+
+    // Aligned 64-bit & 32-bit roundtrip
+    buf.write_i64_at(0, 0x1122334455667788)
+    assert buf.read_i64_at(0) == 0x1122334455667788
+    buf.write_u64_at(8, 0xAABBCCDDEEFF0011u64)
+    assert buf.read_u64_at(8) == 0xAABBCCDDEEFF0011u64
+    buf.write_u32_at(16, 0xDEADBEEFu32)
+    assert buf.read_u32_le_at(16) == 0xDEADBEEFu32
+
+    // Unaligned little-endian 16/32/64 roundtrip
+    buf.write_u16_le_at(21, 0xCAFEu16)
+    assert buf.read_u16_le_at(21) == 0xCAFEu16
+    buf.write_u32_le_at(25, 0x12345678u32)
+    assert buf.read_u32_le_at(25) == 0x12345678u32
+    buf.write_u64_le_at(33, 0x0102030405060708u64)
+    assert buf.read_u64_le_at(33) == 0x0102030405060708u64
+
+    // Overlap-safe copy_within (forward and backward) + fill_bytes + read_to_bytes
+    buf.fill_bytes(64, 0u8, 16)
+    buf.write_u8_at(64, 1u8); buf.write_u8_at(65, 2u8); buf.write_u8_at(66, 3u8); buf.write_u8_at(67, 4u8)
+    buf.copy_within(66, 64, 4) // overlapping forward shift: [1, 2, 1, 2, 3, 4]
+    assert buf.read_u8_at(66) == 1u8 && buf.read_u8_at(67) == 2u8
+    assert buf.read_u8_at(68) == 3u8 && buf.read_u8_at(69) == 4u8
+    buf.copy_within(64, 66, 4) // overlapping backward shift: [1, 2, 3, 4]
+    assert buf.read_u8_at(64) == 1u8 && buf.read_u8_at(65) == 2u8
+    assert buf.read_u8_at(66) == 3u8 && buf.read_u8_at(67) == 4u8
+
+    let got = buf.read_to_bytes(64, 4)
+    assert len(got) == 4 && got[0] == 1u8 && got[3] == 4u8
+
+    // Hardware atomic primitives
+    buf.atomic_store(96, 4, 10)
+    assert buf.atomic_load(96, 4) == 10
+    assert buf.atomic_cas(96, 4, 99, 20) == 10
+    assert buf.atomic_cas(96, 4, 10, 20) == 10
+    assert buf.atomic_rmw(96, 4, sync.RMW_ADD, 5) == 20
+    assert buf.atomic_load(96, 4) == 25
+    rt_atomic_fence_seq_cst()
+    assert rt_time_now_ns() > 0
+
+    // C-string & Bytes copy helpers
+    let (cp, clen) = RtAddr.c_alloc_copy_cstr("matmul_f64")
+    assert clen == 10 && (cp.as(USize)) != 0usize
+    assert ffi.with_text_cstr("matmul_f64", |p, _| rt_cstr_eq_len(p, cp.as(Ptr[UInt8]), clen))
+    assert !ffi.with_text_cstr("matmul_f32", |p, _| rt_cstr_eq_len(p, cp.as(Ptr[UInt8]), clen))
+    RtAddr.from_mut(cp.as(MutPtr[CVoid])).c_free()
+
+    buf.free_sized(128)
+}
+
+@test
+fn test_a10_unsafe_confinement_and_s061_overflow_ratchet() {
+    // Negative controls for token scanner & S061 detector
+    assert count_unsafe_blocks("let x = unsafe { 1 }; let y = my_unsafe { 2 }; unsafe\n{ 3 }") == 2
+    assert has_banned_overflow_suffix("foo/bar_helpers.taut")
+    assert has_banned_overflow_suffix("foo/bar_ext.taut")
+    assert has_banned_overflow_suffix("foo/bar_extra.taut")
+    assert has_banned_overflow_suffix("foo/bar_part2.taut")
+    assert has_banned_overflow_suffix("foo/bar_aux.taut")
+    assert !has_banned_overflow_suffix("platform/native/rt_mem.taut")
+
+    // Live repository scan (only when invoked from workspace root containing `arch_dag.txt`)
+    if !fs.exists("arch_dag.txt") { return }
+    var files List[Text] = []
+    collect_prod_taut_files(".", "", files)
+    assert files.len() >= 50
+
+    var total_unsafe = 0
+    var outside_unsafe = 0
+    for _, rel in files {
+        if has_banned_overflow_suffix(rel) && !is_legacy_s061_grandfathered(rel) {
+            panic(f"A-10 S061 ratchet violation: banned mechanical overflow filename `{rel}`")
+        }
+        let src = match fs.read(rel) {
+            Ok(s) => s
+            Err(e) => {
+                panic(f"failed to read `{rel}`: {e.message()}")
+                ""
+            }
+        }
+        let u = count_unsafe_blocks(src)
+        total_unsafe += u
+        if !is_contracted_mem_ffi_kernel(rel) {
+            outside_unsafe += u
+        }
+        if rel.match("engine/memory/shared_mem.taut" | "engine/nativeexec/nativeexec.taut") {
+            assert u == 0, f"A-10 ratchet violation: `{rel}` must have 0 unsafe blocks, found {u}"
+        }
+    }
+    assert total_unsafe <= RATCHET_MAX_TOTAL_UNSAFE,
+    f"A-10 unsafe ratchet exceeded: total={total_unsafe} > cap={RATCHET_MAX_TOTAL_UNSAFE}"
+    assert outside_unsafe <= RATCHET_MAX_OUTSIDE_UNSAFE,
+    f"A-10 unsafe confinement exceeded: outside={outside_unsafe} > cap={RATCHET_MAX_OUTSIDE_UNSAFE}"
+}

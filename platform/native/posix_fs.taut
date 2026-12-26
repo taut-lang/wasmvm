@@ -1,6 +1,6 @@
-// Direct OS Descriptor-Based `futimens`, `fsync`, and `fdatasync` Syscalls (100% Pure Taut FFI).
+// Direct OS Descriptor-Based `futimens`, `fsync`, `fdatasync`, and TCP Socket Syscalls (100% Pure Taut FFI).
 // Shared single source of truth for WASI Preview 1 (`fd_filestat_set_times`, `fd_sync`, `fd_datasync`)
-// and WASI Preview 2/3 (`descriptor.sync`, `descriptor.sync-data`). Zero C shim lines added!
+// and WASI Preview 2/3 (`descriptor.sync`, `descriptor.sync-data`, TCP readiness/reset). Zero C shim lines!
 
 import std.collections
 import std.ffi
@@ -15,10 +15,8 @@ pure fn encode_timespec_pair(atime_ns Int, mtime_ns Int, os_now Int, os_omit Int
         ts.write_u64_le(0, 0u64)
         ts.write_u64_le(8, os_omit.wrapping_as(UInt64))
     } else {
-        let sec = atime_ns / 1000000000
-        let nsec = atime_ns % 1000000000
-        ts.write_u64_le(0, sec.wrapping_as(UInt64))
-        ts.write_u64_le(8, nsec.wrapping_as(UInt64))
+        ts.write_u64_le(0, (atime_ns / 1000000000).wrapping_as(UInt64))
+        ts.write_u64_le(8, (atime_ns % 1000000000).wrapping_as(UInt64))
     }
     if mtime_ns == fs.UTIME_NOW {
         ts.write_u64_le(16, 0u64)
@@ -27,10 +25,8 @@ pure fn encode_timespec_pair(atime_ns Int, mtime_ns Int, os_now Int, os_omit Int
         ts.write_u64_le(16, 0u64)
         ts.write_u64_le(24, os_omit.wrapping_as(UInt64))
     } else {
-        let sec = mtime_ns / 1000000000
-        let nsec = mtime_ns % 1000000000
-        ts.write_u64_le(16, sec.wrapping_as(UInt64))
-        ts.write_u64_le(24, nsec.wrapping_as(UInt64))
+        ts.write_u64_le(16, (mtime_ns / 1000000000).wrapping_as(UInt64))
+        ts.write_u64_le(24, (mtime_ns % 1000000000).wrapping_as(UInt64))
     }
     ts
 }
@@ -60,6 +56,14 @@ fn _os_read_errno() fs.PosixError {
 }
 
 @target(os = "macos")
+fn _os_poll_fd(fd Int, events UInt64) (Int, Int) {
+    // Packed little-endian `struct pollfd` (8 bytes: i32 fd | u16 events | u16 revents)
+    var pfd UInt64 = ((fd.wrapping_as(UInt32)).as(UInt64)) | ((events & 0xFFFFu64) << 32)
+    let rc = unsafe { poll(MutPtr.of(pfd).as(MutPtr[CVoid]), 1u32, 0i32).as(Int) }
+    (rc, ((pfd >> 48) & 0xFFFFu64).as(Int))
+}
+
+@target(os = "macos")
 pub fn host_futimens_fd(fd Int, atime_ns Int, mtime_ns Int) Result[Int, fs.PosixError] {
     // Darwin `<sys/stat.h>`: UTIME_NOW = -1, UTIME_OMIT = -2 (reversed from `std.os.fs`!)
     let ts = encode_timespec_pair(atime_ns, mtime_ns, -1, -2)
@@ -75,8 +79,7 @@ pub fn host_fsync_fd(fd Int) Result[Int, fs.PosixError] {
 
 @target(os = "macos")
 pub fn host_fdatasync_fd(fd Int) Result[Int, fs.PosixError] {
-    let rc = unsafe { fsync(fd.wrapping_as(CInt)).as(Int) }
-    if rc == 0 { Ok(0) } else { Err(_os_read_errno()) }
+    host_fsync_fd(fd)
 }
 
 // Check ONLY write-side death / fatal socket error (POLLERR|POLLHUP|POLLNVAL or SO_ERROR != 0).
@@ -84,13 +87,8 @@ pub fn host_fdatasync_fd(fd Int) Result[Int, fs.PosixError] {
 @target(os = "macos")
 pub fn host_tcp_write_dead(fd Int) Bool {
     if fd < 0 { return true }
-    // Packed little-endian `struct pollfd` (8 bytes: i32 fd | u16 events=0 | u16 revents=0)
-    var pfd UInt64 = (fd.wrapping_as(UInt32)).as(UInt64)
-    let rc = unsafe { poll(MutPtr.of(pfd).as(MutPtr[CVoid]), 1u32, 0i32) }
-    if rc < 0i32 {
-        return unsafe { (__error().read()).as(Int) } != 4 // EINTR is not write-side death
-    }
-    let revents = ((pfd >> 48) & 0xFFFFu64).as(Int)
+    let (rc, revents) = _os_poll_fd(fd, 0u64)
+    if rc < 0 { return _os_read_errno().errno != 4 } // EINTR is not write-side death
     if (revents & 0x0038) != 0 { return true } // POLLERR | POLLHUP | POLLNVAL
     var so_err CInt = 0i32
     var optlen CUInt = 4u32
@@ -103,9 +101,8 @@ pub fn host_tcp_write_dead(fd Int) Bool {
 @target(os = "macos")
 pub fn host_tcp_has_readable(fd Int) Bool {
     if fd < 0 { return false }
-    var pfd UInt64 = ((fd.wrapping_as(UInt32)).as(UInt64)) | (1u64 << 32) // events = POLLIN(1)
-    let rc = unsafe { poll(MutPtr.of(pfd).as(MutPtr[CVoid]), 1u32, 0i32) }
-    rc > 0i32 && ((((pfd >> 48) & 0xFFFFu64).as(Int)) & 1) != 0
+    let (rc, revents) = _os_poll_fd(fd, 1u64) // POLLIN(1)
+    rc > 0 && (revents & 1) != 0
 }
 
 @target(os = "macos")
@@ -119,8 +116,10 @@ pub fn host_tcp_close_reset(fd Int) {
     if fd < 0 { return }
     // `struct linger { int l_onoff = 1; int l_linger = 0; }` -> immediate TCP RST on close!
     var linger UInt64 = 1u64
-    discard unsafe { setsockopt(fd.wrapping_as(CInt), 0xFFFFi32, 0x0080i32, Ptr.of(linger).as(Ptr[CVoid]), 8u32) }
-    discard unsafe { close(fd.wrapping_as(CInt)) }
+    unsafe {
+        discard setsockopt(fd.wrapping_as(CInt), 0xFFFFi32, 0x0080i32, Ptr.of(linger).as(Ptr[CVoid]), 8u32)
+        discard close(fd.wrapping_as(CInt))
+    }
 }
 
 // --- Linux (x86_64 & ARM64) ---
@@ -150,6 +149,13 @@ fn _os_read_errno() fs.PosixError {
 }
 
 @target(os = "linux")
+fn _os_poll_fd(fd Int, events UInt64) (Int, Int) {
+    var pfd UInt64 = ((fd.wrapping_as(UInt32)).as(UInt64)) | ((events & 0xFFFFu64) << 32)
+    let rc = unsafe { poll(MutPtr.of(pfd).as(MutPtr[CVoid]), 1usize, 0i32).as(Int) }
+    (rc, ((pfd >> 48) & 0xFFFFu64).as(Int))
+}
+
+@target(os = "linux")
 pub fn host_futimens_fd(fd Int, atime_ns Int, mtime_ns Int) Result[Int, fs.PosixError] {
     // Linux `<sys/stat.h>`: UTIME_NOW = (1 << 30) - 1 = 1073741823, UTIME_OMIT = (1 << 30) - 2 = 1073741822
     let ts = encode_timespec_pair(atime_ns, mtime_ns, 1073741823, 1073741822)
@@ -172,13 +178,8 @@ pub fn host_fdatasync_fd(fd Int) Result[Int, fs.PosixError] {
 @target(os = "linux")
 pub fn host_tcp_write_dead(fd Int) Bool {
     if fd < 0 { return true }
-    // Packed little-endian `struct pollfd` (8 bytes: i32 fd | u16 events=0 | u16 revents=0)
-    var pfd UInt64 = (fd.wrapping_as(UInt32)).as(UInt64)
-    let rc = unsafe { poll(MutPtr.of(pfd).as(MutPtr[CVoid]), 1usize, 0i32) }
-    if rc < 0i32 {
-        return unsafe { (__errno_location().read()).as(Int) } != 4 // EINTR is not write-side death
-    }
-    let revents = ((pfd >> 48) & 0xFFFFu64).as(Int)
+    let (rc, revents) = _os_poll_fd(fd, 0u64)
+    if rc < 0 { return _os_read_errno().errno != 4 } // EINTR is not write-side death
     if (revents & 0x0038) != 0 { return true } // POLLERR | POLLHUP | POLLNVAL (never POLLRDHUP!)
     var so_err CInt = 0i32
     var optlen CUInt = 4u32
@@ -191,9 +192,8 @@ pub fn host_tcp_write_dead(fd Int) Bool {
 @target(os = "linux")
 pub fn host_tcp_has_readable(fd Int) Bool {
     if fd < 0 { return false }
-    var pfd UInt64 = ((fd.wrapping_as(UInt32)).as(UInt64)) | (1u64 << 32) // events = POLLIN(1)
-    let rc = unsafe { poll(MutPtr.of(pfd).as(MutPtr[CVoid]), 1usize, 0i32) }
-    rc > 0i32 && ((((pfd >> 48) & 0xFFFFu64).as(Int)) & 1) != 0
+    let (rc, revents) = _os_poll_fd(fd, 1u64) // POLLIN(1)
+    rc > 0 && (revents & 1) != 0
 }
 
 @target(os = "linux")
@@ -206,8 +206,10 @@ pub fn host_tcp_shutdown_write(fd Int) Bool {
 pub fn host_tcp_close_reset(fd Int) {
     if fd < 0 { return }
     var linger UInt64 = 1u64
-    discard unsafe { setsockopt(fd.wrapping_as(CInt), 1i32, 13i32, Ptr.of(linger).as(Ptr[CVoid]), 8u32) }
-    discard unsafe { close(fd.wrapping_as(CInt)) }
+    unsafe {
+        discard setsockopt(fd.wrapping_as(CInt), 1i32, 13i32, Ptr.of(linger).as(Ptr[CVoid]), 8u32)
+        discard close(fd.wrapping_as(CInt))
+    }
 }
 
 // --- Windows (Descriptor-Based Win32 `SetFileTime` & `FlushFileBuffers`, Nonfatal CRT Handle Guard) ---
@@ -290,43 +292,48 @@ extern "C" fn GetLastError() UInt32
 fn _win_noop_inv_param(_expr Ptr[UInt16], _func Ptr[UInt16], _file Ptr[UInt16], _line CUInt, _reserved USize) {}
 
 @target(os = "windows")
+fn _win_last_err() fs.PosixError {
+    win32_error_to_posix(unsafe { GetLastError() })
+}
+
+@target(os = "windows")
 fn _win_get_osfhandle_safe(fd Int) WinHandle {
     if fd < 0 { return WinHandle.invalid() }
-    let prev = unsafe { _set_thread_local_invalid_parameter_handler(c_fn_ptr(_win_noop_inv_param)) }
-    let h = unsafe { _get_osfhandle(fd.wrapping_as(CInt)) }
-    discard unsafe { _set_thread_local_invalid_parameter_handler(prev) }
-    h
+    unsafe {
+        let prev = _set_thread_local_invalid_parameter_handler(c_fn_ptr(_win_noop_inv_param))
+        let h = _get_osfhandle(fd.wrapping_as(CInt))
+        discard _set_thread_local_invalid_parameter_handler(prev)
+        h
+    }
 }
 
 @target(os = "windows")
 pub fn host_futimens_fd(fd Int, atime_ns Int, mtime_ns Int) Result[Int, fs.PosixError] {
     let h = _win_get_osfhandle_safe(fd)
-    if h.is_invalid() {
-        return Err(fs.PosixError { errno = 9, kind = fs.ERR_EBADF })
-    }
-    if atime_ns == fs.UTIME_OMIT && mtime_ns == fs.UTIME_OMIT {
-        return Ok(0)
-    }
+    if h.is_invalid() { return Err(fs.PosixError { errno = 9, kind = fs.ERR_EBADF }) }
+    if atime_ns == fs.UTIME_OMIT && mtime_ns == fs.UTIME_OMIT { return Ok(0) }
     var now_ft = WinFileTime { dw_low = 0u32, dw_high = 0u32 }
-    if atime_ns == fs.UTIME_NOW || mtime_ns == fs.UTIME_NOW {
-        unsafe { GetSystemTimeAsFileTime(MutPtr.of(now_ft)) }
+    var at_ft = WinFileTime.from_unix_ns(atime_ns)
+    var mt_ft = WinFileTime.from_unix_ns(mtime_ns)
+    let ok = unsafe {
+        if atime_ns == fs.UTIME_NOW || mtime_ns == fs.UTIME_NOW {
+            GetSystemTimeAsFileTime(MutPtr.of(now_ft))
+        }
+        if atime_ns == fs.UTIME_NOW { at_ft = now_ft }
+        if mtime_ns == fs.UTIME_NOW { mt_ft = now_ft }
+        let at_ptr = if atime_ns == fs.UTIME_OMIT { 0.as(Ptr[WinFileTime]) } else { Ptr.of(at_ft) }
+        let mt_ptr = if mtime_ns == fs.UTIME_OMIT { 0.as(Ptr[WinFileTime]) } else { Ptr.of(mt_ft) }
+        SetFileTime(h, 0.as(Ptr[WinFileTime]), at_ptr, mt_ptr)
     }
-    var at_ft = if atime_ns == fs.UTIME_NOW { now_ft } else { WinFileTime.from_unix_ns(atime_ns) }
-    var mt_ft = if mtime_ns == fs.UTIME_NOW { now_ft } else { WinFileTime.from_unix_ns(mtime_ns) }
-    let at_ptr = if atime_ns == fs.UTIME_OMIT { 0.as(Ptr[WinFileTime]) } else { Ptr.of(at_ft) }
-    let mt_ptr = if mtime_ns == fs.UTIME_OMIT { 0.as(Ptr[WinFileTime]) } else { Ptr.of(mt_ft) }
-    let ok = unsafe { SetFileTime(h, 0.as(Ptr[WinFileTime]), at_ptr, mt_ptr) }
-    if ok != 0i32 { Ok(0) } else { Err(win32_error_to_posix(unsafe { GetLastError() })) }
+    if ok != 0i32 { Ok(0) } else { Err(_win_last_err()) }
 }
 
 @target(os = "windows")
 pub fn host_fsync_fd(fd Int) Result[Int, fs.PosixError] {
     let h = _win_get_osfhandle_safe(fd)
-    if h.is_invalid() {
-        return Err(fs.PosixError { errno = 9, kind = fs.ERR_EBADF })
-    }
+    if h.is_invalid() { return Err(fs.PosixError { errno = 9, kind = fs.ERR_EBADF }) }
     let ok = unsafe { FlushFileBuffers(h) }
-    if ok != 0i32 { Ok(0) } else { Err(win32_error_to_posix(unsafe { GetLastError() })) }
+    if ok != 0i32 { Ok(0) } else { Err(_win_last_err()) }
 }
 
 @target(os = "windows")
@@ -354,15 +361,21 @@ extern "C" fn shutdown(s WinSocket, how CInt) CInt
 extern "C" fn closesocket(s WinSocket) CInt
 
 @target(os = "windows")
+fn _win_poll_fd(fd Int, events Int16) (Int, Int16) {
+    var pfd = WinPollFd { fd = WinSocket.from(fd.as(USize)), events = events, revents = 0i16, pad = 0i32 }
+    let rc = unsafe { WSAPoll(MutPtr.of(pfd), 1u32, 0i32).as(Int) }
+    (rc, pfd.revents)
+}
+
+@target(os = "windows")
 pub fn host_tcp_write_dead(fd Int) Bool {
     if fd < 0 { return true }
-    let sock = WinSocket.from(fd.as(USize))
-    var pfd = WinPollFd { fd = sock, events = 0i16, revents = 0i16, pad = 0i32 }
-    let rc = unsafe { WSAPoll(MutPtr.of(pfd), 1u32, 0i32) }
-    if rc < 0i32 { return true }
+    let (rc, revents) = _win_poll_fd(fd, 0i16)
+    if rc < 0 { return true }
     // Winsock `WSAPoll(events=0)` sets `POLLHUP(2)` on peer `SD_SEND` half-close, so check ONLY
     // `POLLERR(1) | POLLNVAL(4)` (`0x0005`) plus `SO_ERROR != 0` to preserve RFC 9293 §3.6.1 half-close!
-    if (pfd.revents & 0x0005i16) != 0i16 { return true }
+    if (revents & 0x0005i16) != 0i16 { return true }
+    let sock = WinSocket.from(fd.as(USize))
     var so_err CInt = 0i32
     var optlen CInt = 4i32
     if unsafe { getsockopt(sock, 0xFFFFi32, 0x1007i32, MutPtr.of(so_err).as(MutPtr[CVoid]), MutPtr.of(optlen)) } != 0i32 {
@@ -374,10 +387,8 @@ pub fn host_tcp_write_dead(fd Int) Bool {
 @target(os = "windows")
 pub fn host_tcp_has_readable(fd Int) Bool {
     if fd < 0 { return false }
-    let sock = WinSocket.from(fd.as(USize))
-    var pfd = WinPollFd { fd = sock, events = 0x0100i16, revents = 0i16, pad = 0i32 } // POLLRDNORM
-    let rc = unsafe { WSAPoll(MutPtr.of(pfd), 1u32, 0i32) }
-    rc > 0i32 && (pfd.revents & 0x0100i16) != 0i16
+    let (rc, revents) = _win_poll_fd(fd, 0x0100i16) // POLLRDNORM
+    rc > 0 && (revents & 0x0100i16) != 0i16
 }
 
 @target(os = "windows")
@@ -392,6 +403,8 @@ pub fn host_tcp_close_reset(fd Int) {
     let sock = WinSocket.from(fd.as(USize))
     // Winsock `struct linger { u_short l_onoff = 1; u_short l_linger = 0; }` (4 bytes)
     var linger UInt32 = 1u32
-    discard unsafe { setsockopt(sock, 0xFFFFi32, 0x0080i32, Ptr.of(linger).as(Ptr[CVoid]), 4i32) }
-    discard unsafe { closesocket(sock) }
+    unsafe {
+        discard setsockopt(sock, 0xFFFFi32, 0x0080i32, Ptr.of(linger).as(Ptr[CVoid]), 4i32)
+        discard closesocket(sock)
+    }
 }
