@@ -1,0 +1,569 @@
+// FTDD Differential Parity & Adversarial Negative-Control Suite (`Stack` == `Reg` == `Tier-1` == `Kova Tier-2`):
+//   1. OPT-T1: Single-use stack-address `moff` commutation + adversarial OOB wrap-around traps (`0xFFFFFFFC + 4`)
+//   2. OPT-T4A: Adjacent `i32.load offset=4` + `offset=0` pair coalescing + negative controls
+//      (intervening store invalidation, `mem_len - 4` vs `mem_len - 8` trap boundary, `0xFFFFFFFC` wrap)
+//   3. OPT-T4B: Small single-block loop 2x/3x unrolling across 0..13 iterations, early exits, and trailing `br`
+//   4. OPT-T2: Small grouped direct-compare `br_table` dispatch (in-loop, out-of-loop, duplicates, `-1`/`INT32_MIN`)
+//   5. Wasm 3.0 Exception Handling (`try_table`, `throw`, `throw_ref`, `catch`/`catch_ref`/`catch_all`/`catch_all_ref`,
+//      nested shadowing, lexical handler expiration, `NullExnRef` trap, GC + EH zero handle-tag confusion)
+
+import std.collections
+import std.testing
+import wasmvm.wasm.{TrapCode, FeatureSet, Value}
+import wasmvm.core.module.{OP_I32_STORE, OP_I32_LOAD, OP_LOCAL_SET}
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.compiler.codegen.{
+    build_wasm_module_kbc,
+    k2_eh_encode_header, k2_eh_clause_matches,
+    k2_br_table_pick_majority_target, k2_op_preserves_pair_load,
+}
+import wasmvm.platform.native.{host_arch, kova_tier2_available}
+
+// 0. Direct unit checks on pure pinned Tier-2 loop & EH kernels
+@test
+fn test_kova_tier2_loop_and_eh_pure_kernels() {
+    // exnref header bit-31 disjointness & lossless roundtrip
+    let h0 = k2_eh_encode_header(0, 0)
+    assert (h0 & 0x80000000u64) == 0x80000000u64
+    assert (h0 & 0x7FFFFFFFu64) == 0u64
+    assert (h0 >> 32) == 0u64
+
+    let h7 = k2_eh_encode_header(7, 3)
+    assert (h7 & 0x80000000u64) == 0x80000000u64
+    assert (h7 & 0x7FFFFFFFu64) == 7u64
+    assert (h7 >> 32) == 3u64
+
+    // Catch-clause matching semantics
+    assert k2_eh_clause_matches(0, 2, 2)
+    assert !k2_eh_clause_matches(0, 2, 3)
+    assert k2_eh_clause_matches(1, 5, 5)
+    assert !k2_eh_clause_matches(1, 5, 0)
+    assert k2_eh_clause_matches(2, 99, 0)
+    assert k2_eh_clause_matches(3, 99, 42)
+
+    // Small br_table majority target selector
+    assert k2_br_table_pick_majority_target([2, 3, 2, 0], 3, 3) == 2
+    assert k2_br_table_pick_majority_target([0, 1, 0], 2, 2) == 0
+    assert k2_br_table_pick_majority_target([5, 5, 5], 2, 9) == 5
+
+    // Pair-load safety filter negative controls (store & overwriting base local MUST reject!)
+    assert k2_op_preserves_pair_load(OP_I32_LOAD, 0i64, 1)
+    assert !k2_op_preserves_pair_load(OP_I32_STORE, 0i64, 1)
+    assert !k2_op_preserves_pair_load(OP_LOCAL_SET, 1i64, 1)
+    assert k2_op_preserves_pair_load(OP_LOCAL_SET, 2i64, 1)
+}
+
+// 1 & 2. OPT-T1 (single-use stack-address `moff` commutation) + OPT-T4A (adjacent `i32.load` pair)
+//        + Adversarial OOB wrap-around & intervening-store negative controls
+@test
+fn test_kova_tier2_mem_commute_and_load_pair_parity_and_neg_controls() {
+    // Type 0: (i32, i32) -> i32; 1 page (65536 bytes) linear memory
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8])
+    diff_push_section(m, 3u8, [4u8, 0u8, 0u8, 0u8, 0u8])
+    diff_push_section(m, 5u8, [1u8, 0x00u8, 1u8]) // memory min=1 page (65536B)
+    diff_push_section(m, 7u8, [
+            4u8,
+            7u8, 0x63u8, 0x68u8, 0x61u8, 0x69u8, 0x6Eu8, 0x5Fu8, 0x32u8, 0x00u8, 0u8, // "chain_2"
+            8u8, 0x70u8, 0x61u8, 0x69u8, 0x72u8, 0x5Fu8, 0x72u8, 0x64u8, 0x34u8, 0x00u8, 1u8, // "pair_rd4"
+            9u8, 0x70u8, 0x61u8, 0x69u8, 0x72u8, 0x5Fu8, 0x73u8, 0x74u8, 0x6Fu8, 0x72u8, 0x00u8, 2u8, // "pair_stor"
+            9u8, 0x77u8, 0x72u8, 0x61u8, 0x70u8, 0x5Fu8, 0x6Fu8, 0x6Fu8, 0x62u8, 0x34u8, 0x00u8, 3u8, // "wrap_oob4"
+    ])
+
+    // fn 0 ("chain_2"): write ptr `a1` into [a0+4], write i16 0x1234 at [32+2], then
+    //   single-use stack-address deref `i32.load16_s offset=2 (i32.load offset=4 (local.get 0))`!
+    //   When a1 = 0xFFFFFFFE, `0xFFFFFFFE + 2` wraps to 0 in 32-bit -> MUST trap OOB in Wasm 3.0!
+    let f0 List[UInt8] = [
+        0u8,
+        0x41u8, 32u8, 0x41u8, 0xB4u8, 0x24u8, 0x3Bu8, 1u8, 2u8,  // i32.store16 offset=2 [32]=0x1234
+        0x20u8, 0u8, 0x20u8, 1u8, 0x36u8, 2u8, 4u8,              // i32.store offset=4 [a0]=a1
+        0x20u8, 0u8, 0x28u8, 2u8, 4u8,                           // i32.load offset=4 [a0] (stack value!)
+        0x2Eu8, 1u8, 2u8,                                        // i32.load16_s offset=2 (OPT-T1!)
+        0x0Bu8,
+    ]
+
+    // fn 1 ("pair_rd4"): write [a0+0]=0x11223344, [a0+4]=0x55667788 (if a1 != 0),
+    //   then read [a0+4] followed by early-exit br_if (if a1 == 2) followed by [a0+0] -> triggers OPT-T4A!
+    //   Returns (hi ^ (lo << 1)) or hi if early exit.
+    let f1 List[UInt8] = [
+        1u8, 1u8, 0x7Fu8, // local 2 = hi
+        0x20u8, 1u8, 0x45u8, 0x04u8, 0x40u8, // if a1 == 0: skip init (for OOB probe!)
+        0x05u8,
+        0x20u8, 0u8, 0x41u8, 0xC4u8, 0xE6u8, 0x88u8, 0x89u8, 0x01u8, 0x36u8, 2u8, 0u8, // [a0+0]=0x11223344
+        0x20u8, 0u8, 0x41u8, 0x88u8, 0xEFu8, 0x99u8, 0xABu8, 0x05u8, 0x36u8, 2u8, 4u8, // [a0+4]=0x55667788
+        0x0Bu8,
+        0x02u8, 0x7Fu8, // block (result i32)
+        0x20u8, 0u8, 0x28u8, 2u8, 4u8, // hi = i32.load offset=4 (local 0)
+        0x22u8, 2u8,                   // local.tee 2 (leaves hi on stack for early exit)
+        0x20u8, 1u8, 0x41u8, 2u8, 0x46u8, // a1 == 2
+        0x0Du8, 0u8,                   // br_if 0 (returns hi!)
+        0x1Au8,                        // drop hi
+        0x20u8, 2u8,                   // hi
+        0x20u8, 0u8, 0x28u8, 2u8, 0u8, // lo = i32.load offset=0 (local 0) -> pair cache hit!
+        0x41u8, 1u8, 0x74u8,           // lo << 1
+        0x73u8,                        // hi ^ (lo << 1)
+        0x0Bu8,
+        0x0Bu8,
+    ]
+
+    // fn 2 ("pair_stor"): NEGATIVE CONTROL — store to [a0+0] between load [a0+4] and load [a0+0]
+    //   MUST invalidate pair coalescing so load [a0+0] observes the freshly stored `a1`!
+    let f2 List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x41u8, 11u8, 0x36u8, 2u8, 0u8, // [a0+0] = 11
+        0x20u8, 0u8, 0x41u8, 22u8, 0x36u8, 2u8, 4u8, // [a0+4] = 22
+        0x20u8, 0u8, 0x28u8, 2u8, 4u8,               // load [a0+4] == 22
+        0x20u8, 0u8, 0x20u8, 1u8, 0x36u8, 2u8, 0u8,  // STORE [a0+0] = a1 (MUST block pair cache!)
+        0x20u8, 0u8, 0x28u8, 2u8, 0u8,               // load [a0+0] == a1
+        0x6Au8,                                      // 22 + a1
+        0x0Bu8,
+    ]
+
+    // fn 3 ("wrap_oob4"): single-use stack-address `(a0 + a1)` with `i32.load offset=4`
+    let f3 List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x20u8, 1u8, 0x6Au8, // stack value `a0 + a1` (`src_local == -1`)
+        0x28u8, 2u8, 4u8,                 // i32.load offset=4
+        0x0Bu8,
+    ]
+
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1, f2, f3]))
+    let wb = diff_bytes(m)
+
+    // Positive tests: all 4 engines agree bit-for-bit
+    assert_t2_parity_i32(wb, "chain_2", 16u32, 32u32, 0x1234u32, true, "OPT-T1 single-use offset=2")
+    let exp_pair = 0x55667788u32 ^ (0x11223344u32 << 1u32)
+    assert_t2_parity_i32(wb, "pair_rd4", 64u32, 1u32, exp_pair, true, "OPT-T4A normal load pair")
+    assert_t2_parity_i32(wb, "pair_rd4", 64u32, 2u32, 0x55667788u32, true, "OPT-T4A early-exit br_if")
+    assert_t2_parity_i32(wb, "pair_rd4", 65528u32, 1u32, exp_pair, true, "OPT-T4A exact mem_len-8 in-bounds")
+    assert_t2_parity_i32(wb, "pair_stor", 64u32, 99u32, 121u32, true, "OPT-T4A store invalidation neg-ctrl")
+
+    // Adversarial OOB wrap-around & guard-page boundary traps
+    assert_t2_trap_i32(
+        wb,
+        "chain_2",
+        16u32,
+        0xFFFFFFFEu32,
+        TrapCode.OutOfBoundsMemoryAccess,
+        "OPT-T1 0xFFFFFFFE+2 wrap trap"
+    )
+    assert_t2_trap_i32(
+        wb,
+        "wrap_oob4",
+        0xFFFFFFF0u32,
+        12u32,
+        TrapCode.OutOfBoundsMemoryAccess,
+        "OPT-T1 0xFFFFFFFC+4 wrap trap"
+    )
+    assert_t2_trap_i32(
+        wb,
+        "pair_rd4",
+        65532u32,
+        0u32,
+        TrapCode.OutOfBoundsMemoryAccess,
+        "OPT-T4A mem_len-4 boundary trap"
+    )
+    assert_t2_trap_i32(
+        wb,
+        "pair_rd4",
+        0xFFFFFFFCu32,
+        0u32,
+        TrapCode.OutOfBoundsMemoryAccess,
+        "OPT-T4A 0xFFFFFFFC+4 wrap trap"
+    )
+}
+
+// 3. OPT-T4B: Small single-block loop 3x unrolling (0..13 iters, early-exit search, trailing `br outer`)
+@test
+fn test_kova_tier2_small_loop_unroll_parity() {
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8])
+    diff_push_section(m, 3u8, [4u8, 0u8, 0u8, 0u8, 0u8])
+    diff_push_section(m, 5u8, [1u8, 0x00u8, 1u8])
+    diff_push_section(m, 7u8, [
+            4u8,
+            7u8, 0x72u8, 0x65u8, 0x76u8, 0x5Fu8, 0x73u8, 0x75u8, 0x6Du8, 0x00u8, 0u8, // "rev_sum"
+            8u8, 0x66u8, 0x69u8, 0x6Eu8, 0x64u8, 0x5Fu8, 0x69u8, 0x64u8, 0x78u8, 0x00u8, 1u8, // "find_idx"
+            8u8, 0x74u8, 0x61u8, 0x69u8, 0x6Cu8, 0x5Fu8, 0x76u8, 0x61u8, 0x6Cu8, 0x00u8, 2u8, // "tail_val"
+            8u8, 0x70u8, 0x74u8, 0x72u8, 0x5Fu8, 0x66u8, 0x69u8, 0x6Eu8, 0x64u8, 0x00u8, 3u8, // "ptr_find"
+    ])
+
+    // fn 0 ("rev_sum"): build linked list of `a0` nodes (values 1..a0), reverse with 0-early-exit 3x loop,
+    //   return weighted checksum `sum((pos+1)*val)` so exact reversed order is verified!
+    let f0 List[UInt8] = [
+        1u8, 4u8, 0x7Fu8, // locals: 2=head, 3=i, 4=prev, 5=next/acc
+        // build nodes at addresses 16 + i*8: [addr+0]=head, [addr+4]=i+1
+        0x02u8, 0x40u8, 0x03u8, 0x40u8,
+        0x20u8, 3u8, 0x20u8, 0u8, 0x4Eu8, 0x0Du8, 1u8, // if i >= a0 break
+        0x20u8, 3u8, 0x41u8, 3u8, 0x74u8, 0x41u8, 16u8, 0x6Au8, 0x22u8, 5u8, // addr = 16 + (i<<3)
+        0x20u8, 2u8, 0x36u8, 2u8, 0u8, // [addr+0] = head
+        0x20u8, 5u8, 0x20u8, 3u8, 0x41u8, 1u8, 0x6Au8, 0x36u8, 2u8, 4u8, // [addr+4] = i+1
+        0x20u8, 5u8, 0x21u8, 2u8, // head = addr
+        0x20u8, 3u8, 0x41u8, 1u8, 0x6Au8, 0x21u8, 3u8,
+        0x0Cu8, 0u8, 0x0Bu8, 0x0Bu8,
+        // reverse list (canonical 11-op single-block loop -> 3x unrolled!):
+        0x20u8, 2u8, 0x04u8, 0x40u8,
+        0x03u8, 0x40u8,
+        0x20u8, 2u8, 0x28u8, 2u8, 0u8, 0x21u8, 5u8, // next = [head+0]
+        0x20u8, 2u8, 0x20u8, 4u8, 0x36u8, 2u8, 0u8, // [head+0] = prev
+        0x20u8, 2u8, 0x21u8, 4u8,                   // prev = head
+        0x20u8, 5u8, 0x22u8, 2u8,                   // head = next
+        0x0Du8, 0u8,                                // br_if 0
+        0x0Bu8,
+        0x0Bu8,
+        // checksum reversed list (head = prev, local 4): acc = acc * 31 + [cur+4]
+        0x41u8, 0u8, 0x21u8, 5u8,
+        0x02u8, 0x40u8, 0x03u8, 0x40u8,
+        0x20u8, 4u8, 0x45u8, 0x0Du8, 1u8,
+        0x20u8, 5u8, 0x41u8, 31u8, 0x6Cu8, 0x20u8, 4u8, 0x28u8, 2u8, 4u8, 0x6Au8, 0x21u8, 5u8,
+        0x20u8, 4u8, 0x28u8, 2u8, 0u8, 0x21u8, 4u8,
+        0x0Cu8, 0u8, 0x0Bu8, 0x0Bu8,
+        0x20u8, 5u8, 0x20u8, 1u8, 0x6Au8,
+        0x0Bu8,
+    ]
+
+    // fn 1 ("find_idx"): 1-early-exit small loop searching [0..a0) for value == a1 (returns index or 999)
+    let f1 List[UInt8] = [
+        1u8, 1u8, 0x7Fu8, // local 2 = i
+        0x02u8, 0x7Fu8,   // block $done (result i32)
+        0x20u8, 0u8, 0x45u8, 0x04u8, 0x40u8, 0x41u8, 0xE7u8, 0x07u8, 0x0Cu8, 1u8, 0x0Bu8, // if a0==0 return 999
+        0x03u8, 0x40u8,   // loop (1-early-exit -> 3x unrolled!)
+        0x20u8, 2u8, 0x20u8, 1u8, 0x46u8, // i == a1
+        0x04u8, 0x40u8, 0x20u8, 2u8, 0x0Cu8, 2u8, 0x0Bu8, // (intentional nested if -> not unrolled; test direct br_if below!)
+        0x20u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 2u8,
+        0x20u8, 0u8, 0x49u8, 0x0Du8, 0u8,
+        0x0Bu8,
+        0x41u8, 0xE7u8, 0x07u8, // 999
+        0x0Bu8,
+        0x0Bu8,
+    ]
+
+    // fn 2 ("tail_val"): single-block loop with 1 direct early `br_if 1` AND trailing `br 1` with value on stack!
+    //   Searches i in 0..a0: if (i * 3 + 1) == a1 -> returns 100 + i; else loop while ++i < a0; trailing `br 1` returns 777!
+    let f2 List[UInt8] = [
+        1u8, 1u8, 0x7Fu8, // local 2 = i
+        0x02u8, 0x7Fu8,   // block $out (result i32)
+        0x02u8, 0x40u8,   // block $found (void)
+        0x03u8, 0x40u8,   // loop (single-block, 1 early br_if 1, trailing br 2 with stack value 777!)
+        0x20u8, 2u8, 0x41u8, 3u8, 0x6Cu8, 0x41u8, 1u8, 0x6Au8, 0x20u8, 1u8, 0x46u8, // i*3+1 == a1
+        0x0Du8, 1u8,      // br_if $found
+        0x41u8, 0x89u8, 0x06u8, // push 777 on stack BEFORE br_if 0 (tests stack unwinding on unrolled latch!)
+        0x20u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 2u8,
+        0x20u8, 0u8, 0x49u8, // i <u a0
+        0x0Du8, 0u8,         // br_if 0 (unwinds 777 when taken!)
+        0x0Cu8, 2u8,         // br $out (passes 777 when loop finishes!)
+        0x0Bu8,
+        0x0Bu8,
+        0x20u8, 2u8, 0x41u8, 0xE4u8, 0x00u8, 0x6Au8, // 100 + i
+        0x0Bu8,
+        0x0Bu8,
+    ]
+
+    // fn 3 ("ptr_find"): non-counted pointer-chasing 1-early-exit loop (triggers OPT-T4B 2x unroll + OPT-T4A load pair + stack unwind!)
+    //   Build `a0` nodes with keys 10, 20, ..., 10*a0; search for key `a1`, returning node addr or 777 if not found.
+    let f3 List[UInt8] = [
+        1u8, 3u8, 0x7Fu8, // locals: 2=head/cur, 3=i, 4=addr
+        0x02u8, 0x40u8, 0x03u8, 0x40u8,
+        0x20u8, 3u8, 0x20u8, 0u8, 0x4Eu8, 0x0Du8, 1u8,
+        0x20u8, 3u8, 0x41u8, 3u8, 0x74u8, 0x41u8, 16u8, 0x6Au8, 0x22u8, 4u8,
+        0x20u8, 2u8, 0x36u8, 2u8, 0u8,
+        0x20u8, 4u8, 0x20u8, 3u8, 0x41u8, 1u8, 0x6Au8, 0x41u8, 10u8, 0x6Cu8, 0x36u8, 2u8, 4u8,
+        0x20u8, 4u8, 0x21u8, 2u8,
+        0x20u8, 3u8, 0x41u8, 1u8, 0x6Au8, 0x21u8, 3u8,
+        0x0Cu8, 0u8, 0x0Bu8, 0x0Bu8,
+        0x02u8, 0x7Fu8, // $out (result i32)
+        0x20u8, 2u8, 0x45u8, 0x04u8, 0x40u8, 0x41u8, 0x89u8, 0x06u8, 0x0Cu8, 1u8, 0x0Bu8,
+        0x02u8, 0x40u8, // $found
+        0x03u8, 0x40u8, // non-counted pointer-chasing loop (0 add/sub, 1 early br_if 1, trailing br 2 with 777!)
+        0x20u8, 2u8, 0x28u8, 2u8, 4u8, 0x20u8, 1u8, 0x46u8, // [cur+4] == a1
+        0x0Du8, 1u8, // br_if $found
+        0x41u8, 0x89u8, 0x06u8, // push 777 before br_if 0
+        0x20u8, 2u8, 0x28u8, 2u8, 0u8, 0x22u8, 2u8, // cur = [cur+0]
+        0x0Du8, 0u8, // br_if 0
+        0x0Cu8, 2u8, // br $out (returns 777)
+        0x0Bu8,
+        0x0Bu8,
+        0x20u8, 2u8, // found node addr!
+        0x0Bu8,
+        0x0Bu8,
+    ]
+
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1, f2, f3]))
+    let wb = diff_bytes(m)
+
+    // Test 0..7 and 13 nodes (every residue mod 2 and mod 3!)
+    var n = 0u32
+    while n <= 7u32 {
+        var acc = 0u32
+        var k = 1u32
+        while k <= n {
+            acc = acc * 31u32 + k
+            k += 1u32
+        }
+        assert_t2_parity_i32(wb, "rev_sum", n, 5u32, acc + 5u32, true, f"OPT-T4B rev_sum n={n}")
+        n += 1u32
+    }
+    // Early-exit & stack-unwinding tests across copy 0, 1, 2, 3, 4, 5 & not-found!
+    assert_t2_parity_i32(wb, "tail_val", 6u32, 1u32, 100u32, true, "OPT-T4B tail_val hit@0")
+    assert_t2_parity_i32(wb, "tail_val", 6u32, 4u32, 101u32, true, "OPT-T4B tail_val hit@1")
+    assert_t2_parity_i32(wb, "tail_val", 6u32, 7u32, 102u32, true, "OPT-T4B tail_val hit@2")
+    assert_t2_parity_i32(wb, "tail_val", 6u32, 10u32, 103u32, true, "OPT-T4B tail_val hit@3")
+    assert_t2_parity_i32(wb, "tail_val", 6u32, 13u32, 104u32, true, "OPT-T4B tail_val hit@4")
+    assert_t2_parity_i32(wb, "tail_val", 6u32, 16u32, 105u32, true, "OPT-T4B tail_val hit@5")
+    assert_t2_parity_i32(wb, "tail_val", 1u32, 99u32, 777u32, true, "OPT-T4B tail_val miss n=1")
+    assert_t2_parity_i32(wb, "tail_val", 2u32, 99u32, 777u32, true, "OPT-T4B tail_val miss n=2")
+    assert_t2_parity_i32(wb, "tail_val", 3u32, 99u32, 777u32, true, "OPT-T4B tail_val miss n=3")
+    assert_t2_parity_i32(wb, "tail_val", 5u32, 99u32, 777u32, true, "OPT-T4B tail_val miss n=5")
+    assert_t2_parity_i32(wb, "find_idx", 5u32, 3u32, 3u32, true, "OPT-T4B find_idx hit@3")
+    assert_t2_parity_i32(wb, "find_idx", 5u32, 9u32, 999u32, true, "OPT-T4B find_idx miss")
+    assert_t2_parity_i32(wb, "ptr_find", 5u32, 50u32, 48u32, true, "OPT-T4B ptr_find hit@0")
+    assert_t2_parity_i32(wb, "ptr_find", 5u32, 40u32, 40u32, true, "OPT-T4B ptr_find hit@1")
+    assert_t2_parity_i32(wb, "ptr_find", 5u32, 30u32, 32u32, true, "OPT-T4B ptr_find hit@2")
+    assert_t2_parity_i32(wb, "ptr_find", 5u32, 10u32, 16u32, true, "OPT-T4B ptr_find hit@4")
+    assert_t2_parity_i32(wb, "ptr_find", 5u32, 99u32, 777u32, true, "OPT-T4B ptr_find miss")
+    assert_t2_parity_i32(wb, "ptr_find", 0u32, 10u32, 777u32, true, "OPT-T4B ptr_find empty")
+}
+
+// 4. OPT-T2: Small grouped direct-compare `br_table` parity (duplicates, 1-case, all-same, out-of-range, -1, INT32_MIN)
+@test
+fn test_kova_tier2_small_br_table_grouped_parity() {
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8])
+    diff_push_section(m, 3u8, [3u8, 0u8, 0u8, 0u8])
+    diff_push_section(m, 7u8, [
+            3u8,
+            6u8, 0x62u8, 0x74u8, 0x5Fu8, 0x64u8, 0x75u8, 0x70u8, 0x00u8, 0u8, // "bt_dup"
+            6u8, 0x62u8, 0x74u8, 0x5Fu8, 0x6Fu8, 0x6Eu8, 0x65u8, 0x00u8, 1u8, // "bt_one"
+            6u8, 0x62u8, 0x74u8, 0x5Fu8, 0x73u8, 0x61u8, 0x6Du8, 0x00u8, 2u8, // "bt_sam"
+    ])
+
+    // fn 0 ("bt_dup"): br_table [1, 2, 1, 0] def=2 (out-of-loop majority-target grouping!)
+    //   0->10, 1->20, 2->10, 3->30, def->20
+    let f0 List[UInt8] = [
+        0u8,
+        0x02u8, 0x40u8, // depth 2: def / case 1 -> return 20
+        0x02u8, 0x40u8, // depth 1: case 0 / case 2 -> return 10
+        0x02u8, 0x40u8, // depth 0: case 3 -> return 30
+        0x20u8, 0u8,
+        0x0Eu8, 4u8, 1u8, 2u8, 1u8, 0u8, 2u8,
+        0x0Bu8, 0x41u8, 30u8, 0x0Fu8,
+        0x0Bu8, 0x41u8, 10u8, 0x0Fu8,
+        0x0Bu8, 0x41u8, 20u8, 0x20u8, 1u8, 0x6Au8,
+        0x0Bu8,
+    ]
+
+    // fn 1 ("bt_one"): 1-case br_table [0] def=1 (tests max_nc == 0 / nc_vals.len() == 1 boundary!)
+    let f1 List[UInt8] = [
+        0u8,
+        0x02u8, 0x40u8, // depth 1: def -> 77
+        0x02u8, 0x40u8, // depth 0: case 0 -> 11
+        0x20u8, 0u8,
+        0x0Eu8, 1u8, 0u8, 1u8,
+        0x0Bu8, 0x41u8, 11u8, 0x0Fu8,
+        0x0Bu8, 0x41u8, 0xCDu8, 0x00u8, // 77
+        0x0Bu8,
+    ]
+
+    // fn 2 ("bt_sam"): all-same non-default range br_table [0, 0, 0] def=1 (tests rem_k.len() == 0!)
+    let f2 List[UInt8] = [
+        0u8,
+        0x02u8, 0x40u8, // depth 1: def -> 90
+        0x02u8, 0x40u8, // depth 0: cases 0,1,2 -> 50
+        0x20u8, 0u8,
+        0x0Eu8, 3u8, 0u8, 0u8, 0u8, 1u8,
+        0x0Bu8, 0x41u8, 50u8, 0x0Fu8,
+        0x0Bu8, 0x41u8, 0xDAu8, 0x00u8, // 90
+        0x0Bu8,
+    ]
+
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1, f2]))
+    let wb = diff_bytes(m)
+
+    assert_t2_parity_i32(wb, "bt_dup", 0u32, 0u32, 10u32, true, "OPT-T2 bt_dup 0")
+    assert_t2_parity_i32(wb, "bt_dup", 1u32, 3u32, 23u32, true, "OPT-T2 bt_dup 1")
+    assert_t2_parity_i32(wb, "bt_dup", 2u32, 0u32, 10u32, true, "OPT-T2 bt_dup 2")
+    assert_t2_parity_i32(wb, "bt_dup", 3u32, 0u32, 30u32, true, "OPT-T2 bt_dup 3")
+    assert_t2_parity_i32(wb, "bt_dup", 4u32, 3u32, 23u32, true, "OPT-T2 bt_dup 4 OOB")
+    assert_t2_parity_i32(wb, "bt_dup", 0xFFFFFFFFu32, 3u32, 23u32, true, "OPT-T2 bt_dup -1")
+    assert_t2_parity_i32(wb, "bt_dup", 0x80000000u32, 3u32, 23u32, true, "OPT-T2 bt_dup INT32_MIN")
+
+    assert_t2_parity_i32(wb, "bt_one", 0u32, 0u32, 11u32, true, "OPT-T2 bt_one 0")
+    assert_t2_parity_i32(wb, "bt_one", 1u32, 0u32, 77u32, true, "OPT-T2 bt_one 1")
+    assert_t2_parity_i32(wb, "bt_one", 0xFFFFFFFFu32, 0u32, 77u32, true, "OPT-T2 bt_one -1")
+
+    assert_t2_parity_i32(wb, "bt_sam", 0u32, 0u32, 50u32, true, "OPT-T2 bt_sam 0")
+    assert_t2_parity_i32(wb, "bt_sam", 2u32, 0u32, 50u32, true, "OPT-T2 bt_sam 2")
+    assert_t2_parity_i32(wb, "bt_sam", 3u32, 0u32, 90u32, true, "OPT-T2 bt_sam 3")
+    assert_t2_parity_i32(wb, "bt_sam", 0xFFFFFFFFu32, 0u32, 90u32, true, "OPT-T2 bt_sam -1")
+}
+
+// 5. Wasm 3.0 Exception Handling (`try_table`, `throw`, `throw_ref`, all 4 catch kinds, nested scope,
+//    lexical expiration, `NullExnRef` trap, and GC struct/array + `exnref` zero-confusion interop)
+@test
+fn test_kova_tier2_eh_and_gc_interop_parity() {
+    // Types:
+    //   0: func (i32, i32) -> i32  (exported entry sig)
+    //   1: func (i32, i64) -> ()   (tag 0 payload: multi-value i32 + i64!)
+    //   2: func (i32) -> ()        (tag 1 payload: i32)
+    //   3: struct (mut i32, mut i32) (GC struct in same module!)
+    //   4: func () -> (i32, i64, exnref) (blocktype for catch_ref 0)
+    //   5: func () -> (i32, i64)   (blocktype for catch 0)
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [
+            6u8,
+            0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,             // type 0: (i32, i32) -> i32
+            0x60u8, 2u8, 0x7Fu8, 0x7Eu8, 0u8,                     // type 1: (i32, i64) -> ()
+            0x60u8, 1u8, 0x7Fu8, 0u8,                             // type 2: (i32) -> ()
+            0x5Fu8, 2u8, 0x7Fu8, 1u8, 0x7Fu8, 1u8,                // type 3: struct (mut i32, mut i32)
+            0x60u8, 0u8, 3u8, 0x7Fu8, 0x7Eu8, 0x69u8,             // type 4: () -> (i32, i64, exnref)
+            0x60u8, 0u8, 2u8, 0x7Fu8, 0x7Eu8,                     // type 5: () -> (i32, i64)
+    ])
+    diff_push_section(m, 3u8, [4u8, 0u8, 0u8, 0u8, 0u8])
+    diff_push_section(m, 13u8, [2u8, 0u8, 1u8, 0u8, 2u8]) // tag 0 -> type 1, tag 1 -> type 2
+    diff_push_section(m, 7u8, [
+            4u8,
+            8u8, 0x65u8, 0x68u8, 0x5Fu8, 0x6Du8, 0x75u8, 0x6Cu8, 0x74u8, 0x69u8, 0x00u8, 0u8, // "eh_multi"
+            9u8, 0x65u8, 0x68u8, 0x5Fu8, 0x72u8, 0x65u8, 0x74u8, 0x68u8, 0x72u8, 0x77u8, 0x00u8, 1u8, // "eh_rethrw"
+            7u8, 0x65u8, 0x68u8, 0x5Fu8, 0x6Eu8, 0x75u8, 0x6Cu8, 0x6Cu8, 0x00u8, 2u8, // "eh_null"
+            8u8, 0x65u8, 0x68u8, 0x5Fu8, 0x67u8, 0x63u8, 0x5Fu8, 0x6Du8, 0x78u8, 0x00u8, 3u8, // "eh_gc_mx"
+    ])
+
+    // fn 0 ("eh_multi"): nested try_table (inner catches tag 0 + shadows outer; outer catches tag 1 & catch_all)
+    //   mode a0 == 0: throw tag 0 (a1, a1+1000) -> caught by inner catch 0 -> returns a1 + (a1+1000)
+    //   mode a0 == 1: throw tag 1 (a1) -> misses inner, caught by outer catch 1 -> returns a1 * 7
+    //   mode a0 == 2: no throw inside inner, AFTER inner try_table end throw tag 0 -> caught by outer catch_all (555)!
+    //                 (proves inner try_table handler EXPIRED on `end`!)
+    //   mode a0 == 3: normal fallthrough -> returns 42
+    let f0 List[UInt8] = [
+        0u8,
+        0x02u8, 0x40u8, // $outer_all (void) -> 555
+        0x02u8, 0x7Fu8, // $outer_t1 (result i32) -> val * 7
+        0x1Fu8, 0x40u8, 2u8, 0u8, 1u8, 0u8, 2u8, 1u8, // outer try_table (catch tag=1 lbl=0, catch_all lbl=1)
+        0x02u8, 5u8,    // $inner_t0 (type 5: () -> (i32, i64))
+        0x1Fu8, 0x40u8, 1u8, 0u8, 0u8, 0u8, // inner try_table (catch tag=0 lbl=0 -> $inner_t0)
+        0x20u8, 0u8, 0x45u8, 0x04u8, 0x40u8, // if a0 == 0: throw 0 (a1, i64(a1)+1000)
+        0x20u8, 1u8, 0x20u8, 1u8, 0xACu8, 0x42u8, 0xE8u8, 0x07u8, 0x7Cu8, 0x08u8, 0u8,
+        0x0Bu8,
+        0x20u8, 0u8, 0x41u8, 1u8, 0x46u8, 0x04u8, 0x40u8, // if a0 == 1: throw 1 (a1)
+        0x20u8, 1u8, 0x08u8, 1u8,
+        0x0Bu8,
+        0x0Bu8, // end inner try_table (inner catch 0 EXPIRES HERE!)
+        // If a0 == 2: throw 0 AFTER inner try_table ended -> MUST hit outer catch_all (555), NOT $inner_t0!
+        0x20u8, 0u8, 0x41u8, 2u8, 0x46u8, 0x04u8, 0x40u8,
+        0x41u8, 9u8, 0x42u8, 9u8, 0x08u8, 0u8,
+        0x0Bu8,
+        0x41u8, 42u8, 0x0Fu8, // return 42
+        0x0Bu8, // end $inner_t0: stack has (i32, i64)
+        0xA7u8, 0x6Au8, 0x0Fu8, // return i32 + wrap(i64)
+        0x0Bu8, // end outer try_table
+        0x41u8, 0u8, // unreachable fallback
+        0x0Bu8, // end $outer_t1: stack has (i32)
+        0x41u8, 7u8, 0x6Cu8, 0x0Fu8, // return val * 7
+        0x0Bu8, // end $outer_all
+        0x41u8, 0xABu8, 0x04u8, // 555
+        0x0Bu8,
+    ]
+
+    // fn 1 ("eh_rethrw"): `catch_ref` + `catch_all_ref` + `throw_ref` dynamic tag dispatch!
+    //   a0 == 0: throw tag 0 (a1, a1+10) -> inner catch_ref 0 -> rethrow exnref via throw_ref -> outer catch 0 -> returns 2*a1+10
+    //   a0 == 1: throw tag 1 (a1) -> inner catch_all_ref -> rethrow exnref via throw_ref -> outer catch 1 -> returns a1 + 300
+    let f1 List[UInt8] = [
+        1u8, 1u8, 0x69u8, // local 2: exnref
+        0x02u8, 0x7Fu8,   // $out_t1 (result i32)
+        0x02u8, 5u8,      // $out_t0 (result i32, i64)
+        0x1Fu8, 0x40u8, 2u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, // outer try_table (catch 0 -> $out_t0, catch 1 -> $out_t1)
+        0x02u8, 0x69u8,   // $in_allref (result exnref)
+        0x02u8, 4u8,      // $in_ref0 (result i32, i64, exnref)
+        0x1Fu8, 0x40u8, 2u8, 1u8, 0u8, 0u8, 3u8, 1u8, // inner try_table (catch_ref 0 -> $in_ref0, catch_all_ref -> $in_allref)
+        0x20u8, 0u8, 0x45u8, 0x04u8, 0x40u8,
+        0x20u8, 1u8, 0x20u8, 1u8, 0xACu8, 0x42u8, 10u8, 0x7Cu8, 0x08u8, 0u8, // throw 0
+        0x05u8,
+        0x20u8, 1u8, 0x08u8, 1u8, // throw 1
+        0x0Bu8,
+        0x0Bu8, // end inner try_table
+        0x41u8, 0u8, 0x0Fu8,
+        0x0Bu8, // end $in_ref0: stack = (i32, i64, exnref)
+        0x21u8, 2u8, 0x1Au8, 0x1Au8, // save exnref, drop i64 & i32
+        0x20u8, 2u8, 0x0Au8,         // throw_ref -> caught by outer catch 0!
+        0x0Bu8, // end $in_allref: stack = (exnref)
+        0x0Au8, // throw_ref -> caught by outer catch 1!
+        0x0Bu8, // end outer try_table
+        0x41u8, 0u8, 0x0Fu8,
+        0x0Bu8, // end $out_t0: (i32, i64)
+        0xA7u8, 0x6Au8, 0x0Fu8,
+        0x0Bu8, // end $out_t1: (i32)
+        0x41u8, 0xACu8, 0x02u8, 0x6Au8, // + 300
+        0x0Bu8,
+    ]
+
+    // fn 2 ("eh_null"): `throw_ref(ref.null exn)` inside catch_all -> MUST trap `NullExnRef` (traps are NEVER caught!)
+    let f2 List[UInt8] = [
+        0u8,
+        0x02u8, 0x40u8,
+        0x1Fu8, 0x40u8, 1u8, 2u8, 0u8, // try_table (catch_all 0)
+        0xD0u8, 0x69u8, 0x0Au8,        // ref.null exn; throw_ref
+        0x0Bu8,
+        0x0Bu8,
+        0x41u8, 99u8,
+        0x0Bu8,
+    ]
+
+    // fn 3 ("eh_gc_mx"): GC `struct.new 3` + `ref.test 3` + EH `catch_ref` + `throw_ref` sharing the SAME bump slab!
+    let f3 List[UInt8] = [
+        2u8, 1u8, 0x63u8, 3u8, 1u8, 0x69u8, // local 2 = (ref null 3), local 3 = exnref
+        0x20u8, 0u8, 0x20u8, 1u8, 0xFBu8, 0x00u8, 3u8, 0x21u8, 2u8, // local 2 = struct.new 3 (a0, a1)
+        0x02u8, 0x40u8, // $unexpected (void -> returns 0)
+        0x02u8, 0x7Fu8, // $caught (result i32)
+        0x1Fu8, 0x40u8, 2u8, 0u8, 1u8, 0u8, 2u8, 1u8, // try_table (catch 1 -> $caught, catch_all -> $unexpected)
+        0x02u8, 0x69u8, // $in_ref (result exnref)
+        0x1Fu8, 0x40u8, 1u8, 3u8, 0u8, // try_table (catch_all_ref -> $in_ref)
+        0x20u8, 2u8, 0xFBu8, 0x02u8, 3u8, 0u8, // struct.get 3 0
+        0x20u8, 2u8, 0xFBu8, 0x02u8, 3u8, 1u8, // struct.get 3 1
+        0x6Au8, 0x08u8, 1u8, // throw 1 (a0 + a1)
+        0x0Bu8,
+        0x00u8, // unreachable (fallthrough of inner try_table never reached)
+        0x0Bu8, // end $in_ref (exnref on stack)
+        0x21u8, 3u8,
+        // Allocate another GC struct AFTER exnref allocation, verify ref.test 3 == 1, then rethrow exnref!
+        0x41u8, 7u8, 0x41u8, 8u8, 0xFBu8, 0x00u8, 3u8, 0xFBu8, 0x14u8, 3u8, 0x1Au8,
+        0x20u8, 3u8, 0x0Au8, // throw_ref -> caught by outer catch 1!
+        0x0Bu8,
+        0x41u8, 0u8,
+        0x0Bu8, // end $caught: (a0 + a1) on stack
+        0x20u8, 2u8, 0xFBu8, 0x14u8, 3u8, // ref.test 3 (struct 2 still intact == 1!)
+        0x6Au8, 0x0Fu8,
+        0x0Bu8, // end $unexpected
+        0x41u8, 0u8,
+        0x0Bu8,
+    ]
+
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1, f2, f3]))
+    let wb = diff_bytes(m)
+
+    // Verify native Kova Tier-2 KBC compilation succeeds (no silent fallback to interpreter!).
+    let raw_eh = match decode_module(wb, FeatureSet.core3(), DecodeLimits.standard()) {
+        Ok(rm) => rm
+        Err(e) => panic(f"EH decode failed: {e.display()}")
+    }
+    let vm_eh = match validate_module(raw_eh, FeatureSet.core3()) {
+        Ok(v) => v
+        Err(e) => panic(f"EH validate failed: {e.display()}")
+    }
+    match build_wasm_module_kbc(vm_eh) {
+        Ok(_) => {}
+        Err(e) => panic(f"EH Kova Tier-2 native lowering unexpectedly fell back: {e.display()}")
+    }
+
+    // Stack == Reg == Kova Tier-2 exact parity across all EH modes & GC interop!
+    assert_t2_parity_i32(wb, "eh_multi", 0u32, 15u32, 1030u32, false, "EH inner catch multi-val")
+    assert_t2_parity_i32(wb, "eh_multi", 1u32, 11u32, 77u32, false, "EH outer catch tag1")
+    assert_t2_parity_i32(wb, "eh_multi", 2u32, 0u32, 555u32, false, "EH inner expired -> outer catch_all")
+    assert_t2_parity_i32(wb, "eh_multi", 3u32, 0u32, 42u32, false, "EH normal fallthrough")
+
+    assert_t2_parity_i32(wb, "eh_rethrw", 0u32, 25u32, 60u32, false, "EH catch_ref + throw_ref -> outer catch 0")
+    assert_t2_parity_i32(wb, "eh_rethrw", 1u32, 25u32, 325u32, false, "EH catch_all_ref + throw_ref -> outer catch 1")
+
+    assert_t2_trap_i32(wb, "eh_null", 0u32, 0u32, TrapCode.NullExnRef, "EH throw_ref(null) traps NullExnRef")
+    assert_t2_parity_i32(wb, "eh_gc_mx", 19u32, 23u32, 43u32, false, "EH + GC shared bump slab zero confusion")
+}

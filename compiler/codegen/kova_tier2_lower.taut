@@ -5,7 +5,7 @@ import taut_kit.kova_sdk as ksdk
 import wasmvm.wasm.{WasmError, TrapCode}
 import wasmvm.core.module.{
     ValidatedModule, ValidatedFunc, Instr,
-    OP_NOP, OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE, OP_END,
+    OP_NOP, OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE, OP_END, OP_TRY_TABLE,
     OP_BR, OP_BR_IF, OP_BR_TABLE, OP_RETURN,
     OP_CALL, OP_RETURN_CALL, OP_CALL_INDIRECT, OP_RETURN_CALL_INDIRECT, OP_CALL_REF, OP_RETURN_CALL_REF,
     OP_SELECT, OP_SELECT_T,
@@ -139,7 +139,7 @@ pure fn k2_lower_unreach_op(
     inout dirty_gmask UInt64,
     inout unreach Bool,
 ) Result[Bool, WasmError] {
-    if op.match(OP_BLOCK | OP_LOOP | OP_IF) {
+    if op.match(OP_BLOCK | OP_LOOP | OP_IF | OP_TRY_TABLE) {
         let (bpt, brt) = match wasm_block_sig_kir(imm_a, vm, allow_v128) {
             Some(p) => p
             None => return Err(WasmError.native_unavailable("unsupported block signature"))
@@ -553,51 +553,10 @@ pure fn k2_lower_br_table(
     let def_tidx = blocks.len() - 1 - (vf.body.br_table_pool[st_t + cnt_t].as(Int))
     if def_tidx < 0 || def_tidx >= blocks.len() { return Err(WasmError.native_unavailable("bad br_table def")) }
 
-    if k2_in_loop(blocks) && !k2_br_exits_loop(blocks, def_tidx) && cnt_t <= 4 {
-        var nc_vals List[Int] = []; var nc_tidx List[Int] = []
-        var tk_s = 0
-        while tk_s < cnt_t {
-            let ctidx = blocks.len() - 1 - (vf.body.br_table_pool[st_t + tk_s].as(Int))
-            if ctidx < 0 || ctidx >= blocks.len() { return Err(WasmError.native_unavailable("bad br_table case")) }
-            if ctidx != def_tidx {
-                nc_vals.push(tk_s)
-                nc_tidx.push(ctidx)
-            }
-            tk_s += 1
-        }
-        var ret_stub = -1
-        let (def_bb, def_args) = k2_resolve_branch_target(
-            fb, entry_ctx, def_tidx, blocks, stk, cur_locals,
-            ssa.gslots, glob_tys, cur_globals, dirty_gmask, tre_acc_vid, tre_acc_op, ret_stub
-        )
-        if nc_vals.len() == 0 {
-            fb.emit_jmp_args(def_bb, def_args); unreach = true; return Ok(())
-        }
-        if nc_vals.len() >= 2 {
-            let max_c = fb.const_int(ksdk.K_TY_I32, nc_vals[nc_vals.len() - 1].wrapping_as(UInt64))
-            let tbl_bb = fb.new_block()
-            let in_b = fb.emit_icmp(ksdk.K_ICMP_ULE, idx_v.vid, max_c)
-            fb.emit_br_args(in_b, ksdk.K_FLAG_COLD, tbl_bb, [], def_bb, def_args)
-            fb.switch_to(tbl_bb)
-        }
-        var ci = 0
-        while ci < nc_vals.len() {
-            let (tbb, targs) = k2_resolve_branch_target(
-                fb, entry_ctx, nc_tidx[ci], blocks, stk, cur_locals,
-                ssa.gslots, glob_tys, cur_globals, dirty_gmask, tre_acc_vid, tre_acc_op, ret_stub
-            )
-            let cv = fb.const_int(ksdk.K_TY_I32, nc_vals[ci].wrapping_as(UInt64))
-            let c1 = fb.emit_icmp(ksdk.K_ICMP_EQ, idx_v.vid, cv)
-            let c_fl = if k2_br_exits_loop(blocks, nc_tidx[ci]) { ksdk.K_FLAG_COLD } else { ksdk.K_FLAG_NONE }
-            if ci + 1 < nc_vals.len() {
-                let next_bb = fb.new_block()
-                fb.emit_br_args(c1, c_fl, tbb, targs, next_bb, [])
-                fb.switch_to(next_bb)
-            } else {
-                fb.emit_br_args(c1, c_fl, tbb, targs, def_bb, def_args)
-            }
-            ci += 1
-        }
+    if k2_try_lower_small_br_table(
+        fb, vf, idx_v, st_t, cnt_t, def_tidx, entry_ctx, ssa, glob_tys,
+        cur_locals, cur_globals, dirty_gmask, tre_acc_vid, tre_acc_op, blocks, stk
+    )? {
         unreach = true
         return Ok(())
     }
@@ -708,23 +667,50 @@ pure fn k2_lower_mem_op(
     op UInt16,
     imm_a Int64,
     imm_b Int64,
+    code List[Instr],
+    pc Int,
+    clen Int,
+    commute_small_off Bool,
+    allow_pair_i64 Bool,
     entry_ctx Int,
     entry_m0 Int,
     ssa FuncSsaScan,
     glob_tys List[Int],
     cur_globals List[Int],
     inout dirty_gmask UInt64,
+    inout pair_cache K2PairLoadCache,
     inout stk List[K2Val],
 ) Result[Unit, WasmError] {
     if op >= OP_I32_LOAD && op <= OP_I64_LOAD32_U {
         if (((imm_b >> 8) & 0xFFFFFFFFi64).as(Int)) != 0 { return Err(WasmError.native_unavailable("multi-memory")) }
         k2_flush_dirty_globals(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
         let a = pop_k2(stk)
+        if op == OP_I32_LOAD && imm_a == 0i64 && pair_cache.load0_pc == pc
+            && a.src_local == pair_cache.local_idx && a.vid == pair_cache.local_vid
+        {
+            stk.push(K2Val { vid = pair_cache.lo32_vid, ty = ksdk.K_TY_I32 })
+            pair_cache = K2PairLoadCache {}
+            return Ok(())
+        }
+        if allow_pair_i64 && op == OP_I32_LOAD && imm_a == 4i64 && a.src_local >= 0 && !a.is_const {
+            let load0_pc = k2_try_find_adj_load0_pc(code, pc, clen, a.src_local)
+            if load0_pc > pc {
+                let (hi32, lo32) = k2_emit_adj_i32_load_pair(fb, entry_m0, a)
+                pair_cache = K2PairLoadCache {
+                    load0_pc = load0_pc,
+                    local_idx = a.src_local,
+                    local_vid = a.vid,
+                    lo32_vid = lo32,
+                }
+                stk.push(K2Val { vid = hi32, ty = ksdk.K_TY_I32 })
+                return Ok(())
+            }
+        }
         let load_nb = if op == OP_I64_LOAD || op == OP_F64_LOAD { 8 }
         else if op.match(OP_I32_LOAD | OP_F32_LOAD | OP_I64_LOAD32_S | OP_I64_LOAD32_U) { 4 }
         else if op.match(OP_I32_LOAD16_S | OP_I32_LOAD16_U | OP_I64_LOAD16_S | OP_I64_LOAD16_U) { 2 }
         else { 1 }
-        let ptr = k2_emit_mem0_addr_val(fb, entry_m0, a, imm_a.wrapping_as(UInt64), load_nb)
+        let ptr = k2_emit_mem0_addr_val_ex(fb, entry_m0, a, commute_small_off, imm_a.wrapping_as(UInt64), load_nb)
         match op {
             OP_I32_LOAD => { stk.push(K2Val { vid = fb.load_ty(ptr, ksdk.K_TY_I32, 1), ty = ksdk.K_TY_I32 }) }
             OP_I64_LOAD => { stk.push(K2Val { vid = fb.load_ty(ptr, ksdk.K_TY_I64, 1), ty = ksdk.K_TY_I64 }) }
@@ -755,6 +741,7 @@ pure fn k2_lower_mem_op(
         return Ok(())
     }
     if op >= OP_I32_STORE && op <= OP_I64_STORE32 {
+        pair_cache = K2PairLoadCache {}
         if (((imm_b >> 8) & 0xFFFFFFFFi64).as(Int)) != 0 { return Err(WasmError.native_unavailable("multi-memory")) }
         k2_flush_dirty_globals(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
         let val = pop_k2(stk); let a = pop_k2(stk)
@@ -785,6 +772,7 @@ pure fn k2_lower_mem_op(
         return Ok(())
     }
     if op == OP_MEMORY_GROW {
+        pair_cache = K2PairLoadCache {}
         if (imm_a.as(Int)) != 0 { return Err(WasmError.native_unavailable("multi-memory grow")) }
         k2_flush_dirty_globals(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
         let delta = pop_k2(stk)
@@ -797,6 +785,7 @@ pure fn k2_lower_mem_op(
         stk.push(K2Val { vid = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, r64), ty = ksdk.K_TY_I32 })
         return Ok(())
     }
+    pair_cache = K2PairLoadCache {}
     discard k2_emit_mem_bulk(fb, op, imm_a, imm_b, entry_ctx, ssa, glob_tys, cur_globals, dirty_gmask, stk)?
     Ok(())
 }
@@ -882,10 +871,25 @@ pure fn k2_lower_int_op(
         if !is64 { stk.push(k2_track_i32_binop(op, a, b, rv)) } else { stk.push(K2Val { vid = rv, ty = ty }) }
         return Ok(())
     }
-    if op.match(
-        OP_I32_SHL | OP_I32_SHR_S | OP_I32_SHR_U | OP_I32_ROTL | OP_I32_ROTR
-        | OP_I64_SHL | OP_I64_SHR_S | OP_I64_SHR_U | OP_I64_ROTL | OP_I64_ROTR
-    ) {
+    if op.match(OP_I32_ROTL | OP_I64_ROTL | OP_I32_ROTR | OP_I64_ROTR) {
+        let mask_u = if is64 { 63u64 } else { 31u64 }
+        if b.is_const {
+            let masked = b.const_val & mask_u
+            if masked == 0u64 {
+                stk.push(a)
+                return Ok(())
+            }
+            let sh = if masked == b.const_val { b.vid } else { fb.const_int(ty, masked) }
+            let iid = if op == OP_I32_ROTL || op == OP_I64_ROTL { ksdk.K_INTRIN_ROTL } else { ksdk.K_INTRIN_ROTR }
+            stk.push(K2Val { vid = fb.emit_intrin(iid, ty, [a.vid, sh]), ty = ty })
+            return Ok(())
+        }
+        // Kova `INTRIN_ROTL`/`INTRIN_ROTR` natively guarantee shift-modulo-width on all targets & interpreter.
+        let iid = if op == OP_I32_ROTL || op == OP_I64_ROTL { ksdk.K_INTRIN_ROTL } else { ksdk.K_INTRIN_ROTR }
+        stk.push(K2Val { vid = fb.emit_intrin(iid, ty, [a.vid, b.vid]), ty = ty })
+        return Ok(())
+    }
+    if op.match(OP_I32_SHL | OP_I32_SHR_S | OP_I32_SHR_U | OP_I64_SHL | OP_I64_SHR_S | OP_I64_SHR_U) {
         let mask_u = if is64 { 63u64 } else { 31u64 }
         let sh = if b.is_const {
             let masked = b.const_val & mask_u
@@ -894,16 +898,11 @@ pure fn k2_lower_int_op(
             let cm = fb.const_int(ty, mask_u)
             fb.emit_binop(ksdk.K_OP_AND, ty, b.vid, cm)
         }
-        if op.match(OP_I32_ROTL | OP_I64_ROTL | OP_I32_ROTR | OP_I64_ROTR) {
-            let iid = if op == OP_I32_ROTL || op == OP_I64_ROTL { ksdk.K_INTRIN_ROTL } else { ksdk.K_INTRIN_ROTR }
-            stk.push(K2Val { vid = fb.emit_intrin(iid, ty, [a.vid, sh]), ty = ty })
-        } else {
-            let kop = if op == OP_I32_SHL || op == OP_I64_SHL { ksdk.K_OP_SHL }
-            else if op == OP_I32_SHR_S || op == OP_I64_SHR_S { ksdk.K_OP_ASHR }
-            else { ksdk.K_OP_LSHR }
-            let rv = fb.emit_binop(kop, ty, a.vid, sh)
-            if !is64 { stk.push(k2_track_i32_binop(op, a, b, rv)) } else { stk.push(K2Val { vid = rv, ty = ty }) }
-        }
+        let kop = if op == OP_I32_SHL || op == OP_I64_SHL { ksdk.K_OP_SHL }
+        else if op == OP_I32_SHR_S || op == OP_I64_SHR_S { ksdk.K_OP_ASHR }
+        else { ksdk.K_OP_LSHR }
+        let rv = fb.emit_binop(kop, ty, a.vid, sh)
+        if !is64 { stk.push(k2_track_i32_binop(op, a, b, rv)) } else { stk.push(K2Val { vid = rv, ty = ty }) }
         return Ok(())
     }
     // Exact algebraic fusion (`(a ^ b) == 0 <-> a == b` and `(a - b) == 0 <-> a == b`):
