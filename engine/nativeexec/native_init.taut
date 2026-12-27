@@ -7,7 +7,10 @@ import wasmvm.core.module.{
     OP_END, OP_GLOBAL_GET,
     OP_I32_CONST, OP_I64_CONST, OP_F32_CONST, OP_F64_CONST,
     OP_I32_ADD, OP_I32_SUB, OP_I32_MUL, OP_I64_ADD, OP_I64_SUB, OP_I64_MUL,
-    OP_REF_NULL, OP_REF_FUNC, OP_REF_I31, OP_STRUCT_NEW, OP_STRUCT_NEW_DEFAULT, OP_ARRAY_NEW_FIXED,
+    OP_REF_NULL, OP_REF_FUNC, OP_REF_I31,
+    OP_STRUCT_NEW, OP_STRUCT_NEW_DEFAULT,
+    OP_ARRAY_NEW, OP_ARRAY_NEW_DEFAULT, OP_ARRAY_NEW_FIXED,
+    OP_ANY_CONVERT_EXTERN, OP_EXTERN_CONVERT_ANY,
     OP_I32_LOAD, OP_I64_STORE32, OP_MEMORY_SIZE, OP_MEMORY_GROW,
     OP_MEMORY_INIT, OP_MEMORY_COPY, OP_MEMORY_FILL,
     OP_BASE_FD, OP_BASE_FE,
@@ -106,6 +109,119 @@ pub pure fn check_native_module_eligibility(vm ValidatedModule) Result[Int, Wasm
     Ok(0)
 }
 
+// Helper for Core 3.0 GC struct/array/convert const-expr ops in native instantiation (keeps `eval_native_const_expr` concise).
+fn eval_native_const_gc_op(
+    op UInt16,
+    imm_a Int64,
+    imm_b Int64,
+    vm ValidatedModule,
+    inout ctx NativeCtx,
+    inout stk List[UInt64],
+    inout stk_hi List[UInt64],
+) Result[Unit, WasmError] {
+    let raw = vm.raw()
+    if op == OP_ANY_CONVERT_EXTERN || op == OP_EXTERN_CONVERT_ANY {
+        if stk.len() < 1 {
+            return Err(WasmError.native_unavailable("stack underflow in any/extern convert const expr"))
+        }
+        return Ok(())
+    }
+    let tidx = imm_a.as(Int)
+    if tidx < 0 || tidx >= raw.types.len() {
+        return Err(WasmError.native_unavailable("invalid GC type in native const expr"))
+    }
+    if op == OP_STRUCT_NEW || op == OP_STRUCT_NEW_DEFAULT {
+        let st = raw.types[tidx]
+        let fcnt = st.fields.len()
+        var fk = 0
+        while fk < fcnt {
+            if st.fields[fk].val_ty.kind.match(.V128) {
+                return Err(WasmError.native_unavailable("v128 GC struct const expr unsupported in native"))
+            }
+            fk += 1
+        }
+        var fields List[UInt64] = []
+        if op == OP_STRUCT_NEW {
+            if stk.len() < fcnt {
+                return Err(WasmError.native_unavailable("stack underflow in struct.new const expr"))
+            }
+            let base = stk.len() - fcnt
+            var k = 0
+            while k < fcnt {
+                fields.push(stk[base + k])
+                k += 1
+            }
+            while stk.len() > base {
+                discard stk.pop()
+                discard stk_hi.pop()
+            }
+        } else {
+            var k = 0
+            while k < fcnt {
+                fields.push(0u64)
+                k += 1
+            }
+        }
+        let h = ctx.gc_alloc(3u32, tidx.wrapping_as(UInt32), fields)
+        if h == 0u64 {
+            return Err(WasmError.native_unavailable("native GC slab unavailable for struct const expr"))
+        }
+        stk.push(h)
+        stk_hi.push(0u64)
+        return Ok(())
+    }
+    if raw.types[tidx].elem_field.val_ty.kind.match(.V128) {
+        return Err(WasmError.native_unavailable("v128 GC array const expr unsupported in native"))
+    }
+    var elems List[UInt64] = []
+    if op == OP_ARRAY_NEW_FIXED {
+        let cnt = imm_b.as(Int)
+        if cnt < 0 || stk.len() < cnt {
+            return Err(WasmError.native_unavailable("invalid array.new_fixed in native const expr"))
+        }
+        let base = stk.len() - cnt
+        var k = 0
+        while k < cnt {
+            elems.push(stk[base + k])
+            k += 1
+        }
+        while stk.len() > base {
+            discard stk.pop()
+            discard stk_hi.pop()
+        }
+    } else {
+        let need = if op == OP_ARRAY_NEW { 2 } else { 1 }
+        if stk.len() < need {
+            return Err(WasmError.native_unavailable("stack underflow in array.new const expr"))
+        }
+        let cnt_u = (stk.pop() ?? 0u64) & 0xFFFFFFFFu64
+        discard stk_hi.pop()
+        let init_v = if op == OP_ARRAY_NEW {
+            let v = stk.pop() ?? 0u64
+            discard stk_hi.pop()
+            v
+        } else {
+            0u64
+        }
+        if cnt_u > 1048576u64 {
+            return Err(WasmError.native_unavailable("array.new const expr exceeds native slab init bound"))
+        }
+        let cnt = cnt_u.as(Int)
+        var k = 0
+        while k < cnt {
+            elems.push(init_v)
+            k += 1
+        }
+    }
+    let h = ctx.gc_alloc(4u32, tidx.wrapping_as(UInt32), elems)
+    if h == 0u64 {
+        return Err(WasmError.native_unavailable("native GC slab unavailable for array const expr"))
+    }
+    stk.push(h)
+    stk_hi.push(0u64)
+    Ok(())
+}
+
 // Fallible Core 3.0 constant-expression evaluator for native instantiation.
 // Fails closed with `NativeUnavailable` on any unsupported opcode (NEVER silently ignores instructions!).
 pub fn eval_native_const_expr(
@@ -183,74 +299,11 @@ pub fn eval_native_const_expr(
             let v = stk[n - 1].wrapping_as(UInt32)
             stk[n - 1] = (((v << 1u32) | 1u32).as(UInt64))
             stk_hi[n - 1] = 0u64
-        } else if op == OP_STRUCT_NEW || op == OP_STRUCT_NEW_DEFAULT {
-            let tidx = ins.imm_a.as(Int)
-            if tidx < 0 || tidx >= raw.types.len() {
-                return Err(WasmError.native_unavailable("invalid struct type in native const expr"))
-            }
-            let st = raw.types[tidx]
-            let fcnt = st.fields.len()
-            var fk = 0
-            while fk < fcnt {
-                if st.fields[fk].val_ty.kind.match(.V128) {
-                    return Err(WasmError.native_unavailable("v128 GC struct const expr unsupported in native"))
-                }
-                fk += 1
-            }
-            var fields List[UInt64] = []
-            if op == OP_STRUCT_NEW {
-                if stk.len() < fcnt {
-                    return Err(WasmError.native_unavailable("stack underflow in struct.new const expr"))
-                }
-                let base = stk.len() - fcnt
-                var k = 0
-                while k < fcnt {
-                    fields.push(stk[base + k])
-                    k += 1
-                }
-                while stk.len() > base {
-                    discard stk.pop()
-                    discard stk_hi.pop()
-                }
-            } else {
-                var k = 0
-                while k < fcnt {
-                    fields.push(0u64)
-                    k += 1
-                }
-            }
-            let h = ctx.gc_alloc(3u32, tidx.wrapping_as(UInt32), fields)
-            if h == 0u64 {
-                return Err(WasmError.native_unavailable("native GC slab unavailable for struct const expr"))
-            }
-            stk.push(h)
-            stk_hi.push(0u64)
-        } else if op == OP_ARRAY_NEW_FIXED {
-            let tidx = ins.imm_a.as(Int)
-            let cnt = ins.imm_b.as(Int)
-            if tidx < 0 || tidx >= raw.types.len() || cnt < 0 || stk.len() < cnt {
-                return Err(WasmError.native_unavailable("invalid array.new_fixed in native const expr"))
-            }
-            if raw.types[tidx].elem_field.val_ty.kind.match(.V128) {
-                return Err(WasmError.native_unavailable("v128 GC array const expr unsupported in native"))
-            }
-            let base = stk.len() - cnt
-            var elems List[UInt64] = []
-            var k = 0
-            while k < cnt {
-                elems.push(stk[base + k])
-                k += 1
-            }
-            while stk.len() > base {
-                discard stk.pop()
-                discard stk_hi.pop()
-            }
-            let h = ctx.gc_alloc(4u32, tidx.wrapping_as(UInt32), elems)
-            if h == 0u64 {
-                return Err(WasmError.native_unavailable("native GC slab unavailable for array const expr"))
-            }
-            stk.push(h)
-            stk_hi.push(0u64)
+        } else if op.match(
+            OP_STRUCT_NEW | OP_STRUCT_NEW_DEFAULT | OP_ARRAY_NEW | OP_ARRAY_NEW_DEFAULT
+            | OP_ARRAY_NEW_FIXED | OP_ANY_CONVERT_EXTERN | OP_EXTERN_CONVERT_ANY
+        ) {
+            eval_native_const_gc_op(op, ins.imm_a, ins.imm_b, vm, ctx, stk, stk_hi)?
         } else {
             return Err(WasmError.native_unavailable(f"unsupported native const expr opcode 0x{op:x}"))
         }
