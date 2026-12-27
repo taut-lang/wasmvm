@@ -1,0 +1,450 @@
+// General-Purpose Kova Tier-2 Loop, Load-Pair & Small `br_table` Lowering Optimizations
+// (`compiler/codegen/kova_tier2_loop.taut`):
+//   1. Same-base adjacent `i32.load` pair coalescing (`load [L+4]` dominating `load [L+0]`
+//      across pure/read-only ops and <=1 early-exit `br_if` -> single 64-bit `load.i64 [L+0]`,
+//      exact trap equivalence proved in `WasmCoreMetatheory.lean#k2_adj_i32_load_pair_trap_and_bits_equiv`).
+//   2. Small single-block Wasm `loop ... br_if 0; end` 2x/3x unrolling (`<= 18` ops, 0 nested blocks,
+//      0 calls/globals; eliminates loop backedge `mov` phi copies & unconditional `b` jumps,
+//      bisimulation proved in `WasmCoreMetatheory.lean#k2_small_loop_unroll_bisim`).
+//   3. Grouped direct-compare lowering for small `br_table`s (`<= 6` cases, `<= 3` distinct non-default
+//      targets) both inside and outside loops (eliminates indirect `br x16` jump-table loads & BTB
+//      mispredictions, proved in `WasmCoreMetatheory.lean#k2_small_br_table_grouped_equiv`).
+
+import std.collections
+import taut_kit.kova_sdk as ksdk
+import wasmvm.wasm.{WasmError}
+import wasmvm.core.module.{
+    ValidatedFunc, Instr,
+    OP_UNREACHABLE, OP_NOP, OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE, OP_END,
+    OP_BR, OP_BR_IF, OP_BR_TABLE, OP_RETURN,
+    OP_CALL, OP_RETURN_CALL, OP_CALL_INDIRECT, OP_RETURN_CALL_INDIRECT,
+    OP_CALL_REF, OP_RETURN_CALL_REF, OP_DROP, OP_SELECT, OP_SELECT_T,
+    OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE, OP_GLOBAL_GET, OP_GLOBAL_SET,
+    OP_TABLE_SET, OP_TABLE_GROW, OP_TABLE_FILL, OP_TABLE_COPY, OP_TABLE_INIT,
+    OP_I32_LOAD, OP_I64_LOAD32_U, OP_I32_ADD, OP_I32_SUB, OP_I64_ADD, OP_I64_SUB,
+    OP_MEMORY_GROW, OP_MEMORY_COPY, OP_MEMORY_FILL,
+    OP_I32_CONST, OP_F64_CONST,
+    OP_I32_EQZ, OP_I64_EXTEND32_S,
+    OP_REF_IS_NULL, OP_REF_EQ,
+    OP_TRY_TABLE, OP_THROW, OP_THROW_REF,
+    OP_BASE_FB,
+}
+
+// =========================================================================
+// 1. Same-Base Adjacent `i32.load` Pair Coalescing (`[L+4]` + `[L+0]` -> `load.i64 [L+0]`)
+// =========================================================================
+
+record K2PairLoadCache {
+    load0_pc  Int = -1
+    local_idx Int = -1
+    local_vid Int = -1
+    lo32_vid  Int = -1
+}
+
+/// True iff `op` is side-effect-free on linear memory, calls, control-flow structure, and `local_idx`.
+pub pure fn k2_op_preserves_pair_load(op UInt16, imm_a Int64, local_idx Int) Bool {
+    if op.match(OP_NOP | OP_DROP | OP_SELECT | OP_SELECT_T | OP_LOCAL_GET | OP_GLOBAL_GET | OP_REF_IS_NULL |
+        OP_REF_EQ) {
+        return true
+    }
+    if op == OP_LOCAL_SET || op == OP_LOCAL_TEE {
+        return (imm_a.as(Int)) != local_idx
+    }
+    if op >= OP_I32_CONST && op <= OP_F64_CONST {
+        return true
+    }
+    if op >= OP_I32_LOAD && op <= OP_I64_LOAD32_U {
+        return true
+    }
+    op >= OP_I32_EQZ && op <= OP_I64_EXTEND32_S
+}
+
+/// Look ahead from `pc` (`i32.load offset=4` on `local_idx`) for a matching `local.get local_idx; i32.load offset=0`
+/// separated only by read-only/pure ops and at most 1 early-exit `br_if`. Returns the PC of `i32.load offset=0`
+/// or `-1` if no safe pair exists.
+pub pure fn k2_try_find_adj_load0_pc(
+    code List[Instr],
+    pc Int,
+    clen Int,
+    local_idx Int,
+) Int
+    ensures result == -1 || (result > pc && result < clen)
+{
+    if local_idx < 0 || pc < 0 || pc + 2 >= clen || clen > code.len() {
+        return -1
+    }
+    let lim = if pc + 24 < clen { pc + 24 } else { clen }
+    var br_if_seen = 0
+    var k = pc + 1
+    while k < lim
+        invariant k >= pc + 1 && k <= lim && lim <= clen && clen <= code.len()
+    {
+        let ins = code[k]
+        let op = ins.op
+        if op == OP_LOCAL_GET && (ins.imm_a.as(Int)) == local_idx && k + 1 < clen {
+            let nxt = code[k + 1]
+            if nxt.op == OP_I32_LOAD && nxt.imm_a == 0i64
+                && (((nxt.imm_b >> 8) & 0xFFFFFFFFi64).as(Int)) == 0
+            {
+                return k + 1
+            }
+        }
+        if op == OP_BR_IF {
+            if br_if_seen > 0 {
+                return -1
+            }
+            br_if_seen += 1
+            k += 1
+            continue
+        }
+        if !k2_op_preserves_pair_load(op, ins.imm_a, local_idx) {
+            return -1
+        }
+        k += 1
+    }
+    -1
+}
+
+/// Emit a single 64-bit little-endian load at `[m0 + zext64(a.vid)]`, returning `(hi32, lo32)`.
+pure fn k2_emit_adj_i32_load_pair(
+    inout fb ksdk.KbcBuilder,
+    cur_m0 Int,
+    a K2Val,
+) (Int, Int) {
+    let ptr = k2_emit_mem0_addr_ex(fb, cur_m0, a.vid, false, 0u64, false, 0u64, 8)
+    let pair64 = fb.load_ty(ptr, ksdk.K_TY_I64, 1)
+    let lo32 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, pair64)
+    let sh32 = fb.const_int(ksdk.K_TY_I64, 32u64)
+    let hi64 = fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, pair64, sh32)
+    let hi32 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, hi64)
+    (hi32, lo32)
+}
+
+// =========================================================================
+// 2. Small Single-Block `loop ... br_if 0; end` 2x/3x Unrolling
+// =========================================================================
+
+record K2LoopUnrollState {
+    active     Bool = false
+    rem_copies Int = 0
+    start_pc   Int = -1
+    latch_pc   Int = -1
+    loop_bidx  Int = -1
+}
+
+pure fn k2_op_blocks_small_unroll(op UInt16) Bool {
+    op.match(
+        OP_BLOCK | OP_LOOP | OP_IF | OP_ELSE | OP_TRY_TABLE | OP_THROW | OP_THROW_REF
+        | OP_BR_TABLE | OP_RETURN | OP_UNREACHABLE
+        | OP_CALL | OP_RETURN_CALL | OP_CALL_INDIRECT | OP_RETURN_CALL_INDIRECT
+        | OP_CALL_REF | OP_RETURN_CALL_REF | OP_GLOBAL_SET
+        | OP_MEMORY_GROW | OP_MEMORY_COPY | OP_MEMORY_FILL
+        | OP_TABLE_SET | OP_TABLE_GROW | OP_TABLE_FILL | OP_TABLE_COPY | OP_TABLE_INIT
+    ) || (op.as(Int)) >= (OP_BASE_FB.as(Int))
+}
+
+/// Analyze a void `OP_LOOP` at `pc_loop`. Returns `(unroll_factor, latch_pc)` where `unroll_factor` is
+/// `1` (do not unroll), `2` (compact single-early-exit loop), or `3` (tiny 0-early-exit loop).
+pub pure fn k2_scan_small_unroll_loop(code List[Instr], pc_loop Int, clen Int) (Int, Int)
+    ensures result.0 >= 1 && result.0 <= 3
+{
+    if pc_loop < 0 || pc_loop + 3 >= clen || clen > code.len() {
+        return (1, -1)
+    }
+    if code[pc_loop].op != OP_LOOP || code[pc_loop].imm_a != -1i64 {
+        return (1, -1)
+    }
+    var pc_end = -1
+    var self_br_ifs = 0
+    var last_self_br = -1
+    var early_br_ifs = 0
+    var has_mem_load = false
+    var has_iv_step = false
+    let max_scan = if pc_loop + 24 < clen { pc_loop + 24 } else { clen }
+    var p = pc_loop + 1
+    while p < max_scan
+        invariant p >= pc_loop + 1 && p <= max_scan && max_scan <= clen && clen <= code.len()
+    {
+        let ins = code[p]
+        let op = ins.op
+        if op == OP_END {
+            pc_end = p
+            break
+        }
+        if k2_op_blocks_small_unroll(op) {
+            return (1, -1)
+        }
+        if op >= OP_I32_LOAD && op <= OP_I64_LOAD32_U {
+            has_mem_load = true
+        } else if op.match(OP_I32_ADD | OP_I32_SUB | OP_I64_ADD | OP_I64_SUB) {
+            has_iv_step = true
+        }
+        if op == OP_BR {
+            if p + 1 >= clen || code[p + 1].op != OP_END || ins.imm_a < 1i64 {
+                return (1, -1)
+            }
+        } else if op == OP_BR_IF {
+            if ins.imm_a == 0i64 {
+                self_br_ifs += 1
+                last_self_br = p
+            } else {
+                early_br_ifs += 1
+            }
+        }
+        p += 1
+    }
+    if pc_end < 0 || self_br_ifs != 1 || last_self_br < 0 || !has_mem_load || has_iv_step {
+        return (1, -1)
+    }
+    let valid_tail = last_self_br == pc_end - 1
+        || (last_self_br == pc_end - 2 && code[pc_end - 1].op == OP_BR)
+    if !valid_tail {
+        return (1, -1)
+    }
+    let body_ops = last_self_br - (pc_loop + 1)
+    if body_ops < 2 || body_ops > 18 || early_br_ifs > 1 {
+        return (1, -1)
+    }
+    if early_br_ifs == 0 && body_ops <= 14 {
+        return (3, last_self_br)
+    }
+    if body_ops <= 16 {
+        return (2, last_self_br)
+    }
+    (1, -1)
+}
+
+/// Emit one unrolled non-final latch (`OP_BR_IF 0`) that branches on TRUE into `next_copy_bb`
+/// (the next unrolled iteration) and on FALSE into `exit_bb` (performing the exact post-latch exit).
+pure fn k2_emit_unroll_latch_step(
+    inout fb ksdk.KbcBuilder,
+    code List[Instr],
+    latch_pc Int,
+    clen Int,
+    entry_ctx Int,
+    ssa FuncSsaScan,
+    glob_tys List[Int],
+    cur_locals List[Int],
+    cur_globals List[Int],
+    dirty_gmask UInt64,
+    tre_acc_vid Int,
+    tre_acc_op UInt16,
+    inout blocks List[K2Block],
+    inout local_meta List[K2Range],
+    inout stk List[K2Val],
+) Result[Unit, WasmError] {
+    let cond_v = pop_k2(stk)
+    let (cond_i1, cond_inv) = k2_cond_i1(fb, cond_v)
+    let next_copy_bb = fb.new_block()
+    let exit_bb = fb.new_block()
+    if cond_inv {
+        fb.emit_br_args(cond_i1, ksdk.K_FLAG_COLD, exit_bb, [], next_copy_bb, [])
+    } else {
+        fb.emit_br_args(cond_i1, ksdk.K_FLAG_HOT, next_copy_bb, [], exit_bb, [])
+    }
+    fb.switch_to(exit_bb)
+    let has_tail_br = latch_pc + 1 < clen && code[latch_pc + 1].op == OP_BR
+    let tidx = if has_tail_br {
+        blocks.len() - 1 - (code[latch_pc + 1].imm_a.as(Int))
+    } else {
+        blocks.len() - 1
+    }
+    if tidx < 0 || tidx >= blocks.len() {
+        return Err(WasmError.native_unavailable("bad unrolled loop exit target"))
+    }
+    if has_tail_br && blocks[tidx].opcode == OP_LOOP {
+        let targs = append_phi_vids_all(
+            peek_n_vids(stk, blocks[tidx].param_tys.len()),
+            blocks[tidx].head_phis, cur_locals, blocks[tidx].head_gphis, cur_globals
+        )
+        fb.emit_jmp_args(blocks[tidx].head_bb, targs)
+    } else if blocks[tidx].end_bb < 0 {
+        k2_flush_dirty_globals_readonly(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
+        k2_emit_func_ret_acc(fb, peek_n_vids(stk, blocks[tidx].result_tys.len()), tre_acc_vid, tre_acc_op)
+    } else {
+        let targs = append_phi_vids_all(
+            peek_n_vids(stk, blocks[tidx].result_tys.len()),
+            blocks[tidx].end_phis, cur_locals, blocks[tidx].end_gphis, cur_globals
+        )
+        fb.emit_jmp_args(blocks[tidx].end_bb, targs)
+        blocks[tidx].end_dirty = blocks[tidx].end_dirty | dirty_gmask
+        blocks[tidx].end_reachable = true
+    }
+    fb.switch_to(next_copy_bb)
+    let loop_sbase = blocks[blocks.len() - 1].stack_base
+    while stk.len() > loop_sbase {
+        discard stk.pop()
+    }
+    k2_narrow_local_u32_max(local_meta, cur_locals, cond_v.bnd_local, cond_v.bnd_vid, cond_v.bnd_true_max)
+    Ok(())
+}
+
+// =========================================================================
+// 3. Grouped Direct-Compare Lowering for Small `br_table`s (In & Out of Loops)
+// =========================================================================
+
+/// Pure majority-target selector over `case_tidx[0..=max_nc]` (`def_tidx` used for ties only if higher freq).
+pub pure fn k2_br_table_pick_majority_target(case_tidx List[Int], max_nc Int, def_tidx Int) Int {
+    var best_t = def_tidx
+    var best_c = -1
+    var i = 0
+    while i <= max_nc && i < case_tidx.len() {
+        let t = case_tidx[i]
+        var cnt = 0
+        var j = 0
+        while j <= max_nc && j < case_tidx.len() {
+            if case_tidx[j] == t { cnt += 1 }
+            j += 1
+        }
+        if cnt > best_c || (cnt == best_c && best_t == def_tidx && t != def_tidx) {
+            best_c = cnt
+            best_t = t
+        }
+        i += 1
+    }
+    best_t
+}
+
+/// Try to lower a small `br_table` (`cnt_t <= 6`, `<= 3` distinct non-default targets) as direct
+/// compare-and-branch instructions (zero indirect jump-table loads / `br x16`).
+/// Returns `Ok(true)` if lowered, `Ok(false)` to fall back to `K_OP_SWITCH`.
+pure fn k2_try_lower_small_br_table(
+    inout fb ksdk.KbcBuilder,
+    vf ValidatedFunc,
+    idx_v K2Val,
+    st_t Int,
+    cnt_t Int,
+    def_tidx Int,
+    entry_ctx Int,
+    ssa FuncSsaScan,
+    glob_tys List[Int],
+    cur_locals List[Int],
+    cur_globals List[Int],
+    dirty_gmask UInt64,
+    tre_acc_vid Int,
+    tre_acc_op UInt16,
+    inout blocks List[K2Block],
+    stk List[K2Val],
+) Result[Bool, WasmError] {
+    if cnt_t > 6 {
+        return Ok(false)
+    }
+    var case_tidx List[Int] = []
+    var nc_vals List[Int] = []
+    var nc_tidx List[Int] = []
+    var uniq_nd List[Int] = []
+    var tk = 0
+    while tk < cnt_t {
+        let ctidx = blocks.len() - 1 - (vf.body.br_table_pool[st_t + tk].as(Int))
+        if ctidx < 0 || ctidx >= blocks.len() {
+            return Err(WasmError.native_unavailable("bad br_table case"))
+        }
+        case_tidx.push(ctidx)
+        if ctidx != def_tidx {
+            nc_vals.push(tk)
+            nc_tidx.push(ctidx)
+            var seen = false
+            for _, u in uniq_nd { if u == ctidx { seen = true } }
+            if !seen { uniq_nd.push(ctidx) }
+        }
+        tk += 1
+    }
+    if uniq_nd.len() > 3 || nc_vals.len() > 5 {
+        return Ok(false)
+    }
+    var ret_stub = -1
+    let (def_bb, def_args) = k2_resolve_branch_target(
+        fb, entry_ctx, def_tidx, blocks, stk, cur_locals,
+        ssa.gslots, glob_tys, cur_globals, dirty_gmask, tre_acc_vid, tre_acc_op, ret_stub
+    )
+    if nc_vals.len() == 0 {
+        fb.emit_jmp_args(def_bb, def_args)
+        return Ok(true)
+    }
+    if nc_vals.len() == 1 {
+        let (tbb, targs) = k2_resolve_branch_target(
+            fb, entry_ctx, nc_tidx[0], blocks, stk, cur_locals,
+            ssa.gslots, glob_tys, cur_globals, dirty_gmask, tre_acc_vid, tre_acc_op, ret_stub
+        )
+        let cv = fb.const_int(ksdk.K_TY_I32, nc_vals[0].wrapping_as(UInt64))
+        let c1 = fb.emit_icmp(ksdk.K_ICMP_EQ, idx_v.vid, cv)
+        let c_fl = if k2_br_exits_loop(blocks, nc_tidx[0]) { ksdk.K_FLAG_COLD } else { ksdk.K_FLAG_NONE }
+        fb.emit_br_args(c1, c_fl, tbb, targs, def_bb, def_args)
+        return Ok(true)
+    }
+    let max_nc = nc_vals[nc_vals.len() - 1]
+
+    // Path A: loop-interior default-staying small br_table (e.g. lexer/parser delimiter check).
+    if k2_in_loop(blocks) && !k2_br_exits_loop(blocks, def_tidx) && nc_vals.len() <= 4 {
+        let max_c = fb.const_int(ksdk.K_TY_I32, max_nc.wrapping_as(UInt64))
+        let tbl_bb = fb.new_block()
+        let in_b = fb.emit_icmp(ksdk.K_ICMP_ULE, idx_v.vid, max_c)
+        fb.emit_br_args(in_b, ksdk.K_FLAG_COLD, tbl_bb, [], def_bb, def_args)
+        fb.switch_to(tbl_bb)
+        var ci = 0
+        while ci < nc_vals.len() {
+            let (tbb, targs) = k2_resolve_branch_target(
+                fb, entry_ctx, nc_tidx[ci], blocks, stk, cur_locals,
+                ssa.gslots, glob_tys, cur_globals, dirty_gmask, tre_acc_vid, tre_acc_op, ret_stub
+            )
+            let cv = fb.const_int(ksdk.K_TY_I32, nc_vals[ci].wrapping_as(UInt64))
+            let c1 = fb.emit_icmp(ksdk.K_ICMP_EQ, idx_v.vid, cv)
+            let c_fl = if k2_br_exits_loop(blocks, nc_tidx[ci]) { ksdk.K_FLAG_COLD } else { ksdk.K_FLAG_NONE }
+            if ci + 1 < nc_vals.len() {
+                let next_bb = fb.new_block()
+                fb.emit_br_args(c1, c_fl, tbb, targs, next_bb, [])
+                fb.switch_to(next_bb)
+            } else {
+                fb.emit_br_args(c1, c_fl, tbb, targs, def_bb, def_args)
+            }
+            ci += 1
+        }
+        return Ok(true)
+    }
+
+    // Path B: general small br_table with unsigned range guard + majority-target fallthrough!
+    let maj_tidx = k2_br_table_pick_majority_target(case_tidx, max_nc, def_tidx)
+    let (maj_bb, maj_args) = k2_resolve_branch_target(
+        fb, entry_ctx, maj_tidx, blocks, stk, cur_locals,
+        ssa.gslots, glob_tys, cur_globals, dirty_gmask, tre_acc_vid, tre_acc_op, ret_stub
+    )
+    var rem_k List[Int] = []
+    var rem_t List[Int] = []
+    var ki = 0
+    while ki <= max_nc && ki < case_tidx.len() {
+        if case_tidx[ki] != maj_tidx {
+            rem_k.push(ki)
+            rem_t.push(case_tidx[ki])
+        }
+        ki += 1
+    }
+    let max_c = fb.const_int(ksdk.K_TY_I32, max_nc.wrapping_as(UInt64))
+    let in_b = fb.emit_icmp(ksdk.K_ICMP_ULE, idx_v.vid, max_c)
+    if rem_k.len() == 0 {
+        let m_fl = if k2_br_exits_loop(blocks, maj_tidx) { ksdk.K_FLAG_COLD } else { ksdk.K_FLAG_NONE }
+        fb.emit_br_args(in_b, m_fl, maj_bb, maj_args, def_bb, def_args)
+        return Ok(true)
+    }
+    let rng_bb = fb.new_block()
+    fb.emit_br_args(in_b, ksdk.K_FLAG_NONE, rng_bb, [], def_bb, def_args)
+    fb.switch_to(rng_bb)
+    var ri = 0
+    while ri < rem_k.len() {
+        let (tbb, targs) = k2_resolve_branch_target(
+            fb, entry_ctx, rem_t[ri], blocks, stk, cur_locals,
+            ssa.gslots, glob_tys, cur_globals, dirty_gmask, tre_acc_vid, tre_acc_op, ret_stub
+        )
+        let cv = fb.const_int(ksdk.K_TY_I32, rem_k[ri].wrapping_as(UInt64))
+        let c1 = fb.emit_icmp(ksdk.K_ICMP_EQ, idx_v.vid, cv)
+        let c_fl = if k2_br_exits_loop(blocks, rem_t[ri]) { ksdk.K_FLAG_COLD } else { ksdk.K_FLAG_NONE }
+        if ri + 1 < rem_k.len() {
+            let nxt_bb = fb.new_block()
+            fb.emit_br_args(c1, c_fl, tbb, targs, nxt_bb, [])
+            fb.switch_to(nxt_bb)
+        } else {
+            fb.emit_br_args(c1, c_fl, tbb, targs, maj_bb, maj_args)
+        }
+        ri += 1
+    }
+    Ok(true)
+}
