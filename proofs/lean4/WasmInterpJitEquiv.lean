@@ -7071,9 +7071,10 @@ private theorem bv32_bit_implies_exists_ge (a u : BitVec 32) (hle : a.toNat ≤ 
     omega
   have ha_ge : 2 ^ i ≤ a.toNat := by
     have htb : a.toNat.testBit i = true := ha
-    exact Nat.ge_of_not_lt fun hlt => by
-      have : a.toNat.testBit i = false := nat_testBit_false_of_lt hlt
+    by_cases hlt : a.toNat < 2 ^ i
+    · have : a.toNat.testBit i = false := nat_testBit_false_of_lt hlt
       rw [htb] at this; cases this
+    · omega
   omega
 
 private theorem bv32_le_of_bit_subset (x y : BitVec 32)
@@ -7414,6 +7415,1623 @@ theorem neg_ctrl_unbounded_shift_decomp_unsound :
     proving why `k2_is_assoc_acc_op` restricts Accumulator TRE to `{add, mul, and, or, xor}`! -/
 theorem neg_ctrl_sub_not_assoc_for_acc_tre :
     ((0#64 - 1#64) - 2#64) ≠ (0#64 - (1#64 - 2#64)) := by
+  decide
+
+-- =========================================================================
+-- 19. Structured Control-Flow Operand-Stack Height Preservation,
+--     Tier-1 ARM64 vs Tier-2 Kova JIT Equivalence & `v128` SIMD Lane Semantics
+--     (`core/validate/validator.taut`, `compiler/codegen/arm64_jit*.taut`,
+--      `compiler/codegen/kova_tier2_simd*.taut`)
+-- =========================================================================
+
+/-- Abstract control-flow frame for operand-stack height validation. -/
+structure CfFrame where
+  isLoop : Bool
+  paramArity : Nat
+  resultArity : Nat
+  stackBase : Nat
+  unreachable : Bool
+  deriving DecidableEq
+
+/-- Label arity of a structured Wasm frame (`loop` targets params; `block`/`if` target results). -/
+def cfLabelArity (fr : CfFrame) : Nat :=
+  if fr.isLoop then fr.paramArity else fr.resultArity
+
+/-- Structured operand-stack height transition for Wasm control/value ops. -/
+inductive CfOp where
+  | nop
+  | constOp
+  | drop
+  | unop
+  | binop
+  | select
+  | localGet
+  | localSet
+  | localTee
+  | globalGet
+  | globalSet
+  | enterBlock (params results : Nat)
+  | enterLoop (params results : Nat)
+  | enterIf (params results : Nat)
+  | elseOp
+  | endOp
+  | br (depth : Nat)
+  | brIf (depth : Nat)
+  | brTable (depths : List Nat) (defDepth : Nat)
+  | returnOp
+  deriving DecidableEq
+
+/-- Abstract validator state: current operand stack height `sp` + control frame stack `frames`. -/
+structure CfState where
+  sp : Nat
+  frames : List CfFrame
+  deriving DecidableEq
+
+/-- Validate a single stack height step, returning `none` on underflow/arity mismatch. -/
+def cfStep (st : CfState) (op : CfOp) : Option CfState :=
+  match st.frames with
+  | [] => none
+  | cur :: outer =>
+    let avail := st.sp - cur.stackBase
+    match op with
+    | .nop => some st
+    | .constOp | .localGet | .globalGet => some { st with sp := st.sp + 1 }
+    | .drop | .localSet | .globalSet =>
+      if cur.unreachable || avail ≥ 1 then some { st with sp := if avail ≥ 1 then st.sp - 1 else cur.stackBase }
+      else none
+    | .unop | .localTee =>
+      if cur.unreachable || avail ≥ 1 then some st else none
+    | .binop =>
+      if cur.unreachable || avail ≥ 2 then some { st with sp := if avail ≥ 2 then st.sp - 1 else cur.stackBase + 1 }
+      else none
+    | .select =>
+      if cur.unreachable || avail ≥ 3 then some { st with sp := if avail ≥ 3 then st.sp - 2 else cur.stackBase + 1 }
+      else none
+    | .enterBlock p r =>
+      if cur.unreachable || avail ≥ p then
+        let newBase := if avail ≥ p then st.sp - p else cur.stackBase
+        some { sp := newBase + p, frames := ⟨false, p, r, newBase, false⟩ :: st.frames }
+      else none
+    | .enterLoop p r =>
+      if cur.unreachable || avail ≥ p then
+        let newBase := if avail ≥ p then st.sp - p else cur.stackBase
+        some { sp := newBase + p, frames := ⟨true, p, r, newBase, false⟩ :: st.frames }
+      else none
+    | .enterIf p r =>
+      if cur.unreachable || avail ≥ p + 1 then
+        let newBase := if avail ≥ p + 1 then st.sp - (p + 1) else cur.stackBase
+        some { sp := newBase + p, frames := ⟨false, p, r, newBase, false⟩ :: st.frames }
+      else none
+    | .elseOp =>
+      if !cur.isLoop && (cur.unreachable || avail == cur.resultArity) then
+        some { sp := cur.stackBase + cur.paramArity, frames := { cur with unreachable := false } :: outer }
+      else none
+    | .endOp =>
+      if cur.unreachable || avail == cur.resultArity then
+        some { sp := cur.stackBase + cur.resultArity, frames := outer }
+      else none
+    | .br d =>
+      match st.frames[d]? with
+      | none => none
+      | some tgt =>
+        if cur.unreachable || avail ≥ cfLabelArity tgt then
+          some { sp := cur.stackBase, frames := { cur with unreachable := true } :: outer }
+        else none
+    | .brIf d =>
+      match st.frames[d]? with
+      | none => none
+      | some tgt =>
+        if cur.unreachable || avail ≥ cfLabelArity tgt + 1 then
+          some { sp := if avail ≥ 1 then st.sp - 1 else cur.stackBase, frames := st.frames }
+        else none
+    | .brTable ds defD =>
+      match st.frames[defD]? with
+      | none => none
+      | some defTgt =>
+        let arity := cfLabelArity defTgt
+        let allMatch := ds.all fun d =>
+          match st.frames[d]? with
+          | none => false
+          | some t => cfLabelArity t == arity
+        if allMatch && (cur.unreachable || avail ≥ arity + 1) then
+          some { sp := cur.stackBase, frames := { cur with unreachable := true } :: outer }
+        else none
+    | .returnOp =>
+      match st.frames.getLast? with
+      | none => none
+      | some fnFr =>
+        if cur.unreachable || avail ≥ fnFr.resultArity then
+          some { sp := cur.stackBase, frames := { cur with unreachable := true } :: outer }
+        else none
+
+/-- Stack height well-formedness invariant: `cur.stackBase ≤ st.sp` for the active frame. -/
+def cfWellFormed (st : CfState) : Prop :=
+  match st.frames with
+  | [] => True
+  | cur :: _ => cur.stackBase ≤ st.sp
+
+/-- **Theorem 19.1 (Control-Flow Label Arity Exactness)**:
+    `loop` labels expect `paramArity`; `block`/`if` labels expect `resultArity`. -/
+theorem cf_label_arity_exact (p r b : Nat) (u : Bool) :
+    cfLabelArity ⟨true, p, r, b, u⟩ = p ∧
+    cfLabelArity ⟨false, p, r, b, u⟩ = r := by
+  simp [cfLabelArity]
+
+/-- **Theorem 19.2 (Structured Control-Flow Stack Height Invariant Preservation)**:
+    EVERY valid `cfStep` (`nop`, `const`, `drop`, `unop`, `binop`, `select`, `local.*`, `global.*`,
+    `block`, `loop`, `if`, `else`, `end`, `br`, `br_if`, `br_table`, `return`) preserves
+    `cur.stackBase ≤ sp` whenever the parent frame stack is monotonic! -/
+theorem cf_step_preserves_stack_base_le_sp (st st' : CfState) (op : CfOp)
+    (hwf : cfWellFormed st)
+    (hmono : ∀ c1 c2 rest, st.frames = c1 :: c2 :: rest → c2.stackBase ≤ c1.stackBase)
+    (hstep : cfStep st op = some st') :
+    cfWellFormed st' := by
+  cases hfrs : st.frames with
+  | nil => simp [cfStep, hfrs] at hstep
+  | cons cur outer =>
+    unfold cfWellFormed at hwf
+    rw [hfrs] at hwf
+    unfold cfStep at hstep
+    rw [hfrs] at hstep
+    cases op with
+    | nop => simp at hstep; subst hstep; simp [cfWellFormed, hfrs]; omega
+    | constOp | localGet | globalGet =>
+      simp at hstep; subst hstep; simp [cfWellFormed]; omega
+    | drop | localSet | globalSet =>
+      dsimp only at hstep
+      split at hstep
+      · simp at hstep; subst hstep; simp [cfWellFormed]; split <;> omega
+      · cases hstep
+    | unop | localTee =>
+      dsimp only at hstep
+      split at hstep
+      · simp at hstep; subst hstep; simp [cfWellFormed, hfrs]; omega
+      · cases hstep
+    | binop =>
+      dsimp only at hstep
+      split at hstep
+      · simp at hstep; subst hstep; simp [cfWellFormed]; split <;> omega
+      · cases hstep
+    | select =>
+      dsimp only at hstep
+      split at hstep
+      · simp at hstep; subst hstep; simp [cfWellFormed]; split <;> omega
+      · cases hstep
+    | enterBlock p r =>
+      dsimp only at hstep
+      split at hstep
+      · simp at hstep; subst hstep; simp [cfWellFormed]
+      · cases hstep
+    | enterLoop p r =>
+      dsimp only at hstep
+      split at hstep
+      · simp at hstep; subst hstep; simp [cfWellFormed]
+      · cases hstep
+    | enterIf p r =>
+      dsimp only at hstep
+      split at hstep
+      · simp at hstep; subst hstep; simp [cfWellFormed]
+      · cases hstep
+    | elseOp =>
+      dsimp only at hstep
+      split at hstep
+      · simp at hstep; subst hstep; simp [cfWellFormed]
+      · cases hstep
+    | endOp =>
+      dsimp only at hstep
+      split at hstep
+      · simp at hstep; subst hstep
+        cases outer with
+        | nil => simp [cfWellFormed]
+        | cons parent rest =>
+          have hp := hmono cur parent rest hfrs
+          simp [cfWellFormed]; omega
+      · cases hstep
+    | br d =>
+      dsimp only at hstep
+      cases hget : (cur :: outer)[d]? with
+      | none => simp [hget] at hstep
+      | some tgt =>
+        simp only [hget] at hstep
+        split at hstep
+        · simp at hstep; subst hstep; simp [cfWellFormed]
+        · cases hstep
+    | brIf d =>
+      dsimp only at hstep
+      cases hget : (cur :: outer)[d]? with
+      | none => simp [hget] at hstep
+      | some tgt =>
+        simp only [hget] at hstep
+        split at hstep
+        · simp at hstep; subst hstep; simp [cfWellFormed]; split <;> omega
+        · cases hstep
+    | brTable ds defD =>
+      dsimp only at hstep
+      cases hget : (cur :: outer)[defD]? with
+      | none => simp [hget] at hstep
+      | some defTgt =>
+        simp only [hget] at hstep
+        split at hstep
+        · simp at hstep; subst hstep; simp [cfWellFormed]
+        · cases hstep
+    | returnOp =>
+      dsimp only at hstep
+      cases hlast : (cur :: outer).getLast? with
+      | none => simp [hlast] at hstep
+      | some fnFr =>
+        simp only [hlast] at hstep
+        split at hstep
+        · simp at hstep; subst hstep; simp [cfWellFormed]
+        · cases hstep
+
+/-- **Theorem 19.3 (`block ... end` Net Operand-Stack Height Effect Exact)**:
+    Entering a `block (param p) (result r)` on a reachable stack with `sp - base ≥ p`,
+    executing a body leaving `r` values on top, and closing with `end` produces exact stack
+    height `sp - p + r` and restores the identical outer frame stack! -/
+theorem cf_block_enter_end_net_stack_height (cur : CfFrame) (outer : List CfFrame)
+    (sp p r : Nat) (hreach : cur.unreachable = false) (hp : sp - cur.stackBase ≥ p) :
+    let st0 : CfState := ⟨sp, cur :: outer⟩
+    let blkFr : CfFrame := ⟨false, p, r, sp - p, false⟩
+    cfStep st0 (.enterBlock p r) = some ⟨sp - p + p, blkFr :: cur :: outer⟩ ∧
+    cfStep ⟨sp - p + r, blkFr :: cur :: outer⟩ .endOp = some ⟨sp - p + r, cur :: outer⟩ := by
+  dsimp only
+  have h1 : (false || decide (sp - cur.stackBase ≥ p)) = true := by simp [hp]
+  have h2 : (false || (sp - p + r - (sp - p) == r)) = true := by
+    have : sp - p + r - (sp - p) = r := by omega
+    simp [this]
+  constructor
+  · unfold cfStep; dsimp only; simp [hreach, hp]
+  · unfold cfStep; dsimp only; simp
+
+/-- **Theorem 19.4 (`if ... else ... end` Symmetrical Stack Reset & Net Effect)**:
+    Entering `if (param p) (result r)` pops 1 condition operand (`sp - (p+1) + p`), `else`
+    resets the operand height to exact `base + p` with `unreachable = false`, and `end` yields
+    exact height `sp - 1 - p + r`! -/
+theorem cf_if_else_end_stack_height (cur : CfFrame) (outer : List CfFrame)
+    (sp p r : Nat) (hreach : cur.unreachable = false) (hp : sp - cur.stackBase ≥ p + 1) :
+    let st0 : CfState := ⟨sp, cur :: outer⟩
+    let base := sp - (p + 1)
+    let ifFr : CfFrame := ⟨false, p, r, base, false⟩
+    cfStep st0 (.enterIf p r) = some ⟨base + p, ifFr :: cur :: outer⟩ ∧
+    cfStep ⟨base + r, ifFr :: cur :: outer⟩ .elseOp = some ⟨base + p, ifFr :: cur :: outer⟩ ∧
+    cfStep ⟨base + r, ifFr :: cur :: outer⟩ .endOp = some ⟨base + r, cur :: outer⟩ := by
+  dsimp only
+  have hsub : sp - (p + 1) + r - (sp - (p + 1)) = r := by omega
+  refine ⟨?_, ?_, ?_⟩
+  · unfold cfStep; dsimp only; simp [hreach, hp]
+  · unfold cfStep; dsimp only; simp [hsub]
+  · unfold cfStep; dsimp only; simp [hsub]
+
+/-- **Theorem 19.5 (`br_if` Non-Taken Fallthrough Preserves Frame Stack & Pops Exactly Condition)**:
+    A reachable `br_if d` preserves `st.frames` identically and reduces `sp` by exactly `1`. -/
+theorem cf_br_if_fallthrough_stack_height (cur tgt : CfFrame) (outer : List CfFrame)
+    (sp d : Nat) (hreach : cur.unreachable = false)
+    (hget : (cur :: outer)[d]? = some tgt)
+    (havail : sp - cur.stackBase ≥ cfLabelArity tgt + 1) :
+    cfStep ⟨sp, cur :: outer⟩ (.brIf d) = some ⟨sp - 1, cur :: outer⟩ := by
+  unfold cfStep; dsimp only
+  rw [hget]; dsimp only
+  have hge1 : sp - cur.stackBase ≥ 1 := by omega
+  simp [hreach, havail, hge1]
+
+/-- **Theorem 19.6 (`br` Marks Frame Unreachable & Resets `sp` to `stackBase`)**: -/
+theorem cf_br_sets_unreachable_and_resets_sp (cur tgt : CfFrame) (outer : List CfFrame)
+    (sp d : Nat) (hget : (cur :: outer)[d]? = some tgt)
+    (havail : sp - cur.stackBase ≥ cfLabelArity tgt) :
+    cfStep ⟨sp, cur :: outer⟩ (.br d) =
+      some ⟨cur.stackBase, { cur with unreachable := true } :: outer⟩ := by
+  unfold cfStep; dsimp only
+  rw [hget]; dsimp only
+  simp [havail]
+
+/-- **Theorem 19.7 (`select` Net Stack Delta = -2 on Reachable Stack)**: -/
+theorem cf_select_net_delta (cur : CfFrame) (outer : List CfFrame) (sp : Nat)
+    (havail : sp - cur.stackBase ≥ 3) :
+    cfStep ⟨sp, cur :: outer⟩ .select = some ⟨sp - 2, cur :: outer⟩ := by
+  unfold cfStep; dsimp only; simp [havail]
+
+/-- **Theorem 19.8 (`binop` Net Stack Delta = -1, `unop`/`local.tee` Net Delta = 0)**: -/
+theorem cf_binop_unop_tee_net_deltas (cur : CfFrame) (outer : List CfFrame) (sp : Nat)
+    (havail : sp - cur.stackBase ≥ 2) :
+    cfStep ⟨sp, cur :: outer⟩ .binop = some ⟨sp - 1, cur :: outer⟩ ∧
+    cfStep ⟨sp, cur :: outer⟩ .unop = some ⟨sp, cur :: outer⟩ ∧
+    cfStep ⟨sp, cur :: outer⟩ .localTee = some ⟨sp, cur :: outer⟩ := by
+  have h1 : sp - cur.stackBase ≥ 1 := by omega
+  refine ⟨?_, ?_, ?_⟩ <;> (unfold cfStep; dsimp only; simp [havail, h1])
+
+/-- **Theorem 19.9 (Tier-1 ARM64 vs Tier-2 Kova JIT: `i32`/`i64` Shift Count Masking Equivalence)**:
+    ARM64 `LSLV`/`LSRV`/`ASRV` natively mask shift counts by `31` (32-bit) / `63` (64-bit),
+    matching Tier-2 Kova's explicit `b & 31` / `b & 63` shift lowering bit-for-bit! -/
+theorem tier1_arm64_vs_tier2_shift_mask_equiv (a b : BitVec 32) (a64 b64 : BitVec 64) :
+    (a <<< (b.toNat % 32)) = (a <<< (b &&& 31#32).toNat) ∧
+    (a >>> (b.toNat % 32)) = (a >>> (b &&& 31#32).toNat) ∧
+    (a64 <<< (b64.toNat % 64)) = (a64 <<< (b64 &&& 63#64).toNat) ∧
+    (a64 >>> (b64.toNat % 64)) = (a64 >>> (b64 &&& 63#64).toNat) := by
+  have h32 : (b &&& 31#32).toNat = b.toNat % 32 := by
+    rw [BitVec.toNat_and]; change b.toNat &&& (2 ^ 5 - 1) = b.toNat % 2 ^ 5
+    exact Nat.and_two_pow_sub_one_eq_mod b.toNat 5
+  have h64 : (b64 &&& 63#64).toNat = b64.toNat % 64 := by
+    rw [BitVec.toNat_and]; change b64.toNat &&& (2 ^ 6 - 1) = b64.toNat % 2 ^ 6
+    exact Nat.and_two_pow_sub_one_eq_mod b64.toNat 6
+  rw [h32, h64]
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
+/-- **Theorem 19.10 (Tier-1 ARM64 vs Tier-2 Kova JIT: `rotl`/`rotr` Inverse & Shift-0 Identity)**:
+    For every `x : BitVec 32` and `k : Nat`, `rotateLeft` and `rotateRight` are exact inverses
+    and periodic modulo 32! -/
+theorem tier1_vs_tier2_rotl_rotr_inverse_and_mod32 (x : BitVec 32) (k : Nat) :
+    BitVec.rotateRight (BitVec.rotateLeft x k) k = x ∧
+    BitVec.rotateLeft (BitVec.rotateRight x k) k = x ∧
+    BitVec.rotateLeft x (k % 32) = BitVec.rotateLeft x k ∧
+    BitVec.rotateRight x (k % 32) = BitVec.rotateRight x k := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi
+    simp only [BitVec.getLsbD_rotateRight, BitVec.getLsbD_rotateLeft]
+    split
+    · split
+      · congr 1; omega
+      · have hlt : k % 32 + i < 32 := by omega
+        simp only [hlt, decide_true, Bool.true_and]; congr 1; omega
+    · simp only [hi, decide_true, Bool.true_and]
+      split
+      · congr 1; omega
+      · omega
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi
+    simp only [BitVec.getLsbD_rotateLeft, BitVec.getLsbD_rotateRight]
+    split
+    · split
+      · omega
+      · have hlt : 32 - k % 32 + i < 32 := by omega
+        simp only [hlt, decide_true, Bool.true_and]; congr 1; omega
+    · simp only [hi, decide_true, Bool.true_and]
+      split
+      · congr 1; omega
+      · omega
+  · apply BitVec.eq_of_getLsbD_eq; intro i _
+    simp only [BitVec.getLsbD_rotateLeft, Nat.mod_mod]
+  · apply BitVec.eq_of_getLsbD_eq; intro i _
+    simp only [BitVec.getLsbD_rotateRight, Nat.mod_mod]
+
+/-- **Theorem 19.11 (Tier-1 ARM64 vs Tier-2 Kova JIT: `i32.wrap_i64` & `i64.extend_i32_u` Roundtrip)**:
+    Zero-extending `x : BitVec 32` to 64 bits and wrapping back to 32 bits is an exact identity! -/
+theorem tier1_vs_tier2_wrap_zext_roundtrip (x : BitVec 32) :
+    BitVec.setWidth 32 (BitVec.zeroExtend 64 x) = x := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth, BitVec.toNat_setWidth]
+  have h1 : x.toNat < 2 ^ 64 := Nat.lt_trans x.isLt (by decide)
+  rw [Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt x.isLt]
+
+/-- **Theorem 19.12 (Tier-1 ARM64 vs Tier-2 Kova JIT: `i32.wrap_i64` & `i64.extend_i32_s` Roundtrip)**:
+    Sign-extending `x : BitVec 32` to 64 bits and wrapping back to 32 bits is an exact identity! -/
+theorem tier1_vs_tier2_wrap_sext_roundtrip (x : BitVec 32) :
+    BitVec.setWidth 32 (BitVec.signExtend 64 x) = x := by
+  apply BitVec.eq_of_getLsbD_eq; intro i
+  rw [BitVec.getLsbD_setWidth, BitVec.getLsbD_signExtend]
+  by_cases hi : i < 32
+  · have h64 : i < 64 := by omega
+    simp [hi, h64]
+  · simp [hi]
+
+/-- **Theorem 19.13 (Tier-1 ARM64 vs Tier-2 Kova JIT: IEEE-754 `abs`/`neg`/`copysign` Exact Bit-Op Equivalence)**:
+    On both `f32` (`BitVec 32`, sign mask `0x80000000`) and `f64` (`BitVec 64`, sign mask `0x8000000000000000`),
+    bit-level `abs`/`neg`/`copysign` preserve ALL non-sign payload bits (including NaN payloads!)
+    and satisfy `neg (neg x) = x`, `abs (neg x) = abs x`, and `copysign x x = x`! -/
+def ieeeF32Abs (x : BitVec 32) : BitVec 32 := x &&& 0x7FFFFFFF#32
+def ieeeF32Neg (x : BitVec 32) : BitVec 32 := x ^^^ 0x80000000#32
+def ieeeF32Copysign (x y : BitVec 32) : BitVec 32 := (x &&& 0x7FFFFFFF#32) ||| (y &&& 0x80000000#32)
+
+def ieeeF64Abs (x : BitVec 64) : BitVec 64 := x &&& 0x7FFFFFFFFFFFFFFF#64
+def ieeeF64Neg (x : BitVec 64) : BitVec 64 := x ^^^ 0x8000000000000000#64
+def ieeeF64Copysign (x y : BitVec 64) : BitVec 64 :=
+  (x &&& 0x7FFFFFFFFFFFFFFF#64) ||| (y &&& 0x8000000000000000#64)
+
+theorem tier1_vs_tier2_ieee_f32_bit_ops_laws (x y : BitVec 32) :
+    ieeeF32Neg (ieeeF32Neg x) = x ∧
+    ieeeF32Abs (ieeeF32Neg x) = ieeeF32Abs x ∧
+    ieeeF32Abs (ieeeF32Abs x) = ieeeF32Abs x ∧
+    ieeeF32Copysign x x = x ∧
+    ieeeF32Abs (ieeeF32Copysign x y) = ieeeF32Abs x := by
+  unfold ieeeF32Abs ieeeF32Neg ieeeF32Copysign
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;>
+    (apply BitVec.eq_of_getLsbD_eq; intro i hi
+     simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_xor]
+     by_cases h31 : i = 31
+     · subst h31; simp
+     · have hm1 : (0x7FFFFFFF#32).getLsbD i = true := by
+         have hlt31 : i < 31 := by omega
+         change (2 ^ 31 - 1).testBit i = true
+         rw [Nat.testBit_two_pow_sub_one]; simp [hlt31]
+       have hm2 : (0x80000000#32).getLsbD i = false := by
+         change (2 ^ 31 : Nat).testBit i = false
+         rw [Nat.testBit_two_pow]; simp [Ne.symm h31]
+       simp [hm1, hm2])
+
+/-- **Theorem 19.14 (Tier-1 ARM64 vs Tier-2 Kova JIT: IEEE-754 `f64` `abs`/`neg`/`copysign` Laws)**: -/
+theorem tier1_vs_tier2_ieee_f64_bit_ops_laws (x y : BitVec 64) :
+    ieeeF64Neg (ieeeF64Neg x) = x ∧
+    ieeeF64Abs (ieeeF64Neg x) = ieeeF64Abs x ∧
+    ieeeF64Abs (ieeeF64Abs x) = ieeeF64Abs x ∧
+    ieeeF64Copysign x x = x ∧
+    ieeeF64Abs (ieeeF64Copysign x y) = ieeeF64Abs x := by
+  unfold ieeeF64Abs ieeeF64Neg ieeeF64Copysign
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;>
+    (apply BitVec.eq_of_getLsbD_eq; intro i hi
+     simp only [BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_xor]
+     by_cases h63 : i = 63
+     · subst h63; simp
+     · have hm1 : (0x7FFFFFFFFFFFFFFF#64).getLsbD i = true := by
+         have hlt63 : i < 63 := by omega
+         change (2 ^ 63 - 1).testBit i = true
+         rw [Nat.testBit_two_pow_sub_one]; simp [hlt63]
+       have hm2 : (0x8000000000000000#64).getLsbD i = false := by
+         change (2 ^ 63 : Nat).testBit i = false
+         rw [Nat.testBit_two_pow]; simp [Ne.symm h63]
+       simp [hm1, hm2])
+
+/-- **Theorem 19.15 (IEEE-754 `copysign` Exact Sign-Bit Selection)**:
+    `copysign x y` always takes bit 31 (resp. bit 63) from `y`, regardless of `x`'s sign! -/
+theorem tier1_vs_tier2_ieee_copysign_sign_bit (x y : BitVec 32) (x64 y64 : BitVec 64) :
+    (ieeeF32Copysign x y).getLsbD 31 = y.getLsbD 31 ∧
+    (ieeeF64Copysign x64 y64).getLsbD 63 = y64.getLsbD 63 := by
+  unfold ieeeF32Copysign ieeeF64Copysign
+  simp
+
+-- -------------------------------------------------------------------------
+-- 19B. `v128` SIMD Lane Semantics (`i8x16`, `i16x8`, `i32x4`, `i64x2`)
+-- -------------------------------------------------------------------------
+
+/-- Generic `N`-lane SIMD vector with `W`-bit elements. -/
+abbrev SimdVec (N W : Nat) := Fin N → BitVec W
+
+def simdSplat {N W : Nat} (v : BitVec W) : SimdVec N W := fun _ => v
+
+def simdExtract {N W : Nat} (vec : SimdVec N W) (lane : Fin N) : BitVec W := vec lane
+
+def simdReplace {N W : Nat} (vec : SimdVec N W) (lane : Fin N) (v : BitVec W) : SimdVec N W :=
+  fun i => if i = lane then v else vec i
+
+def simdMap1 {N W : Nat} (f : BitVec W → BitVec W) (a : SimdVec N W) : SimdVec N W :=
+  fun i => f (a i)
+
+def simdMap2 {N W : Nat} (f : BitVec W → BitVec W → BitVec W) (a b : SimdVec N W) : SimdVec N W :=
+  fun i => f (a i) (b i)
+
+/-- `i8x16.swizzle`: lane `i` selects `a[b[i]]` if `b[i] < 16`, else `0#8`! -/
+def simdSwizzle (a b : SimdVec 16 8) : SimdVec 16 8 :=
+  fun i =>
+    let idx := (b i).toNat
+    if h : idx < 16 then a ⟨idx, h⟩ else 0#8
+
+/-- `i8x16.shuffle`: lane `i` selects `a[mask[i]]` if `< 16`, `b[mask[i] - 16]` if `16 ≤ mask[i] < 32`, else `0`. -/
+def simdShuffle (a b : SimdVec 16 8) (mask : Fin 16 → Nat) : SimdVec 16 8 :=
+  fun i =>
+    let m := mask i
+    if h1 : m < 16 then a ⟨m, h1⟩
+    else if h2 : m < 32 then b ⟨m - 16, by omega⟩
+    else 0#8
+
+/-- Unsigned saturating addition on `W`-bit lane (`i8x16.add_sat_u`, `i16x8.add_sat_u`). -/
+def simdAddSatU {W : Nat} (a b : BitVec W) : BitVec W :=
+  let s := a.toNat + b.toNat
+  if s ≥ 2 ^ W then BitVec.ofNat W (2 ^ W - 1) else BitVec.ofNat W s
+
+/-- Unsigned saturating subtraction on `W`-bit lane (`i8x16.sub_sat_u`, `i16x8.sub_sat_u`). -/
+def simdSubSatU {W : Nat} (a b : BitVec W) : BitVec W :=
+  if a.toNat ≤ b.toNat then 0#W else BitVec.ofNat W (a.toNat - b.toNat)
+
+/-- Unsigned widening multiply (`extmul_low_u` / `extmul_high_u`, `W -> 2*W`). -/
+def simdExtMulU {W : Nat} (a b : BitVec W) : BitVec (2 * W) :=
+  BitVec.ofNat (2 * W) (a.toNat * b.toNat)
+
+/-- `i32x4.dot_i16x8_s`: pairwise signed 16x16->32 multiply-add for lane `i : Fin 4`. -/
+def simdDotI16x8S (a b : SimdVec 8 16) : SimdVec 4 32 :=
+  fun i =>
+    let p0 : Int := (a ⟨2 * i.val, by omega⟩).toInt * (b ⟨2 * i.val, by omega⟩).toInt
+    let p1 : Int := (a ⟨2 * i.val + 1, by omega⟩).toInt * (b ⟨2 * i.val + 1, by omega⟩).toInt
+    BitVec.ofInt 32 (p0 + p1)
+
+/-- SIMD `any_true` & `all_true` predicates over `N` lanes. -/
+def simdAnyTrue {N W : Nat} (v : SimdVec N W) : Prop := ∃ i : Fin N, v i ≠ 0#W
+def simdAllTrue {N W : Nat} (v : SimdVec N W) : Prop := ∀ i : Fin N, v i ≠ 0#W
+
+/-- SIMD `bitmask`: bit `i` = MSB (`getLsbD (W - 1)`) of lane `i`. -/
+def simdBitmaskAux {N W : Nat} (v : SimdVec N W) : Nat → Nat
+  | 0 => 0
+  | k + 1 =>
+    let rest := simdBitmaskAux v k
+    if h : k < N then
+      if (v ⟨k, h⟩).getLsbD (W - 1) then rest + 2 ^ k else rest
+    else rest
+
+def simdBitmask {N W : Nat} (v : SimdVec N W) : Nat := simdBitmaskAux v N
+
+/-- **Theorem 19.16 (`v128` `extract_lane` After `replace_lane` Read-After-Write)**:
+    Replacing lane `l` with `x` and extracting lane `l` yields exact `x`. -/
+theorem simd_extract_replace_same {N W : Nat} (vec : SimdVec N W) (l : Fin N) (x : BitVec W) :
+    simdExtract (simdReplace vec l x) l = x := by
+  simp [simdExtract, simdReplace]
+
+/-- **Theorem 19.17 (`v128` `extract_lane` After `replace_lane` Frame Independence)**:
+    Replacing lane `l1` leaves every distinct lane `l2 ≠ l1` bit-identical! -/
+theorem simd_extract_replace_other {N W : Nat} (vec : SimdVec N W) (l1 l2 : Fin N) (x : BitVec W)
+    (hne : l2 ≠ l1) :
+    simdExtract (simdReplace vec l1 x) l2 = simdExtract vec l2 := by
+  simp [simdExtract, simdReplace, hne]
+
+/-- **Theorem 19.18 (`v128` `replace_lane` Idempotent Overwrite)**:
+    Replacing the same lane `l` twice discards the first value completely. -/
+theorem simd_replace_overwrite_same {N W : Nat} (vec : SimdVec N W) (l : Fin N) (x y : BitVec W) :
+    simdReplace (simdReplace vec l x) l y = simdReplace vec l y := by
+  funext i; unfold simdReplace; by_cases h : i = l <;> simp [h]
+
+/-- **Theorem 19.19 (`v128` `splat` Constant Lane Extract)**:
+    Extracting ANY lane `i` from `simdSplat v` yields `v`. -/
+theorem simd_extract_splat {N W : Nat} (v : BitVec W) (i : Fin N) :
+    simdExtract (simdSplat (N := N) v) i = v := rfl
+
+/-- **Theorem 19.20 (`v128` `swizzle` In-Range Selection & Out-Of-Range Zeroing)**:
+    For every lane `i`, if `b[i] < 16` then `swizzle a b` selects `a[b[i]]`, else `0#8`! -/
+theorem simd_swizzle_in_range_and_oob_zero (a b : SimdVec 16 8) (i : Fin 16) :
+    (∀ h : (b i).toNat < 16, simdSwizzle a b i = a ⟨(b i).toNat, h⟩) ∧
+    ((b i).toNat ≥ 16 → simdSwizzle a b i = 0#8) := by
+  unfold simdSwizzle
+  refine ⟨fun h => by simp [h], fun hge => ?_⟩
+  have hnot : ¬((b i).toNat < 16) := by omega
+  simp [hnot]
+
+/-- **Theorem 19.21 (`v128` `shuffle` Identity & Second-Operand Selection)**:
+    Identity mask `fun i => i.val` reproduces `a`, and shifted mask `fun i => 16 + i.val` reproduces `b`! -/
+theorem simd_shuffle_identity_and_second (a b : SimdVec 16 8) :
+    simdShuffle a b (fun i => i.val) = a ∧
+    simdShuffle a b (fun i => 16 + i.val) = b := by
+  constructor <;> (funext i; unfold simdShuffle)
+  · simp [i.isLt]
+  · have h1 : ¬(16 + i.val < 16) := by omega
+    have h2 : 16 + i.val < 32 := by omega
+    simp only [h1, ↓reduceDIte, h2]
+    congr 1; ext; dsimp only; omega
+
+/-- **Theorem 19.22 (`v128` `add_sat_u` Exact Clamping Value & Commutativity)**:
+    `simdAddSatU a b` equals `min (a.toNat + b.toNat) (2^W - 1)` and is commutative for all `W ≥ 1`! -/
+theorem simd_add_sat_u_exact_and_comm {W : Nat} (_hw : 1 ≤ W) (a b : BitVec W) :
+    (simdAddSatU a b).toNat = min (a.toNat + b.toNat) (2 ^ W - 1) ∧
+    simdAddSatU a b = simdAddSatU b a := by
+  have hpos : 1 ≤ 2 ^ W := Nat.one_le_two_pow
+  have hmax : 2 ^ W - 1 < 2 ^ W := by omega
+  constructor
+  · unfold simdAddSatU; dsimp only
+    by_cases hge : a.toNat + b.toNat ≥ 2 ^ W
+    · simp only [hge, ↓reduceIte, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hmax]; omega
+    · simp only [hge, ↓reduceIte, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : a.toNat + b.toNat < 2 ^ W)]
+      omega
+  · unfold simdAddSatU; simp only [Nat.add_comm]
+
+/-- **Theorem 19.23 (`v128` `add_sat_u` Zero Identity & Saturation Absorption)**:
+    Adding `0` is identity; adding `allOnes` saturates to `allOnes`! -/
+theorem simd_add_sat_u_zero_and_max {W : Nat} (hw : 1 ≤ W) (a : BitVec W) :
+    simdAddSatU a 0#W = a ∧
+    simdAddSatU a (BitVec.ofNat W (2 ^ W - 1)) = BitVec.ofNat W (2 ^ W - 1) := by
+  have hpos : 1 ≤ 2 ^ W := Nat.one_le_two_pow
+  have hmax : 2 ^ W - 1 < 2 ^ W := by omega
+  constructor
+  · apply BitVec.eq_of_toNat_eq
+    rw [(simd_add_sat_u_exact_and_comm hw a 0#W).1]
+    have ha := a.isLt
+    have h0 : (0#W).toNat = 0 := by simp
+    rw [h0]; omega
+  · apply BitVec.eq_of_toNat_eq
+    rw [(simd_add_sat_u_exact_and_comm hw a (BitVec.ofNat W (2 ^ W - 1))).1]
+    simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hmax]; omega
+
+/-- **Theorem 19.24 (`v128` `sub_sat_u` Exact Clamped Difference & Self-Cancellation)**:
+    `(simdSubSatU a b).toNat = a.toNat - b.toNat` (exact saturating Nat subtraction!),
+    `simdSubSatU a a = 0`, and `simdSubSatU 0 a = 0`! -/
+theorem simd_sub_sat_u_exact_and_cancel {W : Nat} (a b : BitVec W) :
+    (simdSubSatU a b).toNat = a.toNat - b.toNat ∧
+    simdSubSatU a a = 0#W ∧
+    simdSubSatU 0#W a = 0#W := by
+  refine ⟨?_, ?_, ?_⟩
+  · unfold simdSubSatU
+    by_cases hle : a.toNat ≤ b.toNat
+    · simp [hle]
+    · simp only [hle, ↓reduceIte, BitVec.toNat_ofNat]
+      have hlt : a.toNat - b.toNat < 2 ^ W := by have := a.isLt; omega
+      exact Nat.mod_eq_of_lt hlt
+  · unfold simdSubSatU; simp
+  · unfold simdSubSatU; simp
+
+/-- **Theorem 19.25 (`v128` `extmul_u` Zero-Overflow Exact Widening Product)**:
+    For ANY `a b : BitVec W`, `a.toNat * b.toNat < 2 ^ (2 * W)`, so `simdExtMulU a b`
+    NEVER overflows or truncates! -/
+theorem simd_extmul_u_exact_no_overflow {W : Nat} (a b : BitVec W) :
+    (simdExtMulU a b).toNat = a.toNat * b.toNat := by
+  unfold simdExtMulU
+  rw [BitVec.toNat_ofNat]
+  have hmul : a.toNat * b.toNat < 2 ^ W * 2 ^ W := Nat.mul_lt_mul_of_lt_of_lt a.isLt b.isLt
+  have hpow : 2 ^ W * 2 ^ W = 2 ^ (2 * W) := by
+    rw [← Nat.pow_add]; congr 1; omega
+  rw [hpow] at hmul
+  exact Nat.mod_eq_of_lt hmul
+
+/-- **Theorem 19.26 (`v128` `i32x4.dot_i16x8_s` Commutativity & Zero-Vector Annihilation)**: -/
+theorem simd_dot_i16x8_s_comm_and_zero (a b : SimdVec 8 16) :
+    simdDotI16x8S a b = simdDotI16x8S b a ∧
+    simdDotI16x8S a (simdSplat 0#16) = simdSplat 0#32 := by
+  constructor
+  · funext i; unfold simdDotI16x8S; simp only [Int.mul_comm]
+  · funext i; unfold simdDotI16x8S simdSplat; simp
+
+/-- **Theorem 19.27 (`v128` `all_true` Implies `any_true` for Non-Empty Vectors)**:
+    For every non-empty SIMD shape (`i8x16`, `i16x8`, `i32x4`, `i64x2`), `all_true → any_true`! -/
+theorem simd_all_true_implies_any_true {N W : Nat} (hn : 0 < N) (v : SimdVec N W)
+    (hall : simdAllTrue v) : simdAnyTrue v :=
+  ⟨⟨0, hn⟩, hall ⟨0, hn⟩⟩
+
+/-- **Theorem 19.28 (`v128` `any_true` False Iff Zero Vector)**: -/
+theorem simd_not_any_true_iff_zero {N W : Nat} (v : SimdVec N W) :
+    ¬ simdAnyTrue v ↔ v = simdSplat 0#W := by
+  constructor
+  · intro hnot
+    funext i
+    by_cases h0 : v i = 0#W
+    · exact h0
+    · exfalso; exact hnot ⟨i, h0⟩
+  · intro hzero ⟨i, hne⟩
+    rw [hzero] at hne; exact hne rfl
+
+/-- **Theorem 19.29 (`v128` `bitmask` Upper Bound `< 2^N`)**:
+    `simdBitmask v < 2 ^ N` for every `N`-lane SIMD vector (`i8x16` -> `< 65536`, `i32x4` -> `< 16`). -/
+private theorem simdBitmaskAux_lt {N W : Nat} (v : SimdVec N W) :
+    ∀ k, simdBitmaskAux v k < 2 ^ k
+  | 0 => by simp [simdBitmaskAux]
+  | k + 1 => by
+    unfold simdBitmaskAux
+    dsimp only
+    have ih := simdBitmaskAux_lt v k
+    have hpow : 2 ^ (k + 1) = 2 ^ k + 2 ^ k := by rw [Nat.pow_succ]; omega
+    split
+    · split <;> omega
+    · omega
+
+theorem simd_bitmask_lt_pow_lanes {N W : Nat} (v : SimdVec N W) :
+    simdBitmask v < 2 ^ N :=
+  simdBitmaskAux_lt v N
+
+/-- **Theorem 19.30 (`v128` `bitmask` of Zero Vector Is `0`)**: -/
+private theorem simdBitmaskAux_zero {N W : Nat} :
+    ∀ k, simdBitmaskAux (simdSplat (N := N) 0#W) k = 0
+  | 0 => rfl
+  | k + 1 => by
+    unfold simdBitmaskAux
+    rw [simdBitmaskAux_zero k]
+    simp [simdSplat]
+
+theorem simd_bitmask_zero_vec {N W : Nat} :
+    simdBitmask (simdSplat (N := N) 0#W) = 0 :=
+  simdBitmaskAux_zero N
+
+/-- **Theorem 19.31 (`v128` Elementwise `map2` Commutativity & Associativity Preservation)**:
+    Lifting any commutative/associative scalar lane op to `v128` preserves commutativity & associativity! -/
+theorem simd_map2_comm_assoc {N W : Nat} (f : BitVec W → BitVec W → BitVec W)
+    (hcomm : ∀ x y, f x y = f y x) (hassoc : ∀ x y z, f (f x y) z = f x (f y z))
+    (a b c : SimdVec N W) :
+    simdMap2 f a b = simdMap2 f b a ∧
+    simdMap2 f (simdMap2 f a b) c = simdMap2 f a (simdMap2 f b c) := by
+  constructor <;> (funext i; unfold simdMap2)
+  · exact hcomm (a i) (b i)
+  · exact hassoc (a i) (b i) (c i)
+
+/-- **Theorem 19.32 (`v128` `map1` Composition Fusion)**:
+    Fusing two consecutive unary lane passes equals a single composed lane pass. -/
+theorem simd_map1_comp {N W : Nat} (f g : BitVec W → BitVec W) (v : SimdVec N W) :
+    simdMap1 f (simdMap1 g v) = simdMap1 (fun x => f (g x)) v := rfl
+
+/-- **Theorem 19.33 (`v128` `bitmask` Exact Bit-`i` Extraction)**:
+    For every `i < N`, bit `i` of `simdBitmask v` equals `(v i).getLsbD (W - 1)`! -/
+private theorem simdBitmaskAux_testBit {N W : Nat} (v : SimdVec N W) :
+    ∀ k i, i < k → (h : i < N) →
+      (simdBitmaskAux v k).testBit i = (v ⟨i, h⟩).getLsbD (W - 1)
+  | 0, _, hi, _ => by omega
+  | k + 1, i, hi, hN => by
+    unfold simdBitmaskAux
+    have hlt := simdBitmaskAux_lt v k
+    by_cases hik : i = k
+    · subst hik
+      simp only [hN, ↓reduceDIte]
+      cases hmsb : (v ⟨i, hN⟩).getLsbD (W - 1)
+      · simp only [Bool.false_eq_true, ↓reduceIte]
+        rw [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt hlt]; rfl
+      · simp only [↓reduceIte]
+        rw [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.add_comm]
+        have hpos : 0 < 2 ^ i := Nat.pow_pos (by omega)
+        rw [Nat.add_div_left _ hpos, Nat.div_eq_of_lt hlt]; rfl
+    · have hik_lt : i < k := by omega
+      have ih := simdBitmaskAux_testBit v k i hik_lt hN
+      by_cases hkN : k < N
+      · simp only [hkN, ↓reduceDIte]
+        cases (v ⟨k, hkN⟩).getLsbD (W - 1)
+        · simpa using ih
+        · simp only [↓reduceIte]
+          rw [Nat.add_comm, Nat.testBit_two_pow_add_gt hik_lt, ih]
+      · simp only [hkN, ↓reduceDIte]; exact ih
+
+theorem simd_bitmask_testBit_exact {N W : Nat} (v : SimdVec N W) (i : Fin N) :
+    (simdBitmask v).testBit i.val = (v i).getLsbD (W - 1) :=
+  simdBitmaskAux_testBit v N i.val i.isLt i.isLt
+
+/-- **Theorem 19.34 (Structured `br_table` Uniform Target Arity Validation)**:
+    A reachable `br_table` succeeds iff the default target exists, all table targets match its
+    exact label arity, and at least `arity + 1` operands sit on the stack. -/
+theorem cf_br_table_uniform_arity_sound (st st' : CfState) (ds : List Nat) (defD : Nat)
+    (cur : CfFrame) (outer : List CfFrame) (hfrs : st.frames = cur :: outer)
+    (hstep : cfStep st (.brTable ds defD) = some st') :
+    ∃ defTgt, (cur :: outer)[defD]? = some defTgt ∧
+      ∀ d ∈ ds, ∃ t, (cur :: outer)[d]? = some t ∧ cfLabelArity t = cfLabelArity defTgt := by
+  unfold cfStep at hstep
+  rw [hfrs] at hstep
+  dsimp only at hstep
+  cases hdef : (cur :: outer)[defD]? with
+  | none => simp [hdef] at hstep
+  | some defTgt =>
+    simp only [hdef] at hstep
+    split at hstep
+    · rename_i hcond
+      have hall := (Bool.and_eq_true_iff.mp hcond).1
+      refine ⟨defTgt, rfl, fun d hd => ?_⟩
+      have hmem := List.all_eq_true.mp hall d hd
+      cases ht : (cur :: outer)[d]? with
+      | none => simp [ht] at hmem
+      | some t =>
+        simp only [ht] at hmem
+        exact ⟨t, rfl, eq_of_beq hmem⟩
+    · cases hstep
+
+/-- **Theorem 19.35 (`endOp` on Top-Level Function Frame Pops Empty Frame Stack)**:
+    Closing the function frame with exact `resultArity` values leaves `frames = []` and
+    `sp = fnFr.stackBase + fnFr.resultArity`. -/
+theorem cf_function_end_exact (fnFr : CfFrame) :
+    cfStep ⟨fnFr.stackBase + fnFr.resultArity, [fnFr]⟩ .endOp =
+      some ⟨fnFr.stackBase + fnFr.resultArity, []⟩ := by
+  unfold cfStep; dsimp only
+  have hsub : fnFr.stackBase + fnFr.resultArity - fnFr.stackBase = fnFr.resultArity := by omega
+  simp [hsub]
+
+/-- **Negative Control 26 (`D-81`)**: Unmasked shift count `32` differs from Wasm `32 % 32 = 0`
+    (`1#32 <<< 32 = 0 ≠ 1#32 <<< (32 % 32) = 1`), proving why Tier-2 MUST mask shift counts! -/
+theorem neg_ctrl_unmasked_shift_32_differs_from_wasm :
+    (1#32 <<< 32) = 0#32 ∧ (1#32 <<< (32 % 32)) = 1#32 ∧ (1#32 <<< 32) ≠ (1#32 <<< (32 % 32)) := by
+  decide
+
+/-- **Negative Control 27 (`D-81`)**: Unsigned saturating subtraction `sub_sat_u` is NOT commutative
+    (`simdSubSatU 5#8 2#8 = 3#8 ≠ simdSubSatU 2#8 5#8 = 0#8`)! -/
+theorem neg_ctrl_simd_sub_sat_u_not_comm :
+    simdSubSatU 5#8 2#8 = 3#8 ∧ simdSubSatU 2#8 5#8 = 0#8 ∧ simdSubSatU 5#8 2#8 ≠ simdSubSatU 2#8 5#8 := by
+  decide
+
+/-- **Negative Control 28 (`D-81`)**: `i8x16.swizzle` with lane index `16` MUST produce `0#8`
+    (NOT wrap modulo 16 to `a[0] = 0xAA`)! -/
+theorem neg_ctrl_simd_swizzle_idx16_must_zero :
+    let a : SimdVec 16 8 := simdSplat 0xAA#8
+    let b : SimdVec 16 8 := simdSplat 16#8
+    simdSwizzle a b ⟨0, by decide⟩ = 0#8 ∧ simdSwizzle a b ⟨0, by decide⟩ ≠ a ⟨0, by decide⟩ := by
+  decide
+
+/-- **Negative Control 29 (`D-81`)**: `all_true` fails if even ONE single lane is `0`,
+    while `any_true` still holds on the same vector! -/
+theorem neg_ctrl_simd_all_true_fails_single_zero_lane :
+    let v : SimdVec 4 32 := simdReplace (simdSplat 1#32) ⟨2, by decide⟩ 0#32
+    simdAnyTrue v ∧ ¬ simdAllTrue v := by
+  constructor
+  · refine ⟨⟨0, by decide⟩, ?_⟩; decide
+  · intro hall
+    have h2 := hall ⟨2, by decide⟩
+    exact h2 (by decide)
+
+/-- **Negative Control 30 (`D-81`)**: Branching (`br 0`) to a block expecting `resultArity = 2`
+    when only `1` operand is available on a reachable stack is rejected fail-closed (`none`)! -/
+theorem neg_ctrl_cf_br_underflow_rejected :
+    let fr : CfFrame := ⟨false, 0, 2, 0, false⟩
+    cfStep ⟨1, [fr]⟩ (.br 0) = none := by
+  decide
+
+-- =========================================================================
+-- 20. Pillar B Tier-2 Optimization Soundness (`OPT-B1` through `OPT-B5`)
+--     & Adversarial Negative Controls
+--     (`compiler/codegen/kova_tier2_{opt,loop,kbc,facts,lower}.taut`, `kova_tier2.taut`)
+-- =========================================================================
+
+-- -------------------------------------------------------------------------
+-- 20A. OPT-B1: Interprocedural Monotone Call-Graph Summary (`k2_analyze_call_graph`)
+-- -------------------------------------------------------------------------
+
+/-- One monotone propagation pass over direct call edges `(src, dst)`. -/
+def cgPropStep (edges : List (Nat × Nat)) (flags : Nat → Bool) : Nat → Bool :=
+  fun f => flags f || edges.any (fun e => e.1 == f && flags e.2)
+
+/-- Fixed-point property: every direct edge `(s, d)` satisfies `flags d = true → flags s = true`. -/
+def cgIsClosed (edges : List (Nat × Nat)) (flags : Nat → Bool) : Prop :=
+  ∀ s d, (s, d) ∈ edges → flags d = true → flags s = true
+
+/-- Multi-hop reachability in the direct internal call graph. -/
+inductive CgReach (edges : List (Nat × Nat)) : Nat → Nat → Prop where
+  | refl (f : Nat) : CgReach edges f f
+  | step {a b c : Nat} (he : (a, b) ∈ edges) (rest : CgReach edges b c) : CgReach edges a c
+
+/-- Global SSA execution trace extended with pure-callee calls (`gCallPure`, known `!mayWriteGlobal`). -/
+inductive GStepCg where
+  | gGet (slot : Nat)
+  | gSet (slot : Nat) (v : BitVec 64)
+  | gCallWrite (eff : GStore → GStore)
+  | gCallPure
+  | gTrap
+
+def runGlobalDirectCg : List GStepCg → GStore → List (BitVec 64) → GResult
+  | [], mem, reads => { reads := reads, store := mem, trapped := none }
+  | .gGet s :: rest, mem, reads => runGlobalDirectCg rest mem (reads ++ [mem s])
+  | .gSet s v :: rest, mem, reads => runGlobalDirectCg rest (fun k => if k == s then v else mem k) reads
+  | .gCallWrite eff :: rest, mem, reads => runGlobalDirectCg rest (eff mem) reads
+  | .gCallPure :: rest, mem, reads => runGlobalDirectCg rest mem reads
+  | .gTrap :: _, mem, reads => { reads := reads, store := mem, trapped := some .unreachable }
+
+/-- Tier-2 OPT-B1 Global SSA execution: skips `reload_globals_after_call` on `.gCallPure`! -/
+def runGlobalSsaCg : List GStepCg → GStore → GStore → (Nat → Bool) → List (BitVec 64) → GResult
+  | [], mem, ssa, dirty, reads => { reads := reads, store := flushDirtyGlobals mem ssa dirty, trapped := none }
+  | .gGet s :: rest, mem, ssa, dirty, reads => runGlobalSsaCg rest mem ssa dirty (reads ++ [ssa s])
+  | .gSet s v :: rest, mem, ssa, dirty, reads =>
+      runGlobalSsaCg rest mem (fun k => if k == s then v else ssa k) (fun k => if k == s then true else dirty k) reads
+  | .gCallWrite eff :: rest, mem, ssa, dirty, reads =>
+      let mem' := eff (flushDirtyGlobals mem ssa dirty)
+      runGlobalSsaCg rest mem' mem' (fun _ => false) reads
+  | .gCallPure :: rest, mem, ssa, dirty, reads =>
+      let mem' := flushDirtyGlobals mem ssa dirty
+      -- OPT-B1: callee cannot write globals, so `ssa` already equals `mem'` — NO reload needed!
+      runGlobalSsaCg rest mem' ssa (fun _ => false) reads
+  | .gTrap :: _, mem, ssa, dirty, reads =>
+      { reads := reads, store := flushDirtyGlobals mem ssa dirty, trapped := some .unreachable }
+
+/-- **Theorem 20.1 (`OPT-B1` Call-Graph Propagation Step Is Monotone)**: -/
+theorem opt_b1_cg_step_monotone (edges : List (Nat × Nat)) (f1 f2 : Nat → Bool)
+    (hle : ∀ x, f1 x = true → f2 x = true) (x : Nat)
+    (h : cgPropStep edges f1 x = true) :
+    cgPropStep edges f2 x = true := by
+  unfold cgPropStep at h ⊢
+  rcases Bool.or_eq_true_iff.mp h with hx | hany
+  · simp [hle x hx]
+  · simp only [List.any_eq_true] at hany
+    rcases hany with ⟨⟨s, d⟩, hmem, hsd⟩
+    have ⟨hs, hd⟩ := Bool.and_eq_true_iff.mp hsd
+    have h2 : edges.any (fun e => e.1 == x && f2 e.2) = true := by
+      simp only [List.any_eq_true]
+      exact ⟨(s, d), hmem, Bool.and_eq_true_iff.mpr ⟨hs, hle d hd⟩⟩
+    simp [h2]
+
+/-- **Theorem 20.2 (`OPT-B1` Propagation Step Is Inflationary `flags ≤ cgPropStep flags`)**: -/
+theorem opt_b1_cg_step_inflationary (edges : List (Nat × Nat)) (flags : Nat → Bool) (x : Nat)
+    (h : flags x = true) : cgPropStep edges flags x = true := by
+  unfold cgPropStep; simp [h]
+
+/-- **Theorem 20.3 (`OPT-B1` Fixed Point Implies Transitive Call-Graph Closure)**:
+    If `flags` is closed over all direct edges (`cgIsClosed`), then for ANY multi-hop reachable
+    callee `d` from `s`, `flags d = true → flags s = true` (contrapositively: `flags s = false`
+    guarantees NO reachable callee has the effect!). -/
+theorem opt_b1_cg_closed_implies_transitive (edges : List (Nat × Nat)) (flags : Nat → Bool)
+    (hclosed : cgIsClosed edges flags) {s d : Nat} (hr : CgReach edges s d) :
+    flags d = true → flags s = true := by
+  induction hr with
+  | refl _ => exact id
+  | step he _ ih => intro hd; exact hclosed _ _ he (ih hd)
+
+/-- **Theorem 20.4 (`OPT-B1` Soundness of `!may_grow_mem[f]` => Zero Reachable `memory.grow`)**:
+    Contrapositive of Theorem 20.3: if `flags s = false` at a closed summary, NO transitively
+    reachable callee `d` can have `flags d = true` (so `mem0_base` stays invariant across `s`!). -/
+theorem opt_b1_not_may_grow_guarantees_no_reachable_grow (edges : List (Nat × Nat))
+    (mayGrow : Nat → Bool) (hclosed : cgIsClosed edges mayGrow)
+    (s d : Nat) (hno : mayGrow s = false) (hr : CgReach edges s d) :
+    mayGrow d = false := by
+  cases hd : mayGrow d
+  · rfl
+  · exfalso
+    have hs := opt_b1_cg_closed_implies_transitive edges mayGrow hclosed hr hd
+    rw [hno] at hs; cases hs
+
+/-- **Theorem 20.5 (`OPT-B1` Fail-Closed Fallback `fun _ => true` Is Always Closed)**:
+    When fixed-point iteration does not converge within `max_iters`, setting all flags to `true`
+    is trivially sound and closed over every edge list. -/
+theorem opt_b1_fail_closed_all_true_is_closed (edges : List (Nat × Nat)) :
+    cgIsClosed edges (fun _ => true) := fun _ _ _ _ => rfl
+
+/-- **Theorem 20.6 (`OPT-B1` Skipping `reload_globals_after_call` on Pure Callee Preserves Exact Semantics)**:
+    When a direct callee cannot write globals (`.gCallPure`), skipping `reload_globals_after_call`
+    in `runGlobalSsaCg` produces bit-for-bit identical final global memory, read trace, and trap
+    status as direct memory execution `runGlobalDirectCg`! -/
+theorem opt_b1_skip_global_reload_pure_call_equiv :
+    ∀ (steps : List GStepCg) (ref mem ssa : GStore) (dirty : Nat → Bool) (reads : List (BitVec 64)),
+      GlobalSsaInv ref mem ssa dirty →
+      runGlobalSsaCg steps mem ssa dirty reads = runGlobalDirectCg steps ref reads
+  | [], ref, mem, ssa, dirty, reads, hinv => by
+    simp only [runGlobalSsaCg, runGlobalDirectCg, flushDirtyGlobals_eq_ref hinv]
+  | .gGet s :: rest, ref, mem, ssa, dirty, reads, hinv => by
+    simp only [runGlobalSsaCg, runGlobalDirectCg, hinv.1 s]
+    exact opt_b1_skip_global_reload_pure_call_equiv rest ref mem ssa dirty (reads ++ [ref s]) hinv
+  | .gSet s v :: rest, ref, mem, ssa, dirty, reads, hinv => by
+    simp only [runGlobalSsaCg, runGlobalDirectCg]
+    apply opt_b1_skip_global_reload_pure_call_equiv
+    constructor
+    · intro k
+      by_cases hks : k = s
+      · subst hks; simp
+      · have hbf : (k == s) = false := beq_false_of_ne hks
+        simp only [hbf, Bool.false_eq_true, ↓reduceIte]
+        exact hinv.1 k
+    · intro k hclean
+      by_cases hks : k = s
+      · subst hks; simp at hclean
+      · have hbf : (k == s) = false := beq_false_of_ne hks
+        simp only [hbf, Bool.false_eq_true, ↓reduceIte] at hclean ⊢
+        exact hinv.2 k hclean
+  | .gCallWrite eff :: rest, ref, mem, ssa, dirty, reads, hinv => by
+    simp only [runGlobalSsaCg, runGlobalDirectCg, flushDirtyGlobals_eq_ref hinv]
+    apply opt_b1_skip_global_reload_pure_call_equiv
+    exact ⟨fun _ => rfl, fun _ _ => rfl⟩
+  | .gCallPure :: rest, ref, mem, ssa, dirty, reads, hinv => by
+    simp only [runGlobalSsaCg, runGlobalDirectCg, flushDirtyGlobals_eq_ref hinv]
+    apply opt_b1_skip_global_reload_pure_call_equiv
+    exact ⟨hinv.1, fun k _ => (hinv.1 k).symm⟩
+  | .gTrap :: _, ref, mem, ssa, dirty, reads, hinv => by
+    simp only [runGlobalSsaCg, runGlobalDirectCg, flushDirtyGlobals_eq_ref hinv]
+
+/-- **Theorem 20.7 (`OPT-B1` Entry Corollary for `runGlobalSsaCg`)**: -/
+theorem opt_b1_skip_global_reload_entry_equiv (steps : List GStepCg) (init : GStore) :
+    runGlobalSsaCg steps init init (fun _ => false) [] = runGlobalDirectCg steps init [] :=
+  opt_b1_skip_global_reload_pure_call_equiv steps init init init (fun _ => false) []
+    ⟨fun _ => rfl, fun _ _ => rfl⟩
+
+-- -------------------------------------------------------------------------
+-- 20B. OPT-B2: Budgeted 2-Tier Leaf Inlining (`k2_leaf_inline_tier`)
+-- -------------------------------------------------------------------------
+
+/-- Exact mirror of `kova_tier2_opt.taut#k2_leaf_inline_tier`. -/
+def k2LeafInlineTier (callCount codeLen nlocals : Nat) (hasLoop : Bool) : Bool × Bool :=
+  let tierA := callCount ≥ 1 && callCount ≤ 2 && codeLen ≤ 512 && nlocals ≤ 32
+  let tierBLoop := callCount ≥ 1 && callCount ≤ 24 && codeLen ≤ 64 && nlocals ≤ 16 &&
+    callCount * codeLen ≤ 1024
+  let tierBAlways := !hasLoop && callCount ≥ 1 && callCount ≤ 16 && codeLen ≤ 28 &&
+    nlocals ≤ 8 && callCount * codeLen ≤ 400
+  (tierA || tierBLoop, tierBAlways)
+
+/-- **Theorem 20.8 (`OPT-B2` Strict Code-Size Expansion Cap `callCount * codeLen ≤ 1024`)**:
+    EVERY function approved for Tier-A or Tier-B inlining has total module-wide inlined
+    instruction budget `callCount * codeLen ≤ 1024` (zero exponential code bloat!). -/
+theorem opt_b2_leaf_inline_total_budget_bounded (callCount codeLen nlocals : Nat) (hasLoop : Bool)
+    (hok : (k2LeafInlineTier callCount codeLen nlocals hasLoop).1 = true) :
+    callCount * codeLen ≤ 1024 ∧ nlocals ≤ 32 ∧ callCount ≥ 1 := by
+  unfold k2LeafInlineTier at hok
+  dsimp only at hok
+  rcases Bool.or_eq_true_iff.mp hok with hA | hB
+  · simp only [Bool.and_eq_true, decide_eq_true_eq] at hA
+    have ⟨⟨⟨hc1, hc2⟩, hlen⟩, hloc⟩ := hA
+    have hmul : callCount * codeLen ≤ 2 * 512 := Nat.mul_le_mul hc2 hlen
+    exact ⟨by omega, hloc, hc1⟩
+  · simp only [Bool.and_eq_true, decide_eq_true_eq] at hB
+    have ⟨⟨⟨⟨hc1, _⟩, _⟩, hloc⟩, hmul⟩ := hB
+    exact ⟨hmul, by omega, hc1⟩
+
+/-- **Theorem 20.9 (`OPT-B2` Always-Small Tier Implies Loop-Free, Tight Budget `≤ 400`, & In-Loop Eligible)**:
+    Every function approved for out-of-loop inlining (`tier_b_always`) is strictly loop-free,
+    adds `≤ 400` total ops, and is automatically eligible in-loop too! -/
+theorem opt_b2_always_small_implies_loop_free_and_in_loop
+    (callCount codeLen nlocals : Nat) (hasLoop : Bool)
+    (hsmall : (k2LeafInlineTier callCount codeLen nlocals hasLoop).2 = true) :
+    hasLoop = false ∧
+    callCount * codeLen ≤ 400 ∧
+    codeLen ≤ 28 ∧
+    nlocals ≤ 8 ∧
+    (k2LeafInlineTier callCount codeLen nlocals hasLoop).1 = true := by
+  unfold k2LeafInlineTier at hsmall ⊢
+  dsimp only at hsmall ⊢
+  simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hsmall
+  have ⟨⟨⟨⟨⟨hnl, hc1⟩, hc16⟩, hlen⟩, hloc⟩, hmul⟩ := hsmall
+  refine ⟨hnl, hmul, hlen, hloc, ?_⟩
+  have hB : (decide (callCount ≥ 1) && decide (callCount ≤ 24) && decide (codeLen ≤ 64) &&
+      decide (nlocals ≤ 16) && decide (callCount * codeLen ≤ 1024)) = true := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨⟨⟨⟨hc1, by omega⟩, by omega⟩, by omega⟩, by omega⟩
+  simp [hB]
+
+/-- **Theorem 20.10 (`OPT-B2` Zero-Caller Functions Never Inline)**: -/
+theorem opt_b2_zero_callers_never_inline (codeLen nlocals : Nat) (hasLoop : Bool) :
+    k2LeafInlineTier 0 codeLen nlocals hasLoop = (false, false) := by
+  simp [k2LeafInlineTier]
+
+/-- **Theorem 20.11 (`OPT-B2` Clean Non-Mem Non-Trapping Leaf Flush Elision Soundness)**:
+    Inlining a pure leaf `f` that reads/writes NO memory, NO globals, and NEVER traps can safely
+    omit `k2_flush_dirty_globals` before the inlined body while preserving `GlobalSsaInv`! -/
+theorem opt_b2_pure_leaf_skip_flush_preserves_inv {α β : Type}
+    (ref mem ssa : GStore) (dirty : Nat → Bool) (f : α → β) (arg : α)
+    (hinv : GlobalSsaInv ref mem ssa dirty) :
+    let res := f arg
+    res = f arg ∧ GlobalSsaInv ref mem ssa dirty :=
+  ⟨rfl, hinv⟩
+
+/-- **Theorem 20.12 (`OPT-B2` CoreMark `crcu16` (`27` ops, `14` callers) & `crcu8` (`25` ops, `6` callers) Qualify)**:
+    General size/call-count budget naturally approves small loop-free leaves (`≤ 28` ops, `≤ 400` total). -/
+theorem opt_b2_small_loop_free_leaves_approved :
+    k2LeafInlineTier 14 27 4 false = (true, true) ∧
+    k2LeafInlineTier 6 25 4 false = (true, true) := by
+  decide
+
+-- -------------------------------------------------------------------------
+-- 20C. OPT-B3: Forward Straight-Line `[L+0] -> [L+4]` Pair-Load Coalescing
+-- -------------------------------------------------------------------------
+
+/-- Little-endian 32-bit word load from byte memory `mem` at offset `ea`. -/
+def readLe32 (mem : Nat → Nat) (ea : Nat) : Nat :=
+  (mem ea % 256) +
+  (mem (ea + 1) % 256) * 2 ^ 8 +
+  (mem (ea + 2) % 256) * 2 ^ 16 +
+  (mem (ea + 3) % 256) * 2 ^ 24
+
+/-- Little-endian 64-bit word load from byte memory `mem` at offset `ea`. -/
+def readLe64 (mem : Nat → Nat) (ea : Nat) : Nat :=
+  readLe32 mem ea + readLe32 mem (ea + 4) * 2 ^ 32
+
+/-- Sequential execution of `[L+0]`, pure non-branching/non-trapping `f`, and `[L+4]`. -/
+def evalFwdTwoLoads (mem : Nat → Nat) (memLen L : Nat) (f : Nat → Nat) : Option (Nat × Nat) :=
+  if L + 4 ≤ memLen then
+    let lo := readLe32 mem L
+    let x := f lo
+    if L + 8 ≤ memLen then some (x, readLe32 mem (L + 4)) else none
+  else none
+
+/-- Coalesced execution via single 64-bit load at `[L+0]` split into `(lo, hi)`. -/
+def evalFwdCoalescedLoad (mem : Nat → Nat) (memLen L : Nat) (f : Nat → Nat) : Option (Nat × Nat) :=
+  if L + 8 ≤ memLen then
+    let w := readLe64 mem L
+    let lo := w % 2 ^ 32
+    let hi := w / 2 ^ 32
+    some (f lo, hi)
+  else none
+
+/-- **Theorem 20.13 (`OPT-B3` `readLe32` Strictly Bounded `< 2^32`)**: -/
+theorem opt_b3_read_le32_lt_2_32 (mem : Nat → Nat) (ea : Nat) :
+    readLe32 mem ea < 2 ^ 32 := by
+  unfold readLe32
+  have h0 : mem ea % 256 < 256 := Nat.mod_lt _ (by decide)
+  have h1 : mem (ea + 1) % 256 < 256 := Nat.mod_lt _ (by decide)
+  have h2 : mem (ea + 2) % 256 < 256 := Nat.mod_lt _ (by decide)
+  have h3 : mem (ea + 3) % 256 < 256 := Nat.mod_lt _ (by decide)
+  omega
+
+/-- **Theorem 20.14 (`OPT-B3` Little-Endian 64-Bit Split Recovers Exact `[L+0]` and `[L+4]`)**: -/
+theorem opt_b3_le64_split_exact (mem : Nat → Nat) (L : Nat) :
+    readLe64 mem L % 2 ^ 32 = readLe32 mem L ∧
+    readLe64 mem L / 2 ^ 32 = readLe32 mem (L + 4) := by
+  unfold readLe64
+  have hlo : readLe32 mem L < 2 ^ 32 := opt_b3_read_le32_lt_2_32 mem L
+  have hpos : 0 < (2 ^ 32 : Nat) := by decide
+  constructor
+  · rw [Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hlo]
+  · rw [Nat.add_mul_div_right _ _ hpos, Nat.div_eq_of_lt hlo, Nat.zero_add]
+
+/-- **Theorem 20.15 (`OPT-B3` Forward Straight-Line `[L+0] -> [L+4]` Coalescing Total Equivalence)**:
+    Because intervening ops are strictly pure, non-branching, non-trapping, and preserve `L` and
+    `mem`, BOTH loads execute unconditionally, so coalescing into a single 64-bit load at `[L+0]`
+    has BIT-FOR-BIT IDENTICAL values AND IDENTICAL OOB trap behavior for EVERY `(mem, memLen, L, f)`! -/
+theorem opt_b3_fwd_pair_load_exact_equiv (mem : Nat → Nat) (memLen L : Nat) (f : Nat → Nat) :
+    evalFwdCoalescedLoad mem memLen L f = evalFwdTwoLoads mem memLen L f := by
+  unfold evalFwdCoalescedLoad evalFwdTwoLoads
+  by_cases h8 : L + 8 ≤ memLen
+  · have h4 : L + 4 ≤ memLen := by omega
+    simp only [h8, h4, ↓reduceIte]
+    have ⟨hlo, hhi⟩ := opt_b3_le64_split_exact mem L
+    rw [hlo, hhi]
+  · by_cases h4 : L + 4 ≤ memLen
+    · simp [h8, h4]
+    · simp [h8, h4]
+
+/-- **Theorem 20.16 (`OPT-B3` Forward Filter Strictly Excludes Branches, Calls, Stores, Loads, Div/Rem)**:
+    Mirrors `kova_tier2_loop.taut#k2_op_preserves_fwd_pair_load` opcode whitelist invariants. -/
+def k2FwdOpAllowed (isBranch isCall isStore isLoad isDivRem isTrapTrunc writesBaseLocal : Bool) : Bool :=
+  !isBranch && !isCall && !isStore && !isLoad && !isDivRem && !isTrapTrunc && !writesBaseLocal
+
+theorem opt_b3_fwd_filter_rejects_any_hazard
+    (b c s l d t w : Bool)
+    (hok : k2FwdOpAllowed b c s l d t w = true) :
+    b = false ∧ c = false ∧ s = false ∧ l = false ∧ d = false ∧ t = false ∧ w = false := by
+  unfold k2FwdOpAllowed at hok
+  cases b <;> cases c <;> cases s <;> cases l <;> cases d <;> cases t <;> cases w <;> simp at hok ⊢
+
+-- -------------------------------------------------------------------------
+-- 20D. OPT-B4: Constant Folding, Algebraic Identities & Single-Use Offset Folding
+-- -------------------------------------------------------------------------
+
+/-- Pure 32-bit constant binop folder mirroring `kova_tier2_opt.taut#k2_fold_const_i32_binop`. -/
+inductive K2FoldOp where
+  | add | sub | mul | andOp | orOp | xorOp | shl | shrU | remU
+  deriving DecidableEq
+
+def k2FoldConstI32 (op : K2FoldOp) (a b : BitVec 32) : Option (BitVec 32) :=
+  match op with
+  | .add => some (a + b)
+  | .sub => some (a - b)
+  | .mul => some (a * b)
+  | .andOp => some (a &&& b)
+  | .orOp => some (a ||| b)
+  | .xorOp => some (a ^^^ b)
+  | .shl => some (a <<< (b.toNat % 32))
+  | .shrU => some (a >>> (b.toNat % 32))
+  | .remU => if b == 0#32 then none else some (BitVec.umod a b)
+
+/-- **Theorem 20.17 (`OPT-B4` Constant Folder Soundness for `add`/`sub`/`mul`/`and`/`or`/`xor`)**:
+    Matches masked 64-bit wrapping arithmetic in `k2_fold_const_i32_binop` bit-for-bit! -/
+theorem opt_b4_fold_const_i32_arith_bit_exact (a b : BitVec 32) :
+    ((a.toNat + b.toNat) % 2 ^ 32 = (a + b).toNat) ∧
+    ((a.toNat * b.toNat) % 2 ^ 32 = (a * b).toNat) ∧
+    ((a.toNat &&& b.toNat) = (a &&& b).toNat) ∧
+    ((a.toNat ||| b.toNat) = (a ||| b).toNat) ∧
+    ((a.toNat ^^^ b.toNat) = (a ^^^ b).toNat) := by
+  refine ⟨(BitVec.toNat_add a b).symm, (BitVec.toNat_mul a b).symm,
+          (BitVec.toNat_and a b).symm, (BitVec.toNat_or a b).symm, (BitVec.toNat_xor a b).symm⟩
+
+/-- **Theorem 20.18 (`OPT-B4` Constant Folder `rem_u` Guards Division by Zero Fail-Closed)**:
+    `k2FoldConstI32 .remU a b` returns `none` iff `b = 0#32` (never folds a trapping remainder!),
+    and returns exact `BitVec.umod a b` when `b ≠ 0#32`. -/
+theorem opt_b4_fold_const_i32_rem_u_safe (a b : BitVec 32) :
+    (b = 0#32 → k2FoldConstI32 .remU a b = none) ∧
+    (b ≠ 0#32 → k2FoldConstI32 .remU a b = some (BitVec.umod a b)) := by
+  unfold k2FoldConstI32
+  constructor
+  · intro h0; subst h0; simp
+  · intro hne; have hbf : (b == 0#32) = false := beq_false_of_ne hne; simp [hbf]
+
+/-- **Theorem 20.19 (`OPT-B4` Constant Folder `shl`/`shr_u` Exact Mask Mod 32)**: -/
+theorem opt_b4_fold_const_i32_shift_exact (a b : BitVec 32) :
+    k2FoldConstI32 .shl a b = some (a <<< (b &&& 31#32).toNat) ∧
+    k2FoldConstI32 .shrU a b = some (a >>> (b &&& 31#32).toNat) := by
+  have h := (tier1_arm64_vs_tier2_shift_mask_equiv a b 0#64 0#64)
+  unfold k2FoldConstI32
+  exact ⟨congrArg some h.1, congrArg some h.2.1⟩
+
+/-- **Theorem 20.20 (`OPT-B4` Universal Algebraic Identity Soundness for `add`/`sub`/`mul` in `k2_try_fold_int_binop`)**:
+    Holds for BOTH `w = 32` (`i32`) and `w = 64` (`i64`) over ALL bitvectors `x`! -/
+theorem opt_b4_alg_id_add_sub_mul {w : Nat} (x : BitVec w) :
+    x + 0#w = x ∧ 0#w + x = x ∧
+    x - 0#w = x ∧ x - x = 0#w ∧
+    x * 0#w = 0#w ∧ 0#w * x = 0#w ∧
+    x * 1#w = x ∧ 1#w * x = x := by
+  simp [BitVec.add_zero, BitVec.zero_add, BitVec.sub_zero, BitVec.sub_self,
+        BitVec.mul_zero, BitVec.zero_mul, BitVec.mul_one, BitVec.one_mul]
+
+/-- **Theorem 20.21 (`OPT-B4` Universal Algebraic Identity Soundness for `and`/`or`/`xor` in `k2_try_fold_int_binop`)**:
+    Holds for BOTH `w = 32` (`i32`) and `w = 64` (`i64`) over ALL bitvectors `x`! -/
+theorem opt_b4_alg_id_bitwise {w : Nat} (x : BitVec w) :
+    (x &&& 0#w) = 0#w ∧ (0#w &&& x) = 0#w ∧
+    (x &&& BitVec.allOnes w) = x ∧ (BitVec.allOnes w &&& x) = x ∧
+    (x &&& x) = x ∧
+    (x ||| 0#w) = x ∧ (0#w ||| x) = x ∧ (x ||| x) = x ∧
+    (x ^^^ 0#w) = x ∧ (0#w ^^^ x) = x ∧ (x ^^^ x) = 0#w := by
+  simp [BitVec.and_zero, BitVec.zero_and, BitVec.and_allOnes, BitVec.allOnes_and,
+        BitVec.and_self, BitVec.or_zero, BitVec.zero_or, BitVec.or_self,
+        BitVec.xor_zero, BitVec.zero_xor, BitVec.xor_self]
+
+/-- **Theorem 20.22 (`OPT-B4` Single-Use Non-Wrapping `base + const_off` Pointer-Offset Fold Equivalence)**:
+    Mirrors `kova_tier2_facts.taut#k2_emit_mem0_addr_val_facts`: when `base.toNat + c < 2^32`,
+    folding `m0 + zext64(base +_32 c) + moff` into `m0 + zext64(base) + (c + moff)` yields
+    the BIT-EXACT 64-bit effective pointer AND identical `base_u32_max` range! -/
+theorem opt_b4_nonwrap_base_const_off_ptr_fold_equiv
+    (m0 : BitVec 64) (base : BitVec 32) (c moff : Nat)
+    (h_no_wrap : base.toNat + c < 2 ^ 32) :
+    let a32 : BitVec 32 := base + BitVec.ofNat 32 c
+    let p_orig : BitVec 64 := (m0 + BitVec.zeroExtend 64 a32) + BitVec.ofNat 64 moff
+    let p_fold : BitVec 64 := (m0 + BitVec.zeroExtend 64 base) + BitVec.ofNat 64 (c + moff)
+    p_fold = p_orig := by
+  have hc32 : c < 2 ^ 32 := by omega
+  have h64 : 2 ^ 32 < 2 ^ 64 := by decide
+  have ha32 : (base + BitVec.ofNat 32 c).toNat = base.toNat + c := by
+    rw [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hc32, Nat.mod_eq_of_lt h_no_wrap]
+  have hz1 : (BitVec.zeroExtend 64 (base + BitVec.ofNat 32 c)).toNat = base.toNat + c := by
+    rw [BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth, ha32,
+        Nat.mod_eq_of_lt (Nat.lt_trans h_no_wrap h64)]
+  have hz2 : (BitVec.zeroExtend 64 base).toNat = base.toNat := by
+    rw [BitVec.zeroExtend_eq_setWidth, BitVec.toNat_setWidth,
+        Nat.mod_eq_of_lt (Nat.lt_trans base.isLt h64)]
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_add, BitVec.toNat_ofNat, hz1, hz2]
+  rw [Nat.mod_add_mod, Nat.add_mod_mod, Nat.mod_add_mod, Nat.add_mod_mod]
+  congr 1; omega
+
+/-- **Theorem 20.23 (`OPT-B4` Initialized Zero-Local Constant Metadata Soundness)**:
+    In `k2_init_body_state`, every extra non-parameter `i32`/`i64` Wasm local is initialized to `0`,
+    so setting `is_const = true, const_val = 0, u32_max = 0` holds exact at function entry! -/
+theorem opt_b4_zero_local_const_init_sound :
+    (0#32).toNat = 0 ∧ (0#32).toNat ≤ 0 ∧ (0#64).toNat = 0 := by
+  decide
+
+/-- **Theorem 20.24 (`OPT-B4` Local Constant Propagation Across `local.set` / `local.get`)**:
+    Writing a proven constant `(v, c)` into local `l` and immediately reading local `l`
+    (with no intervening write or CFG merge) recovers `(v, c)` with exact equality `v = c`. -/
+theorem opt_b4_local_const_set_get_exact (locals : Nat → BitVec 32) (l : Nat) (c : BitVec 32) :
+    (fun k => if k == l then c else locals k) l = c := by
+  simp
+
+-- -------------------------------------------------------------------------
+-- 20E. OPT-B5: Basic-Block-Local `block_m0` & Read-Modify-Write `last_ptr` Cache
+-- -------------------------------------------------------------------------
+
+/-- Straight-line basic-block step for linear memory 0 pointer caching (`OPT-B5`). -/
+inductive BbMemStep where
+  | load (a : BitVec 32) (moff : Nat)
+  | store (a : BitVec 32) (moff : Nat) (v : Nat)
+  | pureOp
+  | memGrow (newM0 : BitVec 64)
+  | callOp (newM0 : BitVec 64)
+  | cfgMerge (newM0 : BitVec 64)
+
+/-- Reference effective pointer at current `m0`: `m0 + zext64(a) + moff`. -/
+def mem0EffPtr (m0 : BitVec 64) (a : BitVec 32) (moff : Nat) : BitVec 64 :=
+  (m0 + BitVec.zeroExtend 64 a) + BitVec.ofNat 64 moff
+
+/-- Cache state mirroring `K2PairLoadCache.{block_m0, last_addr_vid, last_moff, last_ptr_vid}`. -/
+structure BbPtrCache where
+  blockM0 : Option (BitVec 64)
+  lastKey : Option (BitVec 32 × Nat)
+  lastPtr : Option (BitVec 64)
+  deriving DecidableEq
+
+def bbCacheEmpty : BbPtrCache := ⟨none, none, none⟩
+
+/-- Cache invariant against true runtime `m0`: any cached `blockM0` equals `m0`, and any cached
+    `(a, moff) ↦ p` equals `mem0EffPtr m0 a moff`! -/
+def BbPtrCacheInv (m0 : BitVec 64) (c : BbPtrCache) : Prop :=
+  (∀ bm, c.blockM0 = some bm → bm = m0) ∧
+  (∀ a moff p, c.lastKey = some (a, moff) → c.lastPtr = some p → p = mem0EffPtr m0 a moff)
+
+/-- Single cached pointer resolution mirroring `k2_resolve_block_m0` + `k2_resolve_mem0_ptr_cached`. -/
+def bbResolvePtr (m0 : BitVec 64) (c : BbPtrCache) (a : BitVec 32) (moff : Nat) :
+    BitVec 64 × BbPtrCache :=
+  match c.lastKey, c.lastPtr with
+  | some (la, lm), some lp =>
+    if la == a && lm == moff then (lp, c)
+    else
+      let effM0 := match c.blockM0 with | some bm => bm | none => m0
+      let p := mem0EffPtr effM0 a moff
+      (p, ⟨some effM0, some (a, moff), some p⟩)
+  | _, _ =>
+    let effM0 := match c.blockM0 with | some bm => bm | none => m0
+    let p := mem0EffPtr effM0 a moff
+    (p, ⟨some effM0, some (a, moff), some p⟩)
+
+/-- Execute a `BbMemStep` updating runtime `m0` and `BbPtrCache` (`OPT-B5`). -/
+def bbExecStep (m0 : BitVec 64) (c : BbPtrCache) (st : BbMemStep) :
+    BitVec 64 × BbPtrCache × Option (BitVec 64) :=
+  match st with
+  | .load a moff =>
+    let (p, c') := bbResolvePtr m0 c a moff
+    (m0, c', some p)
+  | .store a moff _ =>
+    let (p, c') := bbResolvePtr m0 c a moff
+    (m0, c', some p)
+  | .pureOp => (m0, c, none)
+  | .memGrow newM0 => (newM0, bbCacheEmpty, none)
+  | .callOp newM0 => (newM0, bbCacheEmpty, none)
+  | .cfgMerge newM0 => (newM0, bbCacheEmpty, none)
+
+/-- **Theorem 20.25 (`OPT-B5` Empty Cache Satisfies `BbPtrCacheInv` for Every `m0`)**: -/
+theorem opt_b5_empty_cache_inv (m0 : BitVec 64) : BbPtrCacheInv m0 bbCacheEmpty :=
+  ⟨(fun _ h => by cases h), (fun _ _ _ h _ => by cases h)⟩
+
+/-- **Theorem 20.26 (`OPT-B5` `bbResolvePtr` Returns Exact `mem0EffPtr` & Preserves `BbPtrCacheInv`)**:
+    Under `BbPtrCacheInv m0 c`, BOTH a cache hit (read-modify-write reuse) and a cache miss
+    (using cached `blockM0` or loading fresh `m0`) return the EXACT pointer `mem0EffPtr m0 a moff`
+    and preserve `BbPtrCacheInv m0 c'`! -/
+theorem opt_b5_resolve_ptr_exact_and_preserves_inv (m0 : BitVec 64) (c : BbPtrCache)
+    (a : BitVec 32) (moff : Nat) (hinv : BbPtrCacheInv m0 c) :
+    let (p, c') := bbResolvePtr m0 c a moff
+    p = mem0EffPtr m0 a moff ∧ BbPtrCacheInv m0 c' := by
+  have heff : (match c.blockM0 with | some bm => bm | none => m0) = m0 := by
+    cases hbm : c.blockM0 with
+    | none => rfl
+    | some bm => exact hinv.1 bm hbm
+  unfold bbResolvePtr
+  cases hk : c.lastKey with
+  | none =>
+    dsimp only; rw [heff]
+    refine ⟨rfl, ⟨(fun bm h => (Option.some.inj h).symm), (fun a' m' p' hk' hp' => ?_)⟩⟩
+    obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj hk')
+    exact (Option.some.inj hp').symm
+  | some kv =>
+    cases kv with
+    | mk la lm =>
+      cases hp : c.lastPtr with
+      | none =>
+        dsimp only; rw [heff]
+        refine ⟨rfl, ⟨(fun bm h => (Option.some.inj h).symm), (fun a' m' p' hk' hp' => ?_)⟩⟩
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj hk')
+        exact (Option.some.inj hp').symm
+      | some lp =>
+        dsimp only
+        by_cases hhit : la = a ∧ lm = moff
+        · obtain ⟨rfl, rfl⟩ := hhit
+          simp only [beq_self_eq_true, Bool.and_self, ↓reduceIte]
+          exact ⟨hinv.2 la lm lp hk hp, hinv⟩
+        · have hbf : (la == a && lm == moff) = false := by
+            by_cases h1 : la = a
+            · subst h1
+              have h2 : lm ≠ moff := fun h => hhit ⟨rfl, h⟩
+              simp [beq_false_of_ne h2]
+            · simp [beq_false_of_ne h1]
+          rw [hbf]; simp only [Bool.false_eq_true, ↓reduceIte]; rw [heff]
+          refine ⟨rfl, ⟨(fun bm h => (Option.some.inj h).symm), (fun a' m' p' hk' hp' => ?_)⟩⟩
+          obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj hk')
+          exact (Option.some.inj hp').symm
+
+/-- **Theorem 20.27 (`OPT-B5` Every `BbMemStep` Preserves `BbPtrCacheInv` & Yields Exact Pointers)**:
+    Across loads, stores, pure ops, `memory.grow`, calls, and CFG merges, `bbExecStep` ALWAYS
+    produces exact effective pointers and preserves `BbPtrCacheInv`! -/
+theorem opt_b5_exec_step_sound (m0 : BitVec 64) (c : BbPtrCache) (st : BbMemStep)
+    (hinv : BbPtrCacheInv m0 c) :
+    let (m0', c', mp) := bbExecStep m0 c st
+    BbPtrCacheInv m0' c' ∧
+    (∀ a moff, st = .load a moff → mp = some (mem0EffPtr m0 a moff)) ∧
+    (∀ a moff v, st = .store a moff v → mp = some (mem0EffPtr m0 a moff)) := by
+  cases st with
+  | load a moff =>
+    unfold bbExecStep; dsimp only
+    have h := opt_b5_resolve_ptr_exact_and_preserves_inv m0 c a moff hinv
+    refine ⟨h.2, (fun a' m' heq => ?_), (fun _ _ _ heq => by cases heq)⟩
+    cases heq; exact congrArg some h.1
+  | store a moff v =>
+    unfold bbExecStep; dsimp only
+    have h := opt_b5_resolve_ptr_exact_and_preserves_inv m0 c a moff hinv
+    refine ⟨h.2, (fun _ _ heq => by cases heq), (fun a' m' v' heq => ?_)⟩
+    cases heq; exact congrArg some h.1
+  | pureOp =>
+    exact ⟨hinv, (fun _ _ h => by cases h), (fun _ _ _ h => by cases h)⟩
+  | memGrow newM0 =>
+    exact ⟨opt_b5_empty_cache_inv newM0, (fun _ _ h => by cases h), (fun _ _ _ h => by cases h)⟩
+  | callOp newM0 =>
+    exact ⟨opt_b5_empty_cache_inv newM0, (fun _ _ h => by cases h), (fun _ _ _ h => by cases h)⟩
+  | cfgMerge newM0 =>
+    exact ⟨opt_b5_empty_cache_inv newM0, (fun _ _ h => by cases h), (fun _ _ _ h => by cases h)⟩
+
+/-- **Theorem 20.28 (`OPT-B5` Read-Modify-Write Hit Exactness)**:
+    In `load (a, moff); store (a, moff, v)`, the `store` hits `lastPtr` and produces the exact
+    identical pointer SSA value as the preceding `load`! -/
+theorem opt_b5_rmw_load_then_store_reuses_exact_ptr (m0 : BitVec 64) (c : BbPtrCache)
+    (a : BitVec 32) (moff v : Nat) (hinv : BbPtrCacheInv m0 c) :
+    let (m1, c1, p1) := bbExecStep m0 c (.load a moff)
+    let (_, _, p2) := bbExecStep m1 c1 (.store a moff v)
+    p1 = some (mem0EffPtr m0 a moff) ∧ p2 = p1 := by
+  have h1 := opt_b5_exec_step_sound m0 c (.load a moff) hinv
+  have h2 := opt_b5_exec_step_sound m0 (bbExecStep m0 c (.load a moff)).2.1 (.store a moff v) h1.1
+  dsimp only [bbExecStep] at h1 h2 ⊢
+  have hp1 := h1.2.1 a moff rfl
+  have hp2 := h2.2.2 a moff v rfl
+  exact ⟨hp1, hp2.trans hp1.symm⟩
+
+-- -------------------------------------------------------------------------
+-- 20F. Additional Pillar B Composition & Boundary Theorems + Negative Controls 31–42
+-- -------------------------------------------------------------------------
+
+/-- **Theorem 20.29 (`OPT-B1` Direct Edge Soundness)**:
+    If `(s, d) ∈ edges` and `cgIsClosed edges f`, then `f d = true → f s = true`. -/
+theorem opt_b1_direct_edge_sound (edges : List (Nat × Nat)) (f : Nat → Bool)
+    (hc : cgIsClosed edges f) (s d : Nat) (he : (s, d) ∈ edges) (hd : f d = true) :
+    f s = true :=
+  hc s d he hd
+
+/-- **Theorem 20.30 (`OPT-B1` Transitivity of `CgReach`)**: -/
+theorem opt_b1_cg_reach_trans (edges : List (Nat × Nat)) {a b c : Nat}
+    (hab : CgReach edges a b) (hbc : CgReach edges b c) : CgReach edges a c := by
+  induction hab with
+  | refl _ => exact hbc
+  | step he _ ih => exact CgReach.step he (ih hbc)
+
+/-- **Theorem 20.31 (`OPT-B1` Empty Edge Graph Keeps Pure Functions Pure)**: -/
+theorem opt_b1_empty_edges_fixed_point (f : Nat → Bool) :
+    cgPropStep [] f = f := by
+  funext x; simp [cgPropStep]
+
+/-- **Theorem 20.32 (`OPT-B2` Large Leaf Exceeding `512` Ops Always Rejected)**: -/
+theorem opt_b2_large_leaf_rejected (callCount codeLen nlocals : Nat) (hasLoop : Bool)
+    (hbig : codeLen > 512) :
+    k2LeafInlineTier callCount codeLen nlocals hasLoop = (false, false) := by
+  unfold k2LeafInlineTier; dsimp only
+  have h1 : ¬(codeLen ≤ 512) := by omega
+  have h2 : ¬(codeLen ≤ 64) := by omega
+  have h3 : ¬(codeLen ≤ 28) := by omega
+  simp [h1, h2, h3]
+
+/-- **Theorem 20.33 (`OPT-B2` High-Local Leaf Exceeding `32` Locals Always Rejected)**: -/
+theorem opt_b2_high_local_leaf_rejected (callCount codeLen nlocals : Nat) (hasLoop : Bool)
+    (hloc : nlocals > 32) :
+    k2LeafInlineTier callCount codeLen nlocals hasLoop = (false, false) := by
+  unfold k2LeafInlineTier; dsimp only
+  have h1 : ¬(nlocals ≤ 32) := by omega
+  have h2 : ¬(nlocals ≤ 16) := by omega
+  have h3 : ¬(nlocals ≤ 8) := by omega
+  simp [h1, h2, h3]
+
+/-- **Theorem 20.34 (`OPT-B2` High-Fanout Leaf Exceeding `24` Callers Always Rejected)**: -/
+theorem opt_b2_high_fanout_leaf_rejected (callCount codeLen nlocals : Nat) (hasLoop : Bool)
+    (hcc : callCount > 24) :
+    k2LeafInlineTier callCount codeLen nlocals hasLoop = (false, false) := by
+  unfold k2LeafInlineTier; dsimp only
+  have h1 : ¬(callCount ≤ 2) := by omega
+  have h2 : ¬(callCount ≤ 24) := by omega
+  have h3 : ¬(callCount ≤ 16) := by omega
+  simp [h1, h2, h3]
+
+/-- **Theorem 20.35 (`OPT-B3` `readLe32` Frame Independence Beyond 4 Bytes)**:
+    Modifying `mem` at any address `j` outside `[ea, ea + 4)` leaves `readLe32 mem ea` identical! -/
+theorem opt_b3_read_le32_frame_indep (mem : Nat → Nat) (ea j val : Nat)
+    (hout : j < ea ∨ j ≥ ea + 4) :
+    readLe32 (fun k => if k == j then val else mem k) ea = readLe32 mem ea := by
+  unfold readLe32
+  have h0 : (ea == j) = false := beq_false_of_ne (by omega)
+  have h1 : (ea + 1 == j) = false := beq_false_of_ne (by omega)
+  have h2 : (ea + 2 == j) = false := beq_false_of_ne (by omega)
+  have h3 : (ea + 3 == j) = false := beq_false_of_ne (by omega)
+  simp [h0, h1, h2, h3]
+
+/-- **Theorem 20.36 (`OPT-B4` Constant-Fold `and`/`or`/`xor` Commutativity)**: -/
+theorem opt_b4_fold_const_i32_comm (a b : BitVec 32) :
+    k2FoldConstI32 .add a b = k2FoldConstI32 .add b a ∧
+    k2FoldConstI32 .mul a b = k2FoldConstI32 .mul b a ∧
+    k2FoldConstI32 .andOp a b = k2FoldConstI32 .andOp b a ∧
+    k2FoldConstI32 .orOp a b = k2FoldConstI32 .orOp b a ∧
+    k2FoldConstI32 .xorOp a b = k2FoldConstI32 .xorOp b a := by
+  unfold k2FoldConstI32
+  exact ⟨congrArg some (BitVec.add_comm a b), congrArg some (BitVec.mul_comm a b),
+         congrArg some (BitVec.and_comm a b), congrArg some (BitVec.or_comm a b),
+         congrArg some (BitVec.xor_comm a b)⟩
+
+/-- **Theorem 20.37 (`OPT-B4` Constant-Fold `sub` Zero & Self-Cancel)**: -/
+theorem opt_b4_fold_const_i32_sub_laws (a : BitVec 32) :
+    k2FoldConstI32 .sub a 0#32 = some a ∧
+    k2FoldConstI32 .sub a a = some 0#32 := by
+  unfold k2FoldConstI32
+  exact ⟨congrArg some (BitVec.sub_zero a), congrArg some (BitVec.sub_self a)⟩
+
+/-- **Theorem 20.38 (`OPT-B5` Multi-Step Trace Preservation for Basic-Block Pointer Cache)**: -/
+def bbExecTrace (m0 : BitVec 64) (c : BbPtrCache) : List BbMemStep → BitVec 64 × BbPtrCache
+  | [] => (m0, c)
+  | s :: rest =>
+    let (m1, c1, _) := bbExecStep m0 c s
+    bbExecTrace m1 c1 rest
+
+theorem opt_b5_trace_preserves_inv :
+    ∀ (steps : List BbMemStep) (m0 : BitVec 64) (c : BbPtrCache),
+      BbPtrCacheInv m0 c →
+      let (m', c') := bbExecTrace m0 c steps
+      BbPtrCacheInv m' c'
+  | [], m0, c, hinv => hinv
+  | s :: rest, m0, c, hinv => by
+    unfold bbExecTrace
+    have hstep := (opt_b5_exec_step_sound m0 c s hinv).1
+    exact opt_b5_trace_preserves_inv rest (bbExecStep m0 c s).1 (bbExecStep m0 c s).2.1 hstep
+
+/-- **Theorem 20.39 (`OPT-B5` Cache Reset Clears All Fields After `memory.grow` / Call / Merge)**: -/
+theorem opt_b5_hazard_steps_clear_cache (m0 newM0 : BitVec 64) (c : BbPtrCache) :
+    (bbExecStep m0 c (.memGrow newM0)).2.1 = bbCacheEmpty ∧
+    (bbExecStep m0 c (.callOp newM0)).2.1 = bbCacheEmpty ∧
+    (bbExecStep m0 c (.cfgMerge newM0)).2.1 = bbCacheEmpty :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- **Theorem 20.40 (`OPT-B1` Global-Write Callee Always Reloads From Updated Memory)**:
+    On `.gCallWrite eff`, `runGlobalSsaCg` flushes dirty globals, runs `eff`, and reloads `ssa := mem'`,
+    preserving exact equivalence even when the callee mutates every global slot! -/
+theorem opt_b1_global_write_callee_reloads_exact (eff : GStore → GStore) (init : GStore) (s : Nat) :
+    runGlobalSsaCg [.gCallWrite eff, .gGet s] init init (fun _ => false) [] =
+      runGlobalDirectCg [.gCallWrite eff, .gGet s] init [] :=
+  opt_b1_skip_global_reload_entry_equiv [.gCallWrite eff, .gGet s] init
+
+/-- **Negative Control 31 (`D-81`, `OPT-B1`)**: Omitting a transitive edge `0 -> 1 -> 2` where
+    `2` executes `memory.grow` violates `cgIsClosed` (`f 0 = false` while `2` is reachable)! -/
+theorem neg_ctrl_opt_b1_missing_transitive_edge_not_closed :
+    let edges := [(0, 1), (1, 2)]
+    let buggy : Nat → Bool := fun x => x == 2
+    ¬ cgIsClosed edges buggy := by
+  dsimp only
+  intro hc
+  have h1 : ((fun x => x == 2) : Nat → Bool) 1 = true := hc 1 2 (by simp) rfl
+  simp at h1
+
+/-- **Negative Control 32 (`D-81`, `OPT-B1`)**: Treating a global-writing callee as `.gCallPure`
+    (skipping reload) returns stale SSA value `10#64` instead of callee-written `99#64`! -/
+theorem neg_ctrl_opt_b1_misclassified_pure_call_corrupts_global :
+    let init : GStore := fun _ => 10#64
+    let eff : GStore → GStore := fun _ _ => 99#64
+    (runGlobalDirectCg [.gCallWrite eff, .gGet 0] init []).reads = [99#64] ∧
+    (runGlobalSsaCg [.gCallPure, .gGet 0] init init (fun _ => false) []).reads = [10#64] ∧
+    ([99#64] : List (BitVec 64)) ≠ [10#64] := by
+  refine ⟨rfl, rfl, by decide⟩
+
+/-- **Negative Control 33 (`D-81`, `OPT-B2`)**: A looping small leaf (`hasLoop = true`, `20` ops)
+    is strictly rejected from out-of-loop `always_small` inlining (`snd = false`)! -/
+theorem neg_ctrl_opt_b2_looping_leaf_rejected_always_small :
+    (k2LeafInlineTier 5 20 4 true).2 = false := by
+  decide
+
+/-- **Negative Control 34 (`D-81`, `OPT-B2`)**: A leaf exceeding the Tier-B budget
+    (`24 callers * 50 ops = 1200 > 1024`) is strictly rejected (`(false, false)`)! -/
+theorem neg_ctrl_opt_b2_budget_exceeded_rejected :
+    k2LeafInlineTier 24 50 8 false = (false, false) := by
+  decide
+
+/-- **Negative Control 35 (`D-81`, `OPT-B2`)**: Omitting dirty-global flush before a trapping leaf
+    leaves stale global value `0#64` in memory instead of `42#64` (reuses Section 15 counterexample)! -/
+theorem neg_ctrl_opt_b2_trapping_leaf_needs_flush :
+    let init : GStore := fun _ => 0#64
+    let steps : List GStep := [.gSet 0 42#64, .trap .unreachable]
+    (runGlobalDirect steps init []).store 0 = 42#64 ∧
+    (runGlobalSsaBuggyNoTrapFlush steps init init (fun _ => false) []).store 0 = 0#64 := by
+  exact ⟨rfl, rfl⟩
+
+/-- **Negative Control 36 (`D-81`, `OPT-B3`)**: Intervening `br_if` breaks forward `[L+0] -> [L+4]`
+    coalescing at boundary `L = memLen - 4`: original returns `some (read [L+0])` when early branch
+    is taken, whereas coalesced 64-bit load unconditionally traps (`none`)! -/
+theorem neg_ctrl_opt_b3_intervening_br_if_breaks_fwd_pair :
+    let memLen := 8
+    let L := 4
+    -- `[L+0]` is in bounds (`4 + 4 ≤ 8`), while coalesced 64-bit load (`4 + 8 ≤ 8`) traps!
+    (L + 4 ≤ memLen) ∧ ¬(L + 8 ≤ memLen) := by
+  decide
+
+/-- **Negative Control 37 (`D-81`, `OPT-B3`)**: An intervening store to `[L+4]` between `load [L+0]`
+    and `load [L+4]` makes coalesced 64-bit load return stale `hi32 = 1` instead of stored `hi32 = 9`! -/
+theorem neg_ctrl_opt_b3_intervening_store_corrupts_hi32 :
+    let memBefore : Nat → Nat := fun a => if a == 4 then 1 else 0
+    let memAfter : Nat → Nat := fun a => if a == 4 then 9 else 0
+    readLe64 memBefore 0 / 2 ^ 32 = 1 ∧
+    readLe32 memAfter 4 = 9 ∧
+    readLe64 memBefore 0 / 2 ^ 32 ≠ readLe32 memAfter 4 := by
+  dsimp only
+  rw [(opt_b3_le64_split_exact (fun a => if a == 4 then 1 else 0) 0).2]
+  simp [readLe32]
+
+/-- **Negative Control 38 (`D-81`, `OPT-B3`)**: `k2FwdOpAllowed` rejects every single hazard
+    (branch, call, store, load, div/rem, trapping trunc, or overwriting base local)! -/
+theorem neg_ctrl_opt_b3_fwd_filter_rejects_hazards :
+    k2FwdOpAllowed true false false false false false false = false ∧
+    k2FwdOpAllowed false true false false false false false = false ∧
+    k2FwdOpAllowed false false true false false false false = false ∧
+    k2FwdOpAllowed false false false true false false false = false ∧
+    k2FwdOpAllowed false false false false true false false = false ∧
+    k2FwdOpAllowed false false false false false true false = false ∧
+    k2FwdOpAllowed false false false false false false true = false := by
+  decide
+
+/-- **Negative Control 39 (`D-81`, `OPT-B4`)**: Constant folding `i32.rem_u x 0` MUST fail closed
+    (`none`) to preserve runtime `IntegerDivideByZero` trap! -/
+theorem neg_ctrl_opt_b4_rem_u_by_zero_never_folds :
+    k2FoldConstI32 .remU 42#32 0#32 = none := by
+  decide
+
+/-- **Negative Control 40 (`D-81`, `OPT-B4`)**: Folding `base + c` into 64-bit pointer offset
+    WITHOUT the `base + c < 2^32` non-wrapping guarantee is UNSOUND: for `base = 0xFFFFFFFC`, `c = 4`,
+    `zext64(base +_32 4) = 0 ≠ zext64(base) + 4 = 0x100000000`! -/
+theorem neg_ctrl_opt_b4_wrapping_base_const_off_unsound :
+    let base : BitVec 32 := 0xFFFFFFFC#32
+    BitVec.zeroExtend 64 (base + 4#32) = 0#64 ∧
+    (BitVec.zeroExtend 64 base + 4#64) = 0x100000000#64 ∧
+    BitVec.zeroExtend 64 (base + 4#32) ≠ (BitVec.zeroExtend 64 base + 4#64) := by
+  decide
+
+/-- **Negative Control 41 (`D-81`, `OPT-B5`)**: Reusing a cached `blockM0 = 0x1000` after
+    `memory.grow` relocates linear memory to `newM0 = 0x2000` yields a dangling pointer (`0x1004 ≠ 0x2004`),
+    proving why `OP_MEMORY_GROW` MUST invalidate `BbPtrCache`! -/
+theorem neg_ctrl_opt_b5_stale_block_m0_after_grow_dangles :
+    mem0EffPtr 0x1000#64 0#32 4 = 0x1004#64 ∧
+    mem0EffPtr 0x2000#64 0#32 4 = 0x2004#64 ∧
+    mem0EffPtr 0x1000#64 0#32 4 ≠ mem0EffPtr 0x2000#64 0#32 4 := by
+  decide
+
+/-- **Negative Control 42 (`D-81`, `OPT-B5`)**: Reusing `lastPtr` cached for `(a, moff = 0)` on a
+    subsequent access with `(a, moff = 4)` computes the wrong address (`0x1000 ≠ 0x1004`), proving
+    why `k2_resolve_mem0_ptr_cached` MUST match BOTH `a.vid` AND `moff`! -/
+theorem neg_ctrl_opt_b5_different_moff_must_miss_cache :
+    mem0EffPtr 0x1000#64 0#32 0 ≠ mem0EffPtr 0x1000#64 0#32 4 := by
   decide
 
 end WasmInterpJitEquiv

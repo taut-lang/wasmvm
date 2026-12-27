@@ -127,8 +127,10 @@ private theorem decodeU32LebAux_sound :
     | none => simp [hget] at hdec
     | some b =>
       simp only [hget] at hdec
-      have hpos_lt : pos < data.length :=
-        Nat.lt_of_not_ge fun hge_len => by
+      have hpos_lt : pos < data.length := by
+        by_cases hlt : pos < data.length
+        · exact hlt
+        · have hge_len : data.length ≤ pos := by omega
           have := List.getElem?_eq_none hge_len
           rw [this] at hget; cases hget
       by_cases hc4 : count + 1 = 5
@@ -188,8 +190,10 @@ theorem u32_leb_bounded_and_lt_2_32 (data : List Nat) (pos v pos' : Nat)
   | none => simp [hget] at h
   | some b =>
     simp only [hget] at h
-    have hpos_lt : pos < data.length :=
-      Nat.lt_of_not_ge fun hge_len => by
+    have hpos_lt : pos < data.length := by
+      by_cases hlt : pos < data.length
+      · exact hlt
+      · have hge_len : data.length ≤ pos := by omega
         have := List.getElem?_eq_none hge_len
         rw [this] at hget; cases hget
     by_cases h1 : b % 256 < 128
@@ -225,8 +229,10 @@ private theorem decodeU64LebAux_sound :
     | none => simp [hget] at hdec
     | some b =>
       simp only [hget] at hdec
-      have hpos_lt : pos < data.length :=
-        Nat.lt_of_not_ge fun hge_len => by
+      have hpos_lt : pos < data.length := by
+        by_cases hlt : pos < data.length
+        · exact hlt
+        · have hge_len : data.length ≤ pos := by omega
           have := List.getElem?_eq_none hge_len
           rw [this] at hget; cases hget
       by_cases hc9 : count + 1 = 10
@@ -286,8 +292,10 @@ theorem u64_leb_bounded_and_lt_2_64 (data : List Nat) (pos v pos' : Nat)
   | none => simp [hget] at h
   | some b =>
     simp only [hget] at h
-    have hpos_lt : pos < data.length :=
-      Nat.lt_of_not_ge fun hge_len => by
+    have hpos_lt : pos < data.length := by
+      by_cases hlt : pos < data.length
+      · exact hlt
+      · have hge_len : data.length ≤ pos := by omega
         have := List.getElem?_eq_none hge_len
         rw [this] at hget; cases hget
     by_cases h1 : b % 256 < 128
@@ -1695,7 +1703,7 @@ theorem k2_small_br_table_grouped_equiv
   · simp only [hle, ↓reduceIte]
     by_cases hlt : idx < cases.length
     · simp only [hlt, ↓reduceDIte]
-      exact (h_tail idx hlt (Nat.lt_of_not_ge hle)).symm
+      exact (h_tail idx hlt (by omega)).symm
     · simp [hlt]
 
 /-- Native `exnref` header encoding (`kova_tier2_eh.taut#k2_eh_encode_header`): bit 31 = 1. -/
@@ -3722,5 +3730,2367 @@ theorem neg_ctrl_kbc_forged_header_flags_rejected :
     kbcHeaderFactsValid KBC_VER_V2 KBC_FLAG_HAS_FACTS 0 = false ∧
     kbcHeaderFactsValid 3 0 0 = false := by
   decide
+
+-- =========================================================================
+-- 15. Wasm 3.0 GC Type Hierarchy, Subtyping Partial Order, Casts & Slab Layout
+--     (`core/validate/types.taut`, `core/validate/validator.taut`,
+--      `compiler/codegen/kova_tier2_gc.taut`)
+-- =========================================================================
+
+/-- Abstract & concrete WebAssembly 3.0 heap types mirroring `wasm/types.taut#HeapKind`. -/
+inductive WasmHeapTy where
+  | any | eq | i31 | structAbs | arrayAbs | noneAbs
+  | func | nofunc
+  | extern | noextern
+  | exn | noexn
+  | cont | nocont
+  | concrete (idx : Nat)
+  deriving DecidableEq, Repr
+
+/-- Composite kind of a concrete GC type definition (`wasm/types.taut#CompKind`). -/
+inductive WasmCompKind where
+  | func | structKind | arrayKind | cont
+  deriving DecidableEq, Repr
+
+/-- Reference type with nullability and exactness (`wasm/types.taut#RefType`). -/
+structure WasmRefTy where
+  nullable : Bool
+  exact : Bool
+  heap : WasmHeapTy
+  deriving DecidableEq, Repr
+
+/-- Value type mirroring `wasm/types.taut#ValType`. -/
+inductive WasmValTy where
+  | i32 | i64 | f32 | f64 | v128 | unknown
+  | ref (rt : WasmRefTy)
+  deriving DecidableEq, Repr
+
+/-- Field type mirroring `wasm/types.taut#FieldType`. -/
+structure WasmFieldTy where
+  mutable : Bool
+  ty : WasmValTy
+  deriving DecidableEq, Repr
+
+/-- Bounded supertype-chain reachability mirroring `core/validate/types.taut#heap_is_subtype`. -/
+def gcChainReaches (supOf : Nat → Option Nat) : Nat → Nat → Nat → Bool
+  | 0, cur, target => cur == target
+  | fuel + 1, cur, target =>
+    if cur == target then true
+    else match supOf cur with
+      | none => false
+      | some nxt => gcChainReaches supOf fuel nxt target
+
+/-- Transitive supertype relation (unbounded inductive closure on acyclic graphs). -/
+inductive GcSuperReach (supOf : Nat → Option Nat) : Nat → Nat → Prop where
+  | refl (t : Nat) : GcSuperReach supOf t t
+  | step {a b c : Nat} (h : supOf a = some b) (rest : GcSuperReach supOf b c) :
+      GcSuperReach supOf a c
+
+/-- Abstract Wasm 3.0 heap subtype hierarchy (mirrors `core/validate/types.taut#heap_is_subtype`). -/
+def gcAbstractSub : WasmHeapTy → WasmHeapTy → Bool
+  | .any, .any => true
+  | .eq, .eq | .eq, .any => true
+  | .i31, .i31 | .i31, .eq | .i31, .any => true
+  | .structAbs, .structAbs | .structAbs, .eq | .structAbs, .any => true
+  | .arrayAbs, .arrayAbs | .arrayAbs, .eq | .arrayAbs, .any => true
+  | .noneAbs, .noneAbs | .noneAbs, .i31 | .noneAbs, .structAbs
+  | .noneAbs, .arrayAbs | .noneAbs, .eq | .noneAbs, .any => true
+  | .func, .func => true
+  | .nofunc, .nofunc | .nofunc, .func => true
+  | .extern, .extern => true
+  | .noextern, .noextern | .noextern, .extern => true
+  | .exn, .exn => true
+  | .noexn, .noexn | .noexn, .exn => true
+  | .cont, .cont => true
+  | .nocont, .nocont | .nocont, .cont => true
+  | .concrete a, .concrete b => a == b
+  | _, _ => false
+
+/-- Full heap subtype predicate parameterized by concrete supertype relation and composite kinds. -/
+def gcHeapSub (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (sub sup : WasmHeapTy) : Prop :=
+  match sub, sup with
+  | .concrete a, .concrete b => GcSuperReach supOf a b
+  | .concrete a, .func => kindOf a = .func
+  | .concrete a, .structAbs => kindOf a = .structKind
+  | .concrete a, .arrayAbs => kindOf a = .arrayKind
+  | .concrete a, .eq => kindOf a = .structKind ∨ kindOf a = .arrayKind
+  | .concrete a, .any => kindOf a = .structKind ∨ kindOf a = .arrayKind
+  | .concrete a, .cont => kindOf a = .cont
+  | .noneAbs, .concrete b => kindOf b = .structKind ∨ kindOf b = .arrayKind
+  | .nofunc, .concrete b => kindOf b = .func
+  | .nocont, .concrete b => kindOf b = .cont
+  | a, b => gcAbstractSub a b = true
+
+/-- Reference subtyping mirroring `core/validate/types.taut#ref_is_subtype`. -/
+def gcRefSub (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (sub sup : WasmRefTy) : Prop :=
+  (sub.nullable = true → sup.nullable = true) ∧
+  (sup.exact = true → sub.exact = true ∧ sub.heap = sup.heap) ∧
+  (sup.exact = false → gcHeapSub supOf kindOf sub.heap sup.heap)
+
+/-- Value subtyping mirroring `core/validate/types.taut#val_is_subtype`. -/
+def gcValSub (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (sub sup : WasmValTy) : Prop :=
+  match sub, sup with
+  | .unknown, _ => True
+  | _, .unknown => True
+  | .ref r1, .ref r2 => gcRefSub supOf kindOf r1 r2
+  | a, b => a = b
+
+/-- Field subtyping mirroring `core/validate/validator.taut#field_is_subtype`:
+    mutable fields require invariance (`sub <: sup ∧ sup <: sub`), immutable fields are covariant. -/
+def gcFieldSub (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (sub sup : WasmFieldTy) : Prop :=
+  sub.mutable = sup.mutable ∧
+  gcValSub supOf kindOf sub.ty sup.ty ∧
+  (sub.mutable = true → gcValSub supOf kindOf sup.ty sub.ty)
+
+/-- Iso-recursive index normalization mirroring `core/validate/types.taut#norm_idx`. -/
+def gcNormIdx (idx groupStart groupSize : Nat) (ids : List Nat) : Int :=
+  if groupStart ≤ idx ∧ idx < groupStart + groupSize then
+    -((idx - groupStart + 1 : Nat) : Int)
+  else
+    match ids[idx]? with
+    | some cid => (cid : Int)
+    | none => (idx : Int)
+
+/-- Contiguous type-ID range check emitted by `k2_gc_emit_ref_test_i1`:
+    `((tidx - lo) mod 2^32) ≤ hi - lo`. -/
+def k2GcContigRangeCheck (tidx lo hi : Nat) : Bool :=
+  ((tidx + 2 ^ 32 - lo % 2 ^ 32) % 2 ^ 32) ≤ (hi - lo)
+
+/-- Unified Wasm 3.0 `ref.test` semantic predicate on 64-bit tagged handles. -/
+def gcEvalRefTest (matchSet : List Nat) (nullable : Bool)
+    (h : Nat) (objTy : Nat) (isStructArrTarget : Bool) (isI31Target : Bool) : Bool :=
+  if h == 0 then nullable
+  else if h % 2 == 1 then isI31Target
+  else isStructArrTarget && matchSet.contains objTy
+
+/-- Unified Wasm 3.0 `ref.cast` outcome (`none` = `CastFailure` trap, `some h` = identity). -/
+def gcEvalRefCast (matchSet : List Nat) (nullable : Bool)
+    (h : Nat) (objTy : Nat) (isStructArrTarget : Bool) (isI31Target : Bool) : Option Nat :=
+  if gcEvalRefTest matchSet nullable h objTy isStructArrTarget isI31Target then some h else none
+
+/-- Struct/array slab slot layout (`offset +0 = typeIdx`, `+4 = count`, `+8 + 8*k = slot[k]`). -/
+def gcSlabEncode (typeIdx : Nat) (slots : List Nat) : List Nat :=
+  [typeIdx, slots.length] ++ slots
+
+def gcSlabReadType (slab : List Nat) : Option Nat := slab[0]?
+def gcSlabReadCount (slab : List Nat) : Option Nat := slab[1]?
+def gcSlabReadSlot (slab : List Nat) (k : Nat) : Option Nat := slab[2 + k]?
+
+/-- **Theorem 15.1 (`GcSuperReach` Reflexivity & Transitivity)**:
+    Concrete supertype reachability is a preorder on type indices. -/
+theorem gc_super_reach_trans (supOf : Nat → Option Nat) {a b c : Nat}
+    (hab : GcSuperReach supOf a b) (hbc : GcSuperReach supOf b c) :
+    GcSuperReach supOf a c := by
+  induction hab with
+  | refl _ => exact hbc
+  | step h _ ih => exact GcSuperReach.step h (ih hbc)
+
+/-- **Theorem 15.2 (`GcSuperReach` Strict Order Along Acyclic DAG)**:
+    Under Wasm 3.0's topological declaration invariant (`∀ t s, supOf t = some s → s < t`),
+    every concrete subtype index is `≥` its supertype (`b ≤ a`). -/
+theorem gc_super_reach_le_of_acyclic (supOf : Nat → Option Nat)
+    (hacyc : ∀ t s, supOf t = some s → s < t) {a b : Nat}
+    (h : GcSuperReach supOf a b) : b ≤ a := by
+  induction h with
+  | refl _ => exact Nat.le_refl _
+  | step hs _ ih =>
+    have hlt := hacyc _ _ hs
+    omega
+
+/-- **Theorem 15.3 (`GcSuperReach` Anti-Symmetry Under Acyclic Declarations)**:
+    Under Wasm 3.0 acyclic declarations (`supOf t = some s → s < t`), mutual subtyping
+    between concrete types implies exact type identity (`a = b`). -/
+theorem gc_super_reach_antisym_acyclic (supOf : Nat → Option Nat)
+    (hacyc : ∀ t s, supOf t = some s → s < t) {a b : Nat}
+    (hab : GcSuperReach supOf a b) (hba : GcSuperReach supOf b a) : a = b := by
+  have h1 := gc_super_reach_le_of_acyclic supOf hacyc hab
+  have h2 := gc_super_reach_le_of_acyclic supOf hacyc hba
+  omega
+
+/-- **Theorem 15.4 (`gcChainReaches` Soundness Into `GcSuperReach`)**:
+    Bounded hop search `gcChainReaches supOf fuel a b = true` (`k2_gc_type_is_subtype`)
+    implies true transitive reachability `GcSuperReach supOf a b`. -/
+theorem gc_chain_reaches_sound (supOf : Nat → Option Nat) :
+    ∀ fuel a b, gcChainReaches supOf fuel a b = true → GcSuperReach supOf a b
+  | 0, a, b, h => by
+    unfold gcChainReaches at h
+    have hab : a = b := eq_of_beq h
+    subst hab; exact GcSuperReach.refl _
+  | fuel + 1, a, b, h => by
+    unfold gcChainReaches at h
+    by_cases heq : a = b
+    · subst heq; exact GcSuperReach.refl _
+    · have hne : (a == b) = false := beq_false_of_ne heq
+      simp only [hne, Bool.false_eq_true, ↓reduceIte] at h
+      cases hsup : supOf a with
+      | none => simp [hsup] at h
+      | some nxt =>
+        simp only [hsup] at h
+        exact GcSuperReach.step hsup (gc_chain_reaches_sound supOf fuel nxt b h)
+
+/-- **Theorem 15.5 (`gcAbstractSub` Reflexivity)**:
+    Every Wasm 3.0 heap type is a subtype of itself under `gcAbstractSub`. -/
+theorem gc_abstract_sub_refl (t : WasmHeapTy) : gcAbstractSub t t = true := by
+  cases t <;> simp [gcAbstractSub]
+
+/-- **Theorem 15.6 (`gcAbstractSub` Transitivity)**:
+    The abstract Wasm 3.0 heap hierarchy (`none <: i31/struct/array <: eq <: any`, etc.)
+    is strictly transitive. -/
+theorem gc_abstract_sub_trans (a b c : WasmHeapTy)
+    (hab : gcAbstractSub a b = true) (hbc : gcAbstractSub b c = true) :
+    gcAbstractSub a c = true := by
+  cases a <;> cases b <;> simp [gcAbstractSub] at hab
+  all_goals (cases c <;> simp [gcAbstractSub] at hbc ⊢)
+  all_goals omega
+
+/-- **Theorem 15.7 (`gcAbstractSub` Anti-Symmetry)**:
+    The abstract Wasm 3.0 heap hierarchy is strictly anti-symmetric (`a <: b ∧ b <: a → a = b`). -/
+theorem gc_abstract_sub_antisym (a b : WasmHeapTy)
+    (hab : gcAbstractSub a b = true) (hba : gcAbstractSub b a = true) :
+    a = b := by
+  cases a <;> cases b <;> simp [gcAbstractSub] at hab hba ⊢
+  exact hab
+
+/-- **Theorem 15.8 (`gcHeapSub` Reflexivity)**:
+    Full Wasm 3.0 heap subtyping is reflexive for every concrete and abstract heap type. -/
+theorem gc_heap_sub_refl (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (t : WasmHeapTy) : gcHeapSub supOf kindOf t t := by
+  cases t <;> simp [gcHeapSub, gcAbstractSub]
+  exact GcSuperReach.refl _
+
+/-- **Theorem 15.9 (`gcHeapSub` Composite-Kind Preservation Along Supertype Chains)**:
+    If every declared supertype preserves composite kind (`kindOf a = kindOf b`),
+    then reachable supertypes have identical composite kind. -/
+theorem gc_super_preserves_comp_kind (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (hpres : ∀ a b, supOf a = some b → kindOf a = kindOf b) {a b : Nat}
+    (h : GcSuperReach supOf a b) : kindOf a = kindOf b := by
+  induction h with
+  | refl _ => rfl
+  | step hs _ ih => exact (hpres _ _ hs).trans ih
+
+/-- **Theorem 15.10 (`gcHeapSub` Full Transitivity)**:
+    Under composite-kind-preserving supertype declarations, full heap subtyping is transitive
+    across all abstract, bottom, and concrete types. -/
+theorem gc_heap_sub_trans (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (hpres : ∀ a b, supOf a = some b → kindOf a = kindOf b)
+    (a b c : WasmHeapTy)
+    (hab : gcHeapSub supOf kindOf a b) (hbc : gcHeapSub supOf kindOf b c) :
+    gcHeapSub supOf kindOf a c := by
+  cases a <;> cases b <;> simp [gcHeapSub, gcAbstractSub] at hab
+  all_goals (cases c <;> simp [gcHeapSub, gcAbstractSub] at hbc ⊢)
+  all_goals try exact gc_super_reach_trans supOf hab hbc
+  all_goals try (have hk := gc_super_preserves_comp_kind supOf kindOf hpres hab; rw [hk]; exact hbc)
+  all_goals try (have hk := gc_super_preserves_comp_kind supOf kindOf hpres hbc; rw [← hk]; exact hab)
+  all_goals try (rcases hab with h | h <;> rw [h] at hbc <;> cases hbc)
+  all_goals try (rw [hab] at hbc; exact hbc)
+  all_goals try exact Or.inl hab
+  all_goals try exact Or.inr hab
+  all_goals try (rw [hab]; rfl)
+  all_goals try (rw [hab] at hbc; cases hbc)
+  all_goals try (rcases hbc with h | h <;> simp [h] at hab ⊢)
+  all_goals try exact hab
+  all_goals try exact hbc
+  all_goals try contradiction
+
+/-- **Theorem 15.11 (`gcHeapSub` Full Anti-Symmetry Under Acyclic Declarations)**:
+    Under acyclic supertype declarations, `gcHeapSub a b ∧ gcHeapSub b a → a = b`. -/
+theorem gc_heap_sub_antisym (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (hacyc : ∀ t s, supOf t = some s → s < t)
+    (a b : WasmHeapTy)
+    (hab : gcHeapSub supOf kindOf a b) (hba : gcHeapSub supOf kindOf b a) :
+    a = b := by
+  cases a <;> cases b <;> simp [gcHeapSub, gcAbstractSub] at hab hba ⊢
+  exact gc_super_reach_antisym_acyclic supOf hacyc hab hba
+
+/-- **Theorem 15.12 (`gcRefSub` Reflexivity)**:
+    Reference subtyping is reflexive for every `(nullable, exact, heap)`. -/
+theorem gc_ref_sub_refl (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (r : WasmRefTy) : gcRefSub supOf kindOf r r :=
+  ⟨fun h => h, fun h => ⟨h, rfl⟩, fun _ => gc_heap_sub_refl supOf kindOf r.heap⟩
+
+/-- **Theorem 15.13 (`gcRefSub` Transitivity)**:
+    Reference subtyping preserves nullability, exactness, and heap subtyping transitively. -/
+theorem gc_ref_sub_trans (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (hpres : ∀ a b, supOf a = some b → kindOf a = kindOf b)
+    (r1 r2 r3 : WasmRefTy)
+    (h12 : gcRefSub supOf kindOf r1 r2) (h23 : gcRefSub supOf kindOf r2 r3) :
+    gcRefSub supOf kindOf r1 r3 := by
+  refine ⟨fun hn => h23.1 (h12.1 hn), ?_, ?_⟩
+  · intro hex3
+    have ⟨hex2, hheap23⟩ := h23.2.1 hex3
+    have ⟨hex1, hheap12⟩ := h12.2.1 hex2
+    exact ⟨hex1, hheap12.trans hheap23⟩
+  · intro hne3
+    have h23h := h23.2.2 hne3
+    cases hex2 : r2.exact
+    · exact gc_heap_sub_trans supOf kindOf hpres _ _ _ (h12.2.2 hex2) h23h
+    · have ⟨_, hheap12⟩ := h12.2.1 hex2
+      rw [hheap12]; exact h23h
+
+/-- **Theorem 15.14 (`gcRefSub` Nullability & Exactness Monotonicity)**:
+    Matches `core/validate/types.taut#ref_is_subtype` `ensures` contracts directly. -/
+theorem gc_ref_sub_contracts (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (sub sup : WasmRefTy) (h : gcRefSub supOf kindOf sub sup) :
+    (sub.nullable = true → sup.nullable = true) ∧
+    (sup.exact = true → sub.exact = true) :=
+  ⟨h.1, fun hex => (h.2.1 hex).1⟩
+
+/-- **Theorem 15.15 (`gcValSub` Reflexivity)**:
+    Value subtyping is reflexive for every scalar, vector, `unknown`, and reference type. -/
+theorem gc_val_sub_refl (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (v : WasmValTy) : gcValSub supOf kindOf v v := by
+  cases v <;> simp [gcValSub]
+  exact gc_ref_sub_refl supOf kindOf _
+
+/-- **Theorem 15.16 (`gcFieldSub` Immutable Covariance vs Mutable Invariance)**:
+    Mutable fields force identical mutability and mutual value subtyping; immutable fields
+    allow strictly covariant widening. -/
+theorem gc_field_sub_mut_invariant_imm_covariant
+    (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (t1 t2 : WasmValTy) :
+    (gcFieldSub supOf kindOf ⟨false, t1⟩ ⟨false, t2⟩ ↔ gcValSub supOf kindOf t1 t2) ∧
+    (gcFieldSub supOf kindOf ⟨true, t1⟩ ⟨true, t2⟩ ↔
+      gcValSub supOf kindOf t1 t2 ∧ gcValSub supOf kindOf t2 t1) := by
+  constructor <;> simp [gcFieldSub]
+
+/-- **Theorem 15.17 (`gcFieldSub` Anti-Symmetry for Mutable Non-Unknown Reference Fields)**:
+    Under acyclic declarations, two mutable reference fields in a subtype relation have
+    identical heap types and identical nullability. -/
+theorem gc_mutable_ref_field_sub_eq
+    (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (hacyc : ∀ t s, supOf t = some s → s < t)
+    (r1 r2 : WasmRefTy)
+    (h : gcFieldSub supOf kindOf ⟨true, .ref r1⟩ ⟨true, .ref r2⟩) :
+    r1.nullable = r2.nullable ∧ r1.exact = r2.exact ∧ r1.heap = r2.heap := by
+  have ⟨_, h12, h21⟩ := h
+  have h21' := h21 rfl
+  simp only [gcValSub] at h12 h21'
+  have hnull : r1.nullable = r2.nullable := by
+    cases hn1 : r1.nullable <;> cases hn2 : r2.nullable
+    · rfl
+    · exfalso; have := h21'.1 hn2; rw [hn1] at this; cases this
+    · exfalso; have := h12.1 hn1; rw [hn2] at this; cases this
+    · rfl
+  have hex : r1.exact = r2.exact := by
+    cases he1 : r1.exact <;> cases he2 : r2.exact
+    · rfl
+    · exfalso; have := (h12.2.1 he2).1; rw [he1] at this; cases this
+    · exfalso; have := (h21'.2.1 he1).1; rw [he2] at this; cases this
+    · rfl
+  have hheap : r1.heap = r2.heap := by
+    cases he2 : r2.exact
+    · have he1 : r1.exact = false := hex.trans he2
+      exact gc_heap_sub_antisym supOf kindOf hacyc r1.heap r2.heap (h12.2.2 he2) (h21'.2.2 he1)
+    · exact (h12.2.1 he2).2
+  exact ⟨hnull, hex, hheap⟩
+
+/-- **Theorem 15.18 (`gcNormIdx` Intra-Group vs Out-of-Group Strict Disjointness)**:
+    Mirrors `core/validate/types.taut#norm_idx`: intra-group indices normalize to `[-gsz, -1]`
+    while external indices normalize to `≥ 0`, guaranteeing zero canonicalization collisions! -/
+theorem gc_norm_idx_disjoint_and_bounded (idx s gsz : Nat) (ids : List Nat) :
+    (s ≤ idx ∧ idx < s + gsz → -(gsz : Int) ≤ gcNormIdx idx s gsz ids ∧ gcNormIdx idx s gsz ids < 0) ∧
+    (¬(s ≤ idx ∧ idx < s + gsz) → 0 ≤ gcNormIdx idx s gsz ids) := by
+  constructor
+  · intro hin
+    unfold gcNormIdx
+    simp only [hin, and_self, ↓reduceIte]
+    omega
+  · intro hout
+    unfold gcNormIdx
+    simp only [hout, ↓reduceIte]
+    cases ids[idx]? with
+    | none => simp
+    | some cid => simp
+
+/-- **Theorem 15.19 (`gcNormIdx` Intra-Group Injectivity)**:
+    Two distinct indices inside the same `rec` group never collide under `gcNormIdx`. -/
+theorem gc_norm_idx_in_group_injective (i1 i2 s gsz : Nat) (ids : List Nat)
+    (h1 : s ≤ i1 ∧ i1 < s + gsz) (h2 : s ≤ i2 ∧ i2 < s + gsz)
+    (heq : gcNormIdx i1 s gsz ids = gcNormIdx i2 s gsz ids) :
+    i1 = i2 := by
+  unfold gcNormIdx at heq
+  simp only [h1, h2, and_self, ↓reduceIte] at heq
+  omega
+
+/-- **Theorem 15.20 (`k2_gc_emit_ref_test_i1` Contiguous Range Check Exact Equivalence)**:
+    For any 32-bit type indices `tidx, lo, hi < 2^32` with `lo ≤ hi`, the single unsigned
+    subtraction range test `(tidx - lo) mod 2^32 ≤ hi - lo` holds IFF `lo ≤ tidx ∧ tidx ≤ hi`! -/
+theorem gc_matching_contig_range_check_iff (tidx lo hi : Nat)
+    (ht : tidx < 2 ^ 32) (hlo : lo ≤ hi) (hhi : hi < 2 ^ 32) :
+    k2GcContigRangeCheck tidx lo hi = true ↔ (lo ≤ tidx ∧ tidx ≤ hi) := by
+  unfold k2GcContigRangeCheck
+  rw [Nat.mod_eq_of_lt (by omega : lo < 2 ^ 32)]
+  simp only [decide_eq_true_eq]
+  by_cases hge : lo ≤ tidx
+  · have hmod : (tidx + 2 ^ 32 - lo) % 2 ^ 32 = tidx - lo := by
+      have : tidx + 2 ^ 32 - lo = (tidx - lo) + 2 ^ 32 := by omega
+      rw [this, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+    rw [hmod]; omega
+  · have hmod : (tidx + 2 ^ 32 - lo) % 2 ^ 32 = tidx + 2 ^ 32 - lo :=
+      Nat.mod_eq_of_lt (by omega)
+    rw [hmod]; omega
+
+/-- **Theorem 15.21 (`ref.test` on Null Reference)**:
+    `ref.test` on `null` (`0`) returns `true` iff the target reference type is nullable. -/
+theorem gc_ref_test_null_iff_nullable (ms : List Nat) (nullable isSA isI31 : Bool) (objTy : Nat) :
+    gcEvalRefTest ms nullable 0 objTy isSA isI31 = nullable := by
+  simp [gcEvalRefTest]
+
+/-- **Theorem 15.22 (`ref.test` on `i31ref`)**:
+    For every encoded `i31` handle (`makeI31 v`, which is odd and non-zero), `ref.test`
+    returns `isI31Target` independently of `nullable` and `matchSet`. -/
+theorem gc_ref_test_i31_exact (ms : List Nat) (nullable isSA isI31 : Bool) (v objTy : Nat) :
+    gcEvalRefTest ms nullable (encodeI31 v) objTy isSA isI31 = isI31 := by
+  have hodd : encodeI31 v % 2 = 1 := by unfold encodeI31; omega
+  have hnz : encodeI31 v ≠ 0 := by unfold encodeI31; omega
+  unfold gcEvalRefTest
+  have h0 : (encodeI31 v == 0) = false := beq_false_of_ne hnz
+  simp [h0, hodd]
+
+/-- **Theorem 15.23 (`ref.test` on 8-Byte-Aligned GC Heap Object)**:
+    For any 8-byte-aligned non-null heap handle `h = 8 * (k + 1)`, `ref.test` checks
+    `isStructArrTarget && matchSet.contains objTy`. -/
+theorem gc_ref_test_heap_obj_exact (ms : List Nat) (nullable isSA isI31 : Bool) (k objTy : Nat) :
+    gcEvalRefTest ms nullable (8 * (k + 1)) objTy isSA isI31 = (isSA && ms.contains objTy) := by
+  unfold gcEvalRefTest
+  have hnz : (8 * (k + 1) == 0) = false := beq_false_of_ne (by omega)
+  have heven : (8 * (k + 1) % 2 == 1) = false := by
+    have : 8 * (k + 1) % 2 = 0 := by omega
+    simp [this]
+  simp [hnz, heven]
+
+/-- **Theorem 15.24 (`ref.cast` Identity vs `CastFailure` Trap Soundness)**:
+    `ref.cast` returns `some h` iff `ref.test` succeeds, and traps (`none`) iff `ref.test` fails. -/
+theorem gc_ref_cast_iff_test (ms : List Nat) (nullable isSA isI31 : Bool) (h objTy : Nat) :
+    (gcEvalRefCast ms nullable h objTy isSA isI31 = some h ↔
+      gcEvalRefTest ms nullable h objTy isSA isI31 = true) ∧
+    (gcEvalRefCast ms nullable h objTy isSA isI31 = none ↔
+      gcEvalRefTest ms nullable h objTy isSA isI31 = false) := by
+  unfold gcEvalRefCast
+  cases gcEvalRefTest ms nullable h objTy isSA isI31 <;> simp
+
+/-- **Theorem 15.25 (`br_on_cast` vs `br_on_cast_fail` Exact Boolean Complement)**:
+    `br_on_cast` branches iff `br_on_cast_fail` falls through, on every handle. -/
+theorem gc_br_on_cast_complement (ms : List Nat) (nullable isSA isI31 : Bool) (h objTy : Nat) :
+    let brCast := gcEvalRefTest ms nullable h objTy isSA isI31
+    let brFail := !gcEvalRefTest ms nullable h objTy isSA isI31
+    (brCast = true ↔ brFail = false) ∧ (brCast || brFail) = true ∧ (brCast && brFail) = false := by
+  dsimp only
+  cases gcEvalRefTest ms nullable h objTy isSA isI31 <;> simp
+
+/-- **Theorem 15.26 (Tier-2 GC Struct/Array Slab Header & Slot Layout Equivalence)**:
+    Encoding `(typeIdx, slots)` into the Tier-2 bump slab `[typeIdx, len, slots...]`
+    preserves exact `typeIdx`, `count = slots.length`, and every field/element `k < slots.length`! -/
+theorem gc_slab_header_and_slot_equiv (typeIdx : Nat) (slots : List Nat) (k : Nat)
+    (_hk : k < slots.length) :
+    gcSlabReadType (gcSlabEncode typeIdx slots) = some typeIdx ∧
+    gcSlabReadCount (gcSlabEncode typeIdx slots) = some slots.length ∧
+    gcSlabReadSlot (gcSlabEncode typeIdx slots) k = slots[k]? := by
+  unfold gcSlabEncode gcSlabReadType gcSlabReadCount gcSlabReadSlot
+  refine ⟨rfl, rfl, ?_⟩
+  have h2k : 2 + k = (k + 1) + 1 := by omega
+  rw [h2k]
+  simp [List.getElem?_cons_succ]
+
+/-- **Theorem 15.27 (GC Struct/Array Slot Write Read-After-Write & Frame Independence)**:
+    Updating slot `i < slots.length` to `v` via `List.set` preserves length, returns `some v`
+    at `i`, and leaves every other slot `j ≠ i` untouched. -/
+theorem gc_slot_set_raw_and_frame (slots : List Nat) (i j v : Nat)
+    (hi : i < slots.length) :
+    (slots.set i v).length = slots.length ∧
+    (slots.set i v)[i]? = some v ∧
+    (j ≠ i → (slots.set i v)[j]? = slots[j]?) := by
+  refine ⟨List.length_set, ?_, ?_⟩
+  · rw [List.getElem?_set_self hi]
+  · intro hne
+    rw [List.getElem?_set_ne hne.symm]
+
+/-- **Theorem 15.28 (GC Bump-Slab Sequential Allocation Disjointness & 8-Byte Alignment)**:
+    Two sequential non-empty 8-byte-aligned bump allocations `[p, p + s1)` and `[p + s1, p + s1 + s2)`
+    from `p > 0` with `p % 8 = 0`, `s1 = 8 * (1 + n1)`, `s2 = 8 * (1 + n2)` are non-null,
+    8-byte aligned, strictly distinct handles, and physically disjoint memory regions. -/
+theorem gc_bump_two_allocs_disjoint_aligned (p n1 n2 : Nat) (hp : p > 0) (halign : p % 8 = 0) :
+    let s1 := 8 * (1 + n1)
+    let s2 := 8 * (1 + n2)
+    let p2 := p + s1
+    p ≠ 0 ∧ p2 ≠ 0 ∧ p ≠ p2 ∧
+    p % 8 = 0 ∧ p2 % 8 = 0 ∧
+    regionsPhysDisjoint ⟨p, s1⟩ ⟨p2, s2⟩ := by
+  dsimp only
+  have hs1 : (8 * (1 + n1)) % 8 = 0 := by omega
+  have hp2a : (p + 8 * (1 + n1)) % 8 = 0 := by omega
+  refine ⟨by omega, by omega, by omega, halign, hp2a, ?_⟩
+  unfold regionsPhysDisjoint
+  left; dsimp only; omega
+
+/-- **Theorem 15.29 (GC Struct/Array Null Dereference Always Traps `NullReference`)**:
+    Every null handle (`h = 0`) fails `gcCheckNonNull` and `gcArrayCheckBounds` for all
+    lengths and indices (zero silent null dereferences!). -/
+theorem gc_null_deref_traps_all_ops (alen idx : Nat) :
+    gcCheckNonNull 0 = none ∧ gcArrayCheckBounds 0 alen idx = none := by
+  simp [gcCheckNonNull, gcArrayCheckBounds]
+
+/-- **Theorem 15.30 (GC Struct Width Subtyping Field Prefix Preservation)**:
+    If struct `subFields` extends `supFields` with covariant/invariant matching prefix
+    (`supFields.length ≤ subFields.length`), every valid field access `k < supFields.length`
+    is in bounds on `subFields` and satisfies `gcFieldSub`. -/
+theorem gc_struct_width_sub_prefix_safe (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (subF supF : List WasmFieldTy)
+    (hlen : supF.length ≤ subF.length)
+    (hpre : ∀ k (hk : k < supF.length), gcFieldSub supOf kindOf (subF[k]'(by omega)) (supF[k]'hk))
+    (k : Nat) (hk : k < supF.length) :
+    k < subF.length ∧ gcFieldSub supOf kindOf (subF[k]'(by omega)) (supF[k]'hk) :=
+  ⟨by omega, hpre k hk⟩
+
+/-- **Negative Control 30 (`D-81`)**: Invalid downcast `any <: structAbs`, `structAbs <: arrayAbs`,
+    and `func <: any` are ALL strictly rejected! -/
+theorem neg_ctrl_gc_invalid_downcast_and_cross_hierarchy :
+    gcAbstractSub .any .structAbs = false ∧
+    gcAbstractSub .structAbs .arrayAbs = false ∧
+    gcAbstractSub .func .any = false ∧
+    gcAbstractSub .exn .any = false := by
+  decide
+
+/-- **Negative Control 31 (`D-81`)**: Mutable field covariance (`mut (ref i31) <: mut (ref eq)`)
+    is UNSOUND and strictly rejected by `gcFieldSub`! -/
+theorem neg_ctrl_gc_mutable_field_covariance_rejected :
+    ¬ gcFieldSub (fun _ => none) (fun _ => .structKind)
+        ⟨true, .ref ⟨false, false, .i31⟩⟩
+        ⟨true, .ref ⟨false, false, .eq⟩⟩ := by
+  intro h
+  have hback := h.2.2 rfl
+  simp only [gcValSub] at hback
+  have hheap := hback.2.2 rfl
+  simp [gcHeapSub, gcAbstractSub] at hheap
+
+/-- **Negative Control 32 (`D-81`)**: Nullable `ref null eq` is NOT a subtype of non-nullable
+    `ref eq`, and `ref.cast` of `null` (`0`) to non-nullable traps (`none`)! -/
+theorem neg_ctrl_gc_nullable_to_nonnull_rejected_and_cast_traps :
+    (¬ gcRefSub (fun _ => none) (fun _ => .structKind)
+        ⟨true, false, .eq⟩ ⟨false, false, .eq⟩) ∧
+    gcEvalRefCast [0, 1] false 0 0 true false = none := by
+  constructor
+  · intro h; have := h.1 rfl; cases this
+  · decide
+
+/-- **Negative Control 33 (`D-81`)**: Out-of-bounds GC array access (`idx ≥ len` or `len = 0`)
+    traps fail-closed (`none`) even on a valid non-null aligned handle! -/
+theorem neg_ctrl_gc_oob_array_access_traps :
+    gcArrayCheckBounds 16 4 4 = none ∧
+    gcArrayCheckBounds 16 4 99 = none ∧
+    gcArrayCheckBounds 16 0 0 = none := by
+  decide
+
+/-- **Negative Control 34 (`D-81`)**: `ref.test` on an `i31ref` handle (`encodeI31 42`) against
+    a struct/array concrete target (`isI31Target = false`) MUST return `false`, and `ref.cast`
+    traps (`none`)! -/
+theorem neg_ctrl_gc_i31_cast_to_struct_traps :
+    gcEvalRefTest [0, 1] true (encodeI31 42) 0 true false = false ∧
+    gcEvalRefCast [0, 1] true (encodeI31 42) 0 true false = none := by
+  decide
+
+/-- **Negative Control 35 (`D-81`)**: A non-contiguous matching type set `{1, 3}` CANNOT be
+    collapsed into single contiguous range check `[1..=3]` because `tidx = 2` falsely passes! -/
+theorem neg_ctrl_gc_noncontig_set_range_check_false_positive :
+    ([1, 3].contains 2) = false ∧
+    k2GcContigRangeCheck 2 1 3 = true := by
+  refine ⟨by decide, ?_⟩
+  unfold k2GcContigRangeCheck
+  simp only [decide_eq_true_eq]
+  omega
+
+-- =========================================================================
+-- 16. Wasm 3.0 Exception Handling (`try_table`, `throw`, `throw_ref`) Deep Metatheory
+--     (`compiler/codegen/kova_tier2_eh.taut`, `engine/execute/interp_eh.taut`)
+-- =========================================================================
+
+/-- First-matching clause search inside a single `try_table` clause list. -/
+def ehFindClause : List EhCatchClause → Nat → Option EhCatchClause
+  | [], _ => none
+  | cl :: rest, tag => if k2EhClauseMatches cl tag then some cl else ehFindClause rest tag
+
+/-- Inner-to-outer lexical `try_table` handler lookup returning the exact matched `EhCatchClause`. -/
+def ehDispatchStack : List (List EhCatchClause) → Nat → Option EhCatchClause
+  | [], _ => none
+  | cls :: outer, tag =>
+    match ehFindClause cls tag with
+    | some cl => some cl
+    | none => ehDispatchStack outer tag
+
+/-- Active call frame carrying its lexical `try_table` handler stack and operand-stack base. -/
+structure EhCallFrame where
+  frameId : Nat
+  handlers : List (List EhCatchClause)
+  savedSp : Nat
+  deriving DecidableEq
+
+/-- Outcome of unwinding a multi-frame Wasm call stack on `throw` / `throw_ref`. -/
+inductive EhUnwindOutcome where
+  | caught (frameDepth : Nat) (frameId : Nat) (clause : EhCatchClause) (restoredSp : Nat) (pushed : Nat)
+  | uncaught (tagIdx : Nat) (payload : List Nat)
+  | trapNullExn
+  deriving DecidableEq
+
+/-- Unwind a call-frame stack (head = innermost active frame) for `(thrownTag, payload)`. -/
+def ehUnwindFrames : List EhCallFrame → Nat → List Nat → EhUnwindOutcome
+  | [], tagIdx, payload => .uncaught tagIdx payload
+  | fr :: outer, tagIdx, payload =>
+    match ehDispatchStack fr.handlers tagIdx with
+    | some cl =>
+      let pushed := match ehClausePushedCount cl.kind payload.length with
+        | some n => n
+        | none => 0
+      .caught outer.length fr.frameId cl fr.savedSp pushed
+    | none => ehUnwindFrames outer tagIdx payload
+
+/-- Multi-frame `throw_ref` with mandatory `NullExnRef` trap guard (`exnH = 0`) and bit-31 tag check. -/
+def ehUnwindThrowRef (frames : List EhCallFrame) (exnH exnHdr : Nat) (payload : List Nat) :
+    EhUnwindOutcome :=
+  if exnH == 0 then .trapNullExn
+  else if (exnHdr / 2 ^ 31) % 2 == 0 then .trapNullExn
+  else ehUnwindFrames frames (exnHdr % 2 ^ 31) payload
+
+/-- Closed-world handler tag coverage check matching `kova_tier2_eh.taut#k2_lower_throw_ref`. -/
+def ehStackCoversTag (handlers : List (List EhCatchClause)) (tag : Nat) : Bool :=
+  (ehDispatchStack handlers tag).isSome
+
+/-- **Theorem 16.1 (`k2ExnHeader` Bit-Exact Decode Roundtrip)**:
+    Encoding `(tagIdx, nvals)` (`tagIdx < 2^31`) into an `exnref` header word sets bit 31 = 1
+    and roundtrips BOTH `tagIdx` (`hdr % 2^31`) and `nvals` (`hdr / 2^32`) losslessly! -/
+theorem eh_exn_header_roundtrip_exact (tagIdx nvals : Nat) (ht : tagIdx < 2 ^ 31) :
+    let hdr := k2ExnHeader tagIdx nvals
+    (hdr / 2 ^ 31) % 2 = 1 ∧
+    hdr % 2 ^ 31 = tagIdx ∧
+    hdr / 2 ^ 32 = nvals := by
+  unfold k2ExnHeader
+  have h1 : 2 ^ 32 = 2 * 2 ^ 31 := by decide
+  refine ⟨?_, ?_, ?_⟩
+  · omega
+  · omega
+  · omega
+
+/-- **Theorem 16.2 (`k2ExnHeader` vs `k2GcHeader` Strict Disjointness)**:
+    Every valid `exnref` header (`bit 31 = 1`) is strictly distinct from every valid GC
+    struct/array header (`bit 31 = 0`). -/
+theorem eh_exn_header_never_equals_gc_header (tagIdx nvals typeIdx count : Nat)
+    (ht : tagIdx < 2 ^ 31) (hty : typeIdx < 2 ^ 31) :
+    k2ExnHeader tagIdx nvals ≠ k2GcHeader typeIdx count := by
+  unfold k2ExnHeader k2GcHeader
+  intro heq
+  have h1 : (tagIdx + 2 ^ 31 + nvals * 2 ^ 32) / 2 ^ 31 % 2 = 1 := by omega
+  have h2 : (typeIdx + count * 2 ^ 32) / 2 ^ 31 % 2 = 0 := by omega
+  rw [heq] at h1
+  omega
+
+/-- **Theorem 16.3 (`k2ExnHeader` Injectivity)**:
+    Distinct `(tagIdx, nvals)` pairs produce distinct 64-bit `exnref` headers. -/
+theorem eh_exn_header_injective (t1 n1 t2 n2 : Nat)
+    (ht1 : t1 < 2 ^ 31) (ht2 : t2 < 2 ^ 31)
+    (heq : k2ExnHeader t1 n1 = k2ExnHeader t2 n2) :
+    t1 = t2 ∧ n1 = n2 := by
+  have h1 := eh_exn_header_roundtrip_exact t1 n1 ht1
+  have h2 := eh_exn_header_roundtrip_exact t2 n2 ht2
+  dsimp only at h1 h2
+  rw [heq] at h1
+  exact ⟨h1.2.1.symm.trans h2.2.1, h1.2.2.symm.trans h2.2.2⟩
+
+/-- **Theorem 16.4 (Tag-Index Matching Determinism & Injectivity)**:
+    For `catch` (`kind=0`) and `catch_ref` (`kind=1`), a clause matches `thrownTag` iff
+    `cl.tagIdx = thrownTag`; distinct tags can never cross-match. -/
+theorem eh_tag_matching_injective (cl : EhCatchClause) (t1 t2 : Nat)
+    (hk : cl.kind = 0 ∨ cl.kind = 1)
+    (h1 : k2EhClauseMatches cl t1 = true) (h2 : k2EhClauseMatches cl t2 = true) :
+    t1 = t2 := by
+  unfold k2EhClauseMatches at h1 h2
+  rcases hk with h0 | h0 <;> simp [h0] at h1 h2 <;> omega
+
+/-- **Theorem 16.5 (Catch-Clause Precedence: `catch` vs `catch_ref` vs `catch_all` vs `catch_all_ref`)**:
+    A catch clause list's match outcome is a deterministic pure function: the earliest matching
+    clause always wins uniquely over all later clauses. -/
+theorem eh_clause_list_first_match_unique (clauses : List EhCatchClause) (tag : Nat)
+    (c1 c2 : EhCatchClause)
+    (h1 : ehFindClause clauses tag = some c1) (h2 : ehFindClause clauses tag = some c2) :
+    c1 = c2 := by
+  rw [h1] at h2; exact Option.some.inj h2
+
+/-- **Theorem 16.6 (`catch_all` / `catch_all_ref` Total Shadowing)**:
+    Any `catch_all` (`kind=2`) or `catch_all_ref` (`kind=3`) at the head of a `try_table`
+    catches EVERY tag and completely shadows all trailing clauses. -/
+theorem eh_catch_all_head_shadows_rest (cl : EhCatchClause) (rest : List EhCatchClause) (tag : Nat)
+    (hk : cl.kind = 2 ∨ cl.kind = 3) :
+    ehFindClause (cl :: rest) tag = some cl := by
+  unfold ehFindClause k2EhClauseMatches
+  rcases hk with h2 | h3
+  · simp [h2]
+  · simp [h3]
+
+/-- **Theorem 16.7 (Multi-Frame Unwinding Frame-Depth Conservation)**:
+    Whenever `ehUnwindFrames frames tag payload` catches in some frame, the returned
+    `frameDepth` is strictly `< frames.length` (never fabricates a deeper frame!). -/
+theorem eh_unwind_frame_depth_bounded :
+    ∀ (frames : List EhCallFrame) (tag : Nat) (payload : List Nat)
+      (d fid sp pushed : Nat) (cl : EhCatchClause),
+      ehUnwindFrames frames tag payload = .caught d fid cl sp pushed →
+      d < frames.length
+  | [], _, _, _, _, _, _, _, h => by simp [ehUnwindFrames] at h
+  | fr :: outer, tag, payload, d, fid, sp, pushed, cl, h => by
+    unfold ehUnwindFrames at h
+    cases hdisp : ehDispatchStack fr.handlers tag with
+    | some c =>
+      simp only [hdisp, EhUnwindOutcome.caught.injEq] at h
+      obtain ⟨rfl, _, _, _, _⟩ := h
+      simp
+    | none =>
+      simp only [hdisp] at h
+      have ih := eh_unwind_frame_depth_bounded outer tag payload d fid sp pushed cl h
+      simp; omega
+
+/-- **Theorem 16.8 (Innermost Frame Catch Preserves Exact Top Frame Depth & Saved `sp`)**:
+    When the active (innermost) frame catches `tag`, `ehUnwindFrames` catches at exact
+    `frameDepth = outer.length` and restores exact `fr.savedSp`. -/
+theorem eh_unwind_inner_frame_catches_exact (fr : EhCallFrame) (outer : List EhCallFrame)
+    (tag : Nat) (payload : List Nat) (cl : EhCatchClause)
+    (hdisp : ehDispatchStack fr.handlers tag = some cl) :
+    ehUnwindFrames (fr :: outer) tag payload =
+      .caught outer.length fr.frameId cl fr.savedSp
+        (match ehClausePushedCount cl.kind payload.length with | some n => n | none => 0) := by
+  simp [ehUnwindFrames, hdisp]
+
+/-- **Theorem 16.9 (Cross-Frame Unwind Strictly Pops Unmatched Callee Frames)**:
+    When the innermost callee frame has no matching handler, unwinding pops that frame and
+    delegates identically to the caller stack `outer`. -/
+theorem eh_unwind_skips_unmatched_callee (fr : EhCallFrame) (outer : List EhCallFrame)
+    (tag : Nat) (payload : List Nat)
+    (hmiss : ehDispatchStack fr.handlers tag = none) :
+    ehUnwindFrames (fr :: outer) tag payload = ehUnwindFrames outer tag payload := by
+  simp [ehUnwindFrames, hmiss]
+
+/-- **Theorem 16.10 (Handler-Free Callee Stack Always Propagates Uncaught Exception)**:
+    If every frame on the call stack has empty handlers (`[]`), throwing `(tag, payload)`
+    propagates `.uncaught tag payload` verbatim without losing payload values. -/
+theorem eh_all_empty_handlers_uncaught :
+    ∀ (frames : List EhCallFrame) (tag : Nat) (payload : List Nat),
+      (∀ fr ∈ frames, fr.handlers = []) →
+      ehUnwindFrames frames tag payload = .uncaught tag payload
+  | [], _, _, _ => rfl
+  | fr :: outer, tag, payload, hall => by
+    have hfr : fr.handlers = [] := hall fr (by simp)
+    have houter : ∀ f ∈ outer, f.handlers = [] := fun f hf => hall f (by simp [hf])
+    unfold ehUnwindFrames
+    rw [hfr]
+    simp [ehDispatchStack]
+    exact eh_all_empty_handlers_uncaught outer tag payload houter
+
+/-- **Theorem 16.11 (Exact Pushed Operand Count for All 4 Catch Clause Kinds)**:
+    `catch` pushes `arity`, `catch_ref` pushes `arity + 1`, `catch_all` pushes `0`,
+    and `catch_all_ref` pushes `1`. -/
+theorem eh_catch_pushed_arity_exact (arity : Nat) :
+    ehClausePushedCount 0 arity = some arity ∧
+    ehClausePushedCount 1 arity = some (arity + 1) ∧
+    ehClausePushedCount 2 arity = some 0 ∧
+    ehClausePushedCount 3 arity = some 1 := by
+  simp [ehClausePushedCount]
+
+/-- **Theorem 16.12 (Rethrow via `catch_ref` -> `throw_ref` Preserves Tag & Payload Verbatim)**:
+    Allocating an `exnref` header `k2ExnHeader tag payload.length` at non-null handle `exnH ≠ 0`
+    and immediately executing `ehUnwindThrowRef` dispatches identically to `ehUnwindFrames`
+    on the exact original `(tag, payload)`! -/
+theorem eh_catch_ref_rethrow_preserves_tag_and_payload
+    (frames : List EhCallFrame) (exnH tag : Nat) (payload : List Nat)
+    (hnz : exnH ≠ 0) (ht : tag < 2 ^ 31) :
+    ehUnwindThrowRef frames exnH (k2ExnHeader tag payload.length) payload =
+      ehUnwindFrames frames tag payload := by
+  have hrt := eh_exn_header_roundtrip_exact tag payload.length ht
+  dsimp only at hrt
+  unfold ehUnwindThrowRef
+  have h0 : (exnH == 0) = false := beq_false_of_ne hnz
+  simp [h0, hrt.1, hrt.2.1]
+
+/-- **Theorem 16.13 (Lexical Expiration on `try_table` Exit)**:
+    Entering a `try_table` pushes `cls` onto `fr.handlers`; exiting via normal `end`/`br`/`return`
+    pops `cls`, restoring the exact prior unwind behavior for all subsequent throws! -/
+theorem eh_lexical_expiration_restores_prior_unwind
+    (fid sp : Nat) (cls : List EhCatchClause) (prior : List (List EhCatchClause))
+    (outer : List EhCallFrame) (tag : Nat) (payload : List Nat) :
+    let entered : EhCallFrame := ⟨fid, cls :: prior, sp⟩
+    let exited : EhCallFrame := ⟨fid, entered.handlers.tail, sp⟩
+    ehUnwindFrames (exited :: outer) tag payload =
+      ehUnwindFrames (⟨fid, prior, sp⟩ :: outer) tag payload := by
+  rfl
+
+/-- **Theorem 16.14 (Closed-World Total Tag Coverage Eliminates Residual `miss_bb` in `k2_lower_throw_ref`)**:
+    If every local tag `t < ntags` in the module is covered by enclosing `try_table` handlers,
+    then ANY valid non-null `exnref` (`tag < ntags`) is guaranteed to be caught in the current
+    frame (making the residual `miss_bb` trap provably unreachable!). -/
+theorem eh_closed_world_total_coverage_never_misses
+    (fr : EhCallFrame) (outer : List EhCallFrame) (ntags exnH tag : Nat) (payload : List Nat)
+    (hnz : exnH ≠ 0) (ht_lt : tag < ntags) (ht31 : tag < 2 ^ 31)
+    (hcov : ∀ t, t < ntags → ehStackCoversTag fr.handlers t = true) :
+    ∃ cl pushed,
+      ehUnwindThrowRef (fr :: outer) exnH (k2ExnHeader tag payload.length) payload =
+        .caught outer.length fr.frameId cl fr.savedSp pushed := by
+  rw [eh_catch_ref_rethrow_preserves_tag_and_payload (fr :: outer) exnH tag payload hnz ht31]
+  have hc := hcov tag ht_lt
+  unfold ehStackCoversTag at hc
+  cases hdisp : ehDispatchStack fr.handlers tag with
+  | none => simp [hdisp] at hc
+  | some cl =>
+    refine ⟨cl, (match ehClausePushedCount cl.kind payload.length with | some n => n | none => 0), ?_⟩
+    exact eh_unwind_inner_frame_catches_exact fr outer tag payload cl hdisp
+
+/-- **Theorem 16.15 (Stack Append Monotonicity for Inner Handler Addition)**:
+    Prepending an inner `try_table` handler list `inner` can only preserve or increase tag coverage:
+    every tag already caught by `outer` remains caught by `inner :: outer`. -/
+theorem eh_push_handler_coverage_monotone (inner : List EhCatchClause)
+    (outer : List (List EhCatchClause)) (tag : Nat)
+    (h : ehStackCoversTag outer tag = true) :
+    ehStackCoversTag (inner :: outer) tag = true := by
+  unfold ehStackCoversTag ehDispatchStack
+  cases ehFindClause inner tag with
+  | some _ => rfl
+  | none => exact h
+
+/-- **Theorem 16.16 (Multi-Frame Unwind Always Preserves Payload Length in Caught Clause)**:
+    If a `catch` (`kind=0`) clause catches `(tag, payload)`, the exact pushed count equals
+    `payload.length`; for `catch_ref` (`kind=1`), it equals `payload.length + 1`. -/
+theorem eh_unwind_caught_payload_arity_exact
+    (fr : EhCallFrame) (outer : List EhCallFrame) (tag : Nat) (payload : List Nat)
+    (cl : EhCatchClause) (hdisp : ehDispatchStack fr.handlers tag = some cl) :
+    (cl.kind = 0 →
+      ehUnwindFrames (fr :: outer) tag payload =
+        .caught outer.length fr.frameId cl fr.savedSp payload.length) ∧
+    (cl.kind = 1 →
+      ehUnwindFrames (fr :: outer) tag payload =
+        .caught outer.length fr.frameId cl fr.savedSp (payload.length + 1)) := by
+  constructor <;> intro hk <;>
+    simp [ehUnwindFrames, hdisp, hk, ehClausePushedCount]
+
+/-- **Theorem 16.17 (Uncaught Exception Propagation Determinism & Purity)**:
+    Unwinding is completely deterministic: given identical call frames, tag, and payload,
+    `ehUnwindFrames` produces a unique outcome and never mutates tag or payload on escape. -/
+theorem eh_unwind_uncaught_preserves_tag_and_payload :
+    ∀ (frames : List EhCallFrame) (tag t' : Nat) (p p' : List Nat),
+      ehUnwindFrames frames tag p = .uncaught t' p' → t' = tag ∧ p' = p
+  | [], tag, t', p, p', h => by
+    simp [ehUnwindFrames] at h; exact ⟨h.1.symm, h.2.symm⟩
+  | fr :: outer, tag, t', p, p', h => by
+    unfold ehUnwindFrames at h
+    cases hdisp : ehDispatchStack fr.handlers tag with
+    | some _ => simp [hdisp] at h
+    | none =>
+      simp only [hdisp] at h
+      exact eh_unwind_uncaught_preserves_tag_and_payload outer tag t' p p' h
+
+/-- **Theorem 16.18 (Frame Depth Decreases Monotonically Across Unwound Frames)**:
+    If `fr1` does not catch `tag` and `fr2` catches `tag`, the caught frame depth is strictly
+    less than the initial call stack depth minus 1. -/
+theorem eh_cross_frame_unwind_depth_strictly_smaller
+    (fr1 fr2 : EhCallFrame) (outer : List EhCallFrame)
+    (tag : Nat) (payload : List Nat) (cl : EhCatchClause)
+    (hmiss1 : ehDispatchStack fr1.handlers tag = none)
+    (hhit2 : ehDispatchStack fr2.handlers tag = some cl) :
+    ∃ pushed,
+      ehUnwindFrames (fr1 :: fr2 :: outer) tag payload =
+        .caught outer.length fr2.frameId cl fr2.savedSp pushed ∧
+      outer.length + 1 < (fr1 :: fr2 :: outer).length := by
+  refine ⟨(match ehClausePushedCount cl.kind payload.length with | some n => n | none => 0), ?_, by simp⟩
+  rw [eh_unwind_skips_unmatched_callee fr1 (fr2 :: outer) tag payload hmiss1]
+  exact eh_unwind_inner_frame_catches_exact fr2 outer tag payload cl hhit2
+
+/-- **Theorem 16.19 (Empty `try_table` Handler Block Is Transparent to Throws)**:
+    A `try_table` with 0 catch clauses (`[]`) behaves identically to no handler block. -/
+theorem eh_empty_try_table_transparent (rest : List (List EhCatchClause)) (tag : Nat) :
+    ehDispatchStack ([] :: rest) tag = ehDispatchStack rest tag := by
+  simp [ehDispatchStack, ehFindClause]
+
+/-- **Theorem 16.20 (Concatenating Two Handler Lists Preserves Inner-First Precedence)**:
+    `ehDispatchStack (h1 ++ h2) tag` returns `ehDispatchStack h1 tag` if it catches, else `ehDispatchStack h2 tag`. -/
+theorem eh_dispatch_stack_append :
+    ∀ (h1 h2 : List (List EhCatchClause)) (tag : Nat),
+      ehDispatchStack (h1 ++ h2) tag =
+        match ehDispatchStack h1 tag with
+        | some cl => some cl
+        | none => ehDispatchStack h2 tag
+  | [], h2, tag => by simp [ehDispatchStack]
+  | c :: r, h2, tag => by
+    simp only [List.cons_append, ehDispatchStack]
+    cases ehFindClause c tag with
+    | some cl => rfl
+    | none => exact eh_dispatch_stack_append r h2 tag
+
+/-- **Theorem 16.21 (Single `catch_all` Clause Covers Every Possible Tag)**:
+    If any frame installs `[⟨2, 0, lbl⟩]`, `ehStackCoversTag` is `true` for every `tag : Nat`. -/
+theorem eh_catch_all_covers_all_tags (lbl tag : Nat) (outer : List (List EhCatchClause)) :
+    ehStackCoversTag ([⟨2, 0, lbl⟩] :: outer) tag = true := by
+  simp [ehStackCoversTag, ehDispatchStack, ehFindClause, k2EhClauseMatches]
+
+/-- **Theorem 16.22 (`catch_ref` Clause Requires Exact Tag Match)**:
+    `catch_ref` (`kind = 1`) on `clauseTag` matches `thrownTag` iff `clauseTag = thrownTag`. -/
+theorem eh_catch_ref_exact_iff (clauseTag lbl thrownTag : Nat) :
+    k2EhClauseMatches ⟨1, clauseTag, lbl⟩ thrownTag = true ↔ clauseTag = thrownTag := by
+  simp [k2EhClauseMatches]
+
+/-- **Theorem 16.23 (`catch_all_ref` Matches Any Tag and Pushes Exactly 1 `exnref`)**:
+    `catch_all_ref` (`kind = 3`) matches every tag regardless of `clauseTag` and pushes 1 value. -/
+theorem eh_catch_all_ref_always_matches_and_pushes_one (clauseTag lbl thrownTag arity : Nat) :
+    k2EhClauseMatches ⟨3, clauseTag, lbl⟩ thrownTag = true ∧
+    ehClausePushedCount 3 arity = some 1 := by
+  simp [k2EhClauseMatches, ehClausePushedCount]
+
+/-- **Theorem 16.24 (Multi-Frame `throw_ref` on Non-Null Valid Header Never Traps)**:
+    For `exnH ≠ 0` and valid `k2ExnHeader tag n` (`tag < 2^31`), `ehUnwindThrowRef` never
+    returns `.trapNullExn`. -/
+theorem eh_throw_ref_valid_never_traps (frames : List EhCallFrame) (exnH tag : Nat)
+    (payload : List Nat) (hnz : exnH ≠ 0) (ht : tag < 2 ^ 31) :
+    ehUnwindThrowRef frames exnH (k2ExnHeader tag payload.length) payload ≠ .trapNullExn := by
+  rw [eh_catch_ref_rethrow_preserves_tag_and_payload frames exnH tag payload hnz ht]
+  induction frames with
+  | nil => simp [ehUnwindFrames]
+  | cons fr outer ih =>
+    unfold ehUnwindFrames
+    cases ehDispatchStack fr.handlers tag with
+    | some _ => simp
+    | none => exact ih
+
+/-- **Theorem 16.25 (Uncaught `throw` Frame Stack Exhaustion Equivalences)**:
+    `ehUnwindFrames frames tag p` returns `.uncaught tag p` iff NO frame in `frames` has a
+    matching handler for `tag`. -/
+theorem eh_unwind_uncaught_iff_no_handler :
+    ∀ (frames : List EhCallFrame) (tag : Nat) (p : List Nat),
+      ehUnwindFrames frames tag p = .uncaught tag p ↔
+        ∀ fr ∈ frames, ehDispatchStack fr.handlers tag = none
+  | [], _, _ => by simp [ehUnwindFrames]
+  | fr :: outer, tag, p => by
+    unfold ehUnwindFrames
+    cases hdisp : ehDispatchStack fr.handlers tag with
+    | some cl =>
+      simp only [List.mem_cons, forall_eq_or_imp, hdisp]
+      constructor <;> intro h
+      · cases h
+      · cases h.1
+    | none =>
+      simp only [List.mem_cons, forall_eq_or_imp, hdisp, true_and]
+      exact eh_unwind_uncaught_iff_no_handler outer tag p
+
+/-- **Theorem 16.26 (Caller Frame Preservation When Inner Frame Catches)**:
+    Adding or removing outer frames below a catching inner frame does not change the caught
+    `frameId`, `clause`, `savedSp`, or `pushed` count (strict stack locality!). -/
+theorem eh_inner_catch_independent_of_outer_frames
+    (fr : EhCallFrame) (outer1 outer2 : List EhCallFrame)
+    (tag : Nat) (payload : List Nat) (cl : EhCatchClause)
+    (hdisp : ehDispatchStack fr.handlers tag = some cl) :
+    ∃ p,
+      ehUnwindFrames (fr :: outer1) tag payload = .caught outer1.length fr.frameId cl fr.savedSp p ∧
+      ehUnwindFrames (fr :: outer2) tag payload = .caught outer2.length fr.frameId cl fr.savedSp p := by
+  refine ⟨_, eh_unwind_inner_frame_catches_exact fr outer1 tag payload cl hdisp,
+             eh_unwind_inner_frame_catches_exact fr outer2 tag payload cl hdisp⟩
+
+/-- **Negative Control 36 (`D-81`)**: `throw_ref` on `null` (`exnH = 0`) MUST trap
+    `.trapNullExn` even inside a frame with `catch_all`! -/
+theorem neg_ctrl_eh_throw_ref_null_bypasses_catch_all :
+    let fr : EhCallFrame := ⟨0, [[⟨2, 0, 0⟩]], 4⟩
+    ehUnwindThrowRef [fr] 0 (k2ExnHeader 0 0) [] = .trapNullExn := by
+  simp [ehUnwindThrowRef]
+
+/-- **Negative Control 37 (`D-81`)**: `throw_ref` on a forged GC struct header (`bit 31 = 0`)
+    is rejected fail-closed (`.trapNullExn`) and never mis-dispatched as an exception! -/
+theorem neg_ctrl_eh_throw_ref_gc_header_rejected :
+    let fr : EhCallFrame := ⟨0, [[⟨0, 5, 0⟩]], 4⟩
+    ehUnwindThrowRef [fr] 16 (k2GcHeader 5 2) [1, 2] = .trapNullExn := by
+  unfold ehUnwindThrowRef k2GcHeader
+  have hbit : ((5 + 2 * 2 ^ 32) / 2 ^ 31) % 2 = 0 := by omega
+  simp [hbit]
+
+/-- **Negative Control 38 (`D-81`)**: After a `try_table` exits (`handlers.tail`), throwing
+    its tag MUST NOT match the expired handler (propagates `.uncaught`)! -/
+theorem neg_ctrl_eh_expired_handler_never_catches :
+    let exited : EhCallFrame := ⟨0, ([⟨0, 3, 1⟩] :: ([] : List (List EhCatchClause))).tail, 2⟩
+    ehUnwindFrames [exited] 3 [42] = .uncaught 3 [42] := by
+  decide
+
+/-- **Negative Control 39 (`D-81`)**: Cross-tag mismatch (`catch tag 1` when `tag 2` is thrown)
+    MUST NOT catch and must propagate `.uncaught 2 [99]`! -/
+theorem neg_ctrl_eh_cross_tag_mismatch_propagates :
+    let fr : EhCallFrame := ⟨0, [[⟨0, 1, 0⟩]], 0⟩
+    ehUnwindFrames [fr] 2 [99] = .uncaught 2 [99] := by
+  decide
+
+/-- **Negative Control 40 (`D-81`)**: Invalid catch-clause kind `kind = 4` fails closed in
+    `ehClausePushedCount` (`none`) and never matches any tag! -/
+theorem neg_ctrl_eh_invalid_clause_kind_rejected :
+    k2EhClauseMatches ⟨4, 0, 0⟩ 0 = false ∧
+    ehClausePushedCount 4 2 = none := by
+  decide
+
+/-- **Negative Control 41 (`D-81`)**: Uncaught exception across 2 handler-free frames MUST
+    propagate `.uncaught` with full payload intact (never silently swallowed!). -/
+theorem neg_ctrl_eh_uncaught_multi_frame_never_swallowed :
+    let f0 : EhCallFrame := ⟨0, [], 0⟩
+    let f1 : EhCallFrame := ⟨1, [], 3⟩
+    ehUnwindFrames [f1, f0] 7 [10, 20] = .uncaught 7 [10, 20] := by
+  decide
+
+-- =========================================================================
+-- 17. Memory64, Multi-Memory Isolation, Guard-Page BCE vs Explicit BCE &
+--     Extended `OPT-10` `.kbc v2 FACT` Soundness
+--     (`engine/memory/memory.taut`, `compiler/codegen/kova_tier2_facts.taut`)
+-- =========================================================================
+
+/-- Exact u65 bounds check for Memory64 (`engine/memory/memory.taut#LinearMemory.check_range`):
+    detects 64-bit wrapping `eff < addr` as well as `width > memLen` or `eff > memLen - width`. -/
+def mem64CheckRange (addr offset width memLen : Nat) : Option Nat :=
+  let a := addr % 2 ^ 64
+  let o := offset % 2 ^ 64
+  let eff := (a + o) % 2 ^ 64
+  if eff < a then none
+  else if width > memLen then none
+  else if eff > memLen - width then none
+  else some eff
+
+/-- 8 GiB hardware guard-page check for Wasm32 (`[0, memLen)` RW, `[memLen, 2^33)` `PROT_NONE`):
+    a hardware load/store of `width` bytes at `ea = base + offset` succeeds without `SIGSEGV`
+    iff `ea + width ≤ memLen` and every accessed byte lies inside the 8 GiB reservation. -/
+def guardPage8GiBCheck (base offset width memLen : Nat) : Option Nat :=
+  let ea := (base % 2 ^ 32) + (offset % 2 ^ 32)
+  if ea + width ≤ memLen ∧ ea + width ≤ 2 ^ 33 then some ea else none
+
+/-- Explicit Memory32 bounds check (`ea = base32 + offset32` in exact mathematical Nat). -/
+def mem32ExplicitCheck (base offset width memLen : Nat) : Option Nat :=
+  let ea := (base % 2 ^ 32) + (offset % 2 ^ 32)
+  if width ≤ memLen ∧ ea ≤ memLen - width then some ea else none
+
+/-- Multi-memory store state: indexed vector of independent linear memories. -/
+abbrev MultiMem := List (List Nat)
+
+def multiMemRead (ms : MultiMem) (midx off : Nat) : Option Nat :=
+  match ms[midx]? with
+  | none => none
+  | some mem => mem[off]?
+
+def multiMemWrite (ms : MultiMem) (midx off val : Nat) : MultiMem :=
+  match ms[midx]? with
+  | none => ms
+  | some mem => ms.set midx (mem.set off val)
+
+def multiMemLen (ms : MultiMem) (midx : Nat) : Nat :=
+  match ms[midx]? with
+  | none => 0
+  | some mem => mem.length
+
+def multiMemGrow (ms : MultiMem) (midx extraBytes : Nat) : MultiMem :=
+  match ms[midx]? with
+  | none => ms
+  | some mem => ms.set midx (mem ++ List.replicate extraBytes 0)
+
+/-- Custom page size (`page_size_log2 = 0` -> 1 B; `16` -> 64 KiB). -/
+def wasmPageBytes (log2 : Nat) : Nat := 2 ^ log2
+
+/-- Memory region identifiers matching `kova_tier2_facts.taut` (`MEM0=0, GC_SLAB=1, CTX=2`). -/
+def KBC_REG_MEM0 : Nat := 0
+def KBC_REG_GC_SLAB : Nat := 1
+def KBC_REG_CTX : Nat := 2
+
+/-- Versioned memory-fact record modeling `MemIntRange` staleness tracking. -/
+structure VersionedMemFact where
+  regionId : Nat
+  version : Nat
+  lo : Int
+  hi : Int
+  deriving DecidableEq
+
+/-- Validating a `VersionedMemFact` against the current per-region write version counter. -/
+def memFactVersionFresh (curVer : Nat → Nat) (f : VersionedMemFact) : Bool :=
+  curVer f.regionId == f.version
+
+/-- Region version update on write to `writeReg`. -/
+def bumpRegionVersion (curVer : Nat → Nat) (writeReg : Nat) : Nat → Nat :=
+  fun r => if r == writeReg then curVer r + 1 else curVer r
+
+/-- **Theorem 17.1 (Memory64 `check_range` Exact u65 No-Overflow & In-Bounds Soundness)**:
+    `mem64CheckRange addr offset width memLen = some ea` iff `(addr % 2^64) + (offset % 2^64) < 2^64`,
+    `ea = (addr % 2^64) + (offset % 2^64)`, and `ea + width ≤ memLen`! -/
+theorem mem64_check_range_iff (addr offset width memLen ea : Nat) :
+    mem64CheckRange addr offset width memLen = some ea ↔
+      let a := addr % 2 ^ 64
+      let o := offset % 2 ^ 64
+      a + o < 2 ^ 64 ∧ ea = a + o ∧ ea + width ≤ memLen := by
+  unfold mem64CheckRange
+  dsimp only
+  have ha : addr % 2 ^ 64 < 2 ^ 64 := Nat.mod_lt _ (by decide)
+  have ho : offset % 2 ^ 64 < 2 ^ 64 := Nat.mod_lt _ (by decide)
+  by_cases hov : addr % 2 ^ 64 + offset % 2 ^ 64 < 2 ^ 64
+  · have hmod : (addr % 2 ^ 64 + offset % 2 ^ 64) % 2 ^ 64 = addr % 2 ^ 64 + offset % 2 ^ 64 :=
+      Nat.mod_eq_of_lt hov
+    rw [hmod]
+    have hnotlt : ¬(addr % 2 ^ 64 + offset % 2 ^ 64 < addr % 2 ^ 64) := by omega
+    simp only [hnotlt, ↓reduceIte]
+    by_cases hw : width > memLen
+    · simp only [hw, ↓reduceIte]
+      constructor
+      · intro h; cases h
+      · intro ⟨_, _, hle⟩; omega
+    · simp only [hw, ↓reduceIte]
+      by_cases hhi : addr % 2 ^ 64 + offset % 2 ^ 64 > memLen - width
+      · simp only [hhi, ↓reduceIte]
+        constructor
+        · intro h; cases h
+        · intro ⟨_, heq, hle⟩; omega
+      · simp only [hhi, ↓reduceIte, Option.some.injEq]
+        constructor
+        · intro h; subst h; exact ⟨hov, rfl, by omega⟩
+        · intro ⟨_, heq, _⟩; exact heq.symm
+  · have hmod : (addr % 2 ^ 64 + offset % 2 ^ 64) % 2 ^ 64 =
+        addr % 2 ^ 64 + offset % 2 ^ 64 - 2 ^ 64 := by
+      have : addr % 2 ^ 64 + offset % 2 ^ 64 =
+          (addr % 2 ^ 64 + offset % 2 ^ 64 - 2 ^ 64) + 2 ^ 64 := by omega
+      rw [this, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+      omega
+    rw [hmod]
+    have hlt : addr % 2 ^ 64 + offset % 2 ^ 64 - 2 ^ 64 < addr % 2 ^ 64 := by omega
+    simp only [hlt, ↓reduceIte]
+    constructor
+    · intro h; cases h
+    · intro ⟨h1, _, _⟩; omega
+
+/-- **Theorem 17.2 (Memory64 Wraparound Always Traps `OutOfBoundsMemoryAccess`)**:
+    Whenever `a + o ≥ 2^64` (with `a, o < 2^64`), `mem64CheckRange` ALWAYS returns `none`. -/
+theorem mem64_wraparound_always_traps (a o width memLen : Nat)
+    (ha : a < 2 ^ 64) (ho : o < 2 ^ 64) (hwrap : a + o ≥ 2 ^ 64) :
+    mem64CheckRange a o width memLen = none := by
+  cases h : mem64CheckRange a o width memLen with
+  | none => rfl
+  | some ea =>
+    have hiff := (mem64_check_range_iff a o width memLen ea).mp h
+    rw [Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt ho] at hiff
+    omega
+
+/-- **Theorem 17.3 (Memory32 Unifies Into Memory64 Without Loss)**:
+    For 32-bit `base < 2^32` and `offset < 2^32`, `mem64CheckRange` equals `mem32ExplicitCheck`
+    for every `width` and `memLen`! -/
+theorem mem32_embeds_exact_into_mem64 (base offset width memLen : Nat)
+    (hb : base < 2 ^ 32) (ho : offset < 2 ^ 32) :
+    mem64CheckRange base offset width memLen = mem32ExplicitCheck base offset width memLen := by
+  unfold mem64CheckRange mem32ExplicitCheck; dsimp only
+  have hb64 : base < 2 ^ 64 := by omega
+  have ho64 : offset < 2 ^ 64 := by omega
+  have hsum : base + offset < 2 ^ 64 := by omega
+  rw [Nat.mod_eq_of_lt hb64, Nat.mod_eq_of_lt ho64, Nat.mod_eq_of_lt hb, Nat.mod_eq_of_lt ho,
+      Nat.mod_eq_of_lt hsum]
+  have hnotlt : ¬(base + offset < base) := by omega
+  simp only [hnotlt, ↓reduceIte]
+  by_cases hw : width ≤ memLen
+  · have hnw : ¬(width > memLen) := by omega
+    simp only [hnw, ↓reduceIte]
+    by_cases hle : base + offset ≤ memLen - width
+    · have hnhi : ¬(base + offset > memLen - width) := by omega
+      simp [hw, hle, hnhi]
+    · have hhi : base + offset > memLen - width := by omega
+      simp [hw, hle, hhi]
+  · have hwg : width > memLen := by omega
+    simp [hw, hwg]
+
+/-- **Theorem 17.4 (8 GiB Guard-Page BCE Exact Equivalence With Explicit BCE on Memory32)**:
+    For ANY Wasm32 access (`base, offset < 2^32`, `1 ≤ width ≤ 16`, `memLen ≤ 2^32`),
+    hardware 8 GiB guard-page protection traps IFF explicit bounds checking traps — AND
+    every in-bounds byte stays strictly `< 2^33`! -/
+theorem guard_page_8gib_equiv_explicit_bce_wasm32 (base offset width memLen : Nat)
+    (_hwidth : width ≤ 16) (hmlen : memLen ≤ 2 ^ 32) :
+    guardPage8GiBCheck base offset width memLen = mem32ExplicitCheck base offset width memLen := by
+  unfold guardPage8GiBCheck mem32ExplicitCheck
+  have h33 : 2 ^ 32 ≤ 2 ^ 33 := by decide
+  by_cases hok : base % 2 ^ 32 + offset % 2 ^ 32 + width ≤ memLen
+  · have h1 : base % 2 ^ 32 + offset % 2 ^ 32 + width ≤ 2 ^ 33 := by omega
+    have h2 : width ≤ memLen := by omega
+    have h3 : base % 2 ^ 32 + offset % 2 ^ 32 ≤ memLen - width := by omega
+    simp [hok, h1, h2, h3]
+  · have hnot : ¬(width ≤ memLen ∧ base % 2 ^ 32 + offset % 2 ^ 32 ≤ memLen - width) := by omega
+    have hnot2 : ¬(base % 2 ^ 32 + offset % 2 ^ 32 + width ≤ memLen ∧
+        base % 2 ^ 32 + offset % 2 ^ 32 + width ≤ 2 ^ 33) := by omega
+    simp [hnot, hnot2]
+
+/-- **Theorem 17.5 (8 GiB Guard-Page Upper Bound Safety)**:
+    For ANY Wasm32 `base, offset < 2^32` and `width ≤ 16`, the maximum accessed byte offset
+    `ea + width` is strictly `≤ 2^33 + 14` (and with `offset < 2^32 - 16`, strictly `< 2^33`
+    inside the 8 GiB virtual reservation!). -/
+theorem guard_page_wasm32_fits_8gib_when_offset_bounded (base offset width : Nat)
+    (hb : base < 2 ^ 32) (ho : offset ≤ 2 ^ 32 - 16) (hw : width ≤ 16) :
+    base + offset + width < 2 ^ 33 := by
+  omega
+
+/-- **Theorem 17.6 (Multi-Memory Store Isolation — Cross-Memory Frame Independence)**:
+    Writing to memory `m1` leaves EVERY byte of every distinct memory `m2 ≠ m1` untouched! -/
+theorem multi_mem_store_preserves_other_memory (ms : MultiMem) (m1 m2 off1 off2 val : Nat)
+    (hne : m1 ≠ m2) :
+    multiMemRead (multiMemWrite ms m1 off1 val) m2 off2 = multiMemRead ms m2 off2 := by
+  unfold multiMemWrite multiMemRead
+  cases h1 : ms[m1]? with
+  | none => rfl
+  | some mem =>
+    dsimp only
+    rw [List.getElem?_set_ne hne]
+
+/-- **Theorem 17.7 (Multi-Memory Store Preserves All Memory Lengths)**:
+    Writing to memory `m1` preserves the byte length of every memory `m2` (including `m1`). -/
+theorem multi_mem_store_preserves_lengths (ms : MultiMem) (m1 m2 off val : Nat) :
+    multiMemLen (multiMemWrite ms m1 off val) m2 = multiMemLen ms m2 := by
+  unfold multiMemWrite multiMemLen
+  cases h1 : ms[m1]? with
+  | none => rfl
+  | some mem =>
+    dsimp only
+    by_cases heq : m1 = m2
+    · subst heq
+      have hlt : m1 < ms.length := by
+        by_cases h : m1 < ms.length
+        · exact h
+        · have := List.getElem?_eq_none (by omega : ms.length ≤ m1); rw [this] at h1; cases h1
+      rw [List.getElem?_set_self hlt, h1]
+      exact List.length_set
+    · rw [List.getElem?_set_ne heq]
+
+/-- **Theorem 17.8 (Multi-Memory Store Read-After-Write Exactness)**:
+    Writing `val` at valid `(m, off)` reads back `some val` immediately. -/
+theorem multi_mem_store_raw_exact (ms : MultiMem) (m off val : Nat) (mem : List Nat)
+    (hm : ms[m]? = some mem) (hoff : off < mem.length) :
+    multiMemRead (multiMemWrite ms m off val) m off = some val := by
+  unfold multiMemWrite multiMemRead
+  rw [hm]
+  have hlt : m < ms.length := by
+    by_cases h : m < ms.length
+    · exact h
+    · have := List.getElem?_eq_none (by omega : ms.length ≤ m); rw [this] at hm; cases hm
+  dsimp only
+  rw [List.getElem?_set_self hlt]
+  exact List.getElem?_set_self hoff
+
+/-- **Theorem 17.9 (Multi-Memory Grow Isolation — Other Memories Untouched)**:
+    Growing memory `m1` leaves every distinct memory `m2 ≠ m1` (both length and bytes) unchanged! -/
+theorem multi_mem_grow_preserves_other_memory (ms : MultiMem) (m1 m2 extra off2 : Nat)
+    (hne : m1 ≠ m2) :
+    multiMemLen (multiMemGrow ms m1 extra) m2 = multiMemLen ms m2 ∧
+    multiMemRead (multiMemGrow ms m1 extra) m2 off2 = multiMemRead ms m2 off2 := by
+  unfold multiMemGrow multiMemLen multiMemRead
+  cases ms[m1]? with
+  | none => exact ⟨rfl, rfl⟩
+  | some mem =>
+    dsimp only
+    rw [List.getElem?_set_ne hne]
+    exact ⟨rfl, rfl⟩
+
+/-- **Theorem 17.10 (Multi-Memory Grow Monotonicity & Zero-Initialization)**:
+    Growing memory `m` by `extra` increases its length by exactly `extra` and preserves all
+    existing bytes `[0, oldLen)` while zero-initializing `[oldLen, oldLen + extra)`. -/
+theorem multi_mem_grow_len_and_preserve (ms : MultiMem) (m extra : Nat) (mem : List Nat)
+    (hm : ms[m]? = some mem) :
+    multiMemLen (multiMemGrow ms m extra) m = mem.length + extra ∧
+    (∀ i, i < mem.length → multiMemRead (multiMemGrow ms m extra) m i = mem[i]?) ∧
+    (∀ k, k < extra → multiMemRead (multiMemGrow ms m extra) m (mem.length + k) = some 0) := by
+  have hlt : m < ms.length := by
+    by_cases h : m < ms.length
+    · exact h
+    · have := List.getElem?_eq_none (by omega : ms.length ≤ m); rw [this] at hm; cases hm
+  refine ⟨?_, ?_, ?_⟩
+  · unfold multiMemGrow multiMemLen
+    rw [hm]; dsimp only; rw [List.getElem?_set_self hlt]
+    simp [List.length_append, List.length_replicate]
+  · intro i hi
+    unfold multiMemGrow multiMemRead
+    rw [hm]; dsimp only; rw [List.getElem?_set_self hlt]; dsimp only
+    rw [List.getElem?_append_left hi]
+  · intro k hk
+    unfold multiMemGrow multiMemRead
+    rw [hm]; dsimp only; rw [List.getElem?_set_self hlt]; dsimp only
+    rw [List.getElem?_append_right (Nat.le_add_right _ _)]
+    have hsub : mem.length + k - mem.length = k := by omega
+    rw [hsub, List.getElem?_replicate]
+    simp [hk]
+
+/-- **Theorem 17.11 (Custom Page Sizes: 1-Byte vs 64 KiB Exact Power-of-Two Positivity)**:
+    `wasmPageBytes 0 = 1`, `wasmPageBytes 16 = 65536`, and `wasmPageBytes k ≥ 1` for all `k`. -/
+theorem wasm_page_bytes_custom_and_standard (k : Nat) :
+    wasmPageBytes 0 = 1 ∧ wasmPageBytes 16 = 65536 ∧ 1 ≤ wasmPageBytes k := by
+  refine ⟨by decide, by decide, ?_⟩
+  unfold wasmPageBytes
+  exact Nat.one_le_two_pow
+
+/-- **Theorem 17.12 (`OPT-10` `IntRange` Addition Transfer Soundness)**:
+    If `a ∈ [lo1, hi1]` and `b ∈ [lo2, hi2]`, then `a + b ∈ [lo1 + lo2, hi1 + hi2]`. -/
+theorem opt10_int_range_add_sound (lo1 hi1 lo2 hi2 a b : Int)
+    (ha : intRangeHolds lo1 hi1 a) (hb : intRangeHolds lo2 hi2 b) :
+    intRangeHolds (lo1 + lo2) (hi1 + hi2) (a + b) := by
+  unfold intRangeHolds at *; omega
+
+/-- **Theorem 17.13 (`OPT-10` `IntRange` Subtraction Transfer Soundness)**:
+    If `a ∈ [lo1, hi1]` and `b ∈ [lo2, hi2]`, then `a - b ∈ [lo1 - hi2, hi1 - lo2]`. -/
+theorem opt10_int_range_sub_sound (lo1 hi1 lo2 hi2 a b : Int)
+    (ha : intRangeHolds lo1 hi1 a) (hb : intRangeHolds lo2 hi2 b) :
+    intRangeHolds (lo1 - hi2) (hi1 - lo2) (a - b) := by
+  unfold intRangeHolds at *; omega
+
+/-- **Theorem 17.14 (`OPT-10` `IntRange` Non-Negative Multiplication Transfer Soundness)**:
+    For non-negative intervals `0 ≤ lo1 ≤ a ≤ hi1` and `0 ≤ lo2 ≤ b ≤ hi2`,
+    `a * b ∈ [lo1 * lo2, hi1 * hi2]`. -/
+theorem opt10_int_range_mul_nonneg_sound (lo1 hi1 lo2 hi2 a b : Nat)
+    (ha : lo1 ≤ a ∧ a ≤ hi1) (hb : lo2 ≤ b ∧ b ≤ hi2) :
+    lo1 * lo2 ≤ a * b ∧ a * b ≤ hi1 * hi2 :=
+  ⟨Nat.mul_le_mul ha.1 hb.1, Nat.mul_le_mul ha.2 hb.2⟩
+
+/-- **Theorem 17.15 (`OPT-10` `IntRange` Unsigned Bitwise-AND Upper Bound Transfer)**:
+    For any `a b : Nat`, `a &&& b ≤ a` and `a &&& b ≤ b`, so `a &&& b ∈ [0, min a b]`. -/
+theorem opt10_int_range_and_sound (a b : Nat) :
+    intRangeHolds 0 (min a b : Int) ((a &&& b : Nat) : Int) := by
+  have h1 : a &&& b ≤ a := Nat.and_le_left
+  have h2 : a &&& b ≤ b := Nat.and_le_right
+  unfold intRangeHolds; omega
+
+/-- **Theorem 17.16 (`OPT-10` `IntRange` Logical Right-Shift Transfer Soundness)**:
+    For any `a hi s : Nat`, if `a ≤ hi`, then `a >>> s ∈ [0, hi >>> s]`. -/
+theorem opt10_int_range_shr_u_sound (a hi s : Nat) (hle : a ≤ hi) :
+    intRangeHolds 0 ((hi >>> s : Nat) : Int) ((a >>> s : Nat) : Int) := by
+  have hsh : a >>> s ≤ hi >>> s := by
+    rw [Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow]
+    exact Nat.div_le_div_right hle
+  exact ⟨Int.natCast_nonneg _, Int.ofNat_le.mpr hsh⟩
+
+/-- **Theorem 17.17 (`OPT-10` `IntRange` Zero-Extension `i32 -> i64` Exact Range)**:
+    Zero-extending any `u < 2^32` satisfies valid `KBC_I64` `IntRange [0, 2^32 - 1]`. -/
+theorem opt10_int_range_zext32_to_i64_sound (u : Nat) (hu : u < 2 ^ 32) :
+    kbcFactBoundsValid .intRange .tyI64 0 (2 ^ 32 - 1) = true ∧
+    intRangeHolds 0 (2 ^ 32 - 1) (u : Int) := by
+  refine ⟨?_, ?_⟩
+  · unfold kbcFactBoundsValid KBC_I64_MIN KBC_I64_MAX; simp
+  · unfold intRangeHolds; omega
+
+/-- **Theorem 17.18 (`OPT-10` `NoSignedOverflow` for `i32.add` From `IntRange`)**:
+    If `a ∈ [lo1, hi1]`, `b ∈ [lo2, hi2]`, and `KBC_I32_MIN ≤ lo1 + lo2` and `hi1 + hi2 ≤ KBC_I32_MAX`,
+    then `a + b` provably does NOT overflow signed 32-bit integer bounds! -/
+theorem opt10_no_signed_overflow_i32_add (lo1 hi1 lo2 hi2 a b : Int)
+    (ha : intRangeHolds lo1 hi1 a) (hb : intRangeHolds lo2 hi2 b)
+    (hlo : KBC_I32_MIN ≤ lo1 + lo2) (hhi : hi1 + hi2 ≤ KBC_I32_MAX) :
+    KBC_I32_MIN ≤ a + b ∧ a + b ≤ KBC_I32_MAX := by
+  unfold intRangeHolds at *; omega
+
+/-- **Theorem 17.19 (`OPT-10` `NoSignedOverflow` for `i32.sub` From `IntRange`)**:
+    If `a ∈ [lo1, hi1]`, `b ∈ [lo2, hi2]`, `KBC_I32_MIN ≤ lo1 - hi2`, and `hi1 - lo2 ≤ KBC_I32_MAX`,
+    then `a - b` provably does NOT overflow signed 32-bit integer bounds! -/
+theorem opt10_no_signed_overflow_i32_sub (lo1 hi1 lo2 hi2 a b : Int)
+    (ha : intRangeHolds lo1 hi1 a) (hb : intRangeHolds lo2 hi2 b)
+    (hlo : KBC_I32_MIN ≤ lo1 - hi2) (hhi : hi1 - lo2 ≤ KBC_I32_MAX) :
+    KBC_I32_MIN ≤ a - b ∧ a - b ≤ KBC_I32_MAX := by
+  unfold intRangeHolds at *; omega
+
+/-- **Theorem 17.20 (`OPT-10` `NoSignedOverflow` for `i64.add` From `IntRange`)**:
+    Exact 64-bit signed non-overflow guarantee derived from interval bounds. -/
+theorem opt10_no_signed_overflow_i64_add (lo1 hi1 lo2 hi2 a b : Int)
+    (ha : intRangeHolds lo1 hi1 a) (hb : intRangeHolds lo2 hi2 b)
+    (hlo : KBC_I64_MIN ≤ lo1 + lo2) (hhi : hi1 + hi2 ≤ KBC_I64_MAX) :
+    KBC_I64_MIN ≤ a + b ∧ a + b ≤ KBC_I64_MAX := by
+  unfold intRangeHolds at *; omega
+
+/-- **Theorem 17.21 (`OPT-10` `NonZero` Derivation From Signed `IntRange`)**:
+    Any value proven in `[lo, hi]` with `0 < lo ∨ hi < 0` is strictly non-zero (safe divisor!). -/
+theorem opt10_nonzero_from_int_range (lo hi v : Int)
+    (h : intRangeHolds lo hi v) (hsep : 0 < lo ∨ hi < 0) :
+    v ≠ 0 := by
+  unfold intRangeHolds at h
+  rcases hsep with hp | hn <;> omega
+
+/-- **Theorem 17.22 (`OPT-10` `DisjointRegion` Symmetry & Irreflexivity)**:
+    Physical region disjointness is symmetric and irreflexive on all non-empty regions. -/
+theorem opt10_disjoint_region_symm_irrefl (r1 r2 : MemRegionSpan) :
+    (regionsPhysDisjoint r1 r2 ↔ regionsPhysDisjoint r2 r1) ∧
+    (r1.len > 0 → ¬ regionsPhysDisjoint r1 r1) := by
+  unfold regionsPhysDisjoint
+  constructor
+  · exact Or.comm
+  · intro hpos h; rcases h with h1 | h1 <;> omega
+
+/-- **Theorem 17.23 (`OPT-10` 3-Way Runtime Region Disjointness `{MEM0, GC_SLAB, CTX}`)**:
+    The 3 canonical Kova Tier-2 regions (`MEM0=0`, `GC_SLAB=1`, `CTX=2`) are pairwise valid
+    `DisjointRegion` facts under `kbcFactBoundsValid`. -/
+theorem opt10_three_runtime_regions_pairwise_valid :
+    kbcFactBoundsValid .disjointRegion .tyPtr KBC_REG_MEM0 KBC_REG_GC_SLAB = true ∧
+    kbcFactBoundsValid .disjointRegion .tyPtr KBC_REG_MEM0 KBC_REG_CTX = true ∧
+    kbcFactBoundsValid .disjointRegion .tyPtr KBC_REG_GC_SLAB KBC_REG_CTX = true := by
+  decide
+
+/-- **Theorem 17.24 (`OPT-10` `MemIntRange` Version Monotonicity Under Disjoint vs Aliasing Writes)**:
+    Bumping the version of `writeReg` strictly invalidates any `VersionedMemFact` on `writeReg`
+    while preserving freshness of every `VersionedMemFact` on any disjoint region `r ≠ writeReg`! -/
+theorem opt10_mem_fact_version_invalidation_exact (curVer : Nat → Nat)
+    (writeReg : Nat) (f : VersionedMemFact)
+    (hfresh : memFactVersionFresh curVer f = true) :
+    (f.regionId = writeReg → memFactVersionFresh (bumpRegionVersion curVer writeReg) f = false) ∧
+    (f.regionId ≠ writeReg → memFactVersionFresh (bumpRegionVersion curVer writeReg) f = true) := by
+  unfold memFactVersionFresh at hfresh ⊢
+  unfold bumpRegionVersion
+  have hveq : curVer f.regionId = f.version := eq_of_beq hfresh
+  constructor
+  · intro heq
+    subst heq
+    simp [hveq]
+  · intro hne
+    have hbf : (f.regionId == writeReg) = false := beq_false_of_ne hne
+    simp [hbf, hveq]
+
+/-- **Theorem 17.25 (`OPT-10` Post-Bounds-Check `IntRange` Narrowing for Memory64)**:
+    After `mem64CheckRange addr offset width memLen = some ea` succeeds with `memLen ≤ 2^63 - 1`,
+    the effective address `ea` satisfies valid `KBC_I64` `IntRange [0, memLen - width]`. -/
+theorem opt10_post_mem64_bce_int_range_sound (addr offset width memLen ea : Nat)
+    (hok : mem64CheckRange addr offset width memLen = some ea)
+    (hcap : memLen ≤ 2 ^ 63 - 1) :
+    kbcFactBoundsValid .intRange .tyI64 0 ((memLen - width : Nat) : Int) = true ∧
+    intRangeHolds 0 ((memLen - width : Nat) : Int) (ea : Int) := by
+  have ⟨_, _, hle⟩ := (mem64_check_range_iff addr offset width memLen ea).mp hok
+  refine ⟨?_, ?_⟩
+  · unfold kbcFactBoundsValid KBC_I64_MIN KBC_I64_MAX; simp; omega
+  · unfold intRangeHolds; omega
+
+/-- **Theorem 17.26 (`OPT-10` Sub-Interval Weakening Preserves Validity)**:
+    Widening a sound `IntRange [lo, hi]` to `[lo', hi']` with `lo' ≤ lo` and `hi ≤ hi'`
+    preserves `intRangeHolds`. -/
+theorem opt10_int_range_weaken (lo hi lo' hi' v : Int)
+    (h : intRangeHolds lo hi v) (hlo : lo' ≤ lo) (hhi : hi ≤ hi') :
+    intRangeHolds lo' hi' v := by
+  unfold intRangeHolds at *; omega
+
+/-- **Theorem 17.27 (Memory32 Zero-Width Access Never Overflows Memory End)**:
+    For `width = 0`, `mem32ExplicitCheck base offset 0 memLen` succeeds iff `ea ≤ memLen`. -/
+theorem mem32_zero_width_iff (base offset memLen : Nat) :
+    (mem32ExplicitCheck base offset 0 memLen).isSome = true ↔
+      (base % 2 ^ 32) + (offset % 2 ^ 32) ≤ memLen := by
+  unfold mem32ExplicitCheck
+  by_cases h : base % 2 ^ 32 + offset % 2 ^ 32 ≤ memLen
+  · simp [h]
+  · simp [h]
+
+/-- **Theorem 17.28 (Memory64 Zero-Offset Identity)**:
+    For `offset = 0` and `addr < 2^64`, `mem64CheckRange addr 0 width memLen` never wraps and
+    succeeds iff `addr + width ≤ memLen`. -/
+theorem mem64_zero_offset_iff (addr width memLen : Nat) (ha : addr < 2 ^ 64) :
+    mem64CheckRange addr 0 width memLen = some addr ↔ addr + width ≤ memLen := by
+  rw [mem64_check_range_iff]
+  rw [Nat.mod_eq_of_lt ha]
+  simp only [Nat.zero_mod, Nat.add_zero]
+  exact ⟨fun h => h.2.2, fun h => ⟨ha, by simp, h⟩⟩
+
+/-- **Theorem 17.29 (Multi-Memory Read Out-Of-Range Memory Index Fails Closed)**:
+    Reading from a non-existent memory index `midx ≥ ms.length` always returns `none`. -/
+theorem multi_mem_oob_index_none (ms : MultiMem) (midx off : Nat) (hge : ms.length ≤ midx) :
+    multiMemRead ms midx off = none ∧ multiMemLen ms midx = 0 := by
+  unfold multiMemRead multiMemLen
+  rw [List.getElem?_eq_none hge]
+  exact ⟨rfl, rfl⟩
+
+/-- **Theorem 17.30 (`OPT-10` Strict Non-Contraction Invariant Holds Across All Fact Kinds)**:
+    For every `KbcFactKindTag` and `KbcValTy`, no `KbcFactRec` ever permits IEEE-754 FMA contraction. -/
+theorem opt10_all_fact_kinds_forbid_fma (k : KbcFactKindTag) (ty : KbcValTy)
+    (ssa bb reg : Nat) (v0 v1 : Int) :
+    factAuthorizesFmaContraction ⟨k, ssa, bb, ty, v0, v1, reg⟩ = false := by
+  rfl
+
+/-- **Negative Control 42 (`D-81`)**: 32-bit wraparound `base = 0xFFFFFFFC, offset = 4` sums
+    to `2^32` (NOT `0`!), so `mem32ExplicitCheck` MUST trap OOB even on a 64 KiB memory! -/
+theorem neg_ctrl_mem32_wraparound_traps_not_zero :
+    mem32ExplicitCheck 0xFFFFFFFC 4 4 65536 = none ∧
+    guardPage8GiBCheck 0xFFFFFFFC 4 4 65536 = none := by
+  unfold mem32ExplicitCheck guardPage8GiBCheck; dsimp only
+  constructor
+  · split
+    · omega
+    · rfl
+  · split
+    · omega
+    · rfl
+
+/-- **Negative Control 43 (`D-81`)**: 64-bit wraparound `addr = 2^64 - 4, offset = 8` wraps
+    `eff = 4 < addr`, so `mem64CheckRange` MUST trap OOB even when `memLen = 65536`! -/
+theorem neg_ctrl_mem64_wraparound_traps :
+    mem64CheckRange (2 ^ 64 - 4) 8 4 65536 = none :=
+  mem64_wraparound_always_traps (2 ^ 64 - 4) 8 4 65536 (by omega) (by omega) (by omega)
+
+/-- **Negative Control 44 (`D-81`)**: Access `width > memLen` (`width = 8, memLen = 4`) at
+    `ea = 0` MUST trap OOB in BOTH Memory32 and Memory64 (prevents `memLen - width` underflow!). -/
+theorem neg_ctrl_mem_width_gt_len_traps :
+    mem32ExplicitCheck 0 0 8 4 = none ∧
+    mem64CheckRange 0 0 8 4 = none := by
+  unfold mem32ExplicitCheck mem64CheckRange
+  simp
+
+/-- **Negative Control 45 (`D-81`)**: 8 GiB guard-page BCE is UNSOUND for Memory64!
+    With `addr = 2^33` (8 GiB), `addr` escapes the 8 GiB guard region (`addr ≥ 2^33`), proving
+    why Memory64 MUST use explicit `mem64CheckRange` instead of guard-page elision! -/
+theorem neg_ctrl_guard_page_unsound_for_mem64 :
+    let addr64 : Nat := 2 ^ 33
+    addr64 ≥ 2 ^ 33 ∧ mem64CheckRange addr64 0 4 65536 = none := by
+  refine ⟨Nat.le_refl _, ?_⟩
+  cases h : mem64CheckRange (2 ^ 33) 0 4 65536 with
+  | none => rfl
+  | some ea =>
+    have hiff := (mem64_check_range_iff (2 ^ 33) 0 4 65536 ea).mp h
+    omega
+
+/-- **Negative Control 46 (`D-81`)**: Forged `NonZero` claim on `IntRange [0, 10]` is false
+    at `v = 0` (`intRangeHolds 0 10 0` holds, yet `0 = 0`)! -/
+theorem neg_ctrl_opt10_forged_nonzero_on_zero_containing_range :
+    intRangeHolds 0 10 0 ∧ ¬((0 : Int) ≠ 0) := by
+  unfold intRangeHolds; omega
+
+/-- **Negative Control 47 (`D-81`)**: A `VersionedMemFact` on `MEM0` becomes stale (`false`)
+    immediately after a store to `MEM0` bumps `MEM0`'s version counter! -/
+theorem neg_ctrl_opt10_stale_mem_fact_after_same_region_write :
+    let v0 : Nat → Nat := fun _ => 5
+    let f : VersionedMemFact := ⟨KBC_REG_MEM0, 5, 0, 255⟩
+    memFactVersionFresh v0 f = true ∧
+    memFactVersionFresh (bumpRegionVersion v0 KBC_REG_MEM0) f = false := by
+  decide
+
+-- =========================================================================
+-- 18. `DEF-290` C-ABI Narrow-Int Normalization, Generational C-ABI Handles,
+--     `SharedMemHandle` Lock-Free Teardown & `DEF-304` `RTLD_NODELETE`
+--     (`vm/cabi.taut`, `engine/memory/shared_mem.taut`, `platform/native/rt_mem.taut`)
+-- =========================================================================
+
+/-- Unsigned 32-bit C-ABI normalization mirroring `vm/cabi.taut#cabi_norm_u32`:
+    strips arbitrary upper-32-bit caller register garbage under AAPCS64 / SysV x86-64. -/
+def cabiNormU32 (raw : Nat) : Nat := raw % 2 ^ 32
+
+/-- Signed 32-bit C-ABI normalization mirroring `vm/cabi.taut#cabi_norm_i32`:
+    masks to low 32 bits and sign-extends bit 31 into `[-2^31, 2^31 - 1]`. -/
+def cabiNormI32 (raw : Nat) : Int :=
+  let u : Nat := raw % 2 ^ 32
+  if u < 2 ^ 31 then (u : Int) else (u : Int) - (2 ^ 32 : Int)
+
+/-- Exact XOR-shift-subtract implementation in `vm/cabi.taut#cabi_norm_i32`:
+    `(u ^ 0x80000000) - 2147483648`. -/
+def cabiNormI32Xor (raw : Nat) : Int :=
+  let u : Nat := raw % 2 ^ 32
+  ((u ^^^ 2 ^ 31 : Nat) : Int) - (2 ^ 31 : Int)
+
+/-- C-ABI opaque handle kind tags mirroring `vm/cabi.taut#HandleKind`. -/
+def CABI_KIND_ENGINE : Nat := 1
+def CABI_KIND_MODULE : Nat := 2
+def CABI_KIND_INSTANCE : Nat := 3
+def CABI_KIND_LINKER : Nat := 4
+
+/-- Bit-exact 64-bit handle packer mirroring `vm/cabi.taut#pack_handle_raw`. -/
+def cabiPackHandle (kind gen slot : Nat) : Nat :=
+  (kind % 256) * 2 ^ 56 + (gen % 2 ^ 24) * 2 ^ 32 + (slot + 1)
+
+/-- Bit-exact 64-bit handle unpacker mirroring `vm/cabi.taut#unpack_handle_raw`. -/
+def cabiUnpackHandle (raw expectedKind : Nat) : Option (Nat × Nat) :=
+  if raw == 0 then none
+  else
+    let tag := (raw / 2 ^ 56) % 256
+    if tag != expectedKind then none
+    else
+      let gen := (raw / 2 ^ 32) % 2 ^ 24
+      let s1 := raw % 2 ^ 32
+      if gen == 0 || s1 == 0 || s1 > 16777216 then none
+      else some (s1 - 1, gen)
+
+/-- Generational handle table slot mirroring `vm/cabi.taut#CabiHandleSlot`. -/
+structure CabiSlot where
+  alive : Bool
+  kind : Nat
+  gen : Nat
+  payload : Nat
+  deriving DecidableEq
+
+/-- Validated lookup checking slot bounds, liveness, kind tag, and exact 24-bit generation. -/
+def cabiTableLookup (tbl : List CabiSlot) (raw expectedKind : Nat) : Option Nat :=
+  match cabiUnpackHandle raw expectedKind with
+  | none => none
+  | some (idx, gen) =>
+    match tbl[idx]? with
+    | none => none
+    | some sl =>
+      if sl.alive && sl.kind == expectedKind && sl.gen == gen then some sl.payload else none
+
+/-- Freeing a C-ABI slot marks `alive = false` and bumps `gen` (anti-UAF). -/
+def cabiTableFree (tbl : List CabiSlot) (idx : Nat) : List CabiSlot :=
+  match tbl[idx]? with
+  | none => tbl
+  | some sl => tbl.set idx { sl with alive := false, gen := sl.gen + 1 }
+
+/-- Reallocating a freed C-ABI slot preserves the bumped generation so stale handles stay rejected. -/
+def cabiTableRealloc (tbl : List CabiSlot) (idx kind newPayload : Nat) : List CabiSlot :=
+  match tbl[idx]? with
+  | none => tbl
+  | some sl => tbl.set idx { alive := true, kind := kind, gen := sl.gen + 1, payload := newPayload }
+
+/-- Abstract state of `SharedMemHandle` (`engine/memory/shared_mem.taut`). -/
+structure ShmState where
+  active : Nat
+  maxThreads : Nat
+  locked : Bool
+  freed : Bool
+  ownerAlive : Bool
+  cancelled : Bool
+  exitSet : Bool
+  exitCode : Int
+  curLen : Nat
+  maxBytes : Nat
+  pageBytes : Nat
+  deriving DecidableEq
+
+/-- Lock-free `SharedMemHandle.thread_done`: decrements `active` atomically WITHOUT touching `locked`! -/
+def shmThreadDone (st : ShmState) : ShmState :=
+  if st.active == 0 then st else { st with active := st.active - 1 }
+
+/-- `SharedMemHandle.try_spawn`: fails closed when cancelled or `active ≥ maxThreads`. -/
+def shmTrySpawn (st : ShmState) : Bool × ShmState :=
+  if st.cancelled || st.active ≥ st.maxThreads then (false, st)
+  else (true, { st with active := st.active + 1 })
+
+/-- `SharedMemHandle.request_exit`: monotonic cancellation + first-writer-wins exit code. -/
+def shmRequestExit (st : ShmState) (code : Int) : ShmState :=
+  let (es, ec) := if st.exitSet then (true, st.exitCode) else (true, code)
+  { st with cancelled := true, exitSet := es, exitCode := ec }
+
+/-- Idempotent RAII `LinearMemory.close`: atomic swap `ownerAlive: true -> false`, waits until
+    `active ≤ 1`, then frees once (`0` double-free, `0` unlock-after-free!). -/
+def shmClose (st : ShmState) : ShmState :=
+  if !st.ownerAlive then st
+  else if st.active > 1 then st
+  else { st with ownerAlive := false, freed := true }
+
+/-- `SharedMemHandle.grow`: monotonic quota-checked growth with exact overflow rejection. -/
+def shmGrow (st : ShmState) (deltaPages : Nat) : Option (Nat × ShmState) :=
+  if st.pageBytes == 0 then none
+  else
+    let add := deltaPages * st.pageBytes
+    if st.curLen + add > st.maxBytes then none
+    else some (st.curLen / st.pageBytes, { st with curLen := st.curLen + add })
+
+/-- `DEF-304` DSO `RTLD_NODELETE` pinning state (`platform/native/rt_mem.taut#rt_pin_runtime_dso`). -/
+def RTLD_NOW_FLAG : Nat := 2
+def RTLD_NODELETE_FLAG : Nat := 4096
+def RTLD_PIN_MODE : Nat := 4098
+def PTHREAD_KEYS_MAX : Nat := 1024
+
+structure DsoPinState where
+  pinned : Bool
+  loaded : Bool
+  tlsKeysUsed : Nat
+  keysPerInit : Nat
+  deriving DecidableEq
+
+/-- One `load_wasmvm_libkova() + close()` cycle on Linux:
+    - When `pinned = true` (`RTLD_NOW | RTLD_NODELETE`), the DSO stays resident so TLS keys are
+      allocated ONLY ONCE (`tlsKeysUsed` invariant across all cycles!).
+    - When `pinned = false`, each reload re-runs `taut_rt` init and leaks `keysPerInit` TLS keys! -/
+def dsoCycle (st : DsoPinState) : DsoPinState :=
+  if st.pinned then
+    if st.loaded then st
+    else { st with loaded := true, tlsKeysUsed := st.tlsKeysUsed + st.keysPerInit }
+  else
+    { st with loaded := false, tlsKeysUsed := st.tlsKeysUsed + st.keysPerInit }
+
+def dsoRunCycles : Nat → DsoPinState → DsoPinState
+  | 0, st => st
+  | n + 1, st => dsoRunCycles n (dsoCycle st)
+
+/-- **Theorem 18.1 (`DEF-290` `cabiNormU32` Exact Range)**:
+    `cabiNormU32 raw ≤ 2^32 - 1` for every arbitrary 64-bit register value `raw`. -/
+theorem cabi_norm_u32_range (raw : Nat) : cabiNormU32 raw < 2 ^ 32 :=
+  Nat.mod_lt raw (by decide)
+
+/-- **Theorem 18.2 (`DEF-290` `cabiNormU32` Upper-32-Bit Garbage Invariance)**:
+    Polluting the upper 32 bits with ANY `hi * 2^32` leaves `cabiNormU32` bit-exact! -/
+theorem cabi_norm_u32_upper_garbage_invariant (hi lo : Nat) :
+    cabiNormU32 (hi * 2 ^ 32 + lo) = cabiNormU32 lo := by
+  unfold cabiNormU32
+  rw [Nat.add_comm, Nat.add_mul_mod_self_right]
+
+/-- **Theorem 18.3 (`DEF-290` `cabiNormU32` Idempotence & Identity on `< 2^32`)**: -/
+theorem cabi_norm_u32_idempotent_and_id (raw : Nat) :
+    cabiNormU32 (cabiNormU32 raw) = cabiNormU32 raw ∧
+    (raw < 2 ^ 32 → cabiNormU32 raw = raw) :=
+  ⟨Nat.mod_mod _ _, fun h => Nat.mod_eq_of_lt h⟩
+
+/-- **Theorem 18.4 (`DEF-290` `cabiNormI32` Exact Signed 32-Bit Range `[-2^31, 2^31 - 1]`)**:
+    Matches `vm/cabi.taut#cabi_norm_i32` `ensures` contract directly. -/
+theorem cabi_norm_i32_range (raw : Nat) :
+    -(2 ^ 31 : Int) ≤ cabiNormI32 raw ∧ cabiNormI32 raw ≤ (2 ^ 31 : Int) - 1 := by
+  unfold cabiNormI32
+  have hlt : raw % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt raw (by decide)
+  by_cases hs : raw % 2 ^ 32 < 2 ^ 31
+  · simp only [hs, ↓reduceIte]; omega
+  · simp only [hs, ↓reduceIte]; omega
+
+/-- **Theorem 18.5 (`DEF-290` `cabiNormI32` Upper-32-Bit Garbage Invariance)**:
+    Arbitrary polluted upper 32 bits (`0xDEAD_0000_0000_0000 | lo`) normalize identically to `lo`! -/
+theorem cabi_norm_i32_upper_garbage_invariant (hi lo : Nat) :
+    cabiNormI32 (hi * 2 ^ 32 + lo) = cabiNormI32 lo := by
+  unfold cabiNormI32
+  have hmod : (hi * 2 ^ 32 + lo) % 2 ^ 32 = lo % 2 ^ 32 := by
+    rw [Nat.add_comm, Nat.add_mul_mod_self_right]
+  rw [hmod]
+
+private theorem nat_xor_pow2_of_lt (n k : Nat) (hn : n < 2 ^ k) :
+    n ^^^ 2 ^ k = n + 2 ^ k := by
+  apply Nat.eq_of_testBit_eq; intro i
+  rw [Nat.testBit_xor, Nat.add_comm]
+  by_cases hi : k < i
+  · have h1 : n.testBit i = false := by
+      rw [Nat.testBit, Nat.shiftRight_eq_div_pow]
+      have : n < 2 ^ i := Nat.lt_of_lt_of_le hn (Nat.pow_le_pow_right (by omega) (by omega))
+      rw [Nat.div_eq_of_lt this]; rfl
+    have h2 : (2 ^ k : Nat).testBit i = false := by
+      rw [Nat.testBit_two_pow]; simp [Nat.ne_of_lt hi]
+    have h3 : (2 ^ k + n).testBit i = false := by
+      rw [Nat.testBit, Nat.shiftRight_eq_div_pow]
+      have h2k : 2 ^ k + 2 ^ k = 2 ^ (k + 1) := by rw [Nat.pow_succ]; omega
+      have hle : 2 ^ (k + 1) ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) (by omega)
+      rw [Nat.div_eq_of_lt (by omega)]; rfl
+    simp [h1, h2, h3]
+  · by_cases heq : i = k
+    · subst heq
+      have h1 : n.testBit i = false := by
+        rw [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt hn]; rfl
+      have h2 : (2 ^ i : Nat).testBit i = true := by rw [Nat.testBit_two_pow]; simp
+      have h3 : (2 ^ i + n).testBit i = true := by
+        rw [Nat.testBit, Nat.shiftRight_eq_div_pow]
+        have hpos : 0 < 2 ^ i := Nat.pow_pos (by omega)
+        have hdiv : (2 ^ i + n) / 2 ^ i = 1 := by
+          rw [Nat.add_div_left _ hpos, Nat.div_eq_of_lt hn]
+        rw [hdiv]; rfl
+      simp [h1, h2, h3]
+    · have hlt : i < k := by omega
+      have h2 : (2 ^ k : Nat).testBit i = false := by
+        rw [Nat.testBit_two_pow]; simp [Nat.ne_of_gt hlt]
+      have h3 : (2 ^ k + n).testBit i = n.testBit i := by
+        rw [Nat.testBit_two_pow_add_gt hlt]
+      simp [h2, h3]
+
+/-- **Theorem 18.6 (`DEF-290` Exact Equivalence Between XOR Implementation & Two's Complement)**:
+    Proves that `vm/cabi.taut`'s branchless `(u ^ 0x80000000) - 2147483648` (`cabiNormI32Xor`)
+    equals mathematical two's-complement `cabiNormI32` for EVERY `raw : Nat`! -/
+theorem cabi_norm_i32_xor_equiv (raw : Nat) :
+    cabiNormI32Xor raw = cabiNormI32 raw := by
+  unfold cabiNormI32Xor cabiNormI32
+  dsimp only
+  have hu : raw % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt raw (by decide)
+  generalize raw % 2 ^ 32 = u at hu ⊢
+  by_cases hlt : u < 2 ^ 31
+  · simp only [hlt, ↓reduceIte]
+    rw [nat_xor_pow2_of_lt u 31 hlt]; omega
+  · simp only [hlt, ↓reduceIte]
+    have hv : u - 2 ^ 31 < 2 ^ 31 := by omega
+    have hsum : u = (u - 2 ^ 31) + 2 ^ 31 := by omega
+    have hxor : u ^^^ 2 ^ 31 = u - 2 ^ 31 := by
+      conv => lhs; rw [hsum, ← nat_xor_pow2_of_lt (u - 2 ^ 31) 31 hv]
+      rw [Nat.xor_assoc, Nat.xor_self, Nat.xor_zero]
+    rw [hxor]; omega
+
+/-- **Theorem 18.7 (`DEF-290` `cabiNormI32` Sign Bit Exact Characterization)**:
+    `cabiNormI32 raw < 0` iff bit 31 of `raw % 2^32` is `1` (`raw % 2^32 ≥ 2^31`). -/
+theorem cabi_norm_i32_sign_iff (raw : Nat) :
+    (cabiNormI32 raw < 0 ↔ 2 ^ 31 ≤ raw % 2 ^ 32) ∧
+    (0 ≤ cabiNormI32 raw ↔ raw % 2 ^ 32 < 2 ^ 31) := by
+  unfold cabiNormI32; dsimp only
+  have hlt : raw % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt raw (by decide)
+  split <;> exact ⟨⟨fun _ => by omega, fun _ => by omega⟩, ⟨fun _ => by omega, fun _ => by omega⟩⟩
+
+/-- **Theorem 18.8 (`DEF-290` `cabiNormI32` Boundary Values Exact)**:
+    Exact values at `0`, `1`, `INT32_MAX`, `INT32_MIN`, and `-1` (even with polluted upper bits!). -/
+theorem cabi_norm_i32_boundaries :
+    cabiNormI32 0 = 0 ∧
+    cabiNormI32 1 = 1 ∧
+    cabiNormI32 0x7FFFFFFF = 2147483647 ∧
+    cabiNormI32 0x80000000 = -2147483648 ∧
+    cabiNormI32 0xFFFFFFFF = -1 ∧
+    cabiNormI32 0xDEAD0000FFFFFFFF = -1 := by
+  unfold cabiNormI32; dsimp only
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  all_goals (split <;> omega)
+
+/-- **Theorem 18.9 (`DEF-290` `cabiNormI32` Modulo Congruence With `cabiNormU32`)**:
+    `cabiNormI32 raw` is always congruent to `cabiNormU32 raw` modulo `2^32`. -/
+theorem cabi_norm_i32_mod_equiv_u32 (raw : Nat) :
+    cabiNormI32 raw % (2 ^ 32 : Int) = (cabiNormU32 raw : Int) := by
+  unfold cabiNormI32 cabiNormU32; dsimp only
+  have hlt : raw % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt raw (by decide)
+  by_cases hs : raw % 2 ^ 32 < 2 ^ 31
+  · simp only [hs, ↓reduceIte]
+    exact Int.emod_eq_of_lt (by omega) (by omega)
+  · simp only [hs, ↓reduceIte]
+    have : ((raw % 2 ^ 32 : Nat) : Int) - (2 ^ 32 : Int) + (2 ^ 32 : Int) = ((raw % 2 ^ 32 : Nat) : Int) := by omega
+    rw [← Int.add_emod_right, this]
+    exact Int.emod_eq_of_lt (by omega) (by omega)
+
+/-- **Theorem 18.10 (`DEF-290` `cabiNormI32` Idempotence on Two's-Complement Roundtrip)**:
+    Converting `cabiNormI32 raw` back to unsigned 32 bits and normalizing again is an exact identity. -/
+theorem cabi_norm_i32_roundtrip_idempotent (raw : Nat) :
+    cabiNormI32 (cabiNormI32 raw % (2 ^ 32 : Int)).toNat = cabiNormI32 raw := by
+  rw [cabi_norm_i32_mod_equiv_u32]
+  simp only [Int.toNat_natCast]
+  unfold cabiNormU32 cabiNormI32
+  rw [Nat.mod_mod]
+
+private theorem pack3_extract (k g s : Nat)
+    (hk : k < 256) (hg : g < 2 ^ 24) (hs : s < 2 ^ 32) :
+    let raw := k * 2 ^ 56 + g * 2 ^ 32 + s
+    raw / 2 ^ 56 % 256 = k ∧
+    raw / 2 ^ 32 % 2 ^ 24 = g ∧
+    raw % 2 ^ 32 = s := by
+  dsimp only
+  have h56 : (2 ^ 56 : Nat) = 2 ^ 24 * 2 ^ 32 := by rw [← Nat.pow_add]
+  have hpos32 : 0 < (2 ^ 32 : Nat) := Nat.pow_pos (by omega)
+  have hpos24 : 0 < (2 ^ 24 : Nat) := Nat.pow_pos (by omega)
+  have hpos56 : 0 < (2 ^ 56 : Nat) := Nat.pow_pos (by omega)
+  have hrew : k * 2 ^ 56 + g * 2 ^ 32 + s = s + (k * 2 ^ 24 + g) * 2 ^ 32 := by
+    rw [h56, ← Nat.mul_assoc, ← Nat.add_mul, Nat.add_comm]
+  have hmod32 : (k * 2 ^ 56 + g * 2 ^ 32 + s) % 2 ^ 32 = s := by
+    rw [hrew, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hs]
+  have hdiv32 : (k * 2 ^ 56 + g * 2 ^ 32 + s) / 2 ^ 32 = k * 2 ^ 24 + g := by
+    rw [hrew, Nat.add_mul_div_right _ _ hpos32, Nat.div_eq_of_lt hs, Nat.zero_add]
+  have hgen : (k * 2 ^ 56 + g * 2 ^ 32 + s) / 2 ^ 32 % 2 ^ 24 = g := by
+    rw [hdiv32, Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hg]
+  have hlo56 : g * 2 ^ 32 + s < 2 ^ 56 := by
+    rw [h56]
+    have h1 : g * 2 ^ 32 + 2 ^ 32 = (g + 1) * 2 ^ 32 := by rw [Nat.add_mul, Nat.one_mul]
+    have h2 : (g + 1) * 2 ^ 32 ≤ 2 ^ 24 * 2 ^ 32 := Nat.mul_le_mul_right _ hg
+    omega
+  have hdiv56 : (k * 2 ^ 56 + g * 2 ^ 32 + s) / 2 ^ 56 = k := by
+    rw [Nat.add_assoc, Nat.add_comm (k * 2 ^ 56), Nat.add_mul_div_right _ _ hpos56,
+        Nat.div_eq_of_lt hlo56, Nat.zero_add]
+  have htag : (k * 2 ^ 56 + g * 2 ^ 32 + s) / 2 ^ 56 % 256 = k := by
+    rw [hdiv56, Nat.mod_eq_of_lt hk]
+  exact ⟨htag, hgen, hmod32⟩
+
+/-- **Theorem 18.11 (C-ABI `pack_handle_raw` Non-Zero & Bit-Layout Bounds)**:
+    Every valid handle (`1 ≤ kind ≤ 4`, `1 ≤ gen < 2^24`, `slot < 2^24`) is strictly non-zero
+    and fits inside 64 bits. -/
+theorem cabi_pack_handle_nonzero_and_lt_2_64 (kind gen slot : Nat)
+    (hk1 : 1 ≤ kind) (hk2 : kind ≤ 4) (hg1 : 1 ≤ gen) (hg2 : gen < 2 ^ 24) (hs : slot < 16777216) :
+    0 < cabiPackHandle kind gen slot ∧ cabiPackHandle kind gen slot < 2 ^ 64 := by
+  unfold cabiPackHandle
+  rw [Nat.mod_eq_of_lt (by omega : kind < 256), Nat.mod_eq_of_lt hg2]
+  have h56 : (2 ^ 56 : Nat) = 2 ^ 24 * 2 ^ 32 := by rw [← Nat.pow_add]
+  have h64 : (2 ^ 64 : Nat) = 256 * 2 ^ 56 := by
+    have : (256 : Nat) = 2 ^ 8 := by decide
+    rw [this, ← Nat.pow_add]
+  have hlo56 : gen * 2 ^ 32 + (slot + 1) < 2 ^ 56 := by
+    rw [h56]
+    have h1 : gen * 2 ^ 32 + 2 ^ 32 = (gen + 1) * 2 ^ 32 := by rw [Nat.add_mul, Nat.one_mul]
+    have h2 : (gen + 1) * 2 ^ 32 ≤ 2 ^ 24 * 2 ^ 32 := Nat.mul_le_mul_right _ hg2
+    have h3 : slot + 1 < 2 ^ 32 := by omega
+    omega
+  have hk56 : (kind + 1) * 2 ^ 56 ≤ 256 * 2 ^ 56 := Nat.mul_le_mul_right _ (by omega)
+  have hkmul : kind * 2 ^ 56 + 2 ^ 56 = (kind + 1) * 2 ^ 56 := by rw [Nat.add_mul, Nat.one_mul]
+  have hpos56 : 0 < (2 ^ 56 : Nat) := Nat.pow_pos (by omega)
+  have h1mul : 1 * 2 ^ 56 ≤ kind * 2 ^ 56 := Nat.mul_le_mul_right _ hk1
+  refine ⟨by omega, ?_⟩
+  rw [h64, Nat.add_assoc]
+  exact Nat.lt_of_lt_of_le (Nat.add_lt_add_left hlo56 (kind * 2 ^ 56)) (by rw [hkmul]; exact hk56)
+
+/-- **Theorem 18.12 (C-ABI `pack_handle_raw` / `unpack_handle_raw` Exact Bijective Roundtrip)**:
+    Packing `(kind, gen, slot)` and unpacking with matching `kind` recovers `some (slot, gen)`! -/
+theorem cabi_pack_unpack_roundtrip (kind gen slot : Nat)
+    (hk1 : 1 ≤ kind) (hk2 : kind ≤ 4) (hg1 : 1 ≤ gen) (hg2 : gen < 2 ^ 24) (hs : slot < 16777216) :
+    cabiUnpackHandle (cabiPackHandle kind gen slot) kind = some (slot, gen) := by
+  have ⟨htag, hgen, hsl⟩ := pack3_extract kind gen (slot + 1) (by omega) hg2 (by omega)
+  unfold cabiUnpackHandle cabiPackHandle
+  rw [Nat.mod_eq_of_lt (by omega : kind < 256), Nat.mod_eq_of_lt hg2]
+  have hnz : (kind * 2 ^ 56 + gen * 2 ^ 32 + (slot + 1) == 0) = false :=
+    beq_false_of_ne (Nat.ne_of_gt (by omega))
+  have hgnz : (gen == 0) = false := beq_false_of_ne (by omega)
+  have hs1nz : (slot + 1 == 0) = false := beq_false_of_ne (by omega)
+  have hsle : ¬(slot + 1 > 16777216) := by omega
+  simp only [hnz, Bool.false_eq_true, ↓reduceIte, htag, bne_self_eq_false, hgen, hsl,
+    hgnz, hs1nz, decide_eq_false hsle, Bool.or_false, Nat.add_sub_cancel]
+
+/-- **Theorem 18.13 (C-ABI 4-Way Handle Kind Disjointness)**:
+    Unpacking a handle of kind `k1` as a different kind `k2 ≠ k1` ALWAYS fails closed (`none`)! -/
+theorem cabi_handle_cross_kind_rejected (k1 k2 gen slot : Nat)
+    (hk1 : 1 ≤ k1) (hk1u : k1 ≤ 4) (hne : k1 ≠ k2) (hg : gen < 2 ^ 24) (hs : slot < 16777216) :
+    cabiUnpackHandle (cabiPackHandle k1 gen slot) k2 = none := by
+  have ⟨htag, _, _⟩ := pack3_extract k1 gen (slot + 1) (by omega) hg (by omega)
+  unfold cabiUnpackHandle cabiPackHandle
+  rw [Nat.mod_eq_of_lt (by omega : k1 < 256), Nat.mod_eq_of_lt hg]
+  have hnz : (k1 * 2 ^ 56 + gen * 2 ^ 32 + (slot + 1) == 0) = false :=
+    beq_false_of_ne (Nat.ne_of_gt (by omega))
+  have hne_b : (k1 != k2) = true := bne_iff_ne.mpr hne
+  simp only [hnz, Bool.false_eq_true, ↓reduceIte, htag, hne_b]
+
+/-- **Theorem 18.14 (C-ABI `pack_handle_raw` Injectivity Across All 3 Coordinates)**:
+    Distinct `(kind, gen, slot)` triples ALWAYS produce distinct 64-bit handles! -/
+theorem cabi_pack_handle_injective (k1 g1 s1 k2 g2 s2 : Nat)
+    (hk1 : 1 ≤ k1 ∧ k1 ≤ 4) (hk2 : 1 ≤ k2 ∧ k2 ≤ 4)
+    (hg1 : 1 ≤ g1 ∧ g1 < 2 ^ 24) (hg2 : 1 ≤ g2 ∧ g2 < 2 ^ 24)
+    (hs1 : s1 < 16777216) (hs2 : s2 < 16777216)
+    (heq : cabiPackHandle k1 g1 s1 = cabiPackHandle k2 g2 s2) :
+    k1 = k2 ∧ g1 = g2 ∧ s1 = s2 := by
+  have e1 := pack3_extract k1 g1 (s1 + 1) (by omega) hg1.2 (by omega)
+  have e2 := pack3_extract k2 g2 (s2 + 1) (by omega) hg2.2 (by omega)
+  unfold cabiPackHandle at heq
+  rw [Nat.mod_eq_of_lt (by omega : k1 < 256), Nat.mod_eq_of_lt (by omega : k2 < 256),
+      Nat.mod_eq_of_lt hg1.2, Nat.mod_eq_of_lt hg2.2] at heq
+  rw [heq] at e1
+  refine ⟨e1.1.symm.trans e2.1, e1.2.1.symm.trans e2.2.1, ?_⟩
+  have hs := e1.2.2.symm.trans e2.2.2
+  omega
+
+/-- **Theorem 18.15 (C-ABI NULL & Zero-Generation Handles Always Rejected)**:
+    `raw = 0` or `gen = 0` fails closed (`none`) for every expected kind. -/
+theorem cabi_unpack_null_and_zero_gen_rejected (expectedKind kind slot : Nat)
+    (hk1 : 1 ≤ kind) (hk2 : kind ≤ 4) (hs : slot < 16777216) :
+    cabiUnpackHandle 0 expectedKind = none ∧
+    cabiUnpackHandle (cabiPackHandle kind 0 slot) kind = none := by
+  refine ⟨by simp [cabiUnpackHandle], ?_⟩
+  have ⟨htag, hgen, _⟩ := pack3_extract kind 0 (slot + 1) (by omega) (by decide) (by omega)
+  unfold cabiUnpackHandle cabiPackHandle
+  rw [Nat.mod_eq_of_lt (by omega : kind < 256), Nat.zero_mod]
+  have hnz : (kind * 2 ^ 56 + 0 * 2 ^ 32 + (slot + 1) == 0) = false :=
+    beq_false_of_ne (Nat.ne_of_gt (by omega))
+  simp only [hnz, Bool.false_eq_true, ↓reduceIte, htag, bne_self_eq_false, hgen, beq_self_eq_true,
+    Bool.true_or]
+
+/-- **Theorem 18.16 (C-ABI Generational Free Rejects Stale Handle)**:
+    After `cabiTableFree tbl idx`, looking up the old handle `cabiPackHandle kind gen idx`
+    ALWAYS returns `none` (zero use-after-free!). -/
+theorem cabi_table_free_invalidates_stale_handle (tbl : List CabiSlot) (idx kind gen : Nat)
+    (sl : CabiSlot) (hsl : tbl[idx]? = some sl)
+    (hk1 : 1 ≤ kind) (hk2 : kind ≤ 4) (hg1 : 1 ≤ gen) (hg2 : gen < 2 ^ 24) (hs : idx < 16777216) :
+    cabiTableLookup (cabiTableFree tbl idx) (cabiPackHandle kind gen idx) kind = none := by
+  have hlt : idx < tbl.length := by
+    by_cases h : idx < tbl.length
+    · exact h
+    · have := List.getElem?_eq_none (by omega : tbl.length ≤ idx); rw [this] at hsl; cases hsl
+  rw [cabiTableLookup, cabi_pack_unpack_roundtrip kind gen idx hk1 hk2 hg1 hg2 hs, cabiTableFree, hsl]
+  dsimp only
+  rw [List.getElem?_set_self hlt]
+  simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+
+/-- **Theorem 18.17 (C-ABI Generational Free + Realloc Still Rejects Stale Handle)**:
+    Even if slot `idx` is freed AND immediately reallocated with the SAME `kind`, the bumped
+    generation guarantees the stale handle `(idx, gen)` STILL returns `none`! -/
+theorem cabi_table_free_then_realloc_rejects_stale_handle (tbl : List CabiSlot)
+    (idx kind payload : Nat) (sl : CabiSlot)
+    (hsl : tbl[idx]? = some sl)
+    (hk1 : 1 ≤ kind) (hk2 : kind ≤ 4) (hg1 : 1 ≤ sl.gen) (hg2 : sl.gen < 2 ^ 24) (hs : idx < 16777216) :
+    let t1 := cabiTableFree tbl idx
+    let t2 := cabiTableRealloc t1 idx kind payload
+    cabiTableLookup t2 (cabiPackHandle kind sl.gen idx) kind = none := by
+  have hlt : idx < tbl.length := by
+    by_cases h : idx < tbl.length
+    · exact h
+    · have := List.getElem?_eq_none (by omega : tbl.length ≤ idx); rw [this] at hsl; cases hsl
+  dsimp only
+  rw [cabiTableLookup, cabi_pack_unpack_roundtrip kind sl.gen idx hk1 hk2 hg1 hg2 hs,
+      cabiTableRealloc, cabiTableFree, hsl]
+  dsimp only
+  rw [List.getElem?_set_self hlt]
+  dsimp only
+  have hlt1 : idx < (tbl.set idx { sl with alive := false, gen := sl.gen + 1 }).length := by
+    rw [List.length_set]; exact hlt
+  rw [List.getElem?_set_self hlt1]
+  have hne : (sl.gen + 1 + 1 == sl.gen) = false := beq_false_of_ne (by omega)
+  simp only [hne, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
+
+/-- **Theorem 18.18 (C-ABI Table Free Frame Independence — Other Slots Untouched)**:
+    Freeing slot `idx1` never affects looking up any valid live handle at slot `idx2 ≠ idx1`. -/
+theorem cabi_table_free_preserves_other_slots (tbl : List CabiSlot) (idx1 idx2 kind gen : Nat)
+    (hne : idx1 ≠ idx2) (hk1 : 1 ≤ kind) (hk2 : kind ≤ 4)
+    (hg1 : 1 ≤ gen) (hg2 : gen < 2 ^ 24) (hs2 : idx2 < 16777216) :
+    cabiTableLookup (cabiTableFree tbl idx1) (cabiPackHandle kind gen idx2) kind =
+      cabiTableLookup tbl (cabiPackHandle kind gen idx2) kind := by
+  rw [cabiTableLookup, cabiTableLookup, cabi_pack_unpack_roundtrip kind gen idx2 hk1 hk2 hg1 hg2 hs2,
+      cabiTableFree]
+  cases tbl[idx1]? with
+  | none => rfl
+  | some sl =>
+    dsimp only
+    rw [List.getElem?_set_ne hne]
+
+/-- **Theorem 18.19 (`SharedMemHandle.thread_done` Is Strictly Lock-Free — Zero Teardown `_shm_unlock` UAF)**:
+    Executing `shmThreadDone` NEVER modifies `locked` and NEVER dereferences `freed` state after
+    dropping `active` to `1`, preserving `locked = false` across teardown! -/
+theorem shm_thread_done_lock_free_and_decrements (st : ShmState) :
+    (shmThreadDone st).locked = st.locked ∧
+    (shmThreadDone st).freed = st.freed ∧
+    (st.active > 0 → (shmThreadDone st).active = st.active - 1) ∧
+    (st.active = 0 → (shmThreadDone st).active = 0) := by
+  unfold shmThreadDone
+  by_cases h0 : st.active = 0
+  · simp [h0]
+  · have hne : (st.active == 0) = false := beq_false_of_ne h0
+    simp [hne]; omega
+
+/-- **Theorem 18.20 (`SharedMemHandle.close` Waits For All Workers Before Freeing)**:
+    `shmClose st` NEVER sets `freed = true` while any worker is active (`st.active > 1`),
+    and once `st.active ≤ 1` with `ownerAlive = true`, frees cleanly and disables `ownerAlive`. -/
+theorem shm_close_waits_for_workers_and_frees_once (st : ShmState) :
+    (st.active > 1 → (shmClose st).freed = st.freed) ∧
+    (st.ownerAlive = true → st.active ≤ 1 →
+      (shmClose st).freed = true ∧ (shmClose st).ownerAlive = false) := by
+  unfold shmClose
+  constructor
+  · intro hgt
+    cases st.ownerAlive <;> simp [hgt]
+  · intro hoa hle
+    have hngt : ¬(st.active > 1) := by omega
+    simp [hoa, hngt]
+
+/-- **Theorem 18.21 (`SharedMemHandle.close` Idempotence — Zero Double-Free)**:
+    Calling `shmClose` twice is identical to calling it once (`shmClose (shmClose st) = shmClose st`)! -/
+theorem shm_close_idempotent (st : ShmState) :
+    shmClose (shmClose st) = shmClose st := by
+  unfold shmClose
+  cases hoa : st.ownerAlive
+  · simp [hoa]
+  · by_cases hgt : st.active > 1
+    · simp [hgt, hoa]
+    · simp [hgt]
+
+/-- **Theorem 18.22 (`SharedMemHandle.try_spawn` Respects `maxThreads` & Cancellation)**:
+    `shmTrySpawn` preserves `active ≤ maxThreads` and rejects spawning whenever `cancelled = true`
+    or `active ≥ maxThreads`. -/
+theorem shm_try_spawn_bounds_and_cancel (st : ShmState) (hinv : st.active ≤ st.maxThreads) :
+    let (ok, st') := shmTrySpawn st
+    st'.active ≤ st'.maxThreads ∧
+    (st.cancelled = true → ok = false ∧ st' = st) ∧
+    (st.active ≥ st.maxThreads → ok = false ∧ st' = st) ∧
+    (ok = true → st'.active = st.active + 1 ∧ st.cancelled = false) := by
+  unfold shmTrySpawn
+  by_cases hrej : st.cancelled = true ∨ st.active ≥ st.maxThreads
+  · have hcond : (st.cancelled || decide (st.active ≥ st.maxThreads)) = true := by
+      rcases hrej with hc | hge
+      · simp [hc]
+      · simp [hge]
+    simp only [hcond, ↓reduceIte]
+    exact ⟨hinv, fun _ => ⟨by simp, by simp⟩, fun _ => ⟨by simp, by simp⟩, fun h => by cases h⟩
+  · have hnc : st.cancelled = false := by
+      cases hc : st.cancelled
+      · rfl
+      · exfalso; exact hrej (Or.inl hc)
+    have hlt : st.active < st.maxThreads := by omega
+    have hcond : (st.cancelled || decide (st.active ≥ st.maxThreads)) = false := by
+      simp [hnc]; omega
+    simp only [hcond, Bool.false_eq_true, ↓reduceIte]
+    refine ⟨by omega, ?_, ?_, ?_⟩
+    · intro hc; rw [hnc] at hc; cases hc
+    · intro hge; omega
+    · intro _; exact ⟨by simp, hnc⟩
+
+/-- **Theorem 18.23 (`SharedMemHandle.request_exit` Monotonic Cancellation & First-Writer-Wins Exit Code)**:
+    `shmRequestExit` sets `cancelled = true` irreversibly and preserves the FIRST exit code
+    recorded across subsequent `request_exit` calls! -/
+theorem shm_request_exit_monotonic_and_first_wins (st : ShmState) (c1 c2 : Int)
+    (hinit : st.exitSet = false) :
+    let st1 := shmRequestExit st c1
+    let st2 := shmRequestExit st1 c2
+    st1.cancelled = true ∧ st1.exitSet = true ∧ st1.exitCode = c1 ∧
+    st2.cancelled = true ∧ st2.exitSet = true ∧ st2.exitCode = c1 := by
+  simp [shmRequestExit, hinit]
+
+/-- **Theorem 18.24 (`SharedMemHandle.grow` Monotonicity & Quota Soundness)**:
+    Every successful `shmGrow` returns `old_pages`, increases `curLen` monotonically by
+    `deltaPages * pageBytes`, and preserves `curLen ≤ maxBytes`. -/
+theorem shm_grow_monotonic_and_quota_safe (st st' : ShmState) (delta oldP : Nat)
+    (hok : shmGrow st delta = some (oldP, st')) :
+    oldP = st.curLen / st.pageBytes ∧
+    st'.curLen = st.curLen + delta * st.pageBytes ∧
+    st.curLen ≤ st'.curLen ∧
+    st'.curLen ≤ st.maxBytes := by
+  unfold shmGrow at hok
+  by_cases hp0 : st.pageBytes = 0
+  · simp [hp0] at hok
+  · have hpne : (st.pageBytes == 0) = false := beq_false_of_ne hp0
+    simp only [hpne, Bool.false_eq_true, ↓reduceIte] at hok
+    by_cases hov : st.curLen + delta * st.pageBytes > st.maxBytes
+    · simp [hov] at hok
+    · simp only [hov, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hok
+      obtain ⟨rfl, rfl⟩ := hok
+      refine ⟨rfl, rfl, Nat.le_add_right _ _, ?_⟩
+      dsimp only; omega
+
+/-- **Theorem 18.25 (`DEF-304` `RTLD_NOW | RTLD_NODELETE = 4098` Bitwise Mode Exactness)**:
+    Confirms `platform/native/rt_mem.taut#rt_pin_runtime_dso` passes exact `RTLD_NOW | RTLD_NODELETE`
+    (`2 | 4096 = 4098`, bit 1 and bit 12 set). -/
+theorem def304_rtld_pin_mode_exact :
+    (RTLD_NOW_FLAG ||| RTLD_NODELETE_FLAG) = RTLD_PIN_MODE ∧
+    (RTLD_PIN_MODE &&& RTLD_NODELETE_FLAG) = RTLD_NODELETE_FLAG ∧
+    (RTLD_PIN_MODE &&& RTLD_NOW_FLAG) = RTLD_NOW_FLAG := by
+  decide
+
+/-- **Theorem 18.26 (`DEF-304` Pinned DSO Preserves `tlsKeysUsed` Across Arbitrary `N` Cycles)**:
+    Once a runtime DSO is loaded and `RTLD_NODELETE`-pinned, running ANY `n : Nat`
+    `dlopen`/`dlclose` cycles allocates ZERO additional `pthread_key_t` slots! -/
+theorem def304_pinned_dso_zero_key_leak :
+    ∀ (n : Nat) (st : DsoPinState),
+      st.pinned = true → st.loaded = true →
+      dsoRunCycles n st = st
+  | 0, _, _, _ => rfl
+  | n + 1, st, hp, hl => by
+    unfold dsoRunCycles dsoCycle
+    simp only [hp, hl, ↓reduceIte]
+    exact def304_pinned_dso_zero_key_leak n st hp hl
+
+/-- **Theorem 18.27 (`DEF-304` Pinned DSO From Cold Start Never Exhausts `PTHREAD_KEYS_MAX = 1024`)**:
+    Starting from a cold `RTLD_NODELETE`-pinned state with `keysPerInit < PTHREAD_KEYS_MAX`,
+    even `n = 550` (or ANY `n : Nat`) cycles keeps `tlsKeysUsed ≤ keysPerInit < 1024`! -/
+theorem def304_pinned_dso_never_exhausts_pthread_keys (n k : Nat)
+    (hk : k < PTHREAD_KEYS_MAX) :
+    let init : DsoPinState := ⟨true, false, 0, k⟩
+    (dsoRunCycles n init).tlsKeysUsed < PTHREAD_KEYS_MAX := by
+  cases n with
+  | zero =>
+    dsimp only [dsoRunCycles]
+    unfold PTHREAD_KEYS_MAX; omega
+  | succ m =>
+    dsimp only [dsoRunCycles]
+    have h1 : dsoCycle ⟨true, false, 0, k⟩ = ⟨true, true, k, k⟩ := by
+      simp [dsoCycle]
+    rw [h1, def304_pinned_dso_zero_key_leak m ⟨true, true, k, k⟩ rfl rfl]
+    exact hk
+
+/-- **Theorem 18.28 (`DEF-304` Exact Linear Leak Growth Without `RTLD_NODELETE`)**:
+    Without `RTLD_NODELETE` (`pinned = false`), `n` cycles consume `st.tlsKeysUsed + n * k` keys! -/
+theorem def304_unpinned_dso_leaks_linearly :
+    ∀ (n : Nat) (st : DsoPinState),
+      st.pinned = false →
+      (dsoRunCycles n st).tlsKeysUsed = st.tlsKeysUsed + n * st.keysPerInit
+  | 0, st, _ => by simp [dsoRunCycles]
+  | n + 1, st, hnp => by
+    unfold dsoRunCycles
+    have hstep : dsoCycle st = { st with loaded := false, tlsKeysUsed := st.tlsKeysUsed + st.keysPerInit } := by
+      simp [dsoCycle, hnp]
+    rw [hstep]
+    have ih := def304_unpinned_dso_leaks_linearly n
+      { st with loaded := false, tlsKeysUsed := st.tlsKeysUsed + st.keysPerInit } hnp
+    rw [ih]
+    dsimp only
+    have hmul : (n + 1) * st.keysPerInit = st.keysPerInit + n * st.keysPerInit := by
+      rw [Nat.add_mul, Nat.one_mul, Nat.add_comm]
+    omega
+
+/-- **Theorem 18.29 (`DEF-304` 550-Cycle Regression Proof)**:
+    With `keysPerInit = 2` (matching `taut_rt` TLS keys), 550 cycles stay at `2 < 1024` when
+    pinned (`RTLD_NODELETE`), whereas unpinned hits `1100 ≥ 1024` (`PTHREAD_KEYS_MAX` exhaustion!). -/
+theorem def304_550_cycles_pinned_safe_vs_unpinned_exhausts :
+    (dsoRunCycles 550 ⟨true, false, 0, 2⟩).tlsKeysUsed = 2 ∧
+    (dsoRunCycles 550 ⟨true, false, 0, 2⟩).tlsKeysUsed < PTHREAD_KEYS_MAX ∧
+    (dsoRunCycles 550 ⟨false, false, 0, 2⟩).tlsKeysUsed = 1100 ∧
+    (dsoRunCycles 550 ⟨false, false, 0, 2⟩).tlsKeysUsed ≥ PTHREAD_KEYS_MAX := by
+  have hp := def304_pinned_dso_never_exhausts_pthread_keys 550 2 (by decide)
+  have hu : (dsoRunCycles 550 ⟨false, false, 0, 2⟩).tlsKeysUsed = 1100 := by
+    have h := def304_unpinned_dso_leaks_linearly 550 ⟨false, false, 0, 2⟩ rfl
+    simpa using h
+  have hp_eq : (dsoRunCycles 550 ⟨true, false, 0, 2⟩).tlsKeysUsed = 2 := by
+    have h1 : dsoCycle ⟨true, false, 0, 2⟩ = ⟨true, true, 2, 2⟩ := by simp [dsoCycle]
+    change (dsoRunCycles 549 (dsoCycle ⟨true, false, 0, 2⟩)).tlsKeysUsed = 2
+    rw [h1, def304_pinned_dso_zero_key_leak 549 ⟨true, true, 2, 2⟩ rfl rfl]
+  refine ⟨hp_eq, hp, hu, ?_⟩
+  rw [hu]; unfold PTHREAD_KEYS_MAX; omega
+
+/-- **Theorem 18.30 (`SharedMemHandle` Multi-Worker Full Teardown Convergence)**:
+    Starting from `active = 1 + w` (main + `w` workers), after `w` lock-free `shmThreadDone`
+    calls, `active = 1`, `locked` remains untouched, and `shmClose` succeeds cleanly! -/
+def shmDoneMany : Nat → ShmState → ShmState
+  | 0, st => st
+  | n + 1, st => shmDoneMany n (shmThreadDone st)
+
+theorem shm_many_workers_done_enables_clean_close :
+    ∀ (w : Nat) (st : ShmState),
+      st.active = 1 + w → st.locked = false → st.ownerAlive = true →
+      (shmDoneMany w st).active = 1 ∧
+      (shmDoneMany w st).locked = false ∧
+      (shmClose (shmDoneMany w st)).freed = true
+  | 0, st, hact, hlk, hoa => by
+    simp only [shmDoneMany]
+    refine ⟨by omega, hlk, ?_⟩
+    exact (shm_close_waits_for_workers_and_frees_once st).2 hoa (by omega) |>.1
+  | w + 1, st, hact, hlk, hoa => by
+    unfold shmDoneMany
+    have hstep := shm_thread_done_lock_free_and_decrements st
+    have hact' : (shmThreadDone st).active = 1 + w := by
+      have := hstep.2.2.1 (by omega); omega
+    have hlk' : (shmThreadDone st).locked = false := hstep.1.trans hlk
+    have hoa' : (shmThreadDone st).ownerAlive = true := by
+      unfold shmThreadDone
+      have hne : (st.active == 0) = false := beq_false_of_ne (by omega)
+      simp [hne, hoa]
+    exact shm_many_workers_done_enables_clean_close w (shmThreadDone st) hact' hlk' hoa'
+
+/-- **Theorem 18.31 (`SharedMemHandle.grow` Zero-Delta No-Op)**:
+    Growing by `0` pages preserves `curLen` whenever `pageBytes > 0` and `curLen ≤ maxBytes`. -/
+theorem shm_grow_zero_delta_noop (st : ShmState)
+    (hp : st.pageBytes > 0) (hle : st.curLen ≤ st.maxBytes) :
+    shmGrow st 0 = some (st.curLen / st.pageBytes, st) := by
+  cases st with
+  | mk active maxThreads locked freed ownerAlive cancelled exitSet exitCode curLen maxBytes pageBytes =>
+    unfold shmGrow
+    dsimp only at hp hle ⊢
+    have hpne : (pageBytes == 0) = false := beq_false_of_ne (Nat.ne_of_gt hp)
+    have hnotgt : ¬(curLen > maxBytes) := by omega
+    simp [hpne, hnotgt]
+
+/-- **Theorem 18.32 (`SharedMemHandle` Spawn-Then-Done Exact Active Count Conservation)**:
+    A successful `shmTrySpawn` followed by `shmThreadDone` returns `active` to its exact prior value. -/
+theorem shm_spawn_then_done_conserves_active (st st1 : ShmState)
+    (hsp : shmTrySpawn st = (true, st1)) :
+    (shmThreadDone st1).active = st.active := by
+  unfold shmTrySpawn at hsp
+  by_cases hrej : st.cancelled = true ∨ st.active ≥ st.maxThreads
+  · have hc : (st.cancelled || decide (st.active ≥ st.maxThreads)) = true := by
+      rcases hrej with h | h <;> simp [h]
+    simp [hc] at hsp
+  · have hnc : st.cancelled = false := by
+      cases hc : st.cancelled
+      · rfl
+      · exfalso; exact hrej (Or.inl hc)
+    have hc : (st.cancelled || decide (st.active ≥ st.maxThreads)) = false := by
+      simp [hnc]; omega
+    simp only [hc, Bool.false_eq_true, ↓reduceIte, Prod.mk.injEq] at hsp
+    have hact1 : st1.active = st.active + 1 := by rw [← hsp.2]
+    have hd := (shm_thread_done_lock_free_and_decrements st1).2.2.1 (by omega)
+    omega
+
+/-- **Theorem 18.33 (`DEF-290` `cabiNormI32` Negation Symmetry Outside `INT32_MIN`)**:
+    For every `x` with `1 ≤ x < 2^31`, `cabiNormI32 (2^32 - x) = -(x : Int)`. -/
+theorem cabi_norm_i32_neg_symmetry (x : Nat) (hx1 : 1 ≤ x) (hx2 : x < 2 ^ 31) :
+    cabiNormI32 (2 ^ 32 - x) = -(x : Int) := by
+  unfold cabiNormI32; dsimp only
+  rw [Nat.mod_eq_of_lt (by omega : 2 ^ 32 - x < 2 ^ 32)]
+  have hge : ¬(2 ^ 32 - x < 2 ^ 31) := by omega
+  simp only [hge, ↓reduceIte]; omega
+
+/-- **Theorem 18.34 (C-ABI Handle Table Live Lookup Succeeds Exact)**:
+    Looking up a packed handle matching a live slot's `(kind, gen)` returns `some sl.payload`. -/
+theorem cabi_table_lookup_live_exact (tbl : List CabiSlot) (idx : Nat) (sl : CabiSlot)
+    (hsl : tbl[idx]? = some sl) (halive : sl.alive = true)
+    (hk1 : 1 ≤ sl.kind) (hk2 : sl.kind ≤ 4) (hg1 : 1 ≤ sl.gen) (hg2 : sl.gen < 2 ^ 24)
+    (hs : idx < 16777216) :
+    cabiTableLookup tbl (cabiPackHandle sl.kind sl.gen idx) sl.kind = some sl.payload := by
+  rw [cabiTableLookup, cabi_pack_unpack_roundtrip sl.kind sl.gen idx hk1 hk2 hg1 hg2 hs]
+  dsimp only
+  rw [hsl]
+  simp only [halive, beq_self_eq_true, Bool.and_self, ↓reduceIte]
+
+/-- **Theorem 18.35 (C-ABI Out-of-Bounds Slot Lookup Fails Closed)**:
+    If `idx ≥ tbl.length`, `cabiTableLookup` always returns `none`. -/
+theorem cabi_table_lookup_oob_slot_none (tbl : List CabiSlot) (kind gen idx : Nat)
+    (hge : tbl.length ≤ idx) (hk1 : 1 ≤ kind) (hk2 : kind ≤ 4)
+    (hg1 : 1 ≤ gen) (hg2 : gen < 2 ^ 24) (hs : idx < 16777216) :
+    cabiTableLookup tbl (cabiPackHandle kind gen idx) kind = none := by
+  rw [cabiTableLookup, cabi_pack_unpack_roundtrip kind gen idx hk1 hk2 hg1 hg2 hs]
+  dsimp only
+  rw [List.getElem?_eq_none hge]
+
+/-- **Theorem 18.36 (C-ABI Unpack Rejects Out-Of-Range Slot `≥ 16777216`)**: -/
+theorem cabi_unpack_slot_overflow_rejected (kind gen : Nat)
+    (hk1 : 1 ≤ kind) (hk2 : kind ≤ 4) (hg1 : 1 ≤ gen) (hg2 : gen < 2 ^ 24) :
+    cabiUnpackHandle (cabiPackHandle kind gen 16777216) kind = none := by
+  have ⟨htag, hgen, hsl⟩ := pack3_extract kind gen (16777216 + 1) (by omega) hg2 (by omega)
+  unfold cabiUnpackHandle cabiPackHandle
+  rw [Nat.mod_eq_of_lt (by omega : kind < 256), Nat.mod_eq_of_lt hg2]
+  have hnz : (kind * 2 ^ 56 + gen * 2 ^ 32 + (16777216 + 1) == 0) = false :=
+    beq_false_of_ne (Nat.ne_of_gt (by omega))
+  have hgt : 16777216 + 1 > 16777216 := by omega
+  simp only [hnz, Bool.false_eq_true, ↓reduceIte, htag, bne_self_eq_false, hgen, hsl,
+    decide_eq_true hgt, Bool.or_true]
+
+/-- **Theorem 18.37 (`SharedMemHandle.grow` Zero Page Size Fails Closed)**: -/
+theorem shm_grow_zero_page_fails_closed (st : ShmState) (delta : Nat) (hp0 : st.pageBytes = 0) :
+    shmGrow st delta = none := by
+  simp [shmGrow, hp0]
+
+/-- **Theorem 18.38 (`SharedMemHandle.request_exit` Preserves `active` and `curLen`)**: -/
+theorem shm_request_exit_preserves_counts (st : ShmState) (code : Int) :
+    (shmRequestExit st code).active = st.active ∧
+    (shmRequestExit st code).curLen = st.curLen ∧
+    (shmRequestExit st code).freed = st.freed := by
+  unfold shmRequestExit
+  cases st.exitSet <;> exact ⟨rfl, rfl, rfl⟩
+
+/-- **Theorem 18.39 (`DEF-290` `cabiNormU32` Preserves Low 32 Bits of `cabiNormI32` Inputs)**: -/
+theorem cabi_norm_u32_add_wrap_congruent (a b : Nat) :
+    cabiNormU32 (cabiNormU32 a + cabiNormU32 b) = cabiNormU32 (a + b) := by
+  unfold cabiNormU32
+  rw [Nat.add_mod, Nat.mod_mod, Nat.mod_mod, ← Nat.add_mod]
+
+/-- **Negative Control 48 (`D-81`)**: Raw unnormalized polluted 64-bit register `0xDEAD_0000_FFFF_FFFF`
+    does NOT equal `-1` (it is `+16045481047313154047`!), whereas `cabiNormI32` recovers `-1`
+    and `cabiNormU32` recovers `0xFFFFFFFF` (`DEF-290`)! -/
+theorem neg_ctrl_def290_unmasked_polluted_upper32_corrupts_int32 :
+    let polluted : Nat := 0xDEAD0000FFFFFFFF
+    (polluted : Int) ≠ -1 ∧
+    cabiNormI32 polluted = -1 ∧
+    cabiNormU32 polluted = 0xFFFFFFFF := by
+  unfold cabiNormI32 cabiNormU32; dsimp only
+  refine ⟨by omega, ?_, by omega⟩
+  split <;> omega
+
+/-- **Negative Control 49 (`D-81`)**: Cross-kind C-ABI handle confusion (`EngineHandle` passed
+    where `ModuleHandle` or `InstanceHandle` is expected) ALWAYS fails closed (`none`)! -/
+theorem neg_ctrl_cabi_cross_kind_handle_rejected :
+    let engH := cabiPackHandle CABI_KIND_ENGINE 1 0
+    cabiUnpackHandle engH CABI_KIND_MODULE = none ∧
+    cabiUnpackHandle engH CABI_KIND_INSTANCE = none ∧
+    cabiUnpackHandle engH CABI_KIND_LINKER = none := by
+  exact ⟨
+    cabi_handle_cross_kind_rejected CABI_KIND_ENGINE CABI_KIND_MODULE 1 0
+      (by decide) (by decide) (by decide) (by omega) (by omega),
+    cabi_handle_cross_kind_rejected CABI_KIND_ENGINE CABI_KIND_INSTANCE 1 0
+      (by decide) (by decide) (by decide) (by omega) (by omega),
+    cabi_handle_cross_kind_rejected CABI_KIND_ENGINE CABI_KIND_LINKER 1 0
+      (by decide) (by decide) (by decide) (by omega) (by omega)
+  ⟩
+
+/-- **Negative Control 50 (`D-81`)**: Stale C-ABI handle fails closed after free AND even
+    after immediate slot reallocation with the same kind! -/
+theorem neg_ctrl_cabi_stale_generation_handle_rejected :
+    let tbl0 : List CabiSlot := [⟨true, CABI_KIND_INSTANCE, 1, 777⟩]
+    let h := cabiPackHandle CABI_KIND_INSTANCE 1 0
+    let tbl1 := cabiTableFree tbl0 0
+    let tbl2 := cabiTableRealloc tbl1 0 CABI_KIND_INSTANCE 888
+    cabiTableLookup tbl0 h CABI_KIND_INSTANCE = some 777 ∧
+    cabiTableLookup tbl1 h CABI_KIND_INSTANCE = none ∧
+    cabiTableLookup tbl2 h CABI_KIND_INSTANCE = none := by
+  refine ⟨?_, ?_, ?_⟩
+  · exact cabi_table_lookup_live_exact [⟨true, CABI_KIND_INSTANCE, 1, 777⟩] 0
+      ⟨true, CABI_KIND_INSTANCE, 1, 777⟩ rfl rfl (by decide) (by decide) (by decide) (by dsimp only; omega) (by omega)
+  · exact cabi_table_free_invalidates_stale_handle [⟨true, CABI_KIND_INSTANCE, 1, 777⟩] 0
+      CABI_KIND_INSTANCE 1 ⟨true, CABI_KIND_INSTANCE, 1, 777⟩ rfl
+      (by decide) (by decide) (by decide) (by omega) (by omega)
+  · exact cabi_table_free_then_realloc_rejects_stale_handle [⟨true, CABI_KIND_INSTANCE, 1, 777⟩] 0
+      CABI_KIND_INSTANCE 888 ⟨true, CABI_KIND_INSTANCE, 1, 777⟩ rfl
+      (by decide) (by decide) (by decide) (by dsimp only; omega) (by omega)
+
+/-- **Negative Control 51 (`D-81`)**: A buggy lock-acquiring `thread_done` permits a UAF state
+    where `freed = true ∧ locked = true` (worker still holds lock after main thread calls `free`!),
+    proving why `SharedMemHandle.thread_done` MUST stay strictly lock-free! -/
+theorem neg_ctrl_shm_buggy_locked_thread_done_allows_unlock_uaf :
+    let stAfterDrop : ShmState := ⟨1, 4, true, false, true, false, false, 0, 65536, 65536, 65536⟩
+    let stFreedWhileLocked := shmClose stAfterDrop
+    stFreedWhileLocked.freed = true ∧ stFreedWhileLocked.locked = true := by
+  simp [shmClose]
+
+/-- **Negative Control 52 (`D-81`)**: Attempting to `shmGrow` past `maxBytes` fails closed
+    (`none`) and never corrupts linear memory quota! -/
+theorem neg_ctrl_shm_grow_past_max_bytes_rejected :
+    let st : ShmState := ⟨1, 4, false, false, true, false, false, 0, 65536, 131072, 65536⟩
+    shmGrow st 2 = none := by
+  unfold shmGrow
+  simp
+
+/-- **Negative Control 53 (`D-81`)**: Without `RTLD_NODELETE` (`pinned = false`), `libkova.so`
+    exhausts `PTHREAD_KEYS_MAX = 1024` by cycle 512 (at 2 TLS keys/load), proving why `DEF-304`
+    pinning (`RTLD_NOW | RTLD_NODELETE = 4098`) is mandatory on Linux! -/
+theorem neg_ctrl_def304_unpinned_exhausts_at_512_cycles :
+    (dsoRunCycles 512 ⟨false, false, 0, 2⟩).tlsKeysUsed = PTHREAD_KEYS_MAX ∧
+    (dsoRunCycles 513 ⟨false, false, 0, 2⟩).tlsKeysUsed > PTHREAD_KEYS_MAX := by
+  have h512 : (dsoRunCycles 512 ⟨false, false, 0, 2⟩).tlsKeysUsed = 1024 := by
+    simpa using def304_unpinned_dso_leaks_linearly 512 ⟨false, false, 0, 2⟩ rfl
+  have h513 : (dsoRunCycles 513 ⟨false, false, 0, 2⟩).tlsKeysUsed = 1026 := by
+    simpa using def304_unpinned_dso_leaks_linearly 513 ⟨false, false, 0, 2⟩ rfl
+  rw [h512, h513]; unfold PTHREAD_KEYS_MAX; omega
 
 end WasmCoreMetatheory

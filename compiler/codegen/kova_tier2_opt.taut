@@ -13,17 +13,254 @@
 import std.collections
 import taut_kit.kova_sdk as ksdk
 import wasmvm.core.module.{
-    Instr,
+    ValidatedModule, Instr,
     OP_UNREACHABLE, OP_NOP, OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE, OP_END, OP_TRY_TABLE, OP_THROW, OP_THROW_REF,
     OP_BR, OP_BR_IF, OP_BR_TABLE, OP_RETURN,
     OP_CALL, OP_CALL_INDIRECT, OP_RETURN_CALL, OP_RETURN_CALL_INDIRECT,
     OP_CALL_REF, OP_RETURN_CALL_REF,
     OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE, OP_GLOBAL_GET, OP_GLOBAL_SET,
+    OP_TABLE_GET, OP_TABLE_SET, OP_TABLE_SIZE, OP_TABLE_GROW, OP_TABLE_FILL, OP_TABLE_COPY, OP_TABLE_INIT,
     OP_I32_LOAD, OP_I64_STORE32, OP_MEMORY_SIZE, OP_MEMORY_GROW, OP_MEMORY_COPY, OP_MEMORY_FILL,
     OP_I32_LT_U, OP_I32_GT_U, OP_I32_LE_U, OP_I32_GE_U,
-    OP_I32_ADD, OP_I32_MUL, OP_I32_REM_U, OP_I32_AND, OP_I32_OR, OP_I32_XOR, OP_I32_SHL, OP_I32_SHR_U,
-    OP_I64_ADD, OP_I64_MUL, OP_I64_AND, OP_I64_OR, OP_I64_XOR,
+    OP_I32_ADD, OP_I32_SUB, OP_I32_MUL, OP_I32_REM_U, OP_I32_AND, OP_I32_OR, OP_I32_XOR, OP_I32_SHL, OP_I32_SHR_U,
+    OP_I64_ADD, OP_I64_SUB, OP_I64_MUL, OP_I64_AND, OP_I64_OR, OP_I64_XOR,
     OP_BASE_FB, OP_BASE_FC, OP_BASE_FD, OP_BASE_FE,
+}
+
+// =========================================================================
+// 0. Interprocedural Call-Graph Effect Summary & Budgeted Leaf Inlining
+// =========================================================================
+
+pub record K2CallGraphSummary {
+    pub may_grow_mem     List[Bool]
+    pub may_write_global List[Bool]
+}
+
+record K2LeafInlineInfo {
+    inline_leaf_ok       List[Bool] = []
+    inline_small_leaf_ok List[Bool] = []
+    leaf_has_mem         List[Bool] = []
+    leaf_has_ctx         List[Bool] = []
+    leaf_may_trap        List[Bool] = []
+}
+
+/// Computes sound module-wide transitive `may_grow_mem` and `may_write_global` flags via
+/// monotone fixed-point closure over the direct internal call graph. Imports, `call_indirect`,
+/// `call_ref`, and out-of-range callee indices fail closed (`true`).
+pub pure fn k2_analyze_call_graph(vm ValidatedModule) K2CallGraphSummary {
+    let raw = vm.raw()
+    let funcs = vm.funcs()
+    let n_imps = raw.num_imported_funcs
+    let n_defs = funcs.len()
+    let total_fns = n_imps + n_defs
+
+    var may_grow = List.filled(total_fns, false)
+    var may_gwrite = List.filled(total_fns, false)
+    var ii = 0
+    while ii < n_imps && ii < total_fns {
+        may_grow[ii] = true
+        may_gwrite[ii] = true
+        ii += 1
+    }
+
+    var edge_src List[Int] = []
+    var edge_dst List[Int] = []
+    var df = 0
+    while df < n_defs {
+        let fidx = n_imps + df
+        let code = funcs[df].body.code
+        var pc = 0
+        while pc < code.len() {
+            let op = code[pc].op
+            if op == OP_MEMORY_GROW {
+                may_grow[fidx] = true
+            } else if op == OP_GLOBAL_SET {
+                may_gwrite[fidx] = true
+            } else if op.match(OP_CALL_INDIRECT | OP_RETURN_CALL_INDIRECT | OP_CALL_REF | OP_RETURN_CALL_REF) {
+                may_grow[fidx] = true
+                may_gwrite[fidx] = true
+            } else if op == OP_CALL || op == OP_RETURN_CALL {
+                let cal = code[pc].imm_a.as(Int)
+                if cal < 0 || cal >= total_fns {
+                    may_grow[fidx] = true
+                    may_gwrite[fidx] = true
+                } else if cal != fidx {
+                    edge_src.push(fidx)
+                    edge_dst.push(cal)
+                }
+            }
+            pc += 1
+        }
+        df += 1
+    }
+
+    let max_iters = total_fns * 2 + 1
+    var iter = 0
+    var changed = true
+    while changed && iter < max_iters {
+        changed = false
+        var ei = 0
+        while ei < edge_src.len() {
+            let s = edge_src[ei]
+            let d = edge_dst[ei]
+            if may_grow[d] && !may_grow[s] {
+                may_grow[s] = true
+                changed = true
+            }
+            if may_gwrite[d] && !may_gwrite[s] {
+                may_gwrite[s] = true
+                changed = true
+            }
+            ei += 1
+        }
+        iter += 1
+    }
+    if changed {
+        var k = 0
+        while k < total_fns {
+            may_grow[k] = true
+            may_gwrite[k] = true
+            k += 1
+        }
+    }
+    K2CallGraphSummary { may_grow_mem = may_grow, may_write_global = may_gwrite }
+}
+
+/// Pure eligibility predicate for:
+///   - `in_loop_ok`: Tier-A (`<=2` callers, `<=512` ops, `<=32` locals) OR Tier-B
+///     (`<=24` callers, `<=64` ops, `<=16` locals, total `call_count * code_len <= 1024`).
+///   - `always_small_ok`: Tiny loop-free leaf (`<=24` callers, `<=32` ops, `<=8` locals,
+///     `!has_loop`, total `call_count * code_len <= 512`).
+pub pure fn k2_leaf_inline_tier(call_count Int, code_len Int, nlocals Int, has_loop Bool) (Bool, Bool) {
+    let tier_a = call_count >= 1 && call_count <= 2 && code_len <= 512 && nlocals <= 32
+    let tier_b_loop = call_count >= 1 && call_count <= 24 && code_len <= 64 && nlocals <= 16
+        && call_count * code_len <= 1024
+    let tier_b_always = !has_loop && call_count >= 1 && call_count <= 16
+        && code_len <= 28 && nlocals <= 8 && call_count * code_len <= 400
+    (tier_a || tier_b_loop, tier_b_always)
+}
+
+/// True iff every direct call in `code` is eligible for leaf inlining (zero non-inlined calls remain).
+pub pure fn k2_all_calls_inlined(code List[Instr], fidx Int, leaf K2LeafInlineInfo) Bool {
+    var loop_depth = 0
+    var blk_is_loop List[Bool] = []
+    var pc = 0
+    while pc < code.len() {
+        let op = code[pc].op
+        if op == OP_LOOP {
+            blk_is_loop.push(true)
+            loop_depth += 1
+        } else if op.match(OP_BLOCK | OP_IF | OP_TRY_TABLE) {
+            blk_is_loop.push(false)
+        } else if op == OP_END {
+            if blk_is_loop.len() > 0 {
+                let was_loop = blk_is_loop[blk_is_loop.len() - 1]
+                discard blk_is_loop.pop()
+                if was_loop && loop_depth > 0 { loop_depth -= 1 }
+            }
+        } else if op == OP_CALL {
+            let cal = code[pc].imm_a.as(Int)
+            let can_inline = cal != fidx && cal >= 0 && cal < leaf.inline_leaf_ok.len()
+                && ((loop_depth > 0 && leaf.inline_leaf_ok[cal])
+                || (cal < leaf.inline_small_leaf_ok.len() && leaf.inline_small_leaf_ok[cal]))
+            if !can_inline { return false }
+        } else if op.match(
+            OP_RETURN_CALL | OP_CALL_INDIRECT | OP_RETURN_CALL_INDIRECT | OP_CALL_REF | OP_RETURN_CALL_REF
+        ) {
+            return false
+        }
+        pc += 1
+    }
+    true
+}
+
+pure fn k2_compute_leaf_inline_flags(
+    vm ValidatedModule,
+    all_param_tys List[List[Int]],
+    all_ret_tys List[List[Int]],
+) K2LeafInlineInfo {
+    let raw = vm.raw()
+    let funcs = vm.funcs()
+    let n_imps = raw.num_imported_funcs
+    let n_defs = funcs.len()
+    let total_fns = n_imps + n_defs
+
+    var call_counts = List.filled(total_fns, 0)
+    var cf = 0
+    while cf < n_defs {
+        let fcode = funcs[cf].body.code
+        var cc = 0
+        while cc < fcode.len() {
+            if fcode[cc].op == OP_CALL || fcode[cc].op == OP_RETURN_CALL {
+                let cal = fcode[cc].imm_a.as(Int)
+                if cal >= 0 && cal < total_fns {
+                    call_counts[cal] = call_counts[cal] + 1
+                }
+            }
+            cc += 1
+        }
+        cf += 1
+    }
+    var inline_leaf_ok = List.filled(total_fns, false)
+    var inline_small_leaf_ok = List.filled(total_fns, false)
+    var leaf_has_mem = List.filled(total_fns, false)
+    var leaf_has_ctx = List.filled(total_fns, false)
+    var leaf_may_trap = List.filled(total_fns, false)
+    var lf = 0
+    while lf < n_defs {
+        let fidx_l = n_imps + lf
+        let vf_l = funcs[lf]
+        let fcode = vf_l.body.code
+        let nloc_l = all_param_tys[fidx_l].len() + vf_l.body.local_types.len()
+        let (elig_any, _) = k2_leaf_inline_tier(call_counts[fidx_l], fcode.len(), nloc_l, false)
+        if elig_any {
+            var leaf_clean = true
+            var l_mem = false
+            var l_ctx = false
+            var l_loop = false
+            for _, pt in all_param_tys[fidx_l] { if pt == ksdk.K_TY_V128 { leaf_clean = false } }
+            for _, rt in all_ret_tys[fidx_l] { if rt == ksdk.K_TY_V128 { leaf_clean = false } }
+            for _, lt in vf_l.body.local_types { if lt.kind.match(.V128) { leaf_clean = false } }
+            var lc = 0
+            while leaf_clean && lc < fcode.len() {
+                let lop = fcode[lc].op
+                if lop == OP_LOOP { l_loop = true }
+                if lop.match(
+                    OP_CALL | OP_RETURN_CALL | OP_CALL_INDIRECT | OP_RETURN_CALL_INDIRECT
+                    | OP_CALL_REF | OP_RETURN_CALL_REF | OP_GLOBAL_GET | OP_GLOBAL_SET
+                    | OP_MEMORY_GROW | OP_MEMORY_COPY | OP_MEMORY_FILL
+                    | OP_TABLE_SET | OP_TABLE_GROW | OP_TABLE_FILL | OP_TABLE_COPY | OP_TABLE_INIT
+                    | OP_TRY_TABLE | OP_THROW | OP_THROW_REF
+                ) || (lop.as(Int)) >= (OP_BASE_FD.as(Int)) {
+                    leaf_clean = false
+                    break
+                }
+                if lop >= OP_I32_LOAD && lop <= OP_I64_STORE32 {
+                    l_mem = true
+                } else if lop.match(OP_MEMORY_SIZE | OP_TABLE_GET | OP_TABLE_SIZE)
+                    || (lop.as(Int)) >= (OP_BASE_FB.as(Int)) {
+                    l_ctx = true
+                }
+                lc += 1
+            }
+            if leaf_clean {
+                let (ok_loop, ok_small) = k2_leaf_inline_tier(call_counts[fidx_l], fcode.len(), nloc_l, l_loop)
+                inline_leaf_ok[fidx_l] = ok_loop
+                inline_small_leaf_ok[fidx_l] = ok_small
+                leaf_has_mem[fidx_l] = l_mem
+                leaf_has_ctx[fidx_l] = l_ctx
+                leaf_may_trap[fidx_l] = k2_code_may_emit_trap(fcode)
+            }
+        }
+        lf += 1
+    }
+    K2LeafInlineInfo {
+        inline_leaf_ok = inline_leaf_ok,
+        inline_small_leaf_ok = inline_small_leaf_ok,
+        leaf_has_mem = leaf_has_mem,
+        leaf_has_ctx = leaf_has_ctx,
+        leaf_may_trap = leaf_may_trap,
+    }
 }
 
 // =========================================================================
@@ -80,15 +317,14 @@ pure fn k2_scan_split_elig(
     has_ctx_op Bool,
     has_mem_op Bool,
     has_wasm_call Bool,
-    inline_leaf_ok List[Bool],
-    leaf_has_mem List[Bool],
-    leaf_has_ctx List[Bool],
-) (Bool, Bool, Bool) {
+    leaf K2LeafInlineInfo,
+) (Bool, Bool, Bool, Bool) {
     if !has_loop || has_mem_grow || has_ctx_op {
-        return (false, false, false)
+        return (false, false, false, false)
     }
     var need_m0 = has_mem_op
     var need_ctx = ng > 0
+    var cal_may_trap = false
     var loop_depth = 0
     var max_loop_depth = 0
     var has_top_tested_loop = false
@@ -105,7 +341,7 @@ pure fn k2_scan_split_elig(
                 has_top_tested_loop = true
             }
         } else if op.match(OP_TRY_TABLE | OP_THROW | OP_THROW_REF) {
-            return (false, false, false)
+            return (false, false, false, false)
         } else if op == OP_BLOCK || op == OP_IF {
             blk_is_loop.push(false)
         } else if op == OP_END {
@@ -114,43 +350,49 @@ pure fn k2_scan_split_elig(
             }
         } else if op == OP_CALL {
             let cal = code[pc].imm_a.as(Int)
-            if loop_depth <= 0 || cal == fidx || cal < 0 || cal >= inline_leaf_ok.len() || !inline_leaf_ok[cal] {
-                return (false, false, false)
+            let can_inline = cal != fidx && cal >= 0 && cal < leaf.inline_leaf_ok.len()
+                && ((loop_depth > 0 && leaf.inline_leaf_ok[cal])
+                || (cal < leaf.inline_small_leaf_ok.len() && leaf.inline_small_leaf_ok[cal]))
+            if !can_inline {
+                return (false, false, false, false)
             }
-            if cal < leaf_has_mem.len() && leaf_has_mem[cal] {
+            if cal < leaf.leaf_has_mem.len() && leaf.leaf_has_mem[cal] {
                 need_m0 = true
             }
-            if cal < leaf_has_ctx.len() && leaf_has_ctx[cal] {
+            if cal < leaf.leaf_has_ctx.len() && leaf.leaf_has_ctx[cal] {
                 need_ctx = true
+            }
+            if cal < leaf.leaf_may_trap.len() && leaf.leaf_may_trap[cal] {
+                cal_may_trap = true
             }
         } else if op.match(
             OP_RETURN_CALL | OP_CALL_INDIRECT | OP_RETURN_CALL_INDIRECT | OP_CALL_REF | OP_RETURN_CALL_REF
         ) {
-            return (false, false, false)
+            return (false, false, false, false)
         }
         pc += 1
     }
     if max_loop_depth < 2 || !has_top_tested_loop {
-        return (false, false, false)
+        return (false, false, false, false)
     }
     if has_wasm_call && need_ctx {
-        return (false, false, false)
+        return (false, false, false, false)
     }
     if !need_m0 && !need_ctx {
-        return (false, false, false)
+        return (false, false, false, false)
     }
     let extra = (if need_m0 { 1 } else { 0 }) + (if need_ctx { 1 } else { 0 })
     if ptys.len() + extra > 8 {
-        return (false, false, false)
+        return (false, false, false, false)
     }
     var pi = 0
     while pi < ptys.len() {
         if ptys[pi] == ksdk.K_TY_V128 {
-            return (false, false, false)
+            return (false, false, false, false)
         }
         pi += 1
     }
-    (true, need_m0, need_ctx)
+    (true, need_m0, need_ctx, cal_may_trap)
 }
 
 // Conservative check for whether a Wasm function body may emit a `@_wasm_trap` call.
@@ -278,11 +520,99 @@ pure fn k2_compute_u32_cmp_bound(op UInt16, a K2Val, b K2Val) (Int, Int, UInt32,
     (-1, -1, max_u, max_u)
 }
 
+pure fn k2_fold_const_i32_binop(op UInt16, av UInt64, bv UInt64) Option[UInt64] {
+    let a = av & 0xFFFFFFFFu64
+    let b = bv & 0xFFFFFFFFu64
+    if op == OP_I32_ADD { return Some((a.wrapping_add(b)) & 0xFFFFFFFFu64) }
+    if op == OP_I32_SUB { return Some((a.wrapping_sub(b)) & 0xFFFFFFFFu64) }
+    if op == OP_I32_MUL { return Some((a.wrapping_mul(b)) & 0xFFFFFFFFu64) }
+    if op == OP_I32_AND { return Some(a & b) }
+    if op == OP_I32_OR { return Some(a | b) }
+    if op == OP_I32_XOR { return Some(a ^ b) }
+    if op == OP_I32_SHL { return Some((a << (b & 31u64)) & 0xFFFFFFFFu64) }
+    if op == OP_I32_SHR_U { return Some(a >> (b & 31u64)) }
+    if op == OP_I32_REM_U && b > 0u64 { return Some(a % b) }
+    None
+}
+
+/// Exact compile-time constant folding & universal algebraic identity simplification for
+/// `i32`/`i64` arithmetic/bitwise binops (returns `Some(K2Val)` with zero runtime binop emitted).
+pure fn k2_try_fold_int_binop(
+    inout fb ksdk.KbcBuilder,
+    op UInt16,
+    is64 Bool,
+    ty Int,
+    a K2Val,
+    b K2Val,
+) Option[K2Val] {
+    if !is64 && a.is_const && b.is_const {
+        if let Some(cv) = k2_fold_const_i32_binop(op, a.const_val, b.const_val) {
+            let vid = fb.const_int(ksdk.K_TY_I32, cv)
+            return Some(K2Val {
+                    vid = vid, ty = ksdk.K_TY_I32, is_const = true, const_val = cv,
+                    u32_max = cv.wrapping_as(UInt32), inv_rank = 0,
+            })
+        }
+    }
+    let mask = if is64 { 0xFFFFFFFFFFFFFFFFu64 } else { 0xFFFFFFFFu64 }
+    let bc = b.const_val & mask
+    let ac = a.const_val & mask
+    if op == OP_I32_ADD || op == OP_I64_ADD {
+        if b.is_const && bc == 0u64 { return Some(a) }
+        if a.is_const && ac == 0u64 { return Some(b) }
+    } else if op == OP_I32_SUB || op == OP_I64_SUB {
+        if b.is_const && bc == 0u64 { return Some(a) }
+        if a.vid >= 0 && a.vid == b.vid {
+            let zv = fb.const_int(ty, 0u64)
+            return Some(K2Val { vid = zv, ty = ty, is_const = true, const_val = 0u64, u32_max = 0u32 })
+        }
+    } else if op == OP_I32_MUL || op == OP_I64_MUL {
+        if (b.is_const && bc == 0u64) || (a.is_const && ac == 0u64) {
+            let zv = fb.const_int(ty, 0u64)
+            return Some(K2Val { vid = zv, ty = ty, is_const = true, const_val = 0u64, u32_max = 0u32 })
+        }
+        if b.is_const && bc == 1u64 { return Some(a) }
+        if a.is_const && ac == 1u64 { return Some(b) }
+    } else if op == OP_I32_AND || op == OP_I64_AND {
+        if (b.is_const && bc == 0u64) || (a.is_const && ac == 0u64) {
+            let zv = fb.const_int(ty, 0u64)
+            return Some(K2Val { vid = zv, ty = ty, is_const = true, const_val = 0u64, u32_max = 0u32 })
+        }
+        if b.is_const && bc == mask { return Some(a) }
+        if a.is_const && ac == mask { return Some(b) }
+        if a.vid >= 0 && a.vid == b.vid { return Some(a) }
+    } else if op == OP_I32_OR || op == OP_I64_OR {
+        if b.is_const && bc == 0u64 { return Some(a) }
+        if a.is_const && ac == 0u64 { return Some(b) }
+        if a.vid >= 0 && a.vid == b.vid { return Some(a) }
+    } else if op == OP_I32_XOR || op == OP_I64_XOR {
+        if b.is_const && bc == 0u64 { return Some(a) }
+        if a.is_const && ac == 0u64 { return Some(b) }
+        if a.vid >= 0 && a.vid == b.vid {
+            let zv = fb.const_int(ty, 0u64)
+            return Some(K2Val { vid = zv, ty = ty, is_const = true, const_val = 0u64, u32_max = 0u32 })
+        }
+    }
+    None
+}
+
 // Sound 32-bit unsigned value-range & overflow-free affine address decomposition:
 // Proves `0 <= val <= u32_max`, tracks loop-invariance rank `inv_rank`, and whenever
 // `off + ((base + idx) << shift) <= 0xFFFFFFFF` holds for all inputs within `u32_max`,
 // preserves exact multi-term non-wrapping components for LICM-hoistable `ptr_add` chains.
 pure fn k2_track_i32_binop(op UInt16, a K2Val, b K2Val, res_vid Int) K2Val {
+    if a.is_const && b.is_const {
+        if let Some(cv) = k2_fold_const_i32_binop(op, a.const_val, b.const_val) {
+            return K2Val {
+                vid = res_vid,
+                ty = ksdk.K_TY_I32,
+                is_const = true,
+                const_val = cv,
+                u32_max = cv.wrapping_as(UInt32),
+                inv_rank = 0,
+            }
+        }
+    }
     let rk = if a.inv_rank > b.inv_rank { a.inv_rank } else { b.inv_rank }
     if op == OP_I32_AND {
         let um = if a.u32_max < b.u32_max { a.u32_max } else { b.u32_max }

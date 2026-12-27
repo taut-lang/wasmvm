@@ -22,6 +22,8 @@ import wasmvm.core.module.{
     OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE, OP_GLOBAL_GET, OP_GLOBAL_SET,
     OP_TABLE_SET, OP_TABLE_GROW, OP_TABLE_FILL, OP_TABLE_COPY, OP_TABLE_INIT,
     OP_I32_LOAD, OP_I64_LOAD32_U, OP_I32_ADD, OP_I32_SUB, OP_I64_ADD, OP_I64_SUB,
+    OP_I32_CLZ, OP_I32_MUL, OP_I32_AND, OP_I32_ROTR, OP_I64_CLZ, OP_I64_MUL, OP_I64_AND, OP_I64_ROTR,
+    OP_F32_ABS, OP_F64_GE, OP_I32_WRAP_I64, OP_I64_EXTEND_I32_S, OP_I64_EXTEND_I32_U, OP_F32_CONVERT_I32_S,
     OP_MEMORY_GROW, OP_MEMORY_COPY, OP_MEMORY_FILL,
     OP_I32_CONST, OP_F64_CONST,
     OP_I32_EQZ, OP_I64_EXTEND32_S,
@@ -35,10 +37,59 @@ import wasmvm.core.module.{
 // =========================================================================
 
 record K2PairLoadCache {
-    load0_pc  Int = -1
-    local_idx Int = -1
-    local_vid Int = -1
-    lo32_vid  Int = -1
+    target_pc     Int = -1
+    target_off    Int64 = 0i64
+    local_idx     Int = -1
+    local_vid     Int = -1
+    cached_vid    Int = -1
+    block_m0      Int = -1
+    last_addr_vid Int = -1
+    last_moff     UInt64 = 0u64
+    last_ptr_vid  Int = -1
+}
+
+/// Returns a basic-block-scoped `mem0` base pointer SSA value: uses function-wide `entry_m0`
+/// if hoisted, otherwise reuses or lazily materializes `pair_cache.block_m0` (strictly reset on
+/// every control-flow merge, call, or `memory.grow`, so it never crosses calls or steals
+/// callee-saved registers while enabling full intra-block GVN/CSE across loads and stores).
+pure fn k2_resolve_block_m0(
+    inout fb ksdk.KbcBuilder,
+    entry_m0 Int,
+    inout pair_cache K2PairLoadCache,
+) Int {
+    if entry_m0 >= 0 { return entry_m0 }
+    if pair_cache.block_m0 >= 0 { return pair_cache.block_m0 }
+    let m0 = fb.emit_pinned_get(1, ksdk.K_TY_PTR)
+    pair_cache.block_m0 = m0
+    m0
+}
+
+/// Resolves Wasm32 linear memory 0 effective pointer, reusing the cached SSA pointer for an
+/// immediately preceding access with identical `(a.vid, moff)` in the same straight-line block
+/// (eliminating duplicate address math on read-modify-write `load [p+off]; ...; store [p+off]`).
+pure fn k2_resolve_mem0_ptr_cached(
+    inout fb ksdk.KbcBuilder,
+    entry_m0 Int,
+    a K2Val,
+    commute_small_off Bool,
+    moff UInt64,
+    nbytes Int,
+    emit_v2_facts Bool,
+    inout pair_cache K2PairLoadCache,
+) Int {
+    if !a.is_const && a.vid >= 0 && pair_cache.last_ptr_vid >= 0
+        && pair_cache.last_addr_vid == a.vid && pair_cache.last_moff == moff
+    {
+        return pair_cache.last_ptr_vid
+    }
+    let eff_m0 = k2_resolve_block_m0(fb, entry_m0, pair_cache)
+    let ptr = k2_emit_mem0_addr_val_facts(fb, eff_m0, a, commute_small_off, moff, nbytes, emit_v2_facts)
+    if !a.is_const && a.vid >= 0 {
+        pair_cache.last_addr_vid = a.vid
+        pair_cache.last_moff = moff
+        pair_cache.last_ptr_vid = ptr
+    }
+    ptr
 }
 
 /// True iff `op` is side-effect-free on linear memory, calls, control-flow structure, and `local_idx`.
@@ -57,6 +108,74 @@ pub pure fn k2_op_preserves_pair_load(op UInt16, imm_a Int64, local_idx Int) Boo
         return true
     }
     op >= OP_I32_EQZ && op <= OP_I64_EXTEND32_S
+}
+
+/// Strictly pure, non-branching, non-trapping filter for forward `[L+0] -> [L+4]` pair coalescing:
+/// excludes all branches, calls, stores, loads, integer div/rem, and trapping float->int truncs!
+pub pure fn k2_op_preserves_fwd_pair_load(op UInt16, imm_a Int64, local_idx Int) Bool {
+    if op.match(OP_NOP | OP_DROP | OP_SELECT | OP_SELECT_T | OP_LOCAL_GET | OP_GLOBAL_GET | OP_REF_IS_NULL |
+        OP_REF_EQ) {
+        return true
+    }
+    if op == OP_LOCAL_SET || op == OP_LOCAL_TEE {
+        return (imm_a.as(Int)) != local_idx
+    }
+    if op >= OP_I32_CONST && op <= OP_F64_CONST {
+        return true
+    }
+    if op >= OP_I32_EQZ && op <= OP_F64_GE {
+        return true
+    }
+    if (op >= OP_I32_CLZ && op <= OP_I32_MUL) || (op >= OP_I32_AND && op <= OP_I32_ROTR) {
+        return true
+    }
+    if (op >= OP_I64_CLZ && op <= OP_I64_MUL) || (op >= OP_I64_AND && op <= OP_I64_ROTR) {
+        return true
+    }
+    if op >= OP_F32_ABS && op <= OP_I32_WRAP_I64 {
+        return true
+    }
+    if op == OP_I64_EXTEND_I32_S || op == OP_I64_EXTEND_I32_U {
+        return true
+    }
+    op >= OP_F32_CONVERT_I32_S && op <= OP_I64_EXTEND32_S
+}
+
+/// Look ahead from `pc` (`i32.load offset=0` on `local_idx`) for a matching unconditional
+/// `local.get local_idx; i32.load offset=4` separated ONLY by pure, non-branching, non-trapping ops.
+/// Returns the PC of `i32.load offset=4` or `-1` if no safe forward pair exists.
+pub pure fn k2_try_find_adj_load4_pc(
+    code List[Instr],
+    pc Int,
+    clen Int,
+    local_idx Int,
+) Int
+    ensures result == -1 || (result > pc && result < clen)
+{
+    if local_idx < 0 || pc < 0 || pc + 2 >= clen || clen > code.len() {
+        return -1
+    }
+    let lim = if pc + 18 < clen { pc + 18 } else { clen }
+    var k = pc + 1
+    while k < lim
+        invariant k >= pc + 1 && k <= lim && lim <= clen && clen <= code.len()
+    {
+        let ins = code[k]
+        let op = ins.op
+        if op == OP_LOCAL_GET && (ins.imm_a.as(Int)) == local_idx && k + 1 < clen {
+            let nxt = code[k + 1]
+            if nxt.op == OP_I32_LOAD && nxt.imm_a == 4i64
+                && (((nxt.imm_b >> 8) & 0xFFFFFFFFi64).as(Int)) == 0
+            {
+                return k + 1
+            }
+        }
+        if !k2_op_preserves_fwd_pair_load(op, ins.imm_a, local_idx) {
+            return -1
+        }
+        k += 1
+    }
+    -1
 }
 
 /// Look ahead from `pc` (`i32.load offset=4` on `local_idx`) for a matching `local.get local_idx; i32.load offset=0`
@@ -447,4 +566,56 @@ pure fn k2_try_lower_small_br_table(
         ri += 1
     }
     Ok(true)
+}
+
+pure fn k2_try_lower_pair_load(
+    inout fb ksdk.KbcBuilder,
+    op UInt16,
+    imm_a Int64,
+    entry_m0 Int,
+    code List[Instr],
+    pc Int,
+    clen Int,
+    allow_pair_i64 Bool,
+    a K2Val,
+    inout pair_cache K2PairLoadCache,
+    inout stk List[K2Val],
+) Bool {
+    if op != OP_I32_LOAD { return false }
+    if pair_cache.target_pc == pc && imm_a == pair_cache.target_off
+        && a.src_local == pair_cache.local_idx && a.vid == pair_cache.local_vid
+    {
+        stk.push(K2Val { vid = pair_cache.cached_vid, ty = ksdk.K_TY_I32 })
+        pair_cache.target_pc = -1
+        return true
+    }
+    if !allow_pair_i64 || a.src_local < 0 || a.is_const { return false }
+    if imm_a == 4i64 {
+        let load0_pc = k2_try_find_adj_load0_pc(code, pc, clen, a.src_local)
+        if load0_pc > pc {
+            let eff_m0 = k2_resolve_block_m0(fb, entry_m0, pair_cache)
+            let (hi32, lo32) = k2_emit_adj_i32_load_pair(fb, eff_m0, a)
+            pair_cache.target_pc = load0_pc
+            pair_cache.target_off = 0i64
+            pair_cache.local_idx = a.src_local
+            pair_cache.local_vid = a.vid
+            pair_cache.cached_vid = lo32
+            stk.push(K2Val { vid = hi32, ty = ksdk.K_TY_I32 })
+            return true
+        }
+    } else if imm_a == 0i64 {
+        let load4_pc = k2_try_find_adj_load4_pc(code, pc, clen, a.src_local)
+        if load4_pc > pc {
+            let eff_m0 = k2_resolve_block_m0(fb, entry_m0, pair_cache)
+            let (hi32, lo32) = k2_emit_adj_i32_load_pair(fb, eff_m0, a)
+            pair_cache.target_pc = load4_pc
+            pair_cache.target_off = 4i64
+            pair_cache.local_idx = a.src_local
+            pair_cache.local_vid = a.vid
+            pair_cache.cached_vid = hi32
+            stk.push(K2Val { vid = lo32, ty = ksdk.K_TY_I32 })
+            return true
+        }
+    }
+    false
 }
