@@ -1,0 +1,262 @@
+// vm/kova_tier2_facts_test.taut — FTDD `.kbc` v2 Proof-Carrying `FACT` Emission & Adversarial Negative-Control Suite (`OPT-10`).
+//
+// Verifies:
+//   1. Default `build_wasm_module_kbc` remains 100% `.kbc` v1 (`version == 1`, `HAS_FACTS == 0`, 0 facts) — zero CI regression!
+//   2. Opt-in `build_wasm_module_kbc_v2_facts` emits canonical `.kbc` v2 (`version == 2`, `HAS_FACTS == 128`) carrying
+//      SHA-256-sealed (`kbc-cert-sha256:<64-hex>:<origin>`) facts for linear memory EA bounds, `DisjointRegion(mem0, gc/ctx)`,
+//      signed/unsigned div/rem (`NoSignedOverflow`, non-zero divisor, bounded `urem`), `i31` tag/signed/unsigned ranges,
+//      GC `array.new`/index bounds, packed `i8`/`i16` loads, and post-trunc-guard `FiniteFloat` (`DEF-295` non-contracting).
+//   3. Full round-trip decode (`KbcDecodedModule.decode` + `k2_decode_and_verify_kbc_v2_facts`) & `KbcDisasm` formatting.
+//   4. Adversarial negative controls: 1-byte cert-digest tamper, 1-byte payload tamper, forged v1+`HAS_FACTS`,
+//      forged inverted/overflow/type-mismatched/stale-block facts — ALL rejected fail-closed!
+
+import std.collections
+import std.testing
+import std.text
+import taut_kit.kova_sdk as ksdk
+import wasmvm.wasm.{FeatureSet}
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.compiler.codegen.{
+    build_wasm_module_kbc, build_wasm_module_kbc_v2_facts,
+    k2_decode_and_verify_kbc_v2_facts,
+}
+
+fn build_facts_probe_wasm() Bytes {
+    // Types:
+    //   0: array (mut i8)
+    //   1: func (i32, i32) -> i32
+    //   2: func (f64) -> i32
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [
+            3u8,
+            0x5Eu8, 0x78u8, 1u8, // type 0: array (mut i8)
+            0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8, // type 1: (i32, i32) -> i32
+            0x60u8, 1u8, 0x7Cu8, 1u8, 0x7Fu8, // type 2: (f64) -> i32
+    ])
+    diff_push_section(m, 3u8, [3u8, 1u8, 1u8, 2u8])
+    diff_push_section(m, 5u8, [1u8, 0x00u8, 1u8]) // 1-page memory 0
+    diff_push_section(m, 7u8, [
+            3u8,
+            7u8, 0x6Du8, 0x65u8, 0x6Du8, 0x5Fu8, 0x64u8, 0x69u8, 0x76u8, 0x00u8, 0u8, // "mem_div"
+            7u8, 0x67u8, 0x63u8, 0x5Fu8, 0x69u8, 0x33u8, 0x31u8, 0x61u8, 0x00u8, 1u8, // "gc_i31a"
+            7u8, 0x66u8, 0x70u8, 0x5Fu8, 0x74u8, 0x72u8, 0x6Eu8, 0x63u8, 0x00u8, 2u8, // "fp_trnc"
+    ])
+
+    // fn 0 ("mem_div"): linear mem load8_u + div_s(const 7) + div_s(dyn a1) + rem_u(const 16)
+    let f0 List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x2Du8, 0u8, 0u8, // i32.load8_u offset=0 (mem0 zext EA + packed u8)
+        0x41u8, 7u8, 0x6Du8,           // i32.div_s by const 7 (NoSignedOverflow + const nonzero)
+        0x20u8, 1u8, 0x6Du8,           // i32.div_s by dyn a1 (CheckedGuard NoSignedOverflow)
+        0x41u8, 16u8, 0x70u8,          // i32.rem_u by const 16 (IntRange [0, 15])
+        0x0Bu8,
+    ]
+
+    // fn 1 ("gc_i31a"): GC array.new_default(dyn a1) + array.new_fixed 4 + array.len + array.get_u + ref.i31 + i31.get_s/u
+    let f1 List[UInt8] = [
+        2u8,
+        1u8, 0x63u8, 0u8, // local 2: dyn array
+        1u8, 0x63u8, 0u8, // local 3: fixed len-4 array
+        0x20u8, 1u8, 0xFBu8, 0x07u8, 0u8, 0x21u8, 2u8, // array.new_default 0 (a1)
+        0x41u8, 1u8, 0x41u8, 2u8, 0x41u8, 3u8, 0x41u8, 4u8, 0xFBu8, 0x08u8, 0u8, 4u8, 0x21u8, 3u8,
+        0x20u8, 3u8, 0x20u8, 0u8, 0xFBu8, 0x0Du8, 0u8, // array.get_u 0 (fixed4, a0) -> checked idx [0, 3] + packed u8
+        0x20u8, 3u8, 0xFBu8, 0x0Fu8, 0x6Au8, // + array.len(fixed4) -> static len [4, 4]
+        0x20u8, 0u8, 0xFBu8, 0x1Cu8, 0xFBu8, 0x1Du8, 0x6Au8, // + i31.get_s(ref.i31(a0))
+        0x20u8, 1u8, 0xFBu8, 0x1Cu8, 0xFBu8, 0x1Eu8, 0x6Au8, // + i31.get_u(ref.i31(a1))
+        0x0Bu8,
+    ]
+
+    // fn 2 ("fp_trnc"): trapping i32.trunc_f64_s -> post-range-guard FiniteFloat (`DEF-295` non-contracting!)
+    let f2 List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0xAAu8, // i32.trunc_f64_s
+        0x0Bu8,
+    ]
+
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1, f2]))
+    diff_bytes(m)
+}
+
+@test
+fn test_kova_tier2_kbc_v1_compat_and_v2_facts_roundtrip() {
+    let wb = build_facts_probe_wasm()
+    let raw = match decode_module(wb, FeatureSet.core3(), DecodeLimits.standard()) {
+        Ok(rm) => rm
+        Err(e) => panic(f"decode failed: {e.display()}")
+    }
+    let vm = match validate_module(raw, FeatureSet.core3()) {
+        Ok(v) => v
+        Err(e) => panic(f"validate failed: {e.display()}")
+    }
+
+    // 1. Default `.kbc` v1 path MUST stay 100% v1 with 0 facts (zero Kova v1.4 CI regression!)
+    let (kbc_v1, _) = match build_wasm_module_kbc(vm) {
+        Ok(res1) => res1
+        Err(e) => panic(f"build_wasm_module_kbc failed: {e.display()}")
+    }
+    let dec_v1 = match ksdk.KbcDecodedModule.decode(kbc_v1) {
+        Ok(d) => d
+        Err(e) => panic(f"decode v1 failed: {e}")
+    }
+    assert dec_v1.version == ksdk.KBC_VER_VAL
+    assert (dec_v1.flags & ksdk.KBC_FLAG_HAS_FACTS) == 0
+    for _, f in dec_v1.funcs {
+        assert f.facts.len() == 0
+    }
+    // Verifier requiring v2 facts MUST reject v1 buffer fail-closed
+    assert k2_decode_and_verify_kbc_v2_facts(kbc_v1).is_err()
+
+    // 2. Opt-in `.kbc` v2 `FACT` path emits sealed SHA-256 facts covering all 4 core families
+    let (kbc_v2, _) = match build_wasm_module_kbc_v2_facts(vm) {
+        Ok(res2) => res2
+        Err(e) => panic(f"build_wasm_module_kbc_v2_facts failed: {e.display()}")
+    }
+    let (dec_v2, total_facts) = match k2_decode_and_verify_kbc_v2_facts(kbc_v2) {
+        Ok(ver2) => ver2
+        Err(e) => panic(f"k2_decode_and_verify_kbc_v2_facts failed: {e}")
+    }
+    assert total_facts >= 12
+
+    var saw_int_range = false
+    var saw_no_ovf = false
+    var saw_finite = false
+    var saw_disjoint = false
+    for _, f in dec_v2.funcs {
+        for _, fact in f.facts {
+            assert fact.evidence_tag.starts_with(ksdk.KBC_CERT_DIGEST_PREFIX)
+            assert !fact.authorizes_fma_contraction()
+            assert !fact.authorizes_fast_fp_reassoc()
+            if fact.kind == ksdk.ProofFactKind.IntRange { saw_int_range = true }
+            if fact.kind == ksdk.ProofFactKind.NoSignedOverflow { saw_no_ovf = true }
+            if fact.kind == ksdk.ProofFactKind.FiniteFloat { saw_finite = true }
+            if fact.kind == ksdk.ProofFactKind.DisjointRegion { saw_disjoint = true }
+        }
+    }
+    assert saw_int_range && saw_no_ovf && saw_finite && saw_disjoint
+
+    // 3. Canonical disassembler prints human-readable `; fact[...]` annotations
+    let disasm = match ksdk.KbcDisasm.format_module(dec_v2) {
+        Ok(s) => s
+        Err(e) => panic(f"KbcDisasm failed: {e}")
+    }
+    assert disasm.contains("; fact[")
+    assert disasm.contains("kbc-cert-sha256:")
+    assert disasm.contains("disjoint_region")
+    assert disasm.contains("no_signed_overflow")
+    assert disasm.contains("finite_float")
+}
+
+@test
+fn test_kova_tier2_kbc_v2_facts_adversarial_tamper_and_forgery_neg_controls() {
+    let wb = build_facts_probe_wasm()
+    let raw = match decode_module(wb, FeatureSet.core3(), DecodeLimits.standard()) {
+        Ok(rm) => rm
+        Err(e) => panic(f"decode failed: {e.display()}")
+    }
+    let vm = match validate_module(raw, FeatureSet.core3()) {
+        Ok(v) => v
+        Err(e) => panic(f"validate failed: {e.display()}")
+    }
+    let (kbc_v2, _) = match build_wasm_module_kbc_v2_facts(vm) {
+        Ok(res2) => res2
+        Err(e) => panic(f"build_wasm_module_kbc_v2_facts failed: {e.display()}")
+    }
+
+    // Negative Control 1: 1-byte tamper inside a sealed `kbc-cert-sha256:<hex>` digest MUST fail closed!
+    let needle = b"kbc-cert-sha256:"
+    var hit_pos = -1
+    var i = 0
+    while i + needle.len() + 64 < kbc_v2.len() {
+        var matched = true
+        var j = 0
+        while j < needle.len() {
+            if kbc_v2[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            hit_pos = i + needle.len()
+            break
+        }
+        i += 1
+    }
+    assert hit_pos > 0
+    var tampered_cert = Bytes.new(kbc_v2.len())
+    tampered_cert.append(kbc_v2)
+    tampered_cert[hit_pos] = if tampered_cert[hit_pos] == 97u8 { 98u8 } else { 97u8 } // flip 'a' <-> 'b'
+    assert ksdk.KbcDecodedModule.decode(tampered_cert).is_err()
+    assert k2_decode_and_verify_kbc_v2_facts(tampered_cert).is_err()
+
+    // Negative Control 2: 1-byte tamper in `val0` immediately preceding the sealed tag MUST fail SHA-256 verification!
+    // Wire layout before tag text: [val0: 8B][val1: 8B][tag_len: 4B][tag_bytes...]
+    let val0_pos = hit_pos - needle.len() - 20
+    assert val0_pos > 16
+    var tampered_val = Bytes.new(kbc_v2.len())
+    tampered_val.append(kbc_v2)
+    tampered_val[val0_pos] = tampered_val[val0_pos] ^ 1u8
+    assert ksdk.KbcDecodedModule.decode(tampered_val).is_err()
+
+    // Negative Control 3: Forging `.kbc` v1 header with `KBC_FLAG_HAS_FACTS` bit set MUST fail closed!
+    var forged_v1 = Bytes.new(kbc_v2.len())
+    forged_v1.append(kbc_v2)
+    forged_v1[4] = 1u8 // downgrade version 2 -> 1 while keeping HAS_FACTS flag & FACT section
+    assert ksdk.KbcDecodedModule.decode(forged_v1).is_err()
+
+    // Negative Control 4: Forged inverted `IntRange [10, 5]`, unsigned-overflow `i32` `[0, 0xFFFFFFFF]`,
+    //   type mismatch (`FiniteFloat` on `i32`), self-disjoint `DisjointRegion(0, 0)`, and stale `valid_bb`
+    //   MUST ALL fail closed during `KbcModuleBuilder.encode()`!
+    var fb_inv = ksdk.KbcBuilder.new("bad_inv", [ksdk.K_TY_I32], [ksdk.K_TY_I32])
+    let p_inv = fb_inv.param_vid(0)
+    fb_inv.add_sealed_fact(
+        ksdk.KbcFact.int_range(p_inv, 0, 10, 5, ksdk.KbcFactEvidenceKind.FrontendReceipt, ""),
+        "forged.inverted"
+    )
+    fb_inv.emit_ret1(p_inv)
+    var mb_inv = ksdk.KbcModuleBuilder.new("bad_inv_m").with_kbc_v2(true)
+    discard mb_inv.add_func(fb_inv)
+    assert mb_inv.encode().is_err()
+
+    var fb_ovf = ksdk.KbcBuilder.new("bad_ovf", [ksdk.K_TY_I32], [ksdk.K_TY_I32])
+    let p_ovf = fb_ovf.param_vid(0)
+    fb_ovf.add_sealed_fact(
+        ksdk.KbcFact.int_range(p_ovf, 0, 0, 4294967295, ksdk.KbcFactEvidenceKind.FrontendReceipt, ""),
+        "forged.u32_overflow_i32"
+    )
+    fb_ovf.emit_ret1(p_ovf)
+    var mb_ovf = ksdk.KbcModuleBuilder.new("bad_ovf_m").with_kbc_v2(true)
+    discard mb_ovf.add_func(fb_ovf)
+    assert mb_ovf.encode().is_err()
+
+    var fb_ty = ksdk.KbcBuilder.new("bad_ty", [ksdk.K_TY_I32], [ksdk.K_TY_I32])
+    let p_ty = fb_ty.param_vid(0)
+    fb_ty.add_sealed_fact(
+        ksdk.KbcFact.finite_float(p_ty, 0, ksdk.KbcFactEvidenceKind.FrontendReceipt, ""),
+        "forged.finite_on_i32"
+    )
+    fb_ty.emit_ret1(p_ty)
+    var mb_ty = ksdk.KbcModuleBuilder.new("bad_ty_m").with_kbc_v2(true)
+    discard mb_ty.add_func(fb_ty)
+    assert mb_ty.encode().is_err()
+
+    var fb_disj = ksdk.KbcBuilder.new("bad_disj", [ksdk.K_TY_I32], [ksdk.K_TY_I32])
+    let p_disj = fb_disj.param_vid(0)
+    fb_disj.add_disjoint_region_fact(0, 0, 0, 0, ksdk.KbcFactEvidenceKind.FrontendReceipt, "forged.self_disjoint")
+    fb_disj.emit_ret1(p_disj)
+    var mb_disj = ksdk.KbcModuleBuilder.new("bad_disj_m").with_kbc_v2(true)
+    discard mb_disj.add_func(fb_disj)
+    assert mb_disj.encode().is_err()
+
+    var fb_bb = ksdk.KbcBuilder.new("bad_bb", [ksdk.K_TY_I32], [ksdk.K_TY_I32])
+    let p_bb = fb_bb.param_vid(0)
+    fb_bb.add_sealed_fact(
+        ksdk.KbcFact.int_range(p_bb, 99, 0, 10, ksdk.KbcFactEvidenceKind.DomDerived, ""),
+        "forged.stale_bb"
+    )
+    fb_bb.emit_ret1(p_bb)
+    var mb_bb = ksdk.KbcModuleBuilder.new("bad_bb_m").with_kbc_v2(true)
+    discard mb_bb.add_func(fb_bb)
+    assert mb_bb.encode().is_err()
+}

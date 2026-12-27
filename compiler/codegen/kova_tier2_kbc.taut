@@ -35,10 +35,6 @@ pub const WASMVM_KBC_WIRE_SCHEMA_ID Text = "kbc-v1-wire-schema-2026-04-intrin120
 /// Golden SHA-256 fingerprint of the canonical Kova `.kbc` v1 wire schema (74 opcodes, 114 intrinsics).
 pub const WASMVM_KBC_WIRE_SCHEMA_SHA256 Text = "31a64dfa311098af6c04072cfa44f73ab56b1334c4fc808285fc4f1f5b18fdf4"
 
-/// Native Kova v1.4.0+ `v128` 64-bit FP lane extract intrinsics (`fmov`/`dup.d` on AArch64, `movsd`/`pshufd` on x86-64).
-pub const K_INTRIN_V128_EXTRACT_F64_LO Int = 104
-pub const K_INTRIN_V128_EXTRACT_F64_HI Int = 105
-
 /// Fail-closed verifier checking `(tag_name, actual_tag, canonical_tag)` entries against `WASMVM_KBC_WIRE_SCHEMA_ID`.
 pub pure fn k2_verify_kbc_tag_table(schema_id Text, entries List[(Text, Int, Int)]) Result[Int, Text] {
     if schema_id != WASMVM_KBC_WIRE_SCHEMA_ID {
@@ -113,8 +109,11 @@ pub pure fn k2_verify_kbc_wire_schema_parity() Result[Int, Text] {
         ("K_INTRIN_V128_SPLAT_I64", ksdk.K_INTRIN_V128_SPLAT_I64, 99),
         ("K_INTRIN_V128_FMA_F64", ksdk.K_INTRIN_V128_FMA_F64, 100),
         ("K_INTRIN_FMINIMUM", ksdk.K_INTRIN_FMINIMUM, 101), ("K_INTRIN_FMAXIMUM", ksdk.K_INTRIN_FMAXIMUM, 102),
-        ("K_INTRIN_V128_EXTRACT_F64_LO", K_INTRIN_V128_EXTRACT_F64_LO, 104),
-        ("K_INTRIN_V128_EXTRACT_F64_HI", K_INTRIN_V128_EXTRACT_F64_HI, 105),
+        ("K_INTRIN_V128_EXTRACT_F64_LO", ksdk.K_INTRIN_V128_EXTRACT_F64_LO, 104),
+        ("K_INTRIN_V128_EXTRACT_F64_HI", ksdk.K_INTRIN_V128_EXTRACT_F64_HI, 105),
+        ("KBC_VER_V2_VAL", ksdk.KBC_VER_V2_VAL, 2),
+        ("KBC_FLAG_HAS_FACTS", ksdk.KBC_FLAG_HAS_FACTS, 128),
+        ("KBC_FACTS_SECTION_TAG", ksdk.KBC_FACTS_SECTION_TAG, 0x54434146),
     ]
     k2_verify_kbc_tag_table(WASMVM_KBC_WIRE_SCHEMA_ID, entries)
 }
@@ -451,6 +450,7 @@ record FuncSsaScan {
     has_ctx_op Bool
     has_loop Bool
     trap_fn_idx Int = -1
+    emit_v2_facts Bool = false
 }
 
 pure fn bit256_set(inout m0 UInt64, inout m1 UInt64, inout m2 UInt64, inout m3 UInt64, idx Int) {
@@ -939,7 +939,8 @@ pure fn k2_emit_trunc_sat_inline(
 
 pure fn k2_emit_trunc_trapping_inline(
     inout fb ksdk.KbcBuilder, entry_ctx Int, op UInt16, a_vid Int, src_ty Int,
-    gslots List[Int], glob_tys List[Int], cur_globals List[Int], dirty_gmask UInt64, trap_fn_idx Int,
+    gslots List[Int], glob_tys List[Int], cur_globals List[Int], dirty_gmask UInt64,
+    trap_fn_idx Int, emit_v2_facts Bool,
 ) (Int, Int) {
     let k = match op {
         OP_I32_TRUNC_F32_S => 0u64
@@ -970,12 +971,15 @@ pure fn k2_emit_trunc_trapping_inline(
         fb, entry_ctx, TrapCode.InvalidConversionToInteger, gslots, glob_tys, cur_globals, dirty_gmask, trap_fn_idx
     )
     fb.switch_to(ok_bb)
+    // Proved by `WasmCoreMetatheory.lean#kbc_finite_float_and_no_fma_contraction` (`DEF-295` non-contracting):
+    k2_attach_fact_finite_float(fb, emit_v2_facts, a_vid, ksdk.KbcFactEvidenceKind.CheckedGuard, "wasmvm.trunc_finite")
     (fb.emit_unop(if is_u { ksdk.K_OP_FPTOUI } else { ksdk.K_OP_FPTOSI }, dty, a_vid), dty)
 }
 
 pure fn k2_emit_signed_divrem_ovf_guard(
     inout fb ksdk.KbcBuilder, entry_ctx Int, is_rem Bool, ty Int, lhs Int, rhs Int, is_ovf Int,
-    gslots List[Int], glob_tys List[Int], cur_globals List[Int], dirty_gmask UInt64, trap_fn_idx Int,
+    gslots List[Int], glob_tys List[Int], cur_globals List[Int], dirty_gmask UInt64,
+    trap_fn_idx Int, emit_v2_facts Bool,
 ) Int {
     if !is_rem {
         let trap_ovf_bb = fb.new_block(); let ok_bb = fb.new_block()
@@ -985,7 +989,15 @@ pure fn k2_emit_signed_divrem_ovf_guard(
             fb, entry_ctx, TrapCode.IntegerOverflow, gslots, glob_tys, cur_globals, dirty_gmask, trap_fn_idx
         )
         fb.switch_to(ok_bb)
-        return fb.emit_binop(ksdk.K_OP_SDIV, ty, lhs, rhs)
+        let dv = fb.emit_binop(ksdk.K_OP_SDIV, ty, lhs, rhs)
+        k2_attach_fact_no_signed_overflow(
+            fb,
+            emit_v2_facts,
+            dv,
+            ksdk.KbcFactEvidenceKind.CheckedGuard,
+            "wasmvm.sdiv_no_ovf"
+        )
+        return dv
     }
     let ovf_bb = fb.new_block(); let ok_bb = fb.new_block()
     let merge_bb = fb.new_block_with_params([ty])
@@ -1002,7 +1014,8 @@ pure fn k2_emit_signed_divrem_ovf_guard(
 
 pure fn k2_emit_div_rem_checked(
     inout fb ksdk.KbcBuilder, entry_ctx Int, op UInt16, lhs Int, rhs Int, rhs_is_const Bool, rhs_const UInt64, ty Int,
-    gslots List[Int], glob_tys List[Int], cur_globals List[Int], dirty_gmask UInt64, trap_fn_idx Int,
+    gslots List[Int], glob_tys List[Int], cur_globals List[Int], dirty_gmask UInt64,
+    trap_fn_idx Int, emit_v2_facts Bool,
 ) Int {
     let is64 = ty == ksdk.K_TY_I64
     let is_signed = op.match(OP_I32_DIV_S | OP_I64_DIV_S | OP_I32_REM_S | OP_I64_REM_S)
@@ -1016,19 +1029,25 @@ pure fn k2_emit_div_rem_checked(
     if rhs_is_const && c_val != 0u64 {
         if !is64 {
             if let Some(prom_v) = k2_try_promote_i32_const_divrem_to_i64(fb, lhs, c_val, is_signed, is_rem) {
+                k2_attach_fact_divrem_post_guard(fb, emit_v2_facts, op, ty, prom_v, rhs, true, rhs_const)
                 return prom_v
             }
         }
         if !is_signed {
-            return fb.emit_binop(if is_rem { ksdk.K_OP_UREM } else { ksdk.K_OP_UDIV }, ty, lhs, rhs)
+            let rv = fb.emit_binop(if is_rem { ksdk.K_OP_UREM } else { ksdk.K_OP_UDIV }, ty, lhs, rhs)
+            k2_attach_fact_divrem_post_guard(fb, emit_v2_facts, op, ty, rv, rhs, true, rhs_const)
+            return rv
         }
         if c_val != neg1_u {
-            return fb.emit_binop(if is_rem { ksdk.K_OP_SREM } else { ksdk.K_OP_SDIV }, ty, lhs, rhs)
+            let rv = fb.emit_binop(if is_rem { ksdk.K_OP_SREM } else { ksdk.K_OP_SDIV }, ty, lhs, rhs)
+            k2_attach_fact_divrem_post_guard(fb, emit_v2_facts, op, ty, rv, rhs, true, rhs_const)
+            return rv
         }
         let c_imin = fb.const_int(ty, imin_u)
         let is_ovf = fb.emit_icmp(ksdk.K_ICMP_EQ, lhs, c_imin)
         return k2_emit_signed_divrem_ovf_guard(
-            fb, entry_ctx, is_rem, ty, lhs, rhs, is_ovf, gslots, glob_tys, cur_globals, dirty_gmask, trap_fn_idx
+            fb, entry_ctx, is_rem, ty, lhs, rhs, is_ovf,
+            gslots, glob_tys, cur_globals, dirty_gmask, trap_fn_idx, emit_v2_facts
         )
     }
 
@@ -1053,7 +1072,8 @@ pure fn k2_emit_div_rem_checked(
     let eq_min = fb.emit_icmp(ksdk.K_ICMP_EQ, lhs, c_imin)
     let is_ovf = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I1, eq_m1, eq_min)
     k2_emit_signed_divrem_ovf_guard(
-        fb, entry_ctx, is_rem, ty, lhs, rhs, is_ovf, gslots, glob_tys, cur_globals, dirty_gmask, trap_fn_idx
+        fb, entry_ctx, is_rem, ty, lhs, rhs, is_ovf,
+        gslots, glob_tys, cur_globals, dirty_gmask, trap_fn_idx, emit_v2_facts
     )
 }
 
@@ -1135,28 +1155,9 @@ pure fn k2_emit_mem0_addr_ex(
     moff UInt64,
     nbytes Int,
 ) Int {
-    let m0 = k2_get_m0_vid(fb, entry_m0)
-    if addr_is_const {
-        let ea = (addr_const & 0xFFFFFFFFu64) + moff
-        if ea == 0u64 { return m0 }
-        if ea <= 0x7FFFFFFFu64 { return fb.ptr_add_off(m0, ea.as(Int)) }
-        let c_ea = fb.const_int(ksdk.K_TY_I64, ea)
-        return fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, m0, c_ea)
-    }
-    let off64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, addr_vid)
-    if moff == 0u64 { return fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, m0, off64) }
-    let nb = if nbytes > 0 { nbytes.as(UInt64) } else { 1u64 }
-    if !single_use_addr && (moff <= 255u64 || (moff <= 255u64 * nb && (moff % nb) == 0u64)) {
-        let p0 = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, m0, off64)
-        return fb.ptr_add_off(p0, moff.wrapping_as(Int))
-    }
-    let base_m = if moff <= 0x7FFFFFFFu64 {
-        fb.ptr_add_off(m0, moff.as(Int))
-    } else {
-        let c_off = fb.const_int(ksdk.K_TY_I64, moff)
-        fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, m0, c_off)
-    }
-    fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, base_m, off64)
+    k2_emit_mem0_addr_ex_facts(
+        fb, entry_m0, addr_vid, addr_is_const, addr_const, 0xFFFFFFFFu32, single_use_addr, moff, nbytes, false
+    )
 }
 
 pure fn k2_emit_check_ctx_trap(inout fb ksdk.KbcBuilder, entry_ctx Int, trap_fn_idx Int) {
