@@ -1,0 +1,938 @@
+// A-11 Hardware FP (`OPT-01`), Hardware Bitmanip (`OPT-02`), & `v128` SIMD (`OPT-06` prep)
+// Permanent KBC/KIR + Live AArch64 Machine-Code Disassembly Gate & Bit-Exact Multi-Tier Differential Parity Suite.
+//
+// Verifies:
+//   1. KBC v1 binary IR inspection (both AArch64 & x86-64 targets): every Wasm scalar bitmanip op,
+//      IEEE-754 FP op, and upgraded `v128` op lowers directly to its native Kova intrinsic with ZERO
+//      software helper calls (`K_OP_CALL`/`K_OP_CALL_INDIRECT`/`K_OP_TAILCALL`), ZERO redundant
+//      dynamic shift masks on `rotl`/`rotr`, and ZERO stack scratch on `f64x2.extract_lane` &
+//      32-bit aligned `i8x16.shuffle`.
+//   2. Live AArch64 machine-code disassembly gate (`compile_module_kova_tier2_wasi(..., want_bytes=true, -O3)`):
+//      asserts exact ARMv8 hardware instruction encodings (`clz`, `rbit+clz`, `cnt.8b+addv.8b+umov`,
+//      `rorv`, `extr`, `fabs`, `fneg`, `fsqrt`, `frintn/p/m/z`, `fmin`, `fmax`, `dup.d[1]`, `tbl2`)
+//      and STRICT ZERO `bl`/`blr` software helper calls across all 35 numeric/SIMD leaf functions.
+//   3. 100% bit-exact differential parity (`Tier-0 Stack` == `Tier-0 Reg` == `Tier-1 ARM64` == `Tier-2 Kova`)
+//      across every bitmanip, IEEE-754 FP edge case (`+0.0`, `-0.0`, `+/-Inf`, `qNaN`, `-qNaN`, payloaded
+//      NaN, `sNaN`, ties-to-even `0.5/1.5/2.5/-1.5/-2.5`), and upgraded `v128` SIMD op.
+
+import std.collections
+import std.testing
+import taut_kit.kova_sdk as ksdk
+import wasmvm.wasm.{FeatureSet, Value}
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.compiler.codegen.{
+    build_wasm_module_kbc_for_target, compile_module_kova_tier2_wasi,
+    K_INTRIN_V128_EXTRACT_F64_LO, K_INTRIN_V128_EXTRACT_F64_HI,
+}
+import wasmvm.platform.native.{host_arch, kova_tier2_available}
+
+record KbcDecodedFn {
+    name Text
+    ops List[Int]
+    extras List[Int]
+}
+
+pure fn a11_rd_u16_le(b Bytes, off Int) Int {
+    (b[off].as(Int)) | ((b[off + 1].as(Int)) << 8)
+}
+
+pure fn a11_rd_u32_le(b Bytes, off Int) Int {
+    let b0 = b[off].as(Int)
+    let b1 = (b[off + 1].as(Int)) << 8
+    let b2 = (b[off + 2].as(Int)) << 16
+    let b3 = (b[off + 3].as(Int)) << 24
+    b0 | b1 | b2 | b3
+}
+
+pure fn a11_rd_u32_word(b Bytes, off Int) UInt32 {
+    let b0 = b[off].as(UInt32)
+    let b1 = (b[off + 1].as(UInt32)) << 8u32
+    let b2 = (b[off + 2].as(UInt32)) << 16u32
+    let b3 = (b[off + 3].as(UInt32)) << 24u32
+    b0 | b1 | b2 | b3
+}
+
+// Parse `.kbc` v1 binary module and extract per-function `(op, extra)` streams.
+pure fn a11_decode_kbc_funcs(kbc Bytes) List[KbcDecodedFn] {
+    let fn_count = a11_rd_u32_le(kbc, 12)
+    let mod_nlen = a11_rd_u32_le(kbc, 16)
+    var pos = 20 + mod_nlen
+    var out List[KbcDecodedFn] = []
+    var fi = 0
+    while fi < fn_count {
+        let nlen = a11_rd_u32_le(kbc, pos)
+        pos += 4
+        var name_b = Bytes.with_capacity(if nlen >= 0 { nlen } else { 0 })
+        var ni = 0
+        while ni < nlen {
+            name_b.push(kbc[pos + ni])
+            ni += 1
+        }
+        let fname = name_b.to_text()
+        pos += nlen
+        pos += 4 // cc_word
+        let np = a11_rd_u32_le(kbc, pos); pos += 4 + np * 2
+        let nr = a11_rd_u32_le(kbc, pos); pos += 4 + nr * 2
+        let nc = a11_rd_u32_le(kbc, pos); pos += 4 + nc * 8
+        let npool = a11_rd_u32_le(kbc, pos); pos += 4 + npool * 4
+        let nb = a11_rd_u32_le(kbc, pos); pos += 4 + nb * 16
+        let ninst = a11_rd_u32_le(kbc, pos); pos += 4
+        var ops List[Int] = []
+        var extras List[Int] = []
+        var ii = 0
+        while ii < ninst {
+            ops.push(a11_rd_u16_le(kbc, pos))
+            extras.push(a11_rd_u16_le(kbc, pos + 6))
+            pos += 16
+            ii += 1
+        }
+        out.push(KbcDecodedFn { name = fname, ops = ops, extras = extras })
+        fi += 1
+    }
+    out
+}
+
+pure fn a11_kbc_has_op(df KbcDecodedFn, op Int) Bool {
+    var i = 0
+    while i < df.ops.len() {
+        if df.ops[i] == op { return true }
+        i += 1
+    }
+    false
+}
+
+pure fn a11_kbc_has_intrin(df KbcDecodedFn, iid Int) Bool {
+    var i = 0
+    while i < df.ops.len() {
+        if df.ops[i] == ksdk.K_OP_INTRIN && df.extras[i] == iid { return true }
+        i += 1
+    }
+    false
+}
+
+pure fn a11_kbc_has_any_call(df KbcDecodedFn) Bool {
+    a11_kbc_has_op(df, ksdk.K_OP_CALL)
+        || a11_kbc_has_op(df, ksdk.K_OP_CALL_INDIRECT)
+        || a11_kbc_has_op(df, ksdk.K_OP_TAILCALL)
+}
+
+pure fn a11_find_kbc_fn(fns List[KbcDecodedFn], name Text) Option[KbcDecodedFn] {
+    var i = 0
+    while i < fns.len() {
+        if fns[i].name == name { return Some(fns[i]) }
+        i += 1
+    }
+    None
+}
+
+// Build a single-export Wasm module with custom param/result types & body bytes.
+pure fn a11_build_mod(params List[UInt8], results List[UInt8], body List[UInt8]) Bytes {
+    var m = diff_wasm_header()
+    var ts List[UInt8] = [1u8, 0x60u8]
+    diff_push_uleb(ts, params.len())
+    var i = 0
+    while i < params.len() {
+        ts.push(params[i])
+        i += 1
+    }
+    diff_push_uleb(ts, results.len())
+    i = 0
+    while i < results.len() {
+        ts.push(results[i])
+        i += 1
+    }
+    diff_push_section(m, 1u8, ts)
+    diff_push_section(m, 3u8, [1u8, 0u8])
+    diff_push_section(m, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0x00u8, 0u8])
+    var fb List[UInt8] = [0u8] // 0 extra locals
+    i = 0
+    while i < body.len() {
+        fb.push(body[i])
+        i += 1
+    }
+    fb.push(0x0Bu8)
+    var cs List[UInt8] = [1u8]
+    diff_push_uleb(cs, fb.len())
+    i = 0
+    while i < fb.len() {
+        cs.push(fb[i])
+        i += 1
+    }
+    diff_push_section(m, 10u8, cs)
+    diff_bytes(m)
+}
+
+// Build a multi-function Wasm module where every entry `(type_idx, body_bytes)` is compiled and exported as `f<idx>`.
+pure fn a11_build_multi_mod(sigs List[(List[UInt8], List[UInt8])], funcs List[(Int, List[UInt8])]) Bytes {
+    var m = diff_wasm_header()
+    var ts List[UInt8] = []
+    diff_push_uleb(ts, sigs.len())
+    var si = 0
+    while si < sigs.len() {
+        let (ps, rs) = sigs[si]
+        ts.push(0x60u8)
+        diff_push_uleb(ts, ps.len())
+        var k = 0
+        while k < ps.len() {
+            ts.push(ps[k])
+            k += 1
+        }
+        diff_push_uleb(ts, rs.len())
+        k = 0
+        while k < rs.len() {
+            ts.push(rs[k])
+            k += 1
+        }
+        si += 1
+    }
+    diff_push_section(m, 1u8, ts)
+
+    var fs List[UInt8] = []
+    diff_push_uleb(fs, funcs.len())
+    var fi = 0
+    while fi < funcs.len() {
+        let (tidx, _) = funcs[fi]
+        diff_push_uleb(fs, tidx)
+        fi += 1
+    }
+    diff_push_section(m, 3u8, fs)
+
+    var es List[UInt8] = []
+    diff_push_uleb(es, funcs.len())
+    fi = 0
+    while fi < funcs.len() {
+        let ename = f"f{fi}".to_bytes()
+        diff_push_uleb(es, len(ename))
+        var k = 0
+        while k < len(ename) {
+            es.push(ename[k])
+            k += 1
+        }
+        es.push(0x00u8)
+        diff_push_uleb(es, fi)
+        fi += 1
+    }
+    diff_push_section(m, 7u8, es)
+
+    var cs List[UInt8] = []
+    diff_push_uleb(cs, funcs.len())
+    fi = 0
+    while fi < funcs.len() {
+        let (_, body) = funcs[fi]
+        var fb List[UInt8] = [0u8]
+        var k = 0
+        while k < body.len() {
+            fb.push(body[k])
+            k += 1
+        }
+        fb.push(0x0Bu8)
+        diff_push_uleb(cs, fb.len())
+        k = 0
+        while k < fb.len() {
+            cs.push(fb[k])
+            k += 1
+        }
+        fi += 1
+    }
+    diff_push_section(m, 10u8, cs)
+    diff_bytes(m)
+}
+
+pure fn a11_fn_body_u1(op UInt8) List[UInt8] { [0x20u8, 0u8, op] }
+pure fn a11_fn_body_b2(op UInt8) List[UInt8] { [0x20u8, 0u8, 0x20u8, 1u8, op] }
+
+pure fn a11_fn_body_f32_u1(op UInt8) List[UInt8] { [0x20u8, 0u8, 0xBEu8, op, 0xBCu8] }
+pure fn a11_fn_body_f32_b2(op UInt8) List[UInt8] { [0x20u8, 0u8, 0xBEu8, 0x20u8, 1u8, 0xBEu8, op, 0xBCu8] }
+pure fn a11_fn_body_f64_u1(op UInt8) List[UInt8] { [0x20u8, 0u8, 0xBFu8, op, 0xBDu8] }
+pure fn a11_fn_body_f64_b2(op UInt8) List[UInt8] { [0x20u8, 0u8, 0xBFu8, 0x20u8, 1u8, 0xBFu8, op, 0xBDu8] }
+
+// Build the 38-function master A-11 inspection module covering EVERY bitmanip, FP, and upgraded v128 op.
+pure fn a11_build_master_inspection_wasm() Bytes {
+    // Signatures:
+    //   0: (i32) -> i32
+    //   1: (i32, i32) -> i32
+    //   2: (i64) -> i64
+    //   3: (i64, i64) -> i64
+    //   4: (v128) -> f64
+    //   5: (v128, v128) -> v128
+    //   6: (v128) -> v128
+    let sigs List[(List[UInt8], List[UInt8])] = [
+        ([0x7Fu8], [0x7Fu8]),
+        ([0x7Fu8, 0x7Fu8], [0x7Fu8]),
+        ([0x7Eu8], [0x7Eu8]),
+        ([0x7Eu8, 0x7Eu8], [0x7Eu8]),
+        ([0x7Bu8], [0x7Cu8]),
+        ([0x7Bu8, 0x7Bu8], [0x7Bu8]),
+        ([0x7Bu8], [0x7Bu8]),
+    ]
+    var funcs List[(Int, List[UInt8])] = [
+        // 0..9: All 10 dynamic bitmanip ops
+        (0, a11_fn_body_u1(0x67u8)), // 0: i32.clz
+        (0, a11_fn_body_u1(0x68u8)), // 1: i32.ctz
+        (0, a11_fn_body_u1(0x69u8)), // 2: i32.popcnt
+        (1, a11_fn_body_b2(0x77u8)), // 3: i32.rotl (dynamic)
+        (1, a11_fn_body_b2(0x78u8)), // 4: i32.rotr (dynamic)
+        (2, a11_fn_body_u1(0x79u8)), // 5: i64.clz
+        (2, a11_fn_body_u1(0x7Au8)), // 6: i64.ctz
+        (2, a11_fn_body_u1(0x7Bu8)), // 7: i64.popcnt
+        (3, a11_fn_body_b2(0x89u8)), // 8: i64.rotl (dynamic)
+        (3, a11_fn_body_b2(0x8Au8)), // 9: i64.rotr (dynamic)
+        // 10..13: Constant-shift rotates (including shift=32 -> 0 algebraic identity!)
+        (0, [0x20u8, 0u8, 0x41u8, 7u8, 0x77u8]),  // 10: i32.rotl(x, 7) -> EXTR W
+        (0, [0x20u8, 0u8, 0x41u8, 32u8, 0x78u8]), // 11: i32.rotr(x, 32) -> identity (0 intrin!)
+        (2, [0x20u8, 0u8, 0x42u8, 13u8, 0x8Au8]), // 12: i64.rotr(x, 13) -> EXTR X
+        (2, [0x20u8, 0u8, 0x42u8, 64u8, 0x89u8]), // 13: i64.rotl(x, 64) -> identity (0 intrin!)
+        // 14..23: All 10 f32 IEEE-754 ops (wrapped with reinterpret i32 <-> f32)
+        (0, a11_fn_body_f32_u1(0x8Bu8)), // 14: f32.abs
+        (0, a11_fn_body_f32_u1(0x8Cu8)), // 15: f32.neg
+        (0, a11_fn_body_f32_u1(0x8Du8)), // 16: f32.ceil
+        (0, a11_fn_body_f32_u1(0x8Eu8)), // 17: f32.floor
+        (0, a11_fn_body_f32_u1(0x8Fu8)), // 18: f32.trunc
+        (0, a11_fn_body_f32_u1(0x90u8)), // 19: f32.nearest
+        (0, a11_fn_body_f32_u1(0x91u8)), // 20: f32.sqrt
+        (1, a11_fn_body_f32_b2(0x96u8)), // 21: f32.min
+        (1, a11_fn_body_f32_b2(0x97u8)), // 22: f32.max
+        (1, a11_fn_body_f32_b2(0x98u8)), // 23: f32.copysign
+        // 24..33: All 10 f64 IEEE-754 ops (wrapped with reinterpret i64 <-> f64)
+        (2, a11_fn_body_f64_u1(0x99u8)), // 24: f64.abs
+        (2, a11_fn_body_f64_u1(0x9Au8)), // 25: f64.neg
+        (2, a11_fn_body_f64_u1(0x9Bu8)), // 26: f64.ceil
+        (2, a11_fn_body_f64_u1(0x9Cu8)), // 27: f64.floor
+        (2, a11_fn_body_f64_u1(0x9Du8)), // 28: f64.trunc
+        (2, a11_fn_body_f64_u1(0x9Eu8)), // 29: f64.nearest
+        (2, a11_fn_body_f64_u1(0x9Fu8)), // 30: f64.sqrt
+        (3, a11_fn_body_f64_b2(0xA4u8)), // 31: f64.min
+        (3, a11_fn_body_f64_b2(0xA5u8)), // 32: f64.max
+        (3, a11_fn_body_f64_b2(0xA6u8)), // 33: f64.copysign
+    ]
+    // 34: f64x2.extract_lane 0
+    var b34 List[UInt8] = [0x20u8, 0u8]
+    simd_push_fd(b34, 33); b34.push(0u8)
+    funcs.push((4, b34))
+    // 35: f64x2.extract_lane 1
+    var b35 List[UInt8] = [0x20u8, 0u8]
+    simd_push_fd(b35, 33); b35.push(1u8)
+    funcs.push((4, b35))
+    // 36: 32-bit aligned i8x16.shuffle [8..15, 16..23] -> K_INTRIN_V128_SHUFFLE (TBL2, 0 stack!)
+    var b36 List[UInt8] = [0x20u8, 0u8, 0x20u8, 1u8]
+    simd_push_shuffle(b36, [
+            8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+            16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8,
+    ])
+    funcs.push((5, b36))
+    // 37: f64x2.sqrt -> uses V128_EXTRACT_F64_LO/HI + FSQRT
+    var b37 List[UInt8] = [0x20u8, 0u8]
+    simd_push_fd(b37, 239)
+    funcs.push((6, b37))
+    a11_build_multi_mod(sigs, funcs)
+}
+
+pure fn a11_slice_has_masked(code Bytes, lo Int, hi Int, mask UInt32, pat UInt32) Bool {
+    var pos = lo
+    while pos + 4 <= hi {
+        if (a11_rd_u32_word(code, pos) & mask) == pat { return true }
+        pos += 4
+    }
+    false
+}
+
+pure fn a11_slice_has_call(code Bytes, lo Int, hi Int) Bool {
+    var pos = lo
+    while pos + 4 <= hi {
+        let w = a11_rd_u32_word(code, pos)
+        if (w & 0xFC000000u32) == 0x94000000u32 { return true } // BL
+        if (w & 0xFFFFFC1Fu32) == 0xD63F0000u32 { return true } // BLR
+        pos += 4
+    }
+    false
+}
+
+// =========================================================================
+// 1. KBC v1 IR Gate (Both AArch64 & x86-64 Targets)
+// =========================================================================
+@test
+fn test_a11_kbc_lowering_all_bitmanip_fp_simd_intrinsics() {
+    let c3 = FeatureSet.core3()
+    let wb = a11_build_master_inspection_wasm()
+    let unval = match decode_module(wb, c3, DecodeLimits.standard()) {
+        Ok(u) => u
+        Err(e) => panic(f"decode failed: {e.display()}")
+    }
+    let vm = match validate_module(unval, c3) {
+        Ok(v) => v
+        Err(e) => panic(f"validate failed: {e.display()}")
+    }
+
+    let targets = [ksdk.KovaTargetId.DarwinArm64.tag().as(Int), ksdk.KovaTargetId.LinuxAmd64.tag().as(Int)]
+    for _, tid in targets {
+        let (kbc, _) = match build_wasm_module_kbc_for_target(vm, tid) {
+            Ok(p) => p
+            Err(e) => panic(f"build_wasm_module_kbc_for_target({tid}) failed: {e.display()}")
+        }
+        let fns = a11_decode_kbc_funcs(kbc)
+        let expected_intrins List[(Int, Int)] = [
+            (0, ksdk.K_INTRIN_CLZ), (1, ksdk.K_INTRIN_CTZ), (2, ksdk.K_INTRIN_POPCNT),
+            (3, ksdk.K_INTRIN_ROTL), (4, ksdk.K_INTRIN_ROTR),
+            (5, ksdk.K_INTRIN_CLZ), (6, ksdk.K_INTRIN_CTZ), (7, ksdk.K_INTRIN_POPCNT),
+            (8, ksdk.K_INTRIN_ROTL), (9, ksdk.K_INTRIN_ROTR),
+            (10, ksdk.K_INTRIN_ROTL), (12, ksdk.K_INTRIN_ROTR),
+            (14, ksdk.K_INTRIN_FABS), (16, ksdk.K_INTRIN_FCEIL), (17, ksdk.K_INTRIN_FFLOOR),
+            (18, ksdk.K_INTRIN_FTRUNC), (19, ksdk.K_INTRIN_FRINT), (20, ksdk.K_INTRIN_FSQRT),
+            (21, ksdk.K_INTRIN_FMINIMUM), (22, ksdk.K_INTRIN_FMAXIMUM), (23, ksdk.K_INTRIN_FCOPYSIGN),
+            (24, ksdk.K_INTRIN_FABS), (26, ksdk.K_INTRIN_FCEIL), (27, ksdk.K_INTRIN_FFLOOR),
+            (28, ksdk.K_INTRIN_FTRUNC), (29, ksdk.K_INTRIN_FRINT), (30, ksdk.K_INTRIN_FSQRT),
+            (31, ksdk.K_INTRIN_FMINIMUM), (32, ksdk.K_INTRIN_FMAXIMUM), (33, ksdk.K_INTRIN_FCOPYSIGN),
+            (34, K_INTRIN_V128_EXTRACT_F64_LO), (35, K_INTRIN_V128_EXTRACT_F64_HI),
+            (36, ksdk.K_INTRIN_V128_SHUFFLE),
+            (37, K_INTRIN_V128_EXTRACT_F64_LO), (37, K_INTRIN_V128_EXTRACT_F64_HI), (37, ksdk.K_INTRIN_FSQRT),
+        ]
+        var idx = 0
+        while idx < expected_intrins.len() {
+            let (fnum, iid) = expected_intrins[idx]
+            let Some(df) = a11_find_kbc_fn(fns, f"f{fnum}") else {
+                panic(f"missing KBC func f{fnum} for target {tid}")
+            }
+            assert !a11_kbc_has_any_call(df)
+            assert a11_kbc_has_intrin(df, iid)
+            idx += 1
+        }
+        // f32.neg (15) & f64.neg (25) emit native K_OP_FNEG with 0 calls
+        for _, neg_fn in [15, 25] {
+            let Some(df) = a11_find_kbc_fn(fns, f"f{neg_fn}") else { panic("missing neg fn") }
+            assert !a11_kbc_has_any_call(df)
+            assert a11_kbc_has_op(df, ksdk.K_OP_FNEG)
+        }
+        // Dynamic rotl/rotr (3, 4, 8, 9) MUST NOT emit redundant K_OP_AND shift masking!
+        for _, rot_fn in [3, 4, 8, 9] {
+            let Some(df) = a11_find_kbc_fn(fns, f"f{rot_fn}") else { panic("missing rot fn") }
+            assert !a11_kbc_has_op(df, ksdk.K_OP_AND)
+        }
+        // Constant rotl/rotr by 0 mod width (11, 13) fold completely to identity (0 intrinsics, 0 calls!)
+        for _, id_fn in [11, 13] {
+            let Some(df) = a11_find_kbc_fn(fns, f"f{id_fn}") else { panic("missing rot-id fn") }
+            assert !a11_kbc_has_any_call(df)
+            assert !a11_kbc_has_op(df, ksdk.K_OP_INTRIN)
+        }
+        // f64x2.extract_lane (34, 35) & 32-bit aligned i8x16.shuffle (36) allocate ZERO stack slots!
+        for _, z_fn in [34, 35, 36] {
+            let Some(df) = a11_find_kbc_fn(fns, f"f{z_fn}") else { panic("missing zero-scratch fn") }
+            assert !a11_kbc_has_op(df, ksdk.K_OP_STACK_SLOT)
+        }
+    }
+}
+
+// =========================================================================
+// 2. Live AArch64 Machine-Code Disassembly Gate (0 Software Helper Calls!)
+// =========================================================================
+@test
+fn test_a11_aarch64_disassembly_hw_opcodes_zero_calls() {
+    if host_arch() != 1 || !kova_tier2_available() { return }
+    let c3 = FeatureSet.core3()
+    let wb = a11_build_master_inspection_wasm()
+    let unval = match decode_module(wb, c3, DecodeLimits.standard()) {
+        Ok(u) => u
+        Err(e) => panic(f"decode failed: {e.display()}")
+    }
+    let vm = match validate_module(unval, c3) {
+        Ok(v) => v
+        Err(e) => panic(f"validate failed: {e.display()}")
+    }
+    let (meta, pub_code, code) = match compile_module_kova_tier2_wasi(vm, true, 4) {
+        Ok(t) => t
+        Err(e) => panic(f"compile_module_kova_tier2_wasi failed: {e.display()}")
+    }
+    let offs = meta.func_code_offs
+    assert offs.len() == 38
+
+    // Every single one of the 38 numeric/SIMD leaf functions MUST have ZERO `BL`/`BLR` calls!
+    var fi = 0
+    while fi < offs.len() {
+        let lo = offs[fi]
+        let hi = if fi + 1 < offs.len() { offs[fi + 1] } else { len(code) }
+        assert lo >= 0 && hi > lo && hi <= len(code)
+        assert !a11_slice_has_call(code, lo, hi)
+        fi += 1
+    }
+
+    // Assert exact ARMv8 hardware instruction encodings per function!
+    let checks List[(Int, UInt32, UInt32)] = [
+        // Bitmanip: CLZ, RBIT+CLZ, CNT.8B+ADDV.8B+UMOV, RORV, EXTR
+        (0, 0xFFFFFC00u32, 0x5AC01000u32), // i32.clz -> CLZ W
+        (1, 0xFFFFFC00u32, 0x5AC00000u32), // i32.ctz -> RBIT W
+        (1, 0xFFFFFC00u32, 0x5AC01000u32), // i32.ctz -> CLZ W
+        (2, 0xFFFFFC00u32, 0x0E205800u32), // i32.popcnt -> CNT.8B
+        (2, 0xFFFFFC00u32, 0x0E31B800u32), // i32.popcnt -> ADDV.8B
+        (2, 0xFFFFFC00u32, 0x0E013C00u32), // i32.popcnt -> UMOV W, V.B[0]
+        (3, 0xFFE0FC00u32, 0x1AC02C00u32), // i32.rotl -> SUB+RORV W
+        (4, 0xFFE0FC00u32, 0x1AC02C00u32), // i32.rotr -> RORV W
+        (5, 0xFFFFFC00u32, 0xDAC01000u32), // i64.clz -> CLZ X
+        (6, 0xFFFFFC00u32, 0xDAC00000u32), // i64.ctz -> RBIT X
+        (6, 0xFFFFFC00u32, 0xDAC01000u32), // i64.ctz -> CLZ X
+        (7, 0xFFFFFC00u32, 0x0E205800u32), // i64.popcnt -> CNT.8B
+        (7, 0xFFFFFC00u32, 0x0E31B800u32), // i64.popcnt -> ADDV.8B
+        (8, 0xFFE0FC00u32, 0x9AC02C00u32), // i64.rotl -> SUB+RORV X
+        (9, 0xFFE0FC00u32, 0x9AC02C00u32), // i64.rotr -> RORV X
+        (10, 0xFFE00000u32, 0x13800000u32), // i32.rotl const 7 -> EXTR W
+        (12, 0xFFE00000u32, 0x93C00000u32), // i64.rotr const 13 -> EXTR X
+        // f32 IEEE-754 hardware FP instructions
+        (14, 0xFFFFFC00u32, 0x1E20C000u32), // f32.abs -> FABS S
+        (15, 0xFFFFFC00u32, 0x1E214000u32), // f32.neg -> FNEG S
+        (16, 0xFFFFFC00u32, 0x1E24C000u32), // f32.ceil -> FRINTP S
+        (17, 0xFFFFFC00u32, 0x1E254000u32), // f32.floor -> FRINTM S
+        (18, 0xFFFFFC00u32, 0x1E25C000u32), // f32.trunc -> FRINTZ S
+        (19, 0xFFFFFC00u32, 0x1E244000u32), // f32.nearest -> FRINTN S
+        (20, 0xFFFFFC00u32, 0x1E21C000u32), // f32.sqrt -> FSQRT S
+        (21, 0xFFE0FC00u32, 0x1E205800u32), // f32.min -> FMIN S
+        (22, 0xFFE0FC00u32, 0x1E204800u32), // f32.max -> FMAX S
+        // f64 IEEE-754 hardware FP instructions
+        (24, 0xFFFFFC00u32, 0x1E60C000u32), // f64.abs -> FABS D
+        (25, 0xFFFFFC00u32, 0x1E614000u32), // f64.neg -> FNEG D
+        (26, 0xFFFFFC00u32, 0x1E64C000u32), // f64.ceil -> FRINTP D
+        (27, 0xFFFFFC00u32, 0x1E654000u32), // f64.floor -> FRINTM D
+        (28, 0xFFFFFC00u32, 0x1E65C000u32), // f64.trunc -> FRINTZ D
+        (29, 0xFFFFFC00u32, 0x1E644000u32), // f64.nearest -> FRINTN D
+        (30, 0xFFFFFC00u32, 0x1E61C000u32), // f64.sqrt -> FSQRT D
+        (31, 0xFFE0FC00u32, 0x1E605800u32), // f64.min -> FMIN D
+        (32, 0xFFE0FC00u32, 0x1E604800u32), // f64.max -> FMAX D
+        // v128 hardware SIMD upgrades (EXTRACT_F64_HI -> DUP.D[1], aligned SHUFFLE -> TBL2)
+        (35, 0xFFFFFC00u32, 0x5E180400u32), // f64x2.extract_lane 1 -> DUP D, V.D[1]
+        (36, 0xFFE0FC00u32, 0x4E002000u32), // aligned i8x16.shuffle -> TBL2.16B
+        (37, 0xFFFFFC00u32, 0x5E180400u32), // f64x2.sqrt -> DUP D, V.D[1]
+        (37, 0xFFFFFC00u32, 0x1E61C000u32), // f64x2.sqrt -> FSQRT D
+    ]
+    var ci = 0
+    while ci < checks.len() {
+        let (fnum, mask, pat) = checks[ci]
+        let lo = offs[fnum]
+        let hi = if fnum + 1 < offs.len() { offs[fnum + 1] } else { len(code) }
+        if !a11_slice_has_masked(code, lo, hi, mask, pat) {
+            panic(f"missing expected AArch64 hardware opcode 0x{pat} (mask 0x{mask}) in wasm_f{fnum}")
+        }
+        ci += 1
+    }
+    pub_code.unpublish()
+}
+
+// =========================================================================
+// 3. Bit-Exact Tier-0 == Tier-1 == Tier-2 Differential Parity: Bitmanip
+// =========================================================================
+@test
+fn test_a11_bitmanip_tier0_tier1_tier2_bit_exact_parity() {
+    let c3 = FeatureSet.core3()
+    let i32_edges List[UInt32] = [0u32, 1u32, 2u32, 0xFFFFFFFFu32, 0x80000000u32, 0x7FFFFFFFu32, 0x55555555u32, 0x12345678u32]
+    let i32_shifts List[UInt32] = [0u32, 1u32, 7u32, 31u32, 32u32, 33u32, 63u32, 0xFFFFFFFFu32]
+    let i64_edges List[UInt64] = [
+        0u64, 1u64, 2u64, 0xFFFFFFFFFFFFFFFFu64, 0x8000000000000000u64,
+        0x7FFFFFFFFFFFFFFFu64, 0x0000000080000000u64, 0x0123456789ABCDEFu64,
+    ]
+    let i64_shifts List[UInt64] = [0u64, 1u64, 7u64, 31u64, 32u64, 63u64, 64u64, 65u64, 0xFFFFFFFFFFFFFFFFu64]
+
+    // i32 unary: clz (0x67), ctz (0x68), popcnt (0x69)
+    for _, op in [0x67u8, 0x68u8, 0x69u8] {
+        let wb = a11_build_mod([0x7Fu8, 0x7Fu8], [0x7Fu8], [0x20u8, 0u8, op])
+        for _, x in i32_edges {
+            let exp = match run_stack_only(wb, c3, "run", [Value.i32(x.wrapping_as(Int32)), Value.i32(0i32)]) {
+                Ok((vs, _)) => vs[0].lo.wrapping_as(UInt32)
+                Err(e) => panic(f"stack bitmanip i32 failed: {e.display()}")
+            }
+            if op == 0x67u8 && x == 0u32 { assert exp == 32u32 }
+            if op == 0x68u8 && x == 0u32 { assert exp == 32u32 }
+            if op == 0x69u8 && x == 0xFFFFFFFFu32 { assert exp == 32u32 }
+            assert_t2_parity_i32(wb, "run", x, 0u32, exp, true, f"i32_un_{op}_{x}")
+        }
+    }
+
+    // i32 dynamic rotl (0x77) & rotr (0x78)
+    for _, op in [0x77u8, 0x78u8] {
+        let wb = a11_build_mod([0x7Fu8, 0x7Fu8], [0x7Fu8], a11_fn_body_b2(op))
+        for _, x in [0u32, 1u32, 0x80000000u32, 0x12345678u32, 0xFFFFFFFFu32] {
+            for _, s in i32_shifts {
+                let exp = match run_stack_only(
+                    wb,
+                    c3,
+                    "run",
+                    [Value.i32(x.wrapping_as(Int32)), Value.i32(s.wrapping_as(Int32))]
+                ) {
+                    Ok((vs, _)) => vs[0].lo.wrapping_as(UInt32)
+                    Err(e) => panic(f"stack rot32 failed: {e.display()}")
+                }
+                assert_t2_parity_i32(wb, "run", x, s, exp, true, f"i32_rot_{op}_{x}_{s}")
+            }
+        }
+    }
+
+    // i32 constant-shift rotl/rotr (s = 0, 7, 32, 33 -> verifies const fold + EXTR W!)
+    for _, op in [0x77u8, 0x78u8] {
+        for _, cs in [0i64, 7i64, 32i64, 33i64] {
+            var body List[UInt8] = [0x20u8, 0u8, 0x41u8]
+            diff_push_sleb(body, cs)
+            body.push(op)
+            let wb = a11_build_mod([0x7Fu8, 0x7Fu8], [0x7Fu8], body)
+            for _, x in [0u32, 1u32, 0x80000000u32, 0x12345678u32] {
+                let exp = match run_stack_only(wb, c3, "run", [Value.i32(x.wrapping_as(Int32)), Value.i32(0i32)]) {
+                    Ok((vs, _)) => vs[0].lo.wrapping_as(UInt32)
+                    Err(e) => panic(f"stack const rot32 failed: {e.display()}")
+                }
+                assert_t2_parity_i32(wb, "run", x, 0u32, exp, true, f"i32_crot_{op}_{cs}_{x}")
+            }
+        }
+    }
+
+    // i64 unary: clz (0x79), ctz (0x7A), popcnt (0x7B)
+    for _, op in [0x79u8, 0x7Au8, 0x7Bu8] {
+        let wb = a11_build_mod([0x7Eu8, 0x7Eu8], [0x7Eu8], [0x20u8, 0u8, op])
+        for _, x in i64_edges {
+            let exp = match run_stack_only(wb, c3, "run", [Value.i64(x.wrapping_as(Int64)), Value.i64(0i64)]) {
+                Ok((vs, _)) => vs[0].lo
+                Err(e) => panic(f"stack bitmanip i64 failed: {e.display()}")
+            }
+            if op == 0x79u8 && x == 0u64 { assert exp == 64u64 }
+            if op == 0x7Au8 && x == 0u64 { assert exp == 64u64 }
+            if op == 0x7Bu8 && x == 0xFFFFFFFFFFFFFFFFu64 { assert exp == 64u64 }
+            assert_t2_parity_i64(wb, "run", x, 0u64, exp, true, f"i64_un_{op}_{x}")
+        }
+    }
+
+    // i64 dynamic rotl (0x89) & rotr (0x8A) + const shifts (0, 13, 64, 65)
+    for _, op in [0x89u8, 0x8Au8] {
+        let wb = a11_build_mod([0x7Eu8, 0x7Eu8], [0x7Eu8], a11_fn_body_b2(op))
+        for _, x in [0u64, 1u64, 0x8000000000000000u64, 0x0123456789ABCDEFu64] {
+            for _, s in i64_shifts {
+                let exp = match run_stack_only(
+                    wb,
+                    c3,
+                    "run",
+                    [Value.i64(x.wrapping_as(Int64)), Value.i64(s.wrapping_as(Int64))]
+                ) {
+                    Ok((vs, _)) => vs[0].lo
+                    Err(e) => panic(f"stack rot64 failed: {e.display()}")
+                }
+                assert_t2_parity_i64(wb, "run", x, s, exp, true, f"i64_rot_{op}_{x}_{s}")
+            }
+        }
+        for _, cs in [0i64, 13i64, 64i64, 65i64] {
+            var body List[UInt8] = [0x20u8, 0u8, 0x42u8]
+            diff_push_sleb(body, cs)
+            body.push(op)
+            let wb_c = a11_build_mod([0x7Eu8, 0x7Eu8], [0x7Eu8], body)
+            let x = 0x0123456789ABCDEFu64
+            let exp = match run_stack_only(wb_c, c3, "run", [Value.i64(x.wrapping_as(Int64)), Value.i64(0i64)]) {
+                Ok((vs, _)) => vs[0].lo
+                Err(e) => panic(f"stack const rot64 failed: {e.display()}")
+            }
+            assert_t2_parity_i64(wb_c, "run", x, 0u64, exp, true, f"i64_crot_{op}_{cs}")
+        }
+    }
+}
+
+// =========================================================================
+// 4. Bit-Exact Tier-0 == Tier-1 == Tier-2 Differential Parity: IEEE-754 FP
+// =========================================================================
+pure fn a11_is_f32_nan(b UInt32) Bool {
+    (b & 0x7F800000u32) == 0x7F800000u32 && (b & 0x007FFFFFu32) != 0u32
+}
+
+pure fn a11_is_f64_nan(b UInt64) Bool {
+    (b & 0x7FF0000000000000u64) == 0x7FF0000000000000u64 && (b & 0x000FFFFFFFFFFFFFu64) != 0u64
+}
+
+fn a11_assert_f32_parity(wb Bytes, a0 UInt32, a1 UInt32, exact_nan_bits Bool, label Text) {
+    let c3 = FeatureSet.core3()
+    let args = [Value.i32(a0.wrapping_as(Int32)), Value.i32(a1.wrapping_as(Int32))]
+    let st = match run_stack_only(wb, c3, "run", args) {
+        Ok((vs, _)) => vs[0].lo.wrapping_as(UInt32)
+        Err(e) => panic(f"stack failed in {label}: {e.display()}")
+    }
+    let rg = match run_reg_interp(wb, c3, "run", args, false) {
+        Ok((vs, _)) => vs[0].lo.wrapping_as(UInt32)
+        Err(e) => panic(f"reg failed in {label}: {e.display()}")
+    }
+    assert st == rg
+    if host_arch() == 1 {
+        let t1 = match run_native_tier_u64(wb, c3, "run", a0.as(UInt64), a1.as(UInt64), 1) {
+            Ok((v, _)) => v.wrapping_as(UInt32)
+            Err(e) => panic(f"tier1 failed in {label}: {e.display()}")
+        }
+        if exact_nan_bits || !a11_is_f32_nan(st) {
+            if t1 != st { panic(f"tier1 f32 mismatch in {label}: got 0x{t1}, want 0x{st}") }
+        } else {
+            assert a11_is_f32_nan(t1)
+        }
+    }
+    if kova_tier2_available() {
+        let t2 = match run_native_tier_u64(wb, c3, "run", a0.as(UInt64), a1.as(UInt64), 2) {
+            Ok((v, _)) => v.wrapping_as(UInt32)
+            Err(e) => panic(f"tier2 failed in {label}: {e.display()}")
+        }
+        if exact_nan_bits || !a11_is_f32_nan(st) {
+            if t2 != st { panic(f"tier2 f32 mismatch in {label}: got 0x{t2}, want 0x{st}") }
+        } else {
+            assert a11_is_f32_nan(t2)
+        }
+    }
+}
+
+fn a11_assert_f64_parity(wb Bytes, a0 UInt64, a1 UInt64, exact_nan_bits Bool, label Text) {
+    let c3 = FeatureSet.core3()
+    let args = [Value.i64(a0.wrapping_as(Int64)), Value.i64(a1.wrapping_as(Int64))]
+    let st = match run_stack_only(wb, c3, "run", args) {
+        Ok((vs, _)) => vs[0].lo
+        Err(e) => panic(f"stack failed in {label}: {e.display()}")
+    }
+    let rg = match run_reg_interp(wb, c3, "run", args, false) {
+        Ok((vs, _)) => vs[0].lo
+        Err(e) => panic(f"reg failed in {label}: {e.display()}")
+    }
+    assert st == rg
+    if host_arch() == 1 {
+        let t1 = match run_native_tier_u64(wb, c3, "run", a0, a1, 1) {
+            Ok((v, _)) => v
+            Err(e) => panic(f"tier1 failed in {label}: {e.display()}")
+        }
+        if exact_nan_bits || !a11_is_f64_nan(st) {
+            if t1 != st { panic(f"tier1 f64 mismatch in {label}: got 0x{t1}, want 0x{st}") }
+        } else {
+            assert a11_is_f64_nan(t1)
+        }
+    }
+    if kova_tier2_available() {
+        let t2 = match run_native_tier_u64(wb, c3, "run", a0, a1, 2) {
+            Ok((v, _)) => v
+            Err(e) => panic(f"tier2 failed in {label}: {e.display()}")
+        }
+        if exact_nan_bits || !a11_is_f64_nan(st) {
+            if t2 != st { panic(f"tier2 f64 mismatch in {label}: got 0x{t2}, want 0x{st}") }
+        } else {
+            assert a11_is_f64_nan(t2)
+        }
+    }
+}
+
+@test
+fn test_a11_fp_ieee754_tier0_tier1_tier2_bit_exact_parity() {
+    // IEEE-754 f32 edge corpus: +0.0, -0.0, 0.5, 1.5, 2.5, 3.5, -0.5, -1.5, -2.5, subnorm, +Inf, -Inf, +qNaN, -qNaN, payload NaN, sNaN
+    let f32_edges List[UInt32] = [
+        0x00000000u32, 0x80000000u32,
+        0x3F000000u32, 0x3FC00000u32, 0x40200000u32, 0x40600000u32,
+        0xBF000000u32, 0xBFC00000u32, 0xC0200000u32, 0xC0600000u32,
+        0x00000001u32, 0x80000001u32, 0x4B000000u32,
+        0x7F800000u32, 0xFF800000u32, 0x7FC00000u32, 0xFFC00000u32, 0x7FC01234u32, 0x7F800001u32,
+    ]
+    // Unary f32: abs (0x8B), neg (0x8C) preserve exact NaN bits; ceil/floor/trunc/nearest/sqrt (0x8D..0x91)
+    for _, op in [0x8Bu8, 0x8Cu8, 0x8Du8, 0x8Eu8, 0x8Fu8, 0x90u8, 0x91u8] {
+        let wb = a11_build_mod([0x7Fu8, 0x7Fu8], [0x7Fu8], a11_fn_body_f32_u1(op))
+        let exact_nan = op == 0x8Bu8 || op == 0x8Cu8
+        for _, x in f32_edges {
+            a11_assert_f32_parity(wb, x, 0u32, exact_nan, f"f32_un_{op}_{x}")
+        }
+    }
+    // Binary f32: min (0x96), max (0x97), copysign (0x98)
+    let f32_pair_edges List[UInt32] = [
+        0x00000000u32, 0x80000000u32, 0x3F800000u32, 0xBF800000u32,
+        0x7F800000u32, 0xFF800000u32, 0x7FC00000u32, 0xFFC01234u32,
+    ]
+    for _, op in [0x96u8, 0x97u8, 0x98u8] {
+        let wb = a11_build_mod([0x7Fu8, 0x7Fu8], [0x7Fu8], a11_fn_body_f32_b2(op))
+        let exact_nan = op == 0x98u8
+        for _, a in f32_pair_edges {
+            for _, b in f32_pair_edges {
+                a11_assert_f32_parity(wb, a, b, exact_nan, f"f32_bin_{op}_{a}_{b}")
+            }
+        }
+    }
+
+    // Explicit Wasm IEEE-754 invariants: f32.min(-0.0, +0.0) == -0.0, f32.max(-0.0, +0.0) == +0.0, nearest ties-to-even!
+    let wb_f32_min = a11_build_mod([0x7Fu8, 0x7Fu8], [0x7Fu8], a11_fn_body_f32_b2(0x96u8))
+    let wb_f32_max = a11_build_mod([0x7Fu8, 0x7Fu8], [0x7Fu8], a11_fn_body_f32_b2(0x97u8))
+    let wb_f32_nr = a11_build_mod([0x7Fu8, 0x7Fu8], [0x7Fu8], a11_fn_body_f32_u1(0x90u8))
+    assert_t2_parity_i32(wb_f32_min, "run", 0x80000000u32, 0x00000000u32, 0x80000000u32, true, "f32_min_neg0_pos0")
+    assert_t2_parity_i32(wb_f32_min, "run", 0x00000000u32, 0x80000000u32, 0x80000000u32, true, "f32_min_pos0_neg0")
+    assert_t2_parity_i32(wb_f32_max, "run", 0x80000000u32, 0x00000000u32, 0x00000000u32, true, "f32_max_neg0_pos0")
+    assert_t2_parity_i32(wb_f32_nr, "run", 0x3F000000u32, 0u32, 0x00000000u32, true, "f32_nearest_0_5")
+    assert_t2_parity_i32(wb_f32_nr, "run", 0x3FC00000u32, 0u32, 0x40000000u32, true, "f32_nearest_1_5")
+    assert_t2_parity_i32(wb_f32_nr, "run", 0x40200000u32, 0u32, 0x40000000u32, true, "f32_nearest_2_5")
+    assert_t2_parity_i32(wb_f32_nr, "run", 0xBF000000u32, 0u32, 0x80000000u32, true, "f32_nearest_neg0_5")
+    assert_t2_parity_i32(wb_f32_nr, "run", 0xBFC00000u32, 0u32, 0xC0000000u32, true, "f32_nearest_neg1_5")
+    assert_t2_parity_i32(wb_f32_nr, "run", 0xC0200000u32, 0u32, 0xC0000000u32, true, "f32_nearest_neg2_5")
+
+    // IEEE-754 f64 edge corpus
+    let f64_edges List[UInt64] = [
+        0x0000000000000000u64, 0x8000000000000000u64,
+        0x3FE0000000000000u64, 0x3FF8000000000000u64, 0x4004000000000000u64, 0x400C000000000000u64,
+        0xBFE0000000000000u64, 0xBFF8000000000000u64, 0xC004000000000000u64, 0xC00C000000000000u64,
+        0x0000000000000001u64, 0x8000000000000001u64, 0x4330000000000000u64,
+        0x7FF0000000000000u64, 0xFFF0000000000000u64,
+        0x7FF8000000000000u64, 0xFFF8000000000000u64, 0x7FF8000000001234u64, 0x7FF0000000000001u64,
+    ]
+    for _, op in [0x99u8, 0x9Au8, 0x9Bu8, 0x9Cu8, 0x9Du8, 0x9Eu8, 0x9Fu8] {
+        let wb = a11_build_mod([0x7Eu8, 0x7Eu8], [0x7Eu8], a11_fn_body_f64_u1(op))
+        let exact_nan = op == 0x99u8 || op == 0x9Au8
+        for _, x in f64_edges {
+            a11_assert_f64_parity(wb, x, 0u64, exact_nan, f"f64_un_{op}_{x}")
+        }
+    }
+    let f64_pair_edges List[UInt64] = [
+        0x0000000000000000u64, 0x8000000000000000u64, 0x3FF0000000000000u64, 0xBFF0000000000000u64,
+        0x7FF0000000000000u64, 0xFFF0000000000000u64, 0x7FF8000000000000u64, 0xFFF8000000001234u64,
+    ]
+    for _, op in [0xA4u8, 0xA5u8, 0xA6u8] {
+        let wb = a11_build_mod([0x7Eu8, 0x7Eu8], [0x7Eu8], a11_fn_body_f64_b2(op))
+        let exact_nan = op == 0xA6u8
+        for _, a in f64_pair_edges {
+            for _, b in f64_pair_edges {
+                a11_assert_f64_parity(wb, a, b, exact_nan, f"f64_bin_{op}_{a}_{b}")
+            }
+        }
+    }
+
+    let wb_f64_min = a11_build_mod([0x7Eu8, 0x7Eu8], [0x7Eu8], a11_fn_body_f64_b2(0xA4u8))
+    let wb_f64_max = a11_build_mod([0x7Eu8, 0x7Eu8], [0x7Eu8], a11_fn_body_f64_b2(0xA5u8))
+    let wb_f64_nr = a11_build_mod([0x7Eu8, 0x7Eu8], [0x7Eu8], a11_fn_body_f64_u1(0x9Eu8))
+    assert_t2_parity_i64(
+        wb_f64_min,
+        "run",
+        0x8000000000000000u64,
+        0u64,
+        0x8000000000000000u64,
+        true,
+        "f64_min_neg0_pos0"
+    )
+    assert_t2_parity_i64(wb_f64_max, "run", 0x8000000000000000u64, 0u64, 0u64, true, "f64_max_neg0_pos0")
+    assert_t2_parity_i64(wb_f64_nr, "run", 0x3FE0000000000000u64, 0u64, 0u64, true, "f64_nearest_0_5")
+    assert_t2_parity_i64(wb_f64_nr, "run", 0x3FF8000000000000u64, 0u64, 0x4000000000000000u64, true, "f64_nearest_1_5")
+    assert_t2_parity_i64(wb_f64_nr, "run", 0x4004000000000000u64, 0u64, 0x4000000000000000u64, true, "f64_nearest_2_5")
+    assert_t2_parity_i64(
+        wb_f64_nr,
+        "run",
+        0xBFF8000000000000u64,
+        0u64,
+        0xC000000000000000u64,
+        true,
+        "f64_nearest_neg1_5"
+    )
+    assert_t2_parity_i64(
+        wb_f64_nr,
+        "run",
+        0xC004000000000000u64,
+        0u64,
+        0xC000000000000000u64,
+        true,
+        "f64_nearest_neg2_5"
+    )
+}
+
+// =========================================================================
+// 5. Upgraded `v128` SIMD Parity (`f64x2` EXTRACT_F64_{LO,HI}, `i64x2` bitcast, 32-bit aligned `V128_SHUFFLE`)
+// =========================================================================
+@test
+fn test_a11_simd_f64x2_and_shuffle32_parity() {
+    let c3 = FeatureSet.core3()
+    // Build a module testing:
+    //   - `i64x2.extract_lane 0/1` with sNaN/qNaN raw bit patterns (verifies `bitcast f64->i64` NEVER quiets!)
+    //   - `f64x2.extract_lane 0/1`
+    //   - `f64x2.{nearest,ceil,floor,trunc,sqrt,min,max,lt,ge}`, `f32x4.demote_f64x2_zero`, `i32x4.trunc_sat_f64x2_s_zero`
+    //   - 32-bit aligned `i8x16.shuffle`: identity, reverse, cross-vector interleave, broadcast
+    var body List[UInt8] = []
+    // Local 0 = a0 (i64), Local 1 = a1 (i64), Local 2 = v1 (v128), Local 3 = v2 (v128), Local 4 = acc (i64)
+    // v1 = i64x2.replace_lane 1 (i64x2.splat a0) a1
+    body.push(0x20u8); body.push(0u8); simd_push_fd(body, 18) // i64x2.splat(a0)
+    body.push(0x20u8); body.push(1u8); simd_push_fd(body, 30); body.push(1u8) // i64x2.replace_lane 1
+    body.push(0x22u8); body.push(2u8) // local.tee v1
+    // Verify bit-exact i64x2.extract_lane 0 ^ rotl(extract_lane 1, 17)
+    simd_push_fd(body, 29); body.push(0u8)
+    body.push(0x20u8); body.push(2u8); simd_push_fd(body, 29); body.push(1u8)
+    body.push(0x42u8); body.push(17u8); body.push(0x89u8)
+    body.push(0x85u8) // i64.xor
+    body.push(0x21u8); body.push(4u8) // local.set acc
+
+    // v2 = v128.const f64x2 (-2.5, 1.5)
+    simd_push_v128_const(body, 0xC004000000000000u64, 0x3FF8000000000000u64)
+    body.push(0x22u8); body.push(3u8) // local.tee v2
+    // f64x2.nearest(v2) -> (-2.0, 2.0), extract_lane 0 & 1
+    simd_push_fd(body, 148)
+    body.push(0x22u8); body.push(3u8)
+    simd_push_fd(body, 33); body.push(0u8); body.push(0xBDu8) // i64.reinterpret_f64
+    body.push(0x20u8); body.push(4u8); body.push(0x85u8); body.push(0x21u8); body.push(4u8)
+    body.push(0x20u8); body.push(3u8); simd_push_fd(body, 33); body.push(1u8); body.push(0xBDu8)
+    body.push(0x20u8); body.push(4u8); body.push(0x85u8); body.push(0x21u8); body.push(4u8)
+
+    // f64x2.min((-0.0, 9.0), (+0.0, 4.0)) -> (-0.0, 4.0) -> f64x2.sqrt -> (-0.0, 2.0)
+    simd_push_v128_const(body, 0x8000000000000000u64, 0x4022000000000000u64)
+    simd_push_v128_const(body, 0x0000000000000000u64, 0x4010000000000000u64)
+    simd_push_fd(body, 244) // f64x2.min
+    simd_push_fd(body, 239) // f64x2.sqrt
+    body.push(0x22u8); body.push(3u8)
+    simd_push_fd(body, 33); body.push(0u8); body.push(0xBDu8)
+    body.push(0x20u8); body.push(4u8); body.push(0x85u8); body.push(0x21u8); body.push(4u8)
+    body.push(0x20u8); body.push(3u8); simd_push_fd(body, 33); body.push(1u8); body.push(0xBDu8)
+    body.push(0x20u8); body.push(4u8); body.push(0x85u8); body.push(0x21u8); body.push(4u8)
+
+    // f64x2.lt(v3, v128.const(1.0, 3.0)) + f32x4.demote_f64x2_zero + i32x4.trunc_sat_f64x2_s_zero
+    body.push(0x20u8); body.push(3u8)
+    simd_push_v128_const(body, 0x3FF0000000000000u64, 0x4008000000000000u64)
+    simd_push_fd(body, 73) // f64x2.lt
+    simd_push_fd(body, 29); body.push(0u8)
+    body.push(0x20u8); body.push(4u8); body.push(0x85u8); body.push(0x21u8); body.push(4u8)
+    body.push(0x20u8); body.push(3u8); simd_push_fd(body, 94); simd_push_fd(body, 29); body.push(0u8)
+    body.push(0x20u8); body.push(4u8); body.push(0x85u8); body.push(0x21u8); body.push(4u8)
+    body.push(0x20u8); body.push(3u8); simd_push_fd(body, 252); simd_push_fd(body, 29); body.push(0u8)
+    body.push(0x20u8); body.push(4u8); body.push(0x85u8); body.push(0x21u8); body.push(4u8)
+
+    // 32-bit aligned i8x16.shuffle (cross-vector interleave [lane0(v1), lane2(v2), lane3(v1), lane1(v2)])
+    body.push(0x20u8); body.push(2u8)
+    body.push(0x20u8); body.push(3u8)
+    simd_push_shuffle(body, [
+            0u8, 1u8, 2u8, 3u8, 24u8, 25u8, 26u8, 27u8,
+            12u8, 13u8, 14u8, 15u8, 20u8, 21u8, 22u8, 23u8,
+    ])
+    body.push(0x22u8); body.push(2u8)
+    simd_push_fd(body, 29); body.push(0u8)
+    body.push(0x20u8); body.push(2u8); simd_push_fd(body, 29); body.push(1u8)
+    body.push(0x85u8)
+    body.push(0x20u8); body.push(4u8); body.push(0x85u8)
+
+    // Build module with 3 extra locals: 2x v128 (locals 2, 3) + 1x i64 (local 4)
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 2u8, 0x7Eu8, 0x7Eu8, 1u8, 0x7Eu8])
+    diff_push_section(m, 3u8, [1u8, 0u8])
+    diff_push_section(m, 7u8, [1u8, 3u8, 0x72u8, 0x75u8, 0x6Eu8, 0x00u8, 0u8])
+    var fb List[UInt8] = [2u8, 2u8, 0x7Bu8, 1u8, 0x7Eu8]
+    var k = 0
+    while k < body.len() {
+        fb.push(body[k])
+        k += 1
+    }
+    fb.push(0x0Bu8)
+    var cs List[UInt8] = [1u8]
+    diff_push_uleb(cs, fb.len())
+    k = 0
+    while k < fb.len() {
+        cs.push(fb[k])
+        k += 1
+    }
+    diff_push_section(m, 10u8, cs)
+    let wb = diff_bytes(m)
+
+    // Test with sNaN (`0x7FF0000000000001`), -qNaN (`0xFFF8000000001234`), -0.0, and general bit patterns!
+    let pairs List[(UInt64, UInt64)] = [
+        (0x7FF0000000000001u64, 0xFFF8000000001234u64),
+        (0x8000000000000000u64, 0x0000000000000000u64),
+        (0x0123456789ABCDEFu64, 0xFEDCBA9876543210u64),
+    ]
+    var pi = 0
+    while pi < pairs.len() {
+        let (a0, a1) = pairs[pi]
+        let exp = match run_stack_only(
+            wb,
+            c3,
+            "run",
+            [Value.i64(a0.wrapping_as(Int64)), Value.i64(a1.wrapping_as(Int64))]
+        ) {
+            Ok((vs, _)) => vs[0].lo
+            Err(e) => panic(f"stack simd f64x2/shuffle failed: {e.display()}")
+        }
+        assert_t2_parity_i64(wb, "run", a0, a1, exp, false, f"a11_simd_{pi}")
+        pi += 1
+    }
+}

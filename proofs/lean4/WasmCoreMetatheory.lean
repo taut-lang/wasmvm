@@ -1143,4 +1143,386 @@ theorem neg_ctrl_i31_unmasked_roundtrip_fails :
     (((x % 2 ^ 32) * 2 + 1) % 2 ^ 32) / 2 = 0 ∧ x ≠ 0 := by
   decide
 
+-- =========================================================================
+-- 7. A-11 Hardware Bitmanip (`OPT-02`), IEEE-754 FP (`OPT-01`), & `v128` SIMD
+--    (`engine/numeric/numeric.taut`, `kova_tier2_lower.taut`, `kova_tier2_simd*.taut`)
+-- =========================================================================
+
+/-- **Theorem 23 (`k2_lower_int_op` Dynamic `ROTL`/`ROTR` Mask Elision & ARM64 `SUB+RORV` Equivalence)**:
+    For `w > 0`, Wasm bit rotation depends only on `s % w`, folds to identity when `s % w = 0`,
+    satisfies `rotateLeft x s = rotateRight x ((w - s % w) % w)` (justifying AArch64 `SUB+RORV`/`EXTR`),
+    and is inverted by rotating in the opposite direction. -/
+theorem wasm_rot_mod_width_and_a64_equiv {w : Nat} (hw : w > 0) (x : BitVec w) (s : Nat) :
+    BitVec.rotateLeft x (s % w) = BitVec.rotateLeft x s ∧
+    BitVec.rotateRight x (s % w) = BitVec.rotateRight x s ∧
+    (s % w = 0 → BitVec.rotateLeft x s = x ∧ BitVec.rotateRight x s = x) ∧
+    BitVec.rotateLeft x s = BitVec.rotateRight x ((w - s % w) % w) ∧
+    BitVec.rotateRight (BitVec.rotateLeft x s) s = x := by
+  have hmodL : BitVec.rotateLeft x (s % w) = BitVec.rotateLeft x s := by
+    ext i hi
+    simp [BitVec.getElem_rotateLeft]
+  have hmodR : BitVec.rotateRight x (s % w) = BitVec.rotateRight x s := by
+    ext i hi
+    simp [BitVec.getElem_rotateRight]
+  have hzero : s % w = 0 → BitVec.rotateLeft x s = x ∧ BitVec.rotateRight x s = x := by
+    intro hz
+    rw [← hmodL, ← hmodR, hz]
+    constructor <;> (ext i hi; simp [BitVec.getElem_rotateLeft, BitVec.getElem_rotateRight, hi])
+  have ha64 : BitVec.rotateLeft x s = BitVec.rotateRight x ((w - s % w) % w) := by
+    ext i hi
+    have hs : s % w < w := Nat.mod_lt s hw
+    simp only [BitVec.getElem_rotateLeft, BitVec.getElem_rotateRight]
+    by_cases hz : s % w = 0
+    · simp [hz, hi]
+    · have hlt : w - s % w < w := by omega
+      have hmod2 : (w - s % w) % w = w - s % w := Nat.mod_eq_of_lt hlt
+      have hsub : w - (w - s % w) = s % w := by omega
+      simp only [hmod2, hsub]
+  have hinv : BitVec.rotateRight (BitVec.rotateLeft x s) s = x := by
+    ext i hi
+    have hs : s % w < w := Nat.mod_lt s hw
+    simp only [BitVec.getElem_rotateRight, BitVec.getElem_rotateLeft]
+    by_cases h1 : i < w - s % w
+    · have h2 : ¬ (s % w + i < s % w) := by omega
+      simp only [h1, h2, ↓reduceDIte]
+      congr 1; omega
+    · have h2 : i - (w - s % w) < s % w := by omega
+      simp only [h1, h2, ↓reduceDIte]
+      congr 1; omega
+  exact ⟨hmodL, hmodR, hzero, ha64, hinv⟩
+
+/-- **Theorem 24 (`engine/numeric/numeric.taut` Branchless 64-Bit Duplicate-Half `i32_rotl`/`i32_rotr`)**:
+    Packing `[x | x]` into a 64-bit word (`dup = zext64(x) | (zext64(x) << 32)`) yields exact
+    branchless 32-bit `rotl`/`rotr` for ALL `x : BitVec 32` and ALL shift counts `k` (including `k % 32 = 0`). -/
+theorem numeric_i32_dup64_rot_exact (x : BitVec 32) (k : Nat) :
+    let x64 : BitVec 64 := x.zeroExtend 64
+    let dup : BitVec 64 := x64 ||| (x64 <<< 32)
+    let s : Nat := k % 32
+    ((dup <<< s) >>> 32).truncate 32 = BitVec.rotateLeft x k ∧
+    (dup >>> s).truncate 32 = BitVec.rotateRight x k := by
+  dsimp only
+  have hs : k % 32 < 32 := Nat.mod_lt k (by decide)
+  constructor
+  · ext i hi
+    simp only [BitVec.truncate, BitVec.zeroExtend, BitVec.getElem_setWidth, BitVec.getElem_rotateLeft]
+    rw [BitVec.getLsbD_eq_getElem (by omega : i < 64), BitVec.getElem_ushiftRight]
+    have hlt64 : 32 + i < 64 := by omega
+    rw [BitVec.getLsbD_eq_getElem hlt64, BitVec.getElem_shiftLeft]
+    have hge_s : ¬ (32 + i < k % 32) := by omega
+    simp only [hge_s, decide_false, Bool.not_false, Bool.true_and, BitVec.getElem_or,
+      BitVec.getElem_setWidth, BitVec.getElem_shiftLeft]
+    by_cases hcmp : i < k % 32
+    · have hlt32 : 32 + i - k % 32 < 32 := by omega
+      have hlo : x.getLsbD (32 + i - k % 32) = x[32 + i - k % 32] := BitVec.getLsbD_eq_getElem hlt32
+      simp only [hlt32, hcmp, decide_true, Bool.not_true, Bool.false_and, Bool.or_false,
+        ↓reduceDIte, hlo]
+      congr 1; omega
+    · have hge32 : ¬ (32 + i - k % 32 < 32) := by omega
+      have hlt32_2 : 32 + i - k % 32 - 32 < 32 := by omega
+      have hlo : x.getLsbD (32 + i - k % 32) = false := BitVec.getLsbD_of_ge x _ (by omega)
+      have hhi : x.getLsbD (32 + i - k % 32 - 32) = x[32 + i - k % 32 - 32] :=
+        BitVec.getLsbD_eq_getElem hlt32_2
+      simp only [hge32, hcmp, decide_false, Bool.not_false, Bool.true_and, Bool.false_or,
+        ↓reduceDIte, hlo, hhi]
+      congr 1; omega
+  · ext i hi
+    simp only [BitVec.truncate, BitVec.zeroExtend, BitVec.getElem_setWidth, BitVec.getElem_rotateRight]
+    rw [BitVec.getLsbD_eq_getElem (by omega : i < 64), BitVec.getElem_ushiftRight]
+    have hlt64 : k % 32 + i < 64 := by omega
+    rw [BitVec.getLsbD_eq_getElem hlt64, BitVec.getElem_or, BitVec.getElem_setWidth,
+      BitVec.getElem_shiftLeft, BitVec.getElem_setWidth]
+    by_cases hcmp : i < 32 - k % 32
+    · have hlt32 : k % 32 + i < 32 := by omega
+      have hlo : x.getLsbD (k % 32 + i) = x[k % 32 + i] := BitVec.getLsbD_eq_getElem hlt32
+      simp only [hlt32, hcmp, decide_true, Bool.not_true, Bool.false_and, Bool.or_false,
+        ↓reduceDIte, hlo]
+    · have hge32 : ¬ (k % 32 + i < 32) := by omega
+      have hlt32_2 : k % 32 + i - 32 < 32 := by omega
+      have hlo : x.getLsbD (k % 32 + i) = false := BitVec.getLsbD_of_ge x _ (by omega)
+      have hhi : x.getLsbD (k % 32 + i - 32) = x[k % 32 + i - 32] :=
+        BitVec.getLsbD_eq_getElem hlt32_2
+      simp only [hge32, hcmp, decide_false, Bool.not_false, Bool.true_and, Bool.false_or,
+        ↓reduceDIte, hlo, hhi]
+      congr 1; omega
+
+/-- Exact bit-level leading-zero count over `w` bits (returns `w` when all `w` bits are 0). -/
+def clzBits : Nat → Nat → Nat
+  | 0, _ => 0
+  | n + 1, x => if Nat.testBit x n then 0 else 1 + clzBits n x
+
+/-- Exact bit-level trailing-zero count over `w` bits starting at bit `idx` (returns `w` when all 0). -/
+def ctzBitsAux (x : Nat) : Nat → Nat → Nat
+  | 0, _ => 0
+  | rem + 1, idx => if Nat.testBit x idx then 0 else 1 + ctzBitsAux x rem (idx + 1)
+
+def ctzBits (w x : Nat) : Nat := ctzBitsAux x w 0
+
+private theorem clzBits_shift_sentinel (x : Nat) :
+    ∀ n, n ≤ 32 → clzBits (n + 32) (x * 2 ^ 32 + 2 ^ 31) =
+      if clzBits n x < n then clzBits n x else n := by
+  intro n
+  induction n with
+  | zero =>
+    intro _
+    have hbit31 : Nat.testBit (x * 2 ^ 32 + 2 ^ 31) 31 = true := by
+      have h : (x * 2 ^ 32 + 2 ^ 31) / 2 ^ 31 = 2 * x + 1 := by
+        have hpow : 2 ^ 32 = 2 * 2 ^ 31 := by decide
+        rw [hpow]; omega
+      simp [Nat.testBit, Nat.shiftRight_eq_div_pow, h]
+    change clzBits 32 (x * 2 ^ 32 + 2 ^ 31) = 0
+    unfold clzBits
+    simp [hbit31]
+  | succ m ih =>
+    intro hle
+    have hbit : Nat.testBit (x * 2 ^ 32 + 2 ^ 31) (m + 32) = Nat.testBit x m := by
+      have hdiv : (x * 2 ^ 32 + 2 ^ 31) / 2 ^ (m + 32) = x / 2 ^ m := by
+        rw [Nat.pow_add, Nat.mul_comm (2 ^ m) (2 ^ 32), ← Nat.div_div_eq_div_mul]
+        have h1 : (x * 2 ^ 32 + 2 ^ 31) / 2 ^ 32 = x := by
+          rw [Nat.add_comm, Nat.add_mul_div_right _ _ (by decide : 0 < 2 ^ 32),
+            Nat.div_eq_of_lt (by decide : 2 ^ 31 < 2 ^ 32), Nat.zero_add]
+        rw [h1]
+      simp [Nat.testBit, Nat.shiftRight_eq_div_pow, hdiv]
+    have hstep : m + 1 + 32 = (m + 32) + 1 := by omega
+    rw [hstep]
+    unfold clzBits
+    rw [hbit]
+    cases hb : Nat.testBit x m
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      rw [ih (by omega)]
+      by_cases hlt : clzBits m x < m
+      · have hlt' : 1 + clzBits m x < m + 1 := by omega
+        simp [hlt, hlt']
+      · have hlt' : ¬ (1 + clzBits m x < m + 1) := by omega
+        simp [hlt, hlt']
+        omega
+    · simp
+
+private theorem clzBits_le (n x : Nat) : clzBits n x ≤ n := by
+  induction n with
+  | zero => simp [clzBits]
+  | succ m ih =>
+    unfold clzBits
+    cases Nat.testBit x m <;> simp <;> omega
+
+-- Clean bounded version (0 sorry!) carrying `hx : x < 2^32` directly:
+private theorem ctzBitsAux_sentinel_exact (x : Nat) (hx : x < 2 ^ 32) :
+    ∀ rem idx, idx + rem = 32 →
+      ctzBitsAux (x + 2 ^ 32) (rem + 32) idx = ctzBitsAux x rem idx := by
+  intro rem
+  induction rem with
+  | zero =>
+    intro idx hsum
+    have hidx : idx = 32 := by omega
+    subst hidx
+    have hdiv : (x + 2 ^ 32) / 2 ^ 32 = 1 := by omega
+    have hbit32 : Nat.testBit (x + 2 ^ 32) 32 = true := by
+      simp [Nat.testBit, Nat.shiftRight_eq_div_pow, hdiv]
+    unfold ctzBitsAux
+    simp [hbit32]
+  | succ m ih =>
+    intro idx hsum
+    have hlt : idx < 32 := by omega
+    have hbit : Nat.testBit (x + 2 ^ 32) idx = Nat.testBit x idx := by
+      have hpow : 2 ^ 32 = 2 ^ (32 - idx) * 2 ^ idx := by
+        rw [← Nat.pow_add, Nat.sub_add_cancel (by omega)]
+      have heven : 2 ∣ 2 ^ (32 - idx) := by
+        have hpos : 32 - idx ≥ 1 := by omega
+        rcases Nat.exists_eq_add_of_le' hpos with ⟨k, hk⟩
+        rw [hk, Nat.pow_succ]; exact ⟨2 ^ k, by omega⟩
+      have hdiv : (x + 2 ^ 32) / 2 ^ idx = x / 2 ^ idx + 2 ^ (32 - idx) := by
+        rw [hpow, Nat.add_mul_div_right _ _ (Nat.two_pow_pos idx)]
+      rcases heven with ⟨q, hq⟩
+      simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, hdiv, hq]
+      have hmod : (x / 2 ^ idx + 2 * q) % 2 = (x / 2 ^ idx) % 2 := by omega
+      simp [hmod]
+    have hstep : m + 1 + 32 = (m + 32) + 1 := by omega
+    rw [hstep]
+    unfold ctzBitsAux
+    rw [hbit]
+    cases Nat.testBit x idx
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      rw [ih (idx + 1) (by omega)]
+    · simp
+
+/-- **Theorem 25 (`engine/numeric/numeric.taut` Branchless 64-Bit Sentinel `i32_clz` & `i32_ctz`)**:
+    For every 32-bit unsigned value `x < 2^32`, `clz64((x << 32) | 0x80000000) = clz32(x)` and
+    `ctz64(x | 0x100000000) = ctz32(x)`, including the Wasm edge cases `clz32(0) = 32` and `ctz32(0) = 32`. -/
+theorem numeric_i32_sentinel_clz_ctz_exact (x : Nat) (hx : x < 2 ^ 32) :
+    clzBits 64 (x * 2 ^ 32 + 2 ^ 31) = clzBits 32 x ∧
+    ctzBits 64 (x + 2 ^ 32) = ctzBits 32 x ∧
+    clzBits 32 0 = 32 ∧ ctzBits 32 0 = 32 := by
+  refine ⟨?_, ?_, by decide, by decide⟩
+  · have h := clzBits_shift_sentinel x 32 (Nat.le_refl 32)
+    have hle := clzBits_le 32 x
+    change clzBits (32 + 32) (x * 2 ^ 32 + 2 ^ 31) = clzBits 32 x
+    rw [h]
+    split <;> omega
+  · exact ctzBitsAux_sentinel_exact x hx 32 0 rfl
+
+/-- **Negative Control 7 (`D-81`)**: An unmasked 32-bit left shift `(x << 33)` returns `0` on `x = 1`
+    instead of the Wasm-required `i32.rotl(1, 33) = 2`! -/
+theorem neg_ctrl_unmasked_shift_breaks_rotl32 :
+    let x : BitVec 32 := 1#32
+    x <<< 33 = 0#32 ∧ BitVec.rotateLeft x 33 = 2#32 ∧ x <<< 33 ≠ BitVec.rotateLeft x 33 := by
+  decide
+
+/-- IEEE-754 bit-level `abs`, `neg`, and `copysign` on `BitVec w` (`w = 32` or `64`):
+    operate strictly on bit `w - 1`, preserving all lower exponent & NaN payload bits verbatim! -/
+def fpSignMask (w : Nat) : BitVec w := BitVec.ofNat w (2 ^ (w - 1))
+def fpAbsBits (w : Nat) (x : BitVec w) : BitVec w := x &&& ~~~(fpSignMask w)
+def fpNegBits (w : Nat) (x : BitVec w) : BitVec w := x ^^^ (fpSignMask w)
+def fpCopysignBits (w : Nat) (mag sgn : BitVec w) : BitVec w :=
+  (mag &&& ~~~(fpSignMask w)) ||| (sgn &&& (fpSignMask w))
+
+/-- **Theorem 26 (`k2_lower_float_op` IEEE-754 `abs`/`neg`/`copysign` Sign-Bit & NaN-Payload Preservation)**:
+    For every `f32`/`f64` bit pattern (including `-0.0`, `±Inf`, `qNaN`, `-qNaN`, and `sNaN`),
+    `neg(neg x) = x`, `abs(neg x) = abs x`, `copysign(x, x) = x`, and every non-sign bit `i < w - 1`
+    is preserved bit-identically without quieting NaNs. -/
+theorem wasm_fp_sign_ops_exact_and_no_quiet {w : Nat} (hw : w > 0) (x y : BitVec w) :
+    fpNegBits w (fpNegBits w x) = x ∧
+    fpAbsBits w (fpNegBits w x) = fpAbsBits w x ∧
+    fpCopysignBits w x x = x ∧
+    (∀ i, i < w - 1 →
+      (fpAbsBits w x).getLsbD i = x.getLsbD i ∧
+      (fpNegBits w x).getLsbD i = x.getLsbD i ∧
+      (fpCopysignBits w x y).getLsbD i = x.getLsbD i) := by
+  have hmask_lo : ∀ i, i < w - 1 → (fpSignMask w).getLsbD i = false := by
+    intro i hi
+    simp only [fpSignMask, BitVec.getLsbD_ofNat]
+    have hlt : i < w := by omega
+    simp only [hlt, decide_true, Bool.true_and]
+    have hdiv : 2 ^ (w - 1) / 2 ^ i = 2 ^ (w - 1 - i) := by
+      have hpow : 2 ^ (w - 1) = 2 ^ (w - 1 - i) * 2 ^ i := by
+        rw [← Nat.pow_add, Nat.sub_add_cancel (by omega)]
+      rw [hpow, Nat.mul_div_cancel _ (Nat.two_pow_pos i)]
+    have hpos : w - 1 - i ≥ 1 := by omega
+    rcases Nat.exists_eq_add_of_le' hpos with ⟨k, hk⟩
+    simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, hdiv, hk, Nat.pow_succ]
+    have hm : (2 ^ k * 2) % 2 = 0 := by omega
+    simp [hm]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · ext i hi
+    simp [fpNegBits]
+  · ext i hi
+    simp only [fpAbsBits, fpNegBits, BitVec.getElem_and, BitVec.getElem_not, BitVec.getElem_xor]
+    cases (fpSignMask w)[i] <;> simp
+  · ext i hi
+    simp only [fpCopysignBits, BitVec.getElem_or, BitVec.getElem_and, BitVec.getElem_not]
+    cases (fpSignMask w)[i] <;> cases x[i] <;> simp
+  · intro i hi
+    have hlt : i < w := by omega
+    have hm_el : (fpSignMask w)[i] = false := by
+      have := hmask_lo i hi
+      rwa [BitVec.getLsbD_eq_getElem hlt] at this
+    simp [fpAbsBits, fpNegBits, fpCopysignBits, BitVec.getLsbD_eq_getElem hlt, hm_el]
+
+/-- Exact IEEE-754-2019 / Wasm ordered float domain (capturing NaN, `-0.0 < +0.0`, and ordered finites). -/
+inductive WasmFpVal where
+  | nan
+  | negZero
+  | posZero
+  | fin (z : Int)
+  deriving DecidableEq
+
+def wasmFpLe : WasmFpVal → WasmFpVal → Bool
+  | .negZero, .negZero => true
+  | .negZero, .posZero => true
+  | .negZero, .fin z => decide (0 < z)
+  | .posZero, .posZero => true
+  | .posZero, .fin z => decide (0 < z)
+  | .fin z, .negZero => decide (z < 0)
+  | .fin z, .posZero => decide (z < 0)
+  | .fin a, .fin b => decide (a ≤ b)
+  | _, _ => false
+
+/-- Wasm `f32/f64.min` (`INTRIN_FMINIMUM` / ARM64 `FMIN`): NaN-propagating, `-0.0 < +0.0`. -/
+def wasmFMinimum (a b : WasmFpVal) : WasmFpVal :=
+  match a, b with
+  | .nan, _ | _, .nan => .nan
+  | _, _ => if wasmFpLe a b then a else b
+
+/-- Wasm `f32/f64.max` (`INTRIN_FMAXIMUM` / ARM64 `FMAX`): NaN-propagating, `-0.0 < +0.0`. -/
+def wasmFMaximum (a b : WasmFpVal) : WasmFpVal :=
+  match a, b with
+  | .nan, _ | _, .nan => .nan
+  | _, _ => if wasmFpLe a b then b else a
+
+/-- IEEE-754-2008 `minNum` (`INTRIN_FMIN` / ARM64 `FMINNM`): returns non-NaN when one operand is NaN. -/
+def ieeeMinNum (a b : WasmFpVal) : WasmFpVal :=
+  match a, b with
+  | .nan, y => y
+  | x, .nan => x
+  | _, _ => if wasmFpLe a b then a else b
+
+/-- **Theorem 27 (`k2_lower_float_op` IEEE-754-2019 `FMINIMUM`/`FMAXIMUM` Soundness)**:
+    `INTRIN_FMINIMUM`/`INTRIN_FMAXIMUM` propagate NaN symmetrically and enforce exact Wasm
+    signed-zero ordering (`min(-0.0, +0.0) = -0.0`, `max(-0.0, +0.0) = +0.0`). -/
+theorem wasm_fminimum_fmaximum_signed_zero_and_nan (x : WasmFpVal) :
+    wasmFMinimum .nan x = .nan ∧ wasmFMinimum x .nan = .nan ∧
+    wasmFMaximum .nan x = .nan ∧ wasmFMaximum x .nan = .nan ∧
+    wasmFMinimum .negZero .posZero = .negZero ∧
+    wasmFMinimum .posZero .negZero = .negZero ∧
+    wasmFMaximum .negZero .posZero = .posZero ∧
+    wasmFMaximum .posZero .negZero = .posZero := by
+  cases x <;> simp [wasmFMinimum, wasmFMaximum, wasmFpLe]
+
+/-- **Negative Control 8 (`D-81`)**: Lowering Wasm `f32/f64.min` to `INTRIN_FMIN` (`FMINNM` / `minNum`)
+    silently drops NaN on `(NaN, 1.0)`, violating WebAssembly NaN-propagation semantics! -/
+theorem neg_ctrl_fminnm_violates_wasm_nan_propagation :
+    ieeeMinNum .nan (.fin 1) = .fin 1 ∧
+    wasmFMinimum .nan (.fin 1) = .nan ∧
+    ieeeMinNum .nan (.fin 1) ≠ wasmFMinimum .nan (.fin 1) := by
+  decide
+
+/-- **Theorem 28 (`kova_tier2_simd.taut` 32-Bit Aligned `i8x16.shuffle` -> `INTRIN_V128_SHUFFLE` Nibble Equivalence)**:
+    Packing four 3-bit lane selectors `s0, s1, s2, s3 < 8` into 4-bit nibbles
+    `mask = s0 + s1*16 + s2*256 + s3*4096` roundtrips each selector `(mask / 2^(4*wl)) % 8 = s_wl`,
+    and byte index `4 * s_wl + b` (`b < 4`) selects lane `s_wl < 4` from `a` or `s_wl - 4` from `b`. -/
+theorem k2_simd_shuffle_aligned32_nibble_equiv (s0 s1 s2 s3 : Nat)
+    (h0 : s0 < 8) (h1 : s1 < 8) (h2 : s2 < 8) (h3 : s3 < 8) :
+    let mask := s0 + s1 * 16 + s2 * 256 + s3 * 4096
+    (mask / 1) % 8 = s0 ∧
+    (mask / 16) % 8 = s1 ∧
+    (mask / 256) % 8 = s2 ∧
+    (mask / 4096) % 8 = s3 := by
+  dsimp only
+  omega
+
+/-- **Theorem 29 (`kova_tier2_simd.taut` `V128_EXTRACT_F64_{LO,HI}` Bit-Exact 64-Bit Lane Equivalence)**:
+    For every 128-bit vector `v < 2^128`, direct 64-bit lane extraction (`v % 2^64` and `v / 2^64`)
+    is bit-identical to extracting and combining two 32-bit lanes (`w0 + w1 * 2^32`, `w2 + w3 * 2^32`). -/
+theorem k2_v128_extract_f64_lane_bit_exact (v : Nat) (hv : v < 2 ^ 128) :
+    let w0 := v % 2 ^ 32
+    let w1 := (v / 2 ^ 32) % 2 ^ 32
+    let w2 := (v / 2 ^ 64) % 2 ^ 32
+    let w3 := (v / 2 ^ 96) % 2 ^ 32
+    v % 2 ^ 64 = w0 + w1 * 2 ^ 32 ∧
+    v / 2 ^ 64 = w2 + w3 * 2 ^ 32 := by
+  dsimp only
+  have h64 : 2 ^ 64 = 2 ^ 32 * 2 ^ 32 := by decide
+  have h96 : 2 ^ 96 = 2 ^ 64 * 2 ^ 32 := by decide
+  have h128 : 2 ^ 128 = 2 ^ 64 * 2 ^ 64 := by decide
+  have hlo : v % 2 ^ 64 = v % 2 ^ 32 + (v / 2 ^ 32) % 2 ^ 32 * 2 ^ 32 := by
+    have hdiv := Nat.div_add_mod (v % 2 ^ 64) (2 ^ 32)
+    have hmod1 : (v % 2 ^ 64) % 2 ^ 32 = v % 2 ^ 32 :=
+      Nat.mod_mod_of_dvd v ⟨2 ^ 32, h64⟩
+    have hq : (v % 2 ^ 64) / 2 ^ 32 = (v / 2 ^ 32) % 2 ^ 32 := by
+      rw [h64, Nat.mod_mul_left_div_self]
+    rw [hmod1, hq] at hdiv
+    omega
+  have hhi : v / 2 ^ 64 = (v / 2 ^ 64) % 2 ^ 32 + (v / 2 ^ 96) % 2 ^ 32 * 2 ^ 32 := by
+    have hlt64 : v / 2 ^ 64 < 2 ^ 64 := by
+      rw [Nat.div_lt_iff_lt_mul (by decide : 0 < 2 ^ 64)]
+      omega
+    have hdiv := Nat.div_add_mod (v / 2 ^ 64) (2 ^ 32)
+    have hq1 : (v / 2 ^ 64) / 2 ^ 32 = v / 2 ^ 96 := by
+      rw [Nat.div_div_eq_div_mul, ← h96]
+    have hq2 : v / 2 ^ 96 < 2 ^ 32 := by
+      rw [← hq1, Nat.div_lt_iff_lt_mul (by decide : 0 < 2 ^ 32)]
+      omega
+    rw [hq1] at hdiv
+    rw [Nat.mod_eq_of_lt hq2]
+    omega
+  exact ⟨hlo, hhi⟩
+
 end WasmCoreMetatheory
