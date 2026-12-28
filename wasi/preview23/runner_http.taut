@@ -1,0 +1,803 @@
+// WASI Preview 3 (`wasi:http/handler@0.3.*`) HTTP Component Server & Request Runner.
+// Compiles once to ARM64 Native JIT (when available) or runs via resumable interpreter with per-request isolation.
+
+import std.collections
+import std.os.fs
+import std.os.net
+import std.sync
+import std.time
+import wasmvm.wasm.{WasmError, FeatureSet, Value, FuncIdx, CodePtr, NO_FUNC, NULL_CODE}
+import wasmvm.core.module.{ValidatedModule}
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.platform.native.{NativeCtx, host_arch, host_ignore_sigpipe}
+import wasmvm.compiler.codegen.{CompiledWasiModule, compile_module_arm64_wasi}
+import wasmvm.engine.nativeexec.{
+    check_native_module_eligibility, init_native_globals, init_native_table0_wasi_plain, init_native_active_data_plain,
+}
+import wasmvm.engine.memory.{LinearMemory}
+import wasmvm.engine.state.{Instance, StoreConfig}
+import wasmvm.engine.execute.{instantiate_no_start}
+import wasmvm.component.{is_component_binary}
+
+pub record ServedHttpResponse {
+    pub status Int
+    headers List[(Text, Text)]
+    pub body Bytes
+    pub stdout Bytes
+    stderr Bytes
+    pub cancelled Bool
+}
+
+fn prepare_p3_http_handler(comp_bytes Bytes) Result[(ValidatedModule, FuncIdx, FuncIdx, FuncIdx, List[Text], List[Text]), WasmError]
+    ensures match result { Ok(_) => comp_bytes.len() > 0, Err(_) => true }
+{
+    if comp_bytes.len() == 0 || !is_component_binary(comp_bytes) {
+        return Err(WasmError.decode(0, "input is not a WebAssembly Component binary"))
+    }
+    var core_mods List[Bytes] = []
+    discard collect_component_core_modules(comp_bytes, 0, core_mods)?
+    if core_mods.len() == 0 {
+        return Err(WasmError.decode(0, "component contains no embedded core modules"))
+    }
+    let feats = FeatureSet.core3()
+    var chosen_idx = -1
+    var mi = 0
+    while mi < core_mods.len() {
+        match decode_module(core_mods[mi], feats, DecodeLimits.standard()) {
+            Ok(u) => match validate_module(u, feats) {
+                Ok(cand) => {
+                    let cand_exports = cand.exports()
+                    var ei = 0
+                    while ei < cand_exports.len() {
+                        let ex = cand_exports[ei]
+                        if ex.kind.match(.Func)
+                            && str_contains(ex.name, "wasi:http/handler@0.3") {
+                            chosen_idx = mi
+                            break
+                        }
+                        ei += 1
+                    }
+                    if chosen_idx >= 0 { break }
+                }
+                Err(_) => {}
+            }
+            Err(_) => {}
+        }
+        mi += 1
+    }
+    if chosen_idx < 0 || chosen_idx >= core_mods.len() {
+        return Err(WasmError.link("component does not export `wasi:http/handler@0.3.*`"))
+    }
+    let unval = decode_module(core_mods[chosen_idx], feats, DecodeLimits.standard())?
+    let vm = validate_module(unval, feats)?
+    let raw = vm.raw()
+    var realloc_idx = NO_FUNC
+    var handle_idx = NO_FUNC
+    var cb_idx = NO_FUNC
+    var ei = 0
+    while ei < raw.exports.len() {
+        let ex = raw.exports[ei]
+        if ex.kind.match(.Func) {
+            if ex.name == "cabi_realloc" { realloc_idx = FuncIdx.from(ex.index) }
+            else if str_contains(ex.name, "[callback][async-lift]wasi:http/handler@0.3") {
+                cb_idx = FuncIdx.from(ex.index)
+            }
+            else if str_contains(ex.name, "[async-lift]wasi:http/handler@0.3") { handle_idx = FuncIdx.from(ex.index) }
+        }
+        ei += 1
+    }
+    if !handle_idx.is_valid() {
+        return Err(WasmError.link("component missing `[async-lift]wasi:http/handler@0.3.*#handle` export"))
+    }
+    var imp_mods List[Text] = []
+    var imp_names List[Text] = []
+    var ii = 0
+    while ii < raw.imports.len() {
+        let imp = raw.imports[ii]
+        if imp.kind.match(.Func) {
+            imp_mods.push(imp.module_name)
+            imp_names.push(imp.field_name)
+        }
+        ii += 1
+    }
+    Ok((vm, realloc_idx, handle_idx, cb_idx, imp_mods, imp_names))
+}
+
+impl ComponentRuntime {
+    fn setup_p3_incoming_http_request(inout self,
+        inout inst Instance,
+        method Text,
+        path_query Text,
+        req_headers List[(Text, Text)],
+        req_body Bytes,
+    ) Result[Int, WasmError]
+        ensures match result { Ok(_) => old(inst.instance_id) >= 0, Err(_) => true }
+    {
+        if inst.instance_id < 0 { return Err(WasmError.resource_limit("invalid instance id")) }
+        var fnames List[Text] = []
+        var fvals List[Bytes] = []
+        var hi = 0
+        while hi < req_headers.len() {
+            let (hn, hv) = req_headers[hi]
+            fnames.push(hn)
+            fvals.push(Bytes.from_text(hv))
+            hi += 1
+        }
+        let fidx = self.http_fields.len()
+        self.http_fields.push(CmHttpFields { names = fnames, vals = fvals, immutable = true })
+        let fh = self.alloc_handle(HandleKind.HttpFields, fidx)?
+        let s_rh = self.new_host_readable_stream(req_body, false)?
+        let tf_rh = self.new_host_readable_future()?
+        let tf_idx = self.handle_idx_of(tf_rh, HandleKind.FutureRead) ?? -1
+        discard self.resolve_future_bytes(tf_idx, Bytes.zeroed(16), inst)?
+        let ridx = self.http_reqs.len()
+        self.http_reqs.push(CmHttpReq {
+                fields_h = fh,
+                method = method,
+                has_scheme = true,
+                scheme = "http",
+                has_authority = true,
+                authority = "127.0.0.1",
+                has_path = true,
+                path_query = path_query,
+                body_taken = false,
+                body_h = -1,
+                p3_body_stream_h = s_rh,
+                p3_trailers_fut_h = tf_rh,
+        })
+        let rh = self.alloc_handle(HandleKind.HttpReq, ridx)?
+        Ok(rh)
+    }
+}
+
+impl ComponentRuntime {
+    pure fn build_served_http_response(self, cancelled Bool) ServedHttpResponse {
+        var resp_status = if cancelled { 504 } else if self.http_resp_is_err { 502 } else { 200 }
+        var resp_headers List[(Text, Text)] = []
+        var resp_body = Bytes.new(0)
+        if !cancelled && self.http_task_returned && !self.http_resp_is_err {
+            match self.handle_idx_of(self.http_resp_handle, HandleKind.HttpResp) {
+                Some(resp_idx) => {
+                    if resp_idx >= 0 && resp_idx < self.http_resps.len() {
+                        let resp = self.http_resps[resp_idx]
+                        resp_status = (resp.status.wrapping_as(UInt16)).as(Int)
+                        match self.handle_idx_of(resp.fields_h, HandleKind.HttpFields) {
+                            Some(fidx) => {
+                                if fidx >= 0 && fidx < self.http_fields.len() {
+                                    let flds = self.http_fields[fidx]
+                                    let fnames = flds.names
+                                    let fvals = flds.vals
+                                    var fi = 0
+                                    while fi < fnames.len() && fi < fvals.len()
+                                        invariant fi >= 0
+                                    {
+                                        resp_headers.push((fnames[fi], fvals[fi].to_text()))
+                                        fi += 1
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                        match self.handle_idx_of(resp.p3_body_stream_h, HandleKind.StreamRead) {
+                            Some(st_idx) => {
+                                if st_idx >= 0 && st_idx < self.streams.len() {
+                                    resp_body = self.streams[st_idx].unread()
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        ServedHttpResponse {
+            status = resp_status,
+            headers = resp_headers,
+            body = resp_body,
+            stdout = self.stdout_captured,
+            stderr = self.stderr_captured,
+            cancelled = cancelled,
+        }
+    }
+}
+
+fn handle_p3_http_prepared_interp(
+    vm ValidatedModule,
+    realloc_idx FuncIdx,
+    handle_idx FuncIdx,
+    cb_idx FuncIdx,
+    cfg ComponentRunConfig,
+    method Text,
+    path_query Text,
+    req_headers List[(Text, Text)],
+    req_body Bytes,
+    timeout_ms Int,
+) Result[ServedHttpResponse, WasmError]
+    ensures match result { Ok(_) => handle_idx.raw() >= 0, Err(_) => true }
+{
+    if handle_idx.raw() < 0 {
+        return Err(WasmError.link("invalid HTTP handler function index"))
+    }
+    var inst = instantiate_no_start(vm, StoreConfig.standard())?
+    var rt = ComponentRuntime.new(cfg, realloc_idx)
+    // Item 17: Centralize `close_all_host_fds()` cleanup around ALL HTTP interpreter paths!
+    let out = run_p3_http_interp_body(
+        vm,
+        rt,
+        inst,
+        handle_idx,
+        cb_idx,
+        method,
+        path_query,
+        req_headers,
+        req_body,
+        timeout_ms
+    )
+    rt.close_all_host_fds()
+    let res = out?
+    Ok(res)
+}
+
+fn run_p3_http_interp_body(
+    vm ValidatedModule,
+    inout rt ComponentRuntime,
+    inout inst Instance,
+    handle_idx FuncIdx,
+    cb_idx FuncIdx,
+    method Text,
+    path_query Text,
+    req_headers List[(Text, Text)],
+    req_body Bytes,
+    timeout_ms Int,
+) Result[ServedHttpResponse, WasmError]
+    ensures match result { Ok(_) => handle_idx.raw() >= 0, Err(_) => true }
+{
+    if handle_idx.raw() < 0 {
+        return Err(WasmError.link("invalid HTTP handler function index"))
+    }
+    let raw = vm.raw()
+    if raw.has_start && !inst.start_executed {
+        inst.start_executed = true
+        discard rt.call_component_export(inst, raw.start_func, [])?
+    }
+    let req_h = rt.setup_p3_incoming_http_request(inst, method, path_query, req_headers, req_body)?
+    let has_to = timeout_ms > 0
+    let sched_start_ns = if has_to { time.monotonic_ns() } else { 0 }
+    let timeout_ns_u64 = if has_to { (timeout_ms.wrapping_as(UInt64)).wrapping_mul(1000000u64) } else { 0u64 }
+    var cancelled = false
+    let start_vals = rt.call_component_export(inst, handle_idx, [Value.i32(req_h.wrapping_as(Int32))])?
+    var status = if start_vals.len() > 0 { start_vals[0].lo.wrapping_as(UInt32) } else { 0u32 }
+    var steps = 0
+    while (status & 0xFu32) != 0u32 && steps < 1000000
+        invariant steps >= 0 && handle_idx.raw() >= 0
+    {
+        if has_to && ((time.monotonic_ns().wrapping_sub(sched_start_ns)).wrapping_as(UInt64)) >= timeout_ns_u64 {
+            cancelled = true
+            break
+        }
+        steps += 1
+        let kind = status & 0xFu32
+        let ws = (status >> 4).as(Int)
+        var ev = CmEvent { code = CM_EVENT_NONE, waitable = 0u32, payload = 0u32 }
+        if kind == 2u32 || kind == 3u32 {
+            discard rt.poll_pending_io(inst)?
+            if has_to && ((time.monotonic_ns().wrapping_sub(sched_start_ns)).wrapping_as(UInt64)) >= timeout_ns_u64 {
+                cancelled = true
+                break
+            }
+            match rt.pop_event(ws) {
+                Some(e) => { ev = e }
+                None => {
+                    if kind == 2u32 {
+                        var got_ev = false
+                        while true
+                            invariant handle_idx.raw() >= 0
+                        {
+                            if has_to
+                                && ((time.monotonic_ns().wrapping_sub(sched_start_ns)).wrapping_as(UInt64)) >= timeout_ns_u64 {
+                                cancelled = true
+                                break
+                            }
+                            sync.sleep_ms(1)
+                            if has_to
+                                && ((time.monotonic_ns().wrapping_sub(sched_start_ns)).wrapping_as(UInt64)) >= timeout_ns_u64 {
+                                cancelled = true
+                                break
+                            }
+                            discard rt.poll_pending_io(inst)?
+                            if has_to
+                                && ((time.monotonic_ns().wrapping_sub(sched_start_ns)).wrapping_as(UInt64)) >= timeout_ns_u64 {
+                                cancelled = true
+                                break
+                            }
+                            match rt.pop_event(ws) {
+                                Some(e2) => {
+                                    ev = e2
+                                    got_ev = true
+                                    break
+                                }
+                                None => {}
+                            }
+                        }
+                        if !got_ev { break }
+                    }
+                }
+            }
+        }
+        if !cb_idx.is_valid() { break }
+        let cv = rt.call_component_export(inst, cb_idx, [
+                Value.i32(ev.code.wrapping_as(Int32)),
+                Value.i32(ev.waitable.wrapping_as(Int32)),
+                Value.i32(ev.payload.wrapping_as(Int32)),
+        ])?
+        status = if cv.len() > 0 { cv[0].lo.wrapping_as(UInt32) } else { 0u32 }
+    }
+    Ok(rt.build_served_http_response(cancelled))
+}
+
+fn run_p3_http_native_body(
+    inout ctx NativeCtx,
+    code_base CodePtr,
+    meta CompiledWasiModule,
+    vm ValidatedModule,
+    imp_mods List[Text],
+    imp_names List[Text],
+    inout rt ComponentRuntime,
+    inout inst Instance,
+    handle_idx FuncIdx,
+    cb_idx FuncIdx,
+    method Text,
+    path_query Text,
+    req_headers List[(Text, Text)],
+    req_body Bytes,
+    timeout_ms Int,
+) Result[ServedHttpResponse, WasmError]
+    ensures match result { Ok(_) => handle_idx.raw() >= 0, Err(_) => true }
+{
+    if handle_idx.raw() < 0 {
+        return Err(WasmError.link("invalid HTTP handler function index"))
+    }
+    let raw = vm.raw()
+    let sf_i = raw.start_func.raw()
+    if raw.has_start {
+        if sf_i < 0 || sf_i >= meta.func_code_offs.len() {
+            return Err(WasmError.native_unavailable("HTTP handler start function offset out of range"))
+        }
+        inst.start_executed = true
+        discard call_component_export_native(
+            ctx,
+            code_base,
+            meta,
+            vm,
+            imp_mods,
+            imp_names,
+            rt,
+            inst,
+            raw.start_func,
+            []
+        )?
+    }
+    let req_h = rt.setup_p3_incoming_http_request(inst, method, path_query, req_headers, req_body)?
+    let has_to = timeout_ms > 0
+    let sched_start_ns = if has_to { time.monotonic_ns() } else { 0 }
+    let timeout_ns_u64 = if has_to { (timeout_ms.wrapping_as(UInt64)).wrapping_mul(1000000u64) } else { 0u64 }
+    var cancelled = false
+    let start_vals = call_component_export_native(
+        ctx,
+        code_base,
+        meta,
+        vm,
+        imp_mods,
+        imp_names,
+        rt,
+        inst,
+        handle_idx,
+        [Value.i32(req_h.wrapping_as(Int32))]
+    )?
+    var status = if start_vals.len() > 0 { start_vals[0].lo.wrapping_as(UInt32) } else { 0u32 }
+    var steps = 0
+    while (status & 0xFu32) != 0u32 && steps < 1000000
+        invariant steps >= 0 && handle_idx.raw() >= 0
+    {
+        if has_to && ((time.monotonic_ns().wrapping_sub(sched_start_ns)).wrapping_as(UInt64)) >= timeout_ns_u64 {
+            cancelled = true
+            break
+        }
+        steps += 1
+        let kind = status & 0xFu32
+        let ws = (status >> 4).as(Int)
+        var ev = CmEvent { code = CM_EVENT_NONE, waitable = 0u32, payload = 0u32 }
+        if kind == 2u32 || kind == 3u32 {
+            discard rt.poll_pending_io(inst)?
+            if has_to && ((time.monotonic_ns().wrapping_sub(sched_start_ns)).wrapping_as(UInt64)) >= timeout_ns_u64 {
+                cancelled = true
+                break
+            }
+            match rt.pop_event(ws) {
+                Some(e) => { ev = e }
+                None => {
+                    if kind == 2u32 {
+                        var got_ev = false
+                        while true
+                            invariant handle_idx.raw() >= 0
+                        {
+                            if has_to
+                                && ((time.monotonic_ns().wrapping_sub(sched_start_ns)).wrapping_as(UInt64)) >= timeout_ns_u64 {
+                                cancelled = true
+                                break
+                            }
+                            sync.sleep_ms(1)
+                            if has_to
+                                && ((time.monotonic_ns().wrapping_sub(sched_start_ns)).wrapping_as(UInt64)) >= timeout_ns_u64 {
+                                cancelled = true
+                                break
+                            }
+                            discard rt.poll_pending_io(inst)?
+                            if has_to
+                                && ((time.monotonic_ns().wrapping_sub(sched_start_ns)).wrapping_as(UInt64)) >= timeout_ns_u64 {
+                                cancelled = true
+                                break
+                            }
+                            match rt.pop_event(ws) {
+                                Some(e2) => {
+                                    ev = e2
+                                    got_ev = true
+                                    break
+                                }
+                                None => {}
+                            }
+                        }
+                        if !got_ev { break }
+                    }
+                }
+            }
+        }
+        if !cb_idx.is_valid() { break }
+        let cv = call_component_export_native(ctx, code_base, meta, vm, imp_mods, imp_names, rt, inst, cb_idx, [
+                Value.i32(ev.code.wrapping_as(Int32)),
+                Value.i32(ev.waitable.wrapping_as(Int32)),
+                Value.i32(ev.payload.wrapping_as(Int32)),
+        ])?
+        status = if cv.len() > 0 { cv[0].lo.wrapping_as(UInt32) } else { 0u32 }
+    }
+    Ok(rt.build_served_http_response(cancelled))
+}
+
+fn handle_p3_http_prepared_native(
+    vm ValidatedModule,
+    meta CompiledWasiModule,
+    code_base CodePtr,
+    realloc_idx FuncIdx,
+    handle_idx FuncIdx,
+    cb_idx FuncIdx,
+    imp_mods List[Text],
+    imp_names List[Text],
+    cfg ComponentRunConfig,
+    method Text,
+    path_query Text,
+    req_headers List[(Text, Text)],
+    req_body Bytes,
+    timeout_ms Int,
+) Result[ServedHttpResponse, WasmError]
+    ensures match result { Ok(_) => handle_idx.raw() >= 0, Err(_) => true }
+{
+    if handle_idx.raw() < 0 {
+        return Err(WasmError.link("invalid HTTP handler function index"))
+    }
+    let raw = vm.raw()
+    if raw.memories.len() == 0 {
+        return Err(WasmError.native_unavailable("HTTP handler missing defined memory"))
+    }
+    let mem_lim = raw.memories[0].limits
+    if mem_lim.min < 0 || mem_lim.min > 65536 {
+        return Err(WasmError.resource_limit("HTTP handler memory initial size out of range"))
+    }
+    let mem_bytes = mem_lim.min * 65536
+    let mem_max_bytes = if mem_lim.has_max && mem_lim.max >= 0
+        && mem_lim.max <= 65536 { mem_lim.max * 65536 } else { 65536 * 65536 }
+    var ctx = NativeCtx.new_ex(mem_bytes, mem_max_bytes, 65536, raw.globals.len(), false)?
+    var _glos List[UInt64] = []
+    match init_native_globals(vm, ctx, _glos) {
+        Ok(_) => {}
+        Err(e) => {
+            ctx.close()
+            return Err(e)
+        }
+    }
+    match init_native_table0_wasi_plain(vm, meta.func_code_offs, meta.canon_type_ids, code_base, ctx) {
+        Ok(_) => {}
+        Err(e) => {
+            ctx.close()
+            return Err(e)
+        }
+    }
+    match init_native_active_data_plain(vm, Bytes.new(0), mem_bytes, ctx) {
+        Ok(_) => {}
+        Err(e) => {
+            ctx.close()
+            return Err(e)
+        }
+    }
+    let nmem = LinearMemory.from_native_ctx(ctx.raw_addr(), mem_lim, 4294967296)
+    var inst = make_native_mem_instance(vm, nmem)
+    var rt = ComponentRuntime.new(cfg, realloc_idx)
+    rt.native_ctx_addr = ctx.raw_addr()
+    let r_i = realloc_idx.raw()
+    rt.native_realloc_addr = if r_i >= 0
+        && r_i < meta.func_code_offs.len() { code_base.offset_by(meta.func_code_offs[r_i]) } else { NULL_CODE }
+    let out = run_p3_http_native_body(
+        ctx,
+        code_base,
+        meta,
+        vm,
+        imp_mods,
+        imp_names,
+        rt,
+        inst,
+        handle_idx,
+        cb_idx,
+        method,
+        path_query,
+        req_headers,
+        req_body,
+        timeout_ms
+    )
+    rt.close_all_host_fds()
+    ctx.close()
+    let res = out?
+    Ok(res)
+}
+
+// Invoke a WASI Preview 3 HTTP handler component (`[async-lift]wasi:http/handler@0.3.*#handle`) for one request!
+// `backend_mode`: 0 = Auto (ARM64 Native JIT + interpreter fallback), 1 = Interpreter, 2 = Native only.
+pub fn handle_wasi_p3_http_request_ex(
+    comp_bytes Bytes,
+    cfg ComponentRunConfig,
+    method Text,
+    path_query Text,
+    req_headers List[(Text, Text)],
+    req_body Bytes,
+    timeout_ms Int,
+    backend_mode Int,
+) Result[ServedHttpResponse, WasmError]
+    ensures match result { Ok(_) => comp_bytes.len() > 0, Err(_) => true }
+{
+    host_ignore_sigpipe()
+    if comp_bytes.len() == 0 {
+        return Err(WasmError.decode(0, "empty HTTP handler component binary"))
+    }
+    let (vm, realloc_idx, handle_idx, cb_idx, imp_mods, imp_names) = prepare_p3_http_handler(comp_bytes)?
+    let eligible = match check_native_module_eligibility(vm) {
+        Ok(_) => true
+        // @allow(silent_err_swallow: native eligibility probe falls back to interpreter or fails closed when backend_mode==2)
+        Err(_) => false
+    }
+    let raw = vm.raw()
+    let can_native = eligible && backend_mode != 1 && host_arch() == 1 && raw.memories.len() == 1
+        && raw.num_imported_mems == 0 && raw.num_imported_tables == 0 && raw.num_imported_globals == 0
+    if can_native {
+        match compile_module_arm64_wasi(vm) {
+            Ok((meta, pub_code)) => {
+                var pcode = pub_code
+                let out = handle_p3_http_prepared_native(
+                    vm,
+                    meta,
+                    pcode.base_addr(),
+                    realloc_idx,
+                    handle_idx,
+                    cb_idx,
+                    imp_mods,
+                    imp_names,
+                    cfg,
+                    method,
+                    path_query,
+                    req_headers,
+                    req_body,
+                    timeout_ms
+                )
+                pcode.unpublish()
+                match out {
+                    Ok(resp) => return Ok(resp)
+                    Err(e) => {
+                        if backend_mode == 2 || !e.kind.match(.NativeUnavailable) {
+                            return Err(e)
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if backend_mode == 2 { return Err(e) }
+            }
+        }
+    } else if backend_mode == 2 {
+        return Err(WasmError.native_unavailable("ARM64 component JIT unavailable for this HTTP handler"))
+    }
+    let r = handle_p3_http_prepared_interp(
+        vm,
+        realloc_idx,
+        handle_idx,
+        cb_idx,
+        cfg,
+        method,
+        path_query,
+        req_headers,
+        req_body,
+        timeout_ms
+    )?
+    Ok(r)
+}
+
+pub fn handle_wasi_p3_http_request(
+    comp_bytes Bytes,
+    cfg ComponentRunConfig,
+    method Text,
+    path_query Text,
+    req_headers List[(Text, Text)],
+    req_body Bytes,
+    timeout_ms Int,
+) Result[ServedHttpResponse, WasmError]
+    ensures match result { Ok(_) => comp_bytes.len() > 0, Err(_) => true }
+{
+    if comp_bytes.len() == 0 {
+        return Err(WasmError.decode(0, "empty HTTP handler component binary"))
+    }
+    let r = handle_wasi_p3_http_request_ex(comp_bytes, cfg, method, path_query, req_headers, req_body, timeout_ms, 0)?
+    Ok(r)
+}
+
+// Serve a WASI Preview 3 HTTP handler component over a real TCP HTTP/1.1 listener!
+// Compiles once to ARM64 Native JIT (when available) and reuses `PublishedCode` across all requests with strict per-request isolation.
+pub fn serve_wasi_p3_http_tcp_ex(
+    comp_bytes Bytes,
+    cfg ComponentRunConfig,
+    bind_addr Text,
+    once Bool,
+    timeout_ms Int,
+    backend_mode Int,
+) Result[Int, WasmError]
+    ensures match result { Ok(rc) => rc == 0 || rc == 1, Err(_) => true }
+{
+    host_ignore_sigpipe()
+    let (vm, realloc_idx, handle_idx, cb_idx, imp_mods, imp_names) = prepare_p3_http_handler(comp_bytes)?
+    let lfd = net.raw_tcp_listen(bind_addr)
+    if lfd < 0 {
+        return Err(WasmError.resource_limit(f"failed to bind HTTP listener on `{bind_addr}`"))
+    }
+    let port = net.raw_tcp_local_port(lfd)
+    let ready_msg = Bytes.from_text(f"LISTENING 127.0.0.1:{port}\n")
+    discard fs.write_fd(2, ready_msg)
+    discard net.raw_set_nonblocking(lfd, true)
+
+    let eligible = match check_native_module_eligibility(vm) {
+        Ok(_) => true
+        // @allow(silent_err_swallow: native eligibility probe falls back to interpreter or fails closed when backend_mode==2)
+        Err(_) => false
+    }
+    let raw = vm.raw()
+    let can_native = eligible && backend_mode != 1 && host_arch() == 1 && raw.memories.len() == 1
+        && raw.num_imported_mems == 0 && raw.num_imported_tables == 0 && raw.num_imported_globals == 0
+    if can_native {
+        match compile_module_arm64_wasi(vm) {
+            Ok((meta, pub_code)) => {
+                var pcode = pub_code
+                let cbase = pcode.base_addr()
+                var served = 0
+                let accept_deadline = if once { time.monotonic_ns().wrapping_add(10000000000) } else { 0 }
+                while true
+                    invariant served >= 0
+                {
+                    let cfd = net.raw_tcp_accept(lfd)
+                    if cfd < 0 {
+                        if accept_deadline > 0 && time.monotonic_ns() >= accept_deadline { break }
+                        sync.sleep_ms(1)
+                        continue
+                    }
+                    match read_http1_request_from_fd_ex(
+                        cfd,
+                        HTTP1_DEFAULT_MAX_HEADER_BYTES,
+                        HTTP1_DEFAULT_MAX_TARGET_BYTES,
+                        HTTP1_DEFAULT_MAX_BODY_BYTES,
+                        if timeout_ms > 0 { timeout_ms } else { 5000 },
+                    ) {
+                        Ok(req) => {
+                            let res = handle_p3_http_prepared_native(
+                                vm,
+                                meta,
+                                cbase,
+                                realloc_idx,
+                                handle_idx,
+                                cb_idx,
+                                imp_mods,
+                                imp_names,
+                                cfg,
+                                req.method,
+                                req.path_query,
+                                req.headers,
+                                req.body,
+                                timeout_ms
+                            )
+                            discard write_http1_response_and_staged_close(cfd, res)
+                        }
+                        Err(rej) => {
+                            discard write_http1_early_reject_and_staged_close(cfd, rej.status, rej.reason, rej.msg)
+                        }
+                    }
+                    if served < 2147483647 { served += 1 }
+                    if once { break }
+                }
+                pcode.unpublish()
+                net.raw_close(lfd)
+                if served > 0 { return Ok(0) }
+                return Ok(1)
+            }
+            Err(e) => {
+                if backend_mode == 2 {
+                    net.raw_close(lfd)
+                    return Err(e)
+                }
+            }
+        }
+    } else if backend_mode == 2 {
+        net.raw_close(lfd)
+        return Err(WasmError.native_unavailable("ARM64 component JIT unavailable for this HTTP handler"))
+    }
+
+    var served = 0
+    let accept_deadline = if once { time.monotonic_ns().wrapping_add(10000000000) } else { 0 }
+    while true
+        invariant served >= 0
+    {
+        let cfd = net.raw_tcp_accept(lfd)
+        if cfd < 0 {
+            if accept_deadline > 0 && time.monotonic_ns() >= accept_deadline { break }
+            sync.sleep_ms(1)
+            continue
+        }
+        match read_http1_request_from_fd_ex(
+            cfd,
+            HTTP1_DEFAULT_MAX_HEADER_BYTES,
+            HTTP1_DEFAULT_MAX_TARGET_BYTES,
+            HTTP1_DEFAULT_MAX_BODY_BYTES,
+            if timeout_ms > 0 { timeout_ms } else { 5000 },
+        ) {
+            Ok(req) => {
+                let res = handle_p3_http_prepared_interp(
+                    vm,
+                    realloc_idx,
+                    handle_idx,
+                    cb_idx,
+                    cfg,
+                    req.method,
+                    req.path_query,
+                    req.headers,
+                    req.body,
+                    timeout_ms
+                )
+                discard write_http1_response_and_staged_close(cfd, res)
+            }
+            Err(rej) => {
+                discard write_http1_early_reject_and_staged_close(cfd, rej.status, rej.reason, rej.msg)
+            }
+        }
+        if served < 2147483647 { served += 1 }
+        if once { break }
+    }
+    net.raw_close(lfd)
+    if served > 0 { return Ok(0) }
+    Ok(1)
+}
+
+pub fn serve_wasi_p3_http_tcp(
+    comp_bytes Bytes,
+    cfg ComponentRunConfig,
+    bind_addr Text,
+    once Bool,
+    timeout_ms Int,
+) Result[Int, WasmError]
+    ensures match result { Ok(rc) => rc == 0 || rc == 1, Err(_) => true }
+{
+    let r = serve_wasi_p3_http_tcp_ex(comp_bytes, cfg, bind_addr, once, timeout_ms, 0)?
+    Ok(r)
+}

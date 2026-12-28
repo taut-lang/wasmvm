@@ -4,10 +4,11 @@
 import wasmvm.wasm.{WasmError, TrapCode, FuncIdx, GlobalIdx, MemAddr, CodePtr, CtxAddr}
 import wasmvm.core.module.{ValidatedModule}
 import wasmvm.platform.native.{
-    PublishedCode, NativeCtx, RtAddr, host_arch,
+    PublishedCode, NativeCtx, RtAddr, host_arch, native_mem_load_u32,
     ctx_code_publish_raw, ctx_code_unpublish_raw, ctx_call2_raw,
     ctx_clear_trap_raw, ctx_get_trap_raw, ctx_destroy_raw,
     ctx_ensure_vstack_raw, ctx_set_host_dispatch_raw,
+    ctx_get_global_lo_raw, ctx_get_fuel_raw,
 }
 import wasmvm.compiler.codegen.{
     CompiledNativeModule, CompiledCabiNative, compile_module_arm64_ex, compile_module_arm64_cabi,
@@ -20,21 +21,31 @@ pub record NativeInstance {
     module ValidatedModule
     meta CompiledNativeModule
     code PublishedCode
-    ctx NativeCtx
+    ctx_addr CtxAddr
     uses_pinned Bool
-}
+    code_size Int
+} where code_size >= 0
 
 impl NativeInstance {
-    pub fn instantiate(vm ValidatedModule) Result[NativeInstance, WasmError] {
-        NativeInstance.instantiate_with_tier(vm, false, 0, 0)
+    pub fn instantiate(vm ValidatedModule) Result[NativeInstance, WasmError]
+        ensures match result { Ok(inst) => inst.code_size >= 0, Err(_) => true }
+    {
+        let inst = NativeInstance.instantiate_with_tier(vm, false, 0, 0)?
+        Ok(inst)
     }
 
-    pub fn instantiate_metered(vm ValidatedModule, fuel Int) Result[NativeInstance, WasmError] {
-        NativeInstance.instantiate_with_tier(vm, true, fuel, 1)
+    pub fn instantiate_metered(vm ValidatedModule, fuel Int) Result[NativeInstance, WasmError]
+        ensures match result { Ok(inst) => inst.code_size >= 0, Err(_) => true }
+    {
+        let inst = NativeInstance.instantiate_with_tier(vm, true, fuel, 1)?
+        Ok(inst)
     }
 
-    pub fn instantiate_ex(vm ValidatedModule, metered Bool, fuel Int) Result[NativeInstance, WasmError] {
-        NativeInstance.instantiate_with_tier(vm, metered, fuel, if metered { 1 } else { 0 })
+    pub fn instantiate_ex(vm ValidatedModule, metered Bool, fuel Int) Result[NativeInstance, WasmError]
+        ensures match result { Ok(inst) => inst.code_size >= 0, Err(_) => true }
+    {
+        let inst = NativeInstance.instantiate_with_tier(vm, metered, fuel, if metered { 1 } else { 0 })?
+        Ok(inst)
     }
 
     pub fn instantiate_with_tier(
@@ -42,8 +53,11 @@ impl NativeInstance {
         metered Bool,
         fuel Int,
         tier_mode Int
-    ) Result[NativeInstance, WasmError] {
-        NativeInstance.instantiate_with_bytes(vm, Bytes.new(0), metered, fuel, tier_mode)
+    ) Result[NativeInstance, WasmError]
+        ensures match result { Ok(inst) => inst.code_size >= 0, Err(_) => true }
+    {
+        let inst = NativeInstance.instantiate_with_bytes(vm, Bytes.new(0), metered, fuel, tier_mode)?
+        Ok(inst)
     }
 
     pub fn instantiate_with_bytes(
@@ -52,7 +66,9 @@ impl NativeInstance {
         metered Bool,
         fuel Int,
         tier_mode Int
-    ) Result[NativeInstance, WasmError] {
+    ) Result[NativeInstance, WasmError]
+        ensures match result { Ok(inst) => inst.code_size >= 0, Err(_) => true }
+    {
         // P0-03: Fail closed before compilation on multi-memory / non-zero memidx modules!
         discard check_native_module_eligibility(vm)?
 
@@ -76,23 +92,27 @@ impl NativeInstance {
             compile_module_arm64_ex(vm, metered)?
         }
         var pub_code = pub_code_init
+        let code_sz Int = meta.code_bytes
+        if code_sz < 0 {
+            pub_code.unpublish()
+            return Err(WasmError.native_unavailable("invalid negative native code size"))
+        }
         let raw = vm.raw()
-        let has_mem = raw.memories.len() > 0
-        let page_bytes = if has_mem { raw.memories[0].limits.page_bytes() } else { 65536 }
-        let mem_bytes = if has_mem { raw.memories[0].limits.min * page_bytes } else { 0 }
-        let mem_max_bytes = if has_mem {
-            if raw.memories[0].limits.has_max {
-                raw.memories[0].limits.max * page_bytes
-            } else {
-                65536 * page_bytes
-            }
+        let (page_bytes, mem_bytes, mem_max_bytes) = if raw.memories.len() > 0 {
+            let m0 = raw.memories[0]
+            let pb = m0.limits.page_bytes()
+            let mb = m0.limits.min * pb
+            let mmb = if m0.limits.has_max { m0.limits.max * pb } else { 65536 * pb }
+            (pb, mb, mmb)
         } else {
-            0
+            (65536, 0, 0)
         }
         // Only allocate WasmGC bump slab if module defines any struct/array types or EH tags!
         var need_gc = raw.tags.len() > 0
         var ti = 0
-        while ti < raw.types.len() {
+        while ti < raw.types.len()
+            invariant ti >= 0 && ti <= raw.types.len()
+        {
             if raw.types[ti].comp_kind.match(.Struct | .Array) {
                 need_gc = true
                 break
@@ -111,73 +131,139 @@ impl NativeInstance {
 
         // Spec instantiation order:
         // 1. Initialize globals FIRST using shared fallible Core 3.0 const-expr evaluator (P0-02)!
-        if let Err(e) = init_native_globals(vm, ctx) {
-            ctx.close()
-            pub_code.unpublish()
-            return Err(e)
+        var _glos List[UInt64] = []
+        match init_native_globals(vm, ctx, _glos) {
+            Ok(_) => {}
+            Err(e) => {
+                ctx.close()
+                pub_code.unpublish()
+                return Err(e)
+            }
         }
 
         // 2. Initialize table 0 (`TableDecl.init_expr` FIRST per P1-04, then active element segments)!
         var _ts List[Int] = []
         var _tc List[Int] = []
         var _tid List[Int] = []
-        if let Err(e) = init_native_table0_ex(
+        match init_native_table0_ex(
             vm, true, meta.func_internal_offsets, meta.supported, !uses_pinned,
             compute_canon_type_ids(vm), pub_code.base_addr(), ctx, false, _ts, _tc, _tid
         ) {
-            ctx.close()
-            pub_code.unpublish()
-            return Err(e)
+            Ok(_) => {}
+            Err(e) => {
+                ctx.close()
+                pub_code.unpublish()
+                return Err(e)
+            }
         }
 
         // 3. Initialize active data segments AFTER globals (bounds-checked, fail-closed)!
-        if let Err(e) = init_native_active_data_plain(vm, wasm_bytes, mem_bytes, ctx) {
-            ctx.close()
-            pub_code.unpublish()
-            return Err(e)
+        match init_native_active_data_plain(vm, wasm_bytes, mem_bytes, ctx) {
+            Ok(_) => {}
+            Err(e) => {
+                ctx.close()
+                pub_code.unpublish()
+                return Err(e)
+            }
         }
 
         if metered {
             ctx.set_fuel(fuel)
         }
 
-        var inst = NativeInstance {
-            module = vm,
-            meta = meta,
-            code = pub_code,
-            ctx = ctx,
-            uses_pinned = uses_pinned,
-        }
+        let ctx_addr = ctx.into_raw_addr()
 
-        // 4. P0-01: Execute core `start` function exactly once after initialization!
+        // 4. P0-01: Execute core `start` function exactly once after initialization BEFORE publishing `NativeInstance`!
         // Propagate start traps cleanly and release partial native resources (`live == 0`).
         if raw.has_start {
-            let sf = raw.start_func
-            if let Err(e) = inst.call2_u64(sf, 0u64, 0u64) {
-                inst.close()
-                return Err(e)
+            let sf_local = raw.start_func.local_offset(vm.num_imported_funcs())
+            var sf_off = -1
+            if sf_local >= 0 {
+                if sf_local < meta.func_entry_offsets.len() {
+                    if sf_local < meta.supported.len() {
+                        if meta.supported[sf_local] {
+                            sf_off = meta.func_entry_offsets[sf_local]
+                        }
+                    }
+                }
+            }
+            if sf_off < 0 {
+                ctx_destroy_raw(ctx_addr)
+                pub_code.unpublish()
+                return Err(WasmError.native_unavailable("start function not compiled for native backend"))
+            }
+            ctx_clear_trap_raw(ctx_addr)
+            if uses_pinned {
+                discard pub_code.call2_pinned(sf_off, 0u64, 0u64, ctx_addr)
+            } else {
+                discard pub_code.call2(sf_off, 0u64, 0u64, ctx_addr)
+            }
+            let tc = ctx_get_trap_raw(ctx_addr)
+            if tc != 0u64 {
+                ctx_destroy_raw(ctx_addr)
+                pub_code.unpublish()
+                let trap = TrapCode.from_int(tc.wrapping_as(Int)) ?? TrapCode.Unreachable
+                return Err(WasmError.trap_err(trap, -1, f"native trap: {trap.name()}"))
             }
         }
 
-        Ok(inst)
+        if code_sz >= 0 {
+            return Ok(NativeInstance {
+                    module = vm,
+                    meta = meta,
+                    code = pub_code,
+                    ctx_addr = ctx_addr,
+                    uses_pinned = uses_pinned,
+                    code_size = code_sz,
+            })
+        }
+        ctx_destroy_raw(ctx_addr)
+        pub_code.unpublish()
+        Err(WasmError.native_unavailable("invalid negative native code size"))
     }
 
-    pub fn is_func_native(inout self, func_idx FuncIdx) Bool {
+    pub fn is_func_native(inout self, func_idx FuncIdx) Bool
+        ensures self.code_size >= 0
+    {
         let local_idx = func_idx.local_offset(self.module.num_imported_funcs())
-        if local_idx < 0 || local_idx >= self.meta.supported.len() || !self.meta.supported[local_idx] {
+        if local_idx < 0 {
             return false
         }
-        let ft = self.module.types()[self.module.funcs()[local_idx].body.type_idx.raw()].func_ty
+        let funcs = self.module.funcs()
+        if local_idx >= self.meta.supported.len() {
+            return false
+        }
+        if local_idx >= funcs.len() {
+            return false
+        }
+        if !self.meta.supported[local_idx] {
+            return false
+        }
+        let tidx = funcs[local_idx].body.type_idx.raw()
+        let types = self.module.types()
+        if tidx < 0 {
+            return false
+        }
+        if tidx >= types.len() {
+            return false
+        }
+        let ft = types[tidx].func_ty
         ft.params.len() <= 2 && ft.results.len() <= 1
     }
 
-    pub fn find_export_func(inout self, name Text) Option[FuncIdx] {
+    pub fn find_export_func(inout self, name Text) Option[FuncIdx]
+        ensures self.code_size >= 0
+    {
         let exports = self.module.exports()
         var i = 0
-        while i < exports.len() {
+        while i < exports.len()
+            invariant i >= 0 && i <= exports.len() && self.code_size >= 0
+        {
             let ex = exports[i]
             if ex.name == name && ex.kind.match(.Func) {
-                return Some(FuncIdx.from(ex.index))
+                if ex.index >= 0 {
+                    return Some(FuncIdx.from(ex.index))
+                }
             }
             i += 1
         }
@@ -185,19 +271,30 @@ impl NativeInstance {
     }
 
     // Zero-cgo direct register-passing call `(a0, a1) -> u64`!
-    pub fn call2_u64(inout self, func_idx FuncIdx, a0 UInt64, a1 UInt64) Result[UInt64, WasmError] {
+    pub fn call2_u64(inout self, func_idx FuncIdx, a0 UInt64, a1 UInt64) Result[UInt64, WasmError]
+        ensures self.code_size >= 0
+    {
         let local_idx = func_idx.local_offset(self.module.num_imported_funcs())
-        if local_idx < 0 || local_idx >= self.meta.func_entry_offsets.len() || !self.meta.supported[local_idx] {
+        if local_idx < 0 {
             return Err(WasmError.native_unavailable("function not compiled for native backend"))
         }
-        self.ctx.clear_trap()
+        if local_idx >= self.meta.func_entry_offsets.len() {
+            return Err(WasmError.native_unavailable("function not compiled for native backend"))
+        }
+        if local_idx >= self.meta.supported.len() {
+            return Err(WasmError.native_unavailable("function not compiled for native backend"))
+        }
+        if !self.meta.supported[local_idx] {
+            return Err(WasmError.native_unavailable("function not compiled for native backend"))
+        }
+        ctx_clear_trap_raw(self.ctx_addr)
         let entry_off = self.meta.func_entry_offsets[local_idx]
         let r = if self.uses_pinned {
-            self.code.call2_pinned(entry_off, a0, a1, self.ctx.raw_addr())
+            self.code.call2_pinned(entry_off, a0, a1, self.ctx_addr)
         } else {
-            self.code.call2(entry_off, a0, a1, self.ctx.raw_addr())
+            self.code.call2(entry_off, a0, a1, self.ctx_addr)
         }
-        let tc = self.ctx.trap_code()
+        let tc = ctx_get_trap_raw(self.ctx_addr)
         if tc != 0u64 {
             let trap = TrapCode.from_int(tc.wrapping_as(Int)) ?? TrapCode.Unreachable
             return Err(WasmError.trap_err(trap, -1, f"native trap: {trap.name()}"))
@@ -205,26 +302,38 @@ impl NativeInstance {
         Ok(r)
     }
 
-    pub fn code_bytes(inout self) Int {
+    pub fn code_bytes(inout self) Int
+        ensures result == self.meta.code_bytes
+    {
         self.meta.code_bytes
     }
 
-    pub fn read_mem_u32(inout self, off MemAddr) UInt32 {
-        self.ctx.load_u32(off)
+    pub fn read_mem_u32(inout self, off MemAddr) UInt32
+        ensures self.code_size >= 0
+    {
+        let off_i = off.as_int()
+        if off_i < 0 { return 0u32 }
+        native_mem_load_u32(self.ctx_addr, off_i)
     }
 
-    pub fn get_global_lo(inout self, idx GlobalIdx) UInt64 {
-        self.ctx.get_global_lo(idx)
+    pub fn get_global_lo(inout self, idx GlobalIdx) UInt64
+        ensures self.code_size >= 0
+    {
+        ctx_get_global_lo_raw(self.ctx_addr, idx.raw())
     }
 
-    pub fn fuel_remaining(inout self) Int {
-        self.ctx.fuel_remaining()
+    pub fn fuel_remaining(inout self) Int
+        ensures result >= 0 && self.code_size >= 0
+    {
+        ctx_get_fuel_raw(self.ctx_addr)
     }
 
-    pub fn close(self) {
-        let NativeInstance { ctx, code, .. } = self
-        ctx.close()
-        code.unpublish()
+    pub fn close(self)
+        ensures self.code_size >= 0
+    {
+        let NativeInstance { ctx_addr, code, .. } = self
+        discard ctx_destroy_raw(ctx_addr)
+        discard code.unpublish()
     }
 
     // Raw unmanaged native instantiation for the `libwasmvm` C-ABI (`@ffi.repr(C)` handle table).
@@ -234,7 +343,12 @@ impl NativeInstance {
         vm ValidatedModule,
         wasm_bytes Bytes,
         tier_mode Int,
-    ) Result[(CompiledNativeModule, CodePtr, Int, CtxAddr, Bool), WasmError] {
+    ) Result[(CompiledNativeModule, CodePtr, Int, CtxAddr, Bool), WasmError]
+        ensures match result { Ok(_) => tier_mode >= 0 && tier_mode <= 2, Err(_) => true }
+    {
+        if tier_mode < 0 || tier_mode > 2 {
+            return Err(WasmError.native_unavailable("invalid native compilation tier mode"))
+        }
         discard check_native_module_eligibility(vm)?
 
         let arch = host_arch()
@@ -274,21 +388,20 @@ impl NativeInstance {
         }
 
         let raw = vm.raw()
-        let has_mem = raw.memories.len() > 0
-        let page_bytes = if has_mem { raw.memories[0].limits.page_bytes() } else { 65536 }
-        let mem_bytes = if has_mem { raw.memories[0].limits.min * page_bytes } else { 0 }
-        let mem_max_bytes = if has_mem {
-            if raw.memories[0].limits.has_max {
-                raw.memories[0].limits.max * page_bytes
-            } else {
-                65536 * page_bytes
-            }
+        let (page_bytes, mem_bytes, mem_max_bytes) = if raw.memories.len() > 0 {
+            let m0 = raw.memories[0]
+            let pb = m0.limits.page_bytes()
+            let mb = m0.limits.min * pb
+            let mmb = if m0.limits.has_max { m0.limits.max * pb } else { 65536 * pb }
+            (pb, mb, mmb)
         } else {
-            0
+            (65536, 0, 0)
         }
         var need_gc = raw.tags.len() > 0
         var ti = 0
-        while ti < raw.types.len() {
+        while ti < raw.types.len()
+            invariant ti >= 0 && ti <= raw.types.len()
+        {
             if raw.types[ti].comp_kind.match(.Struct | .Array) {
                 need_gc = true
                 break
@@ -305,39 +418,59 @@ impl NativeInstance {
             }
         }
 
-        if let Err(e) = init_native_globals(vm, ctx) {
-            ctx.close()
-            ctx_code_unpublish_raw(code_base, code_mapped)
-            return Err(e)
+        var _glos List[UInt64] = []
+        match init_native_globals(vm, ctx, _glos) {
+            Ok(_) => {}
+            Err(e) => {
+                ctx.close()
+                ctx_code_unpublish_raw(code_base, code_mapped)
+                return Err(e)
+            }
         }
         var _ts List[Int] = []
         var _tc List[Int] = []
         var _tid List[Int] = []
-        if let Err(e) = init_native_table0_ex(
+        match init_native_table0_ex(
             vm, true, meta.func_internal_offsets, meta.supported, !uses_pinned,
             compute_canon_type_ids(vm), code_base, ctx, false, _ts, _tc, _tid
         ) {
-            ctx.close()
-            ctx_code_unpublish_raw(code_base, code_mapped)
-            return Err(e)
+            Ok(_) => {}
+            Err(e) => {
+                ctx.close()
+                ctx_code_unpublish_raw(code_base, code_mapped)
+                return Err(e)
+            }
         }
-        if let Err(e) = init_native_active_data_plain(vm, wasm_bytes, mem_bytes, ctx) {
-            ctx.close()
-            ctx_code_unpublish_raw(code_base, code_mapped)
-            return Err(e)
+        match init_native_active_data_plain(vm, wasm_bytes, mem_bytes, ctx) {
+            Ok(_) => {}
+            Err(e) => {
+                ctx.close()
+                ctx_code_unpublish_raw(code_base, code_mapped)
+                return Err(e)
+            }
         }
 
         let ctx_addr = ctx.into_raw_addr()
         if raw.has_start {
             let sf_local = raw.start_func.local_offset(vm.num_imported_funcs())
-            if sf_local < 0 || sf_local >= meta.func_entry_offsets.len() || !meta.supported[sf_local] {
+            var sf_off = -1
+            if sf_local >= 0 {
+                if sf_local < meta.func_entry_offsets.len() {
+                    if sf_local < meta.supported.len() {
+                        if meta.supported[sf_local] {
+                            sf_off = meta.func_entry_offsets[sf_local]
+                        }
+                    }
+                }
+            }
+            if sf_off < 0 {
                 ctx_destroy_raw(ctx_addr)
                 ctx_code_unpublish_raw(code_base, code_mapped)
                 return Err(WasmError.native_unavailable("start function not compiled for native backend"))
             }
             ctx_clear_trap_raw(ctx_addr)
             discard ctx_call2_raw(
-                code_base.offset_by(meta.func_entry_offsets[sf_local]),
+                code_base.offset_by(sf_off),
                 0u64,
                 0u64,
                 ctx_addr,
@@ -363,7 +496,12 @@ impl NativeInstance {
         tier_mode Int,
         host_yield_fn USize,
         host_tbl_ptr USize,
-    ) Result[(CompiledCabiNative, CodePtr, Int, CtxAddr, Bool), WasmError] {
+    ) Result[(CompiledCabiNative, CodePtr, Int, CtxAddr, Bool), WasmError]
+        ensures match result { Ok(_) => tier_mode >= 0 && tier_mode <= 2, Err(_) => true }
+    {
+        if tier_mode < 0 || tier_mode > 2 {
+            return Err(WasmError.native_unavailable("invalid native compilation tier mode"))
+        }
         discard check_native_module_eligibility(vm)?
         let raw = vm.raw()
         if raw.num_imported_mems > 0 || raw.num_imported_tables > 0 || raw.num_imported_globals > 0 {
@@ -427,21 +565,20 @@ impl NativeInstance {
             return Err(WasmError.native_unavailable("raw W^X code publication failed"))
         }
 
-        let has_mem = raw.memories.len() > 0
-        let page_bytes = if has_mem { raw.memories[0].limits.page_bytes() } else { 65536 }
-        let mem_bytes = if has_mem { raw.memories[0].limits.min * page_bytes } else { 0 }
-        let mem_max_bytes = if has_mem {
-            if raw.memories[0].limits.has_max {
-                raw.memories[0].limits.max * page_bytes
-            } else {
-                65536 * page_bytes
-            }
+        let (page_bytes, mem_bytes, mem_max_bytes) = if raw.memories.len() > 0 {
+            let m0 = raw.memories[0]
+            let pb = m0.limits.page_bytes()
+            let mb = m0.limits.min * pb
+            let mmb = if m0.limits.has_max { m0.limits.max * pb } else { 65536 * pb }
+            (pb, mb, mmb)
         } else {
-            0
+            (65536, 0, 0)
         }
         var need_gc = raw.tags.len() > 0
         var ti = 0
-        while ti < raw.types.len() {
+        while ti < raw.types.len()
+            invariant ti >= 0 && ti <= raw.types.len()
+        {
             if raw.types[ti].comp_kind.match(.Struct | .Array) {
                 need_gc = true
                 break
@@ -467,37 +604,55 @@ impl NativeInstance {
             ctx_set_host_dispatch_raw(ctx.raw_addr(), host_yield_fn, host_tbl_ptr)
         }
 
-        if let Err(e) = init_native_globals(vm, ctx) {
-            ctx.close()
-            ctx_code_unpublish_raw(code_base, code_mapped)
-            return Err(e)
+        var _glos List[UInt64] = []
+        match init_native_globals(vm, ctx, _glos) {
+            Ok(_) => {}
+            Err(e) => {
+                ctx.close()
+                ctx_code_unpublish_raw(code_base, code_mapped)
+                return Err(e)
+            }
         }
         var _ts List[Int] = []
         var _tc List[Int] = []
         var _tid List[Int] = []
-        if let Err(e) = init_native_table0_ex(
+        match init_native_table0_ex(
             vm, use_local_table_idx, meta.func_internal_offsets, meta.supported, use_local_table_idx,
             compute_canon_type_ids(vm), code_base, ctx, false, _ts, _tc, _tid
         ) {
-            ctx.close()
-            ctx_code_unpublish_raw(code_base, code_mapped)
-            return Err(e)
+            Ok(_) => {}
+            Err(e) => {
+                ctx.close()
+                ctx_code_unpublish_raw(code_base, code_mapped)
+                return Err(e)
+            }
         }
-        if let Err(e) = init_native_active_data_plain(vm, wasm_bytes, mem_bytes, ctx) {
-            ctx.close()
-            ctx_code_unpublish_raw(code_base, code_mapped)
-            return Err(e)
+        match init_native_active_data_plain(vm, wasm_bytes, mem_bytes, ctx) {
+            Ok(_) => {}
+            Err(e) => {
+                ctx.close()
+                ctx_code_unpublish_raw(code_base, code_mapped)
+                return Err(e)
+            }
         }
 
         let ctx_addr = ctx.into_raw_addr()
         if raw.has_start {
             let sf = raw.start_func.raw()
-            let sf_off = if sf >= 0 && sf < meta.func_wrap_offsets.len() && meta.func_wrap_offsets[sf] >= 0 {
-                meta.func_wrap_offsets[sf]
-            } else if sf >= 0 && sf < meta.func_entry_offsets.len() && meta.func_entry_offsets[sf] >= 0 {
-                meta.func_entry_offsets[sf]
-            } else {
-                -1
+            var sf_off = -1
+            if sf >= 0 {
+                if sf < meta.func_wrap_offsets.len() {
+                    if meta.func_wrap_offsets[sf] >= 0 {
+                        sf_off = meta.func_wrap_offsets[sf]
+                    }
+                }
+                if sf_off < 0 {
+                    if sf < meta.func_entry_offsets.len() {
+                        if meta.func_entry_offsets[sf] >= 0 {
+                            sf_off = meta.func_entry_offsets[sf]
+                        }
+                    }
+                }
             }
             if sf_off < 0 {
                 ctx_destroy_raw(ctx_addr)

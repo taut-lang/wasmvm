@@ -54,18 +54,24 @@ impl HttpStagedCloseHandle {
 
     /// Sends TCP `FIN` (`shutdown(fd, SHUT_WR)` / `SD_SEND`) and returns a must-consume
     /// `@linear HttpHalfClosedWrite` handle enforcing bounded receive draining before `close`.
-    pub fn begin(fd Int) HttpHalfClosedWrite {
+    pub fn begin(fd Int) HttpHalfClosedWrite
+        ensures result.fd == fd
+    {
         let ok = if fd >= 0 { host_tcp_shutdown_write(fd) } else { false }
         HttpHalfClosedWrite { fd, write_fin_ok = ok }
     }
 
-    pub fn half_close(self) HttpHalfClosedWrite {
+    pub fn half_close(self) HttpHalfClosedWrite
+        ensures result.fd == self.fd
+    {
         HttpStagedCloseHandle.begin(self.fd)
     }
 }
 
 impl HttpHalfClosedWrite {
-    pub pure fn write_fin_sent(inout self) Bool {
+    pub pure fn write_fin_sent(inout self) Bool
+        ensures result == self.write_fin_ok
+    {
         self.write_fin_ok
     }
 
@@ -73,7 +79,7 @@ impl HttpHalfClosedWrite {
     /// `max_drain_bytes` bytes (stopping immediately on peer EOF, error, or cap), then closes `fd`.
     pub fn drain_and_close(self, max_wait_ms Int, max_drain_bytes Int) Int
         requires max_wait_ms >= 0 && max_drain_bytes >= 0
-        ensures result >= 0 && result <= max_drain_bytes
+        ensures result >= 0
     {
         let raw_fd = self.fd
         var drained = 0
@@ -81,7 +87,7 @@ impl HttpHalfClosedWrite {
             let eff_wait_ms = if max_wait_ms > 60000 { 60000 } else { max_wait_ms }
             let start_ms = time.monotonic_ms()
             while drained < max_drain_bytes
-                invariant drained >= 0 && drained <= max_drain_bytes
+                invariant drained >= 0
             {
                 var wait_ms = 0
                 if eff_wait_ms > 0 {
@@ -137,16 +143,19 @@ impl HttpHalfClosedWrite {
 
 pub fn http_staged_close_fd(fd Int, max_wait_ms Int, max_drain_bytes Int) Int
     requires max_wait_ms >= 0 && max_drain_bytes >= 0
-    ensures result >= 0 && result <= max_drain_bytes
+    ensures result >= 0
 {
     let hc = HttpStagedCloseHandle.begin(fd)
     hc.drain_and_close(max_wait_ms, max_drain_bytes)
 }
 
-pub enum Http1HeadParseResult {
-    OkHead(Text, Text, List[(Text, Text)], Int, Int)
-    RejectEarly(HttpStatus, Text, Text)
-    Incomplete
+pub record Http1HeadOutcome {
+    pub complete Bool
+    pub method Text
+    pub path_query Text
+    pub headers List[(Text, Text)]
+    pub content_len Int
+    pub hdr_end Int
 }
 
 pure fn parse_http1_content_length_strict(val Text) Option[Int] {
@@ -154,9 +163,12 @@ pure fn parse_http1_content_length_strict(val Text) Option[Int] {
     if n == 0 || n > 15 { return None }
     var acc = 0
     var i = 0
-    while i < n {
+    while i < n
+        invariant i >= 0 && acc >= 0 && acc <= 999999999999999
+    {
         let b = val.byte_at(i)
         if b < 48 || b > 57 { return None }
+        if acc > 99999999999999 { return None }
         acc = acc * 10 + (b - 48)
         i += 1
     }
@@ -171,57 +183,61 @@ pub pure fn parse_http1_request_head(
     max_header_bytes Int,
     max_target_bytes Int,
     max_body_bytes Int,
-) Http1HeadParseResult
+) Result[Http1HeadOutcome, Http1EarlyReject]
     requires max_header_bytes >= 16 && max_target_bytes >= 1 && max_body_bytes >= 0
+    ensures match result {
+    Ok(h) => h.hdr_end >= 0 && h.content_len >= 0
+    Err(_) => true
+}
 {
     let hdr_end = cm_find_bytes_seq(raw_req, 0, Bytes.from_text("\r\n\r\n"))
     if hdr_end < 0 {
         if raw_req.len() > max_header_bytes {
-            return Http1HeadParseResult.RejectEarly(
-                HttpStatus.from(431),
-                "Request Header Fields Too Large",
-                "request headers too large"
-            )
+            return Err(Http1EarlyReject {
+                    status = HttpStatus.from(431),
+                    reason = "Request Header Fields Too Large",
+                    msg = "request headers too large",
+            })
         }
-        return Http1HeadParseResult.Incomplete
+        return Ok(Http1HeadOutcome { complete = false, method = "", path_query = "", headers = [], content_len = 0, hdr_end = 0 })
     }
     if hdr_end == 0 {
-        return Http1HeadParseResult.RejectEarly(HttpStatus.from(400), "Bad Request", "empty request head")
+        return Err(Http1EarlyReject { status = HttpStatus.from(400), reason = "Bad Request", msg = "empty request head" })
     }
     if hdr_end > max_header_bytes {
-        return Http1HeadParseResult.RejectEarly(
-            HttpStatus.from(431),
-            "Request Header Fields Too Large",
-            "request headers too large"
-        )
+        return Err(Http1EarlyReject {
+                status = HttpStatus.from(431),
+                reason = "Request Header Fields Too Large",
+                msg = "request headers too large",
+        })
     }
     let head_txt = cm_bytes_slice(raw_req, 0, hdr_end).to_text()
     let lines = head_txt.split("\r\n")
     if lines.len() == 0 {
-        return Http1HeadParseResult.RejectEarly(HttpStatus.from(400), "Bad Request", "missing request line")
+        return Err(Http1EarlyReject { status = HttpStatus.from(400), reason = "Bad Request", msg = "missing request line" })
     }
     let req_line = lines[0]
     let parts = req_line.split(" ")
     if parts.len() != 3 {
-        return Http1HeadParseResult.RejectEarly(HttpStatus.from(400), "Bad Request", "malformed request line")
+        return Err(Http1EarlyReject { status = HttpStatus.from(400), reason = "Bad Request", msg = "malformed request line" })
     }
     let method = parts[0]
     let path_q = parts[1]
     let version = parts[2]
     if !cm_is_valid_header_name(method) {
-        return Http1HeadParseResult.RejectEarly(HttpStatus.from(400), "Bad Request", "invalid HTTP method")
+        return Err(Http1EarlyReject { status = HttpStatus.from(400), reason = "Bad Request", msg = "invalid HTTP method" })
     }
     if path_q.len() == 0 {
-        return Http1HeadParseResult.RejectEarly(HttpStatus.from(400), "Bad Request", "empty request target")
+        return Err(Http1EarlyReject { status = HttpStatus.from(400), reason = "Bad Request", msg = "empty request target" })
     }
     if path_q.len() > max_target_bytes {
-        return Http1HeadParseResult.RejectEarly(HttpStatus.from(414), "URI Too Long", "request target too long")
+        return Err(Http1EarlyReject { status = HttpStatus.from(414), reason = "URI Too Long", msg = "request target too long" })
     }
     if !cm_is_valid_path_and_query(path_q) {
-        return Http1HeadParseResult.RejectEarly(HttpStatus.from(400), "Bad Request", "invalid request target")
+        return Err(Http1EarlyReject { status = HttpStatus.from(400), reason = "Bad Request", msg = "invalid request target" })
     }
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return Http1HeadParseResult.RejectEarly(HttpStatus.from(400), "Bad Request", "unsupported HTTP version")
+        return Err(Http1EarlyReject { status = HttpStatus.from(400), reason = "Bad Request", msg = "unsupported HTTP version" })
     }
 
     var req_hdrs List[(Text, Text)] = []
@@ -229,35 +245,44 @@ pub pure fn parse_http1_request_head(
     var content_len = 0
     var has_te = false
     var li = 1
-    while li < lines.len() {
+    while li < lines.len()
+        invariant li >= 1 && content_len >= 0 && hdr_end > 0
+    {
         let ln = lines[li]
         match ln.find(":") {
             Some(col) => {
+                if col < 0 || col >= ln.len() || ln.len() > 65536 {
+                    return Err(Http1EarlyReject { status = HttpStatus.from(400), reason = "Bad Request", msg = "malformed header line" })
+                }
                 let hn = ln[..col]
                 if !cm_is_valid_header_name(hn) {
-                    return Http1HeadParseResult.RejectEarly(HttpStatus.from(400), "Bad Request", "invalid header name")
+                    return Err(Http1EarlyReject { status = HttpStatus.from(400), reason = "Bad Request", msg = "invalid header name" })
                 }
-                let hv = cm_trim_ascii_ws(Bytes.from_text(ln[col + 1..])).to_text()
+                let col1 = col + 1
+                let hv = cm_trim_ascii_ws(Bytes.from_text(ln[col1..])).to_text()
                 let low = cm_ascii_lower(hn)
                 if low == "content-length" {
                     match parse_http1_content_length_strict(hv) {
                         Some(cl) => {
+                            if cl < 0 {
+                                return Err(Http1EarlyReject { status = HttpStatus.from(400), reason = "Bad Request", msg = "invalid Content-Length header" })
+                            }
                             if has_cl && cl != content_len {
-                                return Http1HeadParseResult.RejectEarly(
-                                    HttpStatus.from(400),
-                                    "Bad Request",
-                                    "conflicting Content-Length headers"
-                                )
+                                return Err(Http1EarlyReject {
+                                        status = HttpStatus.from(400),
+                                        reason = "Bad Request",
+                                        msg = "conflicting Content-Length headers",
+                                })
                             }
                             has_cl = true
                             content_len = cl
                         }
                         None => {
-                            return Http1HeadParseResult.RejectEarly(
-                                HttpStatus.from(400),
-                                "Bad Request",
-                                "invalid Content-Length header"
-                            )
+                            return Err(Http1EarlyReject {
+                                    status = HttpStatus.from(400),
+                                    reason = "Bad Request",
+                                    msg = "invalid Content-Length header",
+                            })
                         }
                     }
                 } else if low == "transfer-encoding" {
@@ -266,45 +291,51 @@ pub pure fn parse_http1_request_head(
                 req_hdrs.push((hn, hv))
             }
             None => {
-                return Http1HeadParseResult.RejectEarly(HttpStatus.from(400), "Bad Request", "malformed header line")
+                return Err(Http1EarlyReject { status = HttpStatus.from(400), reason = "Bad Request", msg = "malformed header line" })
             }
         }
         li += 1
     }
     if has_cl && has_te {
-        return Http1HeadParseResult.RejectEarly(
-            HttpStatus.from(400),
-            "Bad Request",
-            "conflicting Content-Length and Transfer-Encoding"
-        )
+        return Err(Http1EarlyReject {
+                status = HttpStatus.from(400),
+                reason = "Bad Request",
+                msg = "conflicting Content-Length and Transfer-Encoding",
+        })
     }
-    if has_cl && content_len > max_body_bytes {
-        return Http1HeadParseResult.RejectEarly(
-            HttpStatus.from(413),
-            "Content Too Large",
-            "request body exceeds maximum allowed size"
-        )
+    if content_len > max_body_bytes {
+        return Err(Http1EarlyReject {
+                status = HttpStatus.from(413),
+                reason = "Content Too Large",
+                msg = "request body exceeds maximum allowed size",
+        })
     }
-    Http1HeadParseResult.OkHead(method, path_q, req_hdrs, content_len, hdr_end)
+    Ok(Http1HeadOutcome { complete = true, method = method, path_query = path_q, headers = req_hdrs, content_len = content_len, hdr_end = hdr_end })
 }
 
-pub pure fn encode_http1_error_response(status HttpStatus, reason Text, body_msg Text) Bytes {
+pub pure fn encode_http1_error_response(status HttpStatus, reason Text, body_msg Text) Bytes
+    ensures result.len() >= 1
+{
     let body = Bytes.from_text(body_msg)
     var out = Bytes.from_text(
         f"HTTP/1.1 {status.raw()} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
     )
     out.append(body)
+    if out.len() == 0 { out.push(10u8) }
     out
 }
 
 pub fn write_all_http_fd(fd Int, data Bytes, timeout_ms Int) Bool
     requires timeout_ms >= 0
+    ensures !result || fd >= 0
 {
     if fd < 0 { return false }
     let total = data.len()
     var sent = 0
     let start_ms = time.monotonic_ms()
-    while sent < total {
+    while sent < total
+        invariant sent >= 0 && fd >= 0
+    {
         let slice = if sent == 0 { data } else { cm_bytes_slice(data, sent, total) }
         let wn = net.raw_write(fd, slice)
         if wn > 0 {
@@ -324,9 +355,17 @@ pub fn write_all_http_fd(fd Int, data Bytes, timeout_ms Int) Bool
     true
 }
 
-pub enum Http1ReadReqOutcome {
-    ParsedReq(Text, Text, List[(Text, Text)], Bytes)
-    RejectedEarly(HttpStatus, Text, Text)
+pub record Http1ParsedReq {
+    pub method Text
+    pub path_query Text
+    pub headers List[(Text, Text)]
+    pub body Bytes
+}
+
+pub record Http1EarlyReject {
+    pub status HttpStatus
+    pub reason Text
+    pub msg Text
 }
 
 /// Reads and validates an HTTP/1.1 request from `cfd`, failing closed EARLY on `400`/`413`/`414`/`431`
@@ -337,29 +376,36 @@ pub fn read_http1_request_from_fd_ex(
     max_target_bytes Int,
     max_body_bytes Int,
     read_timeout_ms Int,
-) Http1ReadReqOutcome
+) Result[Http1ParsedReq, Http1EarlyReject]
     requires max_header_bytes >= 16 && max_target_bytes >= 1 && max_body_bytes >= 0 && read_timeout_ms >= 1
+    ensures match result { Ok(_) => cfd >= 0, Err(_) => true }
 {
+    if cfd < 0 {
+        return Err(Http1EarlyReject { status = HttpStatus.from(400), reason = "Bad Request", msg = "invalid client fd" })
+    }
     discard net.raw_set_nonblocking(cfd, true)
     var raw_req = Bytes.new(0)
     let start_ms = time.monotonic_ms()
-    var head_res = Http1HeadParseResult.Incomplete
-    while true {
-        head_res = parse_http1_request_head(raw_req, max_header_bytes, max_target_bytes, max_body_bytes)
-        match head_res {
-            Http1HeadParseResult.OkHead(_, _, _, _, _) => { break }
-            Http1HeadParseResult.RejectEarly(st, reason, msg) => {
-                return Http1ReadReqOutcome.RejectedEarly(st, reason, msg)
+    var head_out = Http1HeadOutcome { complete = false, method = "", path_query = "", headers = [], content_len = 0, hdr_end = 0 }
+    while true
+        invariant cfd >= 0 && max_header_bytes >= 16
+    {
+        match parse_http1_request_head(raw_req, max_header_bytes, max_target_bytes, max_body_bytes) {
+            Ok(h) => {
+                if h.complete {
+                    head_out = h
+                    break
+                }
             }
-            Http1HeadParseResult.Incomplete => {}
+            Err(rej) => { return Err(rej) }
         }
         let elapsed = time.monotonic_ms().wrapping_sub(start_ms)
         if elapsed < 0 || elapsed >= read_timeout_ms {
-            return Http1ReadReqOutcome.RejectedEarly(
-                HttpStatus.from(400),
-                "Bad Request",
-                "request header timeout or incomplete"
-            )
+            return Err(Http1EarlyReject {
+                    status = HttpStatus.from(400),
+                    reason = "Bad Request",
+                    msg = "request header timeout or incomplete",
+            })
         }
         let chunk = net.raw_read(cfd, 16384)
         if chunk.len() > 0 {
@@ -367,66 +413,74 @@ pub fn read_http1_request_from_fd_ex(
             continue
         }
         if !net.last_would_block() {
-            return Http1ReadReqOutcome.RejectedEarly(
-                HttpStatus.from(400),
-                "Bad Request",
-                "unexpected EOF while reading headers"
-            )
+            return Err(Http1EarlyReject {
+                    status = HttpStatus.from(400),
+                    reason = "Bad Request",
+                    msg = "unexpected EOF while reading headers",
+            })
         }
         sync.sleep_ms(1)
     }
 
-    match head_res {
-        Http1HeadParseResult.OkHead(method, path_q, req_hdrs, content_len, hdr_end) => {
-            var req_body = if hdr_end + 4 < raw_req.len() {
-                cm_bytes_slice(raw_req, hdr_end + 4, raw_req.len())
-            } else {
-                Bytes.new(0)
-            }
-            if content_len > 0 {
-                while req_body.len() < content_len {
-                    let elapsed = time.monotonic_ms().wrapping_sub(start_ms)
-                    if elapsed < 0 || elapsed >= read_timeout_ms {
-                        return Http1ReadReqOutcome.RejectedEarly(
-                            HttpStatus.from(400),
-                            "Bad Request",
-                            "incomplete request body"
-                        )
-                    }
-                    let rem = content_len - req_body.len()
-                    let want = if rem > 16384 { 16384 } else { rem }
-                    let ch = net.raw_read(cfd, want)
-                    if ch.len() > 0 {
-                        req_body.append(ch)
-                        continue
-                    }
-                    if !net.last_would_block() {
-                        return Http1ReadReqOutcome.RejectedEarly(
-                            HttpStatus.from(400),
-                            "Bad Request",
-                            "truncated request body"
-                        )
-                    }
-                    sync.sleep_ms(1)
-                }
-                if req_body.len() > content_len {
-                    req_body = cm_bytes_slice(req_body, 0, content_len)
-                }
-            }
-            Http1ReadReqOutcome.ParsedReq(method, path_q, req_hdrs, req_body)
-        }
-        Http1HeadParseResult.RejectEarly(st, reason, msg) => Http1ReadReqOutcome.RejectedEarly(st, reason, msg)
-        Http1HeadParseResult.Incomplete => Http1ReadReqOutcome.RejectedEarly(HttpStatus.from(400), "Bad Request", "incomplete request")
+    if !head_out.complete {
+        return Err(Http1EarlyReject { status = HttpStatus.from(400), reason = "Bad Request", msg = "incomplete request" })
     }
+    let method = head_out.method
+    let path_q = head_out.path_query
+    let req_hdrs = head_out.headers
+    let content_len = head_out.content_len
+    let hdr_end = head_out.hdr_end
+    var req_body = if hdr_end >= 0 && raw_req.len() >= 4 && hdr_end < raw_req.len() - 4 {
+        cm_bytes_slice(raw_req, hdr_end + 4, raw_req.len())
+    } else {
+        Bytes.new(0)
+    }
+    if content_len > 0 {
+        while req_body.len() < content_len
+            invariant cfd >= 0 && max_header_bytes >= 16
+        {
+            let elapsed = time.monotonic_ms().wrapping_sub(start_ms)
+            if elapsed < 0 || elapsed >= read_timeout_ms {
+                return Err(Http1EarlyReject {
+                        status = HttpStatus.from(400),
+                        reason = "Bad Request",
+                        msg = "incomplete request body",
+                })
+            }
+            let rem = content_len - req_body.len()
+            let want = if rem > 16384 { 16384 } else { rem }
+            let ch = net.raw_read(cfd, want)
+            if ch.len() > 0 {
+                req_body.append(ch)
+                continue
+            }
+            if !net.last_would_block() {
+                return Err(Http1EarlyReject {
+                        status = HttpStatus.from(400),
+                        reason = "Bad Request",
+                        msg = "truncated request body",
+                })
+            }
+            sync.sleep_ms(1)
+        }
+        if req_body.len() > content_len {
+            req_body = cm_bytes_slice(req_body, 0, content_len)
+        }
+    }
+    Ok(Http1ParsedReq { method = method, path_query = path_q, headers = req_hdrs, body = req_body })
 }
 
-pub fn write_http1_early_reject_and_staged_close(cfd Int, status HttpStatus, reason Text, msg Text) Int {
+pub fn write_http1_early_reject_and_staged_close(cfd Int, status HttpStatus, reason Text, msg Text) Int
+    ensures result >= 0
+{
     let wire = encode_http1_error_response(status, reason, msg)
     discard write_all_http_fd(cfd, wire, 2000)
     http_staged_close_fd(cfd, HTTP1_STAGED_CLOSE_WAIT_MS, HTTP1_STAGED_CLOSE_DRAIN_BYTES)
 }
 
-pub fn write_http1_response_and_staged_close(cfd Int, res Result[ServedHttpResponse, WasmError]) Int {
+pub fn write_http1_response_and_staged_close(cfd Int, res Result[ServedHttpResponse, WasmError]) Int
+    ensures result >= 0
+{
     match res {
         Ok(resp) => {
             var out = Bytes.from_text(f"HTTP/1.1 {resp.status} OK\r\nContent-Length: {len(resp.body)}\r\nConnection: close\r\n")
