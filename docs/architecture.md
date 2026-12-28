@@ -19,11 +19,11 @@ wasm/              Core types, FeatureSet closure, Limits invariants, TrapCode, 
                     │     ├── execute/   3-address Register-Slot superinstruction VM + Cheney compacting GC (`reg_interp.taut`) + full Core 3.0 interpreter (`interp.taut`)
                     │     └── nativeexec/ Native ARM64 execution driver, trap recovery, WasmGC slab runtime
                     ├── platform/native/ Linear W^X `WritableCodeBuf -> PublishedCode` + 1,247 LOC C11 `wx_shim.c` (incl. symmetric WASI fiber trampoline, dynamic `dlopen` `libkova` loader, POSIX `poll(2)` & timed connect)
-                    ├── compiler/codegen/ Single Unified 100% L0Fast-proved ARM64 JIT (`arm64_enc`/`arm64_jit`/`arm64_jit_ext`), complete AMD64 (`amd64_enc`/`amd64_jit`) JIT, & Direct-SSA Kova Tier-2 Optimizing JIT (`kova_tier2.taut`)
+                    ├── compiler/codegen/ Single Unified 100% L0Fast-proved ARM64 JIT (`arm64_enc`/`arm64_jit`/`arm64_jit_abi`), complete AMD64 (`amd64_enc`/`amd64_jit`) JIT, & Direct-SSA Kova Tier-2 Optimizing JIT (`kova_tier2.taut`)
                     ├── component/       Component Model binary decoder, nested/composed flattening, Canonical ABI, resource tables, `AsyncByteStream`
                     ├── wasi/
                     │     ├── preview1/  46 `wasi_snapshot_preview1` hostcalls + 100% pure-Taut capability `*at` VFS (`std.os.fs`) + native ARM64 WASI JIT runner + `.twc` persistent code cache (`cache.taut`)
-                    │     └── preview23/ `wasi-threads` + Preview 2 (`0.2.x`) & Preview 3 (`0.3.x`) async FS/HTTP/1.1/TCP/UDP/DNS (`abi_helpers.taut`, `fs.taut`, `http.taut`, `sockets.taut`, `runner.taut`) + Native ARM64 Component JIT + `serve`
+                    │     └── preview23/ `wasi-threads` + Preview 2 (`0.2.x`) & Preview 3 (`0.3.x`) async FS/HTTP/1.1/TCP/UDP/DNS (`abi_handles.taut`, `fs.taut`, `http.taut`, `sockets.taut`, `runner.taut`) + Native ARM64 Component JIT + `serve`
                     └── vm/              Public OOP embedding API (`Engine`, `Linker`, `CompiledModule`, `CallOptions`, C-ABI `@ffi.export`)
                           └── cmd/wasmvm/ Unified CLI + `serve` HTTP/1.1 server + in-process JSON `spectest` runner + `bench` / `bench-p3`
 
@@ -66,7 +66,7 @@ Taut's linear type system (`E0821`) enforces four runtime security invariants at
 
 ## 4. Performance Engineering Highlights
 
-### Single Unified Optimizing ARM64 JIT (`compiler/codegen/arm64_jit.taut` + `arm64_jit_ext.taut`)
+### Single Unified Optimizing ARM64 JIT (`compiler/codegen/arm64_jit.taut` + `arm64_jit_abi.taut`)
 - **One Engine for Everything (Zero Redundancy)**: Both direct C-ABI modules (`compile_module_arm64_ex`) and multi-thousand-function WASI Preview 1 / Preview 2 / Preview 3 Component modules (`compile_module_arm64_wasi`) compile through the exact same `compile_func_arm64` register-allocating optimizer and share a single contiguous W^X `PublishedCode` buffer.
 - **8 GiB Hardware-Guarded Wasm32 Memory**: eliminates software bounds checks for standard 64 KiB page memories; compiles memory loads/stores to 1-instruction `[x19, w_addr, UXTW]`, scaled `[base, w_idx, UXTW #1/#2/#3]`, or hoisted large-offset base `[x_moff, w_idx, UXTW #sh]`.
 - **Loop-Aware 20-GPR Leaf Register Allocation, Non-Leaf Liveness, Zero-Frame Leaves & Loop Hoisting**: up to 20 hardware GPR locals in loop-heavy leaves (`x8..x12, x7..x3, x20, x22..x30`, repurposing `x29`/`x30` safely via `used_cs_regs` since `save_fp_lr == false`, with prologue param-clash stashing while preserving `max_stk_regs = vf.max_stack` on straight-line deep-stack leaves like BLAKE3 for 0 operand-stack spills!) + exact 64-bit backward liveness (`compute_call_crossing_mask`) assigning call-free non-leaf locals to `x8..x12` (up to 13 GPRs in non-leaf functions) + 16 NEON/FP locals (`v16..v31`); spills arbitrary-depth stacks cleanly to SP-safe frame-local `vspill` slots; retains spilled `local.tee` values in stack registers; hoists loop-invariant 32-bit constants, repeated large linear-memory offsets (`x19 + moff`), 128-bit `v128.const` vectors, `f64.const` values, and immutable globals into unused registers.
