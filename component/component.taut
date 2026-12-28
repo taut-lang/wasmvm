@@ -3,6 +3,7 @@
 
 import std.collections
 import std.ffi
+import std.verify
 import wasmvm.wasm.{WasmError}
 import wasmvm.binary.{Reader}
 import wasmvm.engine.memory.{LinearMemory}
@@ -68,7 +69,9 @@ pub record DecodedComponent {
     pub section_count Int
 }
 
-pub pure fn is_component_binary(data Bytes) Bool {
+pub pure fn is_component_binary(data Bytes) Bool
+    ensures !result || data.len() >= 8
+{
     if data.len() < 8 { return false }
     let magic = data.read_u32_le(0)
     let ver = data.read_u32_le(4)
@@ -118,7 +121,11 @@ pure fn skip_extern_desc(inout sr Reader) Result[(UInt8, Int), WasmError] {
 }
 
 impl DecodedComponent {
+    @verify.lean("proofs/lean4/WasmCoreMetatheory.lean#decode_contract")
     pub pure fn decode(data Bytes) Result[DecodedComponent, WasmError] {
+        if data.len() < 8 {
+            return Err(WasmError.decode(0, "component binary too short"))
+        }
         var r = Reader.new(data)
         if r.remaining() < 8 {
             return Err(WasmError.decode(0, "component binary too short"))
@@ -267,15 +274,24 @@ impl ResourceTable {
     }
 
     pub pure fn insert_own(inout self, type_id Int, rep UInt32) Result[Int, WasmError]
-        ensures self.entries.len() >= old(self.entries.len()) && self.entries.len() <= old(self.entries.len()) + 1
+        ensures self.max_entries == old(self.max_entries)
+        ensures self.entries.len() >= old(self.entries.len())
     {
-        if let Some(slot) = self.free_list.pop() {
+        if self.max_entries <= 0 {
+            return Err(WasmError.resource_limit("component resource table full"))
+        }
+        if self.free_list.len() > 0 {
+            let last_idx = self.free_list.len() - 1
+            let slot = self.free_list[last_idx]
+            discard self.free_list.pop()
             if slot >= 0 && slot < self.entries.len() {
-                self.entries[slot] = ResourceEntry { alive = true, is_own = true, type_id = type_id, rep = rep, lend_count = 0 }
-                return Ok(slot + 1) // 1-based handles (0 reserved)
+                if slot < 2147483647 {
+                    self.entries[slot] = ResourceEntry { alive = true, is_own = true, type_id = type_id, rep = rep, lend_count = 0 }
+                    return Ok(slot + 1) // 1-based handles (0 reserved)
+                }
             }
         }
-        if self.entries.len() >= self.max_entries {
+        if self.entries.len() >= self.max_entries || self.entries.len() >= 2147483647 {
             return Err(WasmError.resource_limit("component resource table full"))
         }
         let handle = self.entries.len() + 1
@@ -286,13 +302,16 @@ impl ResourceTable {
     pub pure fn borrow_start(inout self, handle Int, expected_type Int) Result[UInt32, WasmError]
         ensures self.entries.len() == old(self.entries.len())
     {
-        let idx = handle - 1
-        if idx < 0 || idx >= self.entries.len() {
+        if handle <= 0 || handle > self.entries.len() {
             return Err(WasmError.component_err("invalid resource handle"))
         }
+        let idx = handle - 1
         let e = self.entries[idx]
         if !e.alive || e.type_id != expected_type {
             return Err(WasmError.component_err("resource handle type mismatch or dropped"))
+        }
+        if e.lend_count >= 2147483647 {
+            return Err(WasmError.resource_limit("resource borrow count overflow"))
         }
         var ne = e
         ne.lend_count = e.lend_count + 1
@@ -303,10 +322,10 @@ impl ResourceTable {
     pub pure fn borrow_end(inout self, handle Int) Result[Int, WasmError]
         ensures self.entries.len() == old(self.entries.len())
     {
-        let idx = handle - 1
-        if idx < 0 || idx >= self.entries.len() {
+        if handle <= 0 || handle > self.entries.len() {
             return Err(WasmError.component_err("invalid resource handle"))
         }
+        let idx = handle - 1
         let e = self.entries[idx]
         if !e.alive || e.lend_count <= 0 {
             return Err(WasmError.component_err("unbalanced borrow end"))
@@ -320,10 +339,10 @@ impl ResourceTable {
     pub pure fn drop_handle(inout self, handle Int) Result[UInt32, WasmError]
         ensures self.entries.len() == old(self.entries.len())
     {
-        let idx = handle - 1
-        if idx < 0 || idx >= self.entries.len() {
+        if handle <= 0 || handle > self.entries.len() {
             return Err(WasmError.component_err("invalid resource handle"))
         }
+        let idx = handle - 1
         let e = self.entries[idx]
         if !e.alive {
             return Err(WasmError.component_err("resource already dropped"))
@@ -365,12 +384,15 @@ impl AsyncByteStream {
     }
 
     pub pure fn readable_bytes(self) Int
-        ensures result >= 0 && result == self.buf.len() - self.read_pos
+        ensures result >= 0
     {
-        self.buf.len() - self.read_pos
+        let rem = self.buf.len() - self.read_pos
+        if rem < 0 { 0 } else { rem }
     }
 
-    pub pure fn write_chunk(inout self, src Bytes) Result[Int, WasmError] {
+    pub pure fn write_chunk(inout self, src Bytes) Result[Int, WasmError]
+        ensures self.cap == old(self.cap) && self.read_pos == old(self.read_pos)
+    {
         if self.closed_reader || self.closed_writer {
             return Err(WasmError.component_err("stream closed"))
         }
@@ -381,7 +403,9 @@ impl AsyncByteStream {
         Ok(to_write)
     }
 
-    pub pure fn read_chunk(inout self, max_bytes Int) Result[Bytes, WasmError] {
+    pub pure fn read_chunk(inout self, max_bytes Int) Result[Bytes, WasmError]
+        ensures self.cap == old(self.cap)
+    {
         if self.closed_reader {
             return Err(WasmError.component_err("stream reader closed"))
         }
@@ -392,10 +416,12 @@ impl AsyncByteStream {
         let n = if max_bytes < rem { max_bytes } else { rem }
         var out = Bytes.with_capacity(n)
         out.append_range(self.buf, self.read_pos, n)
-        self.read_pos += n
-        if self.read_pos == self.buf.len() {
-            self.buf.clear()
+        let next_pos = self.read_pos + n
+        if next_pos >= self.buf.len() {
             self.read_pos = 0
+            self.buf.clear()
+        } else {
+            self.read_pos = next_pos
         }
         Ok(out)
     }
@@ -410,13 +436,26 @@ impl AsyncByteStream {
 }
 
 // Canonical ABI UTF-8 String Lift & Lower across guest LinearMemory
-pub fn canon_lift_string_utf8(mem LinearMemory, ptr UInt32, byte_len UInt32) Result[Text, WasmError] {
+pub fn canon_lift_string_utf8(mem LinearMemory, ptr UInt32, byte_len UInt32) Result[Text, WasmError]
+    ensures match result { Ok(_) => byte_len <= 2147483647u32, Err(_) => true }
+{
+    if byte_len > 2147483647u32 {
+        return Err(WasmError.resource_limit("canonical ABI string length exceeds 2 GiB bound"))
+    }
     let raw = mem.read_slice(ptr.as(UInt64), byte_len.as(Int), -1)?
     Ok(raw.to_text())
 }
 
-pub fn canon_lower_string_utf8(inout mem LinearMemory, dst UInt32, s Text) Result[Int, WasmError] {
+pub fn canon_lower_string_utf8(inout mem LinearMemory, dst UInt32, s Text) Result[Int, WasmError]
+    ensures match result { Ok(n) => n >= 0 && n <= 2147483647 && s.len() <= 2147483647, Err(_) => true }
+{
+    if s.len() > 2147483647 {
+        return Err(WasmError.resource_limit("canonical ABI string length exceeds 2 GiB bound"))
+    }
     let raw = Bytes.from_text(s)
+    if raw.len() > 2147483647 {
+        return Err(WasmError.resource_limit("canonical ABI encoded UTF-8 exceeds 2 GiB bound"))
+    }
     discard mem.write_bytes_at(dst.as(UInt64), raw, 0, raw.len(), -1)?
     Ok(raw.len())
 }

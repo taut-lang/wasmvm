@@ -1,0 +1,397 @@
+// Tier-2 JIT, Wasm 3.0 EH & Linear Memory Reload Executable Protocol Model Checks (`@verify.model_check`).
+// Extracted from `protocols/protocols.taut` to keep every module compact and strictly below the 1,300 LOC yellow line:
+//   8. Tier-2 JIT Code Cache Publish / Invalidate & Deopt Frame Sync Protocol
+//   9. Wasm 3.0 EH (`try_table` Handler Stack & Lexical Unwind) Protocol
+//  10. Tier-2 JIT `block_m0` Cached Base Reload Across `memory.grow` Protocol
+
+import std.core as ops
+import std.verify
+
+// =========================================================================
+// Protocol 8: Tier-2 JIT Code Cache Publish / Invalidate & Deopt Frame Sync
+// =========================================================================
+
+@derive(Eq)
+pub enum JitSlotPhase {
+    JitSlotEmpty
+    JitSlotActive
+    JitSlotInvalid
+}
+
+@derive(Eq)
+pub enum JitDeoptEvent {
+    CompilePublish
+    EnterJit
+    TriggerDeopt
+    SyncInterpFrame
+    ResumeInterp
+    InvalidateSlot
+}
+
+pub enum JitDeoptReject {
+    JitRejected
+}
+
+pub record JitCacheDeoptProtocol {
+    enforce_deopt_sync Bool
+    phase              JitSlotPhase
+    in_jit             Bool
+    deopt_pending      Bool
+    frame_synced       Bool
+    ever_deopted       Bool
+    bad_deopt_or_exec  Bool
+}
+
+pub pure fn init_jit_deopt_safe() JitCacheDeoptProtocol {
+    JitCacheDeoptProtocol {
+        enforce_deopt_sync = true,
+        phase = JitSlotEmpty,
+        in_jit = false,
+        deopt_pending = false,
+        frame_synced = false,
+        ever_deopted = false,
+        bad_deopt_or_exec = false,
+    }
+}
+
+pub pure fn init_jit_deopt_fault() JitCacheDeoptProtocol {
+    JitCacheDeoptProtocol {
+        enforce_deopt_sync = false,
+        phase = JitSlotEmpty,
+        in_jit = false,
+        deopt_pending = false,
+        frame_synced = false,
+        ever_deopted = false,
+        bad_deopt_or_exec = false,
+    }
+}
+
+pub pure fn all_jit_deopt_events() List[JitDeoptEvent] {
+    [CompilePublish, EnterJit, TriggerDeopt, SyncInterpFrame, ResumeInterp, InvalidateSlot]
+}
+
+@verify.model_check(
+    init = init_jit_deopt_safe,
+    events = all_jit_deopt_events,
+    invariants = [inv_jit_deopt_sound],
+    witnesses = [wit_jit_deopt_and_retire],
+    max_states = 1000
+)
+impl JitCacheDeoptProtocol {
+    @deny(wildcard_match)
+    pub pure fn step(self, event JitDeoptEvent) Result[JitCacheDeoptProtocol, JitDeoptReject] {
+        event.match {
+            .CompilePublish => {
+                if self.phase != JitSlotPhase.JitSlotEmpty { return Err(JitRejected) }
+                Ok(JitCacheDeoptProtocol { ..self, phase = JitSlotActive })
+            }
+            .EnterJit => {
+                if self.phase != JitSlotPhase.JitSlotActive || self.in_jit || self.deopt_pending {
+                    return Err(JitRejected)
+                }
+                Ok(JitCacheDeoptProtocol { ..self, in_jit = true, frame_synced = false })
+            }
+            .TriggerDeopt => {
+                if !self.in_jit { return Err(JitRejected) }
+                Ok(JitCacheDeoptProtocol { ..self, in_jit = false, deopt_pending = true, frame_synced = false })
+            }
+            .SyncInterpFrame => {
+                if !self.deopt_pending || self.frame_synced { return Err(JitRejected) }
+                Ok(JitCacheDeoptProtocol { ..self, frame_synced = true })
+            }
+            .ResumeInterp => {
+                if !self.deopt_pending { return Err(JitRejected) }
+                if self.enforce_deopt_sync && !self.frame_synced { return Err(JitRejected) }
+                Ok(JitCacheDeoptProtocol {
+                        ..self,
+                        deopt_pending = false,
+                        ever_deopted = true,
+                        bad_deopt_or_exec = self.bad_deopt_or_exec || !self.frame_synced,
+                })
+            }
+            .InvalidateSlot => {
+                if self.phase != JitSlotPhase.JitSlotActive || self.in_jit || self.deopt_pending {
+                    return Err(JitRejected)
+                }
+                Ok(JitCacheDeoptProtocol { ..self, phase = JitSlotInvalid })
+            }
+        }
+    }
+}
+
+impl ops.StateMachine for JitCacheDeoptProtocol {
+    type Event = JitDeoptEvent
+    type Rejection = JitDeoptReject
+}
+
+pub pure fn inv_jit_deopt_sound(s JitCacheDeoptProtocol) Bool {
+    !s.bad_deopt_or_exec && !(s.in_jit && s.phase != JitSlotPhase.JitSlotActive)
+}
+
+pub pure fn wit_jit_deopt_and_retire(s JitCacheDeoptProtocol) Bool {
+    s.phase == JitSlotPhase.JitSlotInvalid && s.ever_deopted && !s.bad_deopt_or_exec
+}
+
+@verify.model_check(
+    init = init_jit_deopt_safe,
+    events = all_jit_deopt_events,
+    invariants = [inv_jit_deopt_sound],
+    witnesses = [wit_jit_deopt_and_retire],
+    max_states = 1000
+)
+pub pure fn verify_jit_deopt_sync_safe() Bool { true }
+
+@verify.model_check(
+    baseline = verify_jit_deopt_sync_safe,
+    init = init_jit_deopt_fault,
+    events = all_jit_deopt_events,
+    invariants = [inv_jit_deopt_sound],
+    expect_violation = "inv_jit_deopt_sound",
+    max_states = 1000
+)
+pub pure fn verify_jit_deopt_sync_negative_control() Bool { true }
+
+// =========================================================================
+// Protocol 9: Wasm 3.0 EH (`try_table` Handler Stack & Lexical Unwind)
+// =========================================================================
+
+@derive(Eq)
+pub enum EhStackEvent {
+    EnterTryTable
+    ExitTryTableNormal
+    ThrowExn
+    UnwindCatch
+}
+
+pub enum EhStackReject {
+    EhRejected
+}
+
+pub record EhTryTableStackProtocol {
+    enforce_lexical_pop Bool
+    in_try_body         Bool
+    handler_installed   Bool
+    ever_caught         Bool
+    stale_catch         Bool
+}
+
+pub pure fn init_eh_stack_safe() EhTryTableStackProtocol {
+    EhTryTableStackProtocol {
+        enforce_lexical_pop = true,
+        in_try_body = false,
+        handler_installed = false,
+        ever_caught = false,
+        stale_catch = false,
+    }
+}
+
+pub pure fn init_eh_stack_fault() EhTryTableStackProtocol {
+    EhTryTableStackProtocol {
+        enforce_lexical_pop = false,
+        in_try_body = false,
+        handler_installed = false,
+        ever_caught = false,
+        stale_catch = false,
+    }
+}
+
+pub pure fn all_eh_stack_events() List[EhStackEvent] {
+    [EnterTryTable, ExitTryTableNormal, ThrowExn, UnwindCatch]
+}
+
+@verify.model_check(
+    init = init_eh_stack_safe,
+    events = all_eh_stack_events,
+    invariants = [inv_eh_no_stale_catch],
+    witnesses = [wit_eh_clean_catch],
+    max_states = 500
+)
+impl EhTryTableStackProtocol {
+    @deny(wildcard_match)
+    pub pure fn step(self, event EhStackEvent) Result[EhTryTableStackProtocol, EhStackReject] {
+        event.match {
+            .EnterTryTable => {
+                if self.in_try_body || self.handler_installed { return Err(EhRejected) }
+                Ok(EhTryTableStackProtocol { ..self, in_try_body = true, handler_installed = true })
+            }
+            .ExitTryTableNormal => {
+                if !self.in_try_body { return Err(EhRejected) }
+                let next_h = if self.enforce_lexical_pop { false } else { self.handler_installed }
+                Ok(EhTryTableStackProtocol { ..self, in_try_body = false, handler_installed = next_h })
+            }
+            .ThrowExn => {
+                if !self.handler_installed { return Err(EhRejected) }
+                let stale = !self.in_try_body
+                Ok(EhTryTableStackProtocol {
+                        ..self,
+                        in_try_body = false,
+                        handler_installed = false,
+                        ever_caught = true,
+                        stale_catch = self.stale_catch || stale,
+                })
+            }
+            .UnwindCatch => {
+                if !self.ever_caught { return Err(EhRejected) }
+                Ok(self)
+            }
+        }
+    }
+}
+
+impl ops.StateMachine for EhTryTableStackProtocol {
+    type Event = EhStackEvent
+    type Rejection = EhStackReject
+}
+
+pub pure fn inv_eh_no_stale_catch(s EhTryTableStackProtocol) Bool {
+    !s.stale_catch && (!s.handler_installed || s.in_try_body || !s.enforce_lexical_pop)
+}
+
+pub pure fn wit_eh_clean_catch(s EhTryTableStackProtocol) Bool {
+    s.ever_caught && !s.handler_installed && !s.stale_catch
+}
+
+@verify.model_check(
+    init = init_eh_stack_safe,
+    events = all_eh_stack_events,
+    invariants = [inv_eh_no_stale_catch],
+    witnesses = [wit_eh_clean_catch],
+    max_states = 500
+)
+pub pure fn verify_eh_try_table_lexical_safe() Bool { true }
+
+@verify.model_check(
+    baseline = verify_eh_try_table_lexical_safe,
+    init = init_eh_stack_fault,
+    events = all_eh_stack_events,
+    invariants = [inv_eh_no_stale_catch],
+    expect_violation = "inv_eh_no_stale_catch",
+    max_states = 500
+)
+pub pure fn verify_eh_try_table_lexical_negative_control() Bool { true }
+
+// =========================================================================
+// Protocol 10: Tier-2 JIT `block_m0` Cached Base Reload Across `memory.grow`
+// =========================================================================
+
+@derive(Eq)
+pub enum MemBaseEvent {
+    CacheMem0Base
+    GrowMemory
+    AccessMem0
+}
+
+pub enum MemBaseReject {
+    MemBaseRejected
+}
+
+pub record MemGrowBaseReloadProtocol {
+    enforce_reload_on_grow  Bool
+    mem_epoch               Int
+    cached_epoch            Int
+    cache_valid             Bool
+    ever_grew_and_accessed  Bool
+    stale_mem_access        Bool
+    where self.mem_epoch >= 0 && self.mem_epoch <= 2
+    where self.cached_epoch >= 0 && self.cached_epoch <= 2
+}
+
+pub pure fn init_mem_base_safe() MemGrowBaseReloadProtocol {
+    MemGrowBaseReloadProtocol {
+        enforce_reload_on_grow = true,
+        mem_epoch = 0,
+        cached_epoch = 0,
+        cache_valid = false,
+        ever_grew_and_accessed = false,
+        stale_mem_access = false,
+    }
+}
+
+pub pure fn init_mem_base_fault() MemGrowBaseReloadProtocol {
+    MemGrowBaseReloadProtocol {
+        enforce_reload_on_grow = false,
+        mem_epoch = 0,
+        cached_epoch = 0,
+        cache_valid = false,
+        ever_grew_and_accessed = false,
+        stale_mem_access = false,
+    }
+}
+
+pub pure fn all_mem_base_events() List[MemBaseEvent] {
+    [CacheMem0Base, GrowMemory, AccessMem0]
+}
+
+@verify.model_check(
+    init = init_mem_base_safe,
+    events = all_mem_base_events,
+    invariants = [inv_mem_no_stale_base],
+    witnesses = [wit_mem_grow_then_safe_reload],
+    max_states = 500
+)
+impl MemGrowBaseReloadProtocol {
+    @deny(wildcard_match)
+    pub pure fn step(self, event MemBaseEvent) Result[MemGrowBaseReloadProtocol, MemBaseReject] {
+        event.match {
+            .CacheMem0Base => {
+                if self.cache_valid { return Err(MemBaseRejected) }
+                Ok(MemGrowBaseReloadProtocol { ..self, cached_epoch = self.mem_epoch, cache_valid = true })
+            }
+            .GrowMemory => {
+                if self.mem_epoch >= 2 { return Err(MemBaseRejected) }
+                let next_valid = if self.enforce_reload_on_grow { false } else { self.cache_valid }
+                Ok(MemGrowBaseReloadProtocol { ..self, mem_epoch = self.mem_epoch + 1, cache_valid = next_valid })
+            }
+            .AccessMem0 => {
+                if !self.cache_valid {
+                    return Ok(MemGrowBaseReloadProtocol {
+                            ..self,
+                            cached_epoch = self.mem_epoch,
+                            cache_valid = true,
+                            ever_grew_and_accessed = self.ever_grew_and_accessed || self.mem_epoch > 0,
+                    })
+                }
+                let stale = self.cached_epoch != self.mem_epoch
+                Ok(MemGrowBaseReloadProtocol {
+                        ..self,
+                        ever_grew_and_accessed = self.ever_grew_and_accessed || self.mem_epoch > 0,
+                        stale_mem_access = self.stale_mem_access || stale,
+                })
+            }
+        }
+    }
+}
+
+impl ops.StateMachine for MemGrowBaseReloadProtocol {
+    type Event = MemBaseEvent
+    type Rejection = MemBaseReject
+}
+
+pub pure fn inv_mem_no_stale_base(s MemGrowBaseReloadProtocol) Bool {
+    !s.stale_mem_access
+}
+
+pub pure fn wit_mem_grow_then_safe_reload(s MemGrowBaseReloadProtocol) Bool {
+    if !s.ever_grew_and_accessed || s.mem_epoch <= 0 { return false }
+    if !s.cache_valid || s.cached_epoch != s.mem_epoch || s.stale_mem_access { return false }
+    true
+}
+
+@verify.model_check(
+    init = init_mem_base_safe,
+    events = all_mem_base_events,
+    invariants = [inv_mem_no_stale_base],
+    witnesses = [wit_mem_grow_then_safe_reload],
+    max_states = 500
+)
+pub pure fn verify_mem_grow_base_reload_safe() Bool { true }
+
+@verify.model_check(
+    baseline = verify_mem_grow_base_reload_safe,
+    init = init_mem_base_fault,
+    events = all_mem_base_events,
+    invariants = [inv_mem_no_stale_base],
+    expect_violation = "inv_mem_no_stale_base",
+    max_states = 500
+)
+pub pure fn verify_mem_grow_base_reload_negative_control() Bool { true }

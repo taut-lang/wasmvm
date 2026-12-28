@@ -1,0 +1,762 @@
+// tools/check_pins/proof_coverage_ratchet.taut — A-12 Per-Package 100% Proof-Coverage Lock
+// & Monotonic Shrink-Only Allowlist Ratchet Gate (100% Pure Taut, 100% Proof-Covered).
+//
+// Enforces fail-closed against `verify/proof_coverage_allowlist.txt`:
+//   1. `LOCKED_100 <pkg> (ffi_max=<N>)`: package is permanently locked at 100.0% non-FFI proof
+//      coverage with at most `N` extern/FFI leaves (`unsafe_or_extern`), NEVER allowed to drop.
+//   2. `ALLOWLIST <pkg> <fn_name>`: exact named uncovered function ceiling for packages `< 100%`.
+//   3. Monotonic shrink-only ratchet (base -> head): rejects ANY added `ALLOWLIST` entry, ANY
+//      `LOCKED_100 -> ALLOWLIST` downgrade or deleted `LOCKED_100`, and ANY raised `ffi_max`.
+//   4. Unlisted / newly added packages MUST achieve 100.0% coverage (0 uncovered functions).
+
+import std.collections
+import std.os.fs
+import std.text
+
+pub const PROOF_COV_ALLOWLIST_FILE Text = "verify/proof_coverage_allowlist.txt"
+
+pub record LockedPkg {
+    pub pkg Text
+    pub ffi_max Int
+    where self.ffi_max >= 0
+}
+
+pub record AllowlistEntry {
+    pub pkg Text
+    pub fn_name Text
+}
+
+pub record UncoveredFn {
+    pub fn_name Text
+    pub is_ffi Bool
+    pub gap_reason Text
+}
+
+pub record CovPkgReport {
+    pub total_fns Int
+    pub proved_fns Int
+    pub uncovered List[UncoveredFn]
+    where self.total_fns >= 0 && self.proved_fns >= 0
+}
+
+pub record AllowlistManifest {
+    pub locked List[LockedPkg]
+    pub allowed List[AllowlistEntry]
+    pub locked_count Int
+    pub allowed_count Int
+    where self.locked_count >= 0 && self.allowed_count >= 0
+}
+
+/// Parses a non-negative base-10 ASCII integer strictly (fail-closed on empty, sign, or overflow).
+pure fn parse_nonneg_int_strict(s Text) Result[Int, Text]
+    ensures match result { Ok(v) => v >= 0, Err(_) => true }
+{
+    let n = s.len()
+    if n == 0 || n > 12 {
+        return Err(f"invalid non-negative integer `{s}`")
+    }
+    var acc = 0
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n && acc >= 0 && acc <= 999999999999
+    {
+        let b = s.byte_at(i)
+        if b < 48 || b > 57 {
+            return Err(f"non-digit byte in integer `{s}`")
+        }
+        if acc > 99999999999 {
+            return Err(f"integer overflow in `{s}`")
+        }
+        acc = acc * 10 + (b - 48)
+        i += 1
+    }
+    Ok(acc)
+}
+
+/// Parses `(ffi_max=<N>)` token from a `LOCKED_100` directive.
+pure fn parse_ffi_max_clause(tok Text) Result[Int, Text]
+    ensures match result { Ok(v) => v >= 0, Err(_) => true }
+{
+    if !tok.starts_with("(ffi_max=") || !tok.ends_with(")") {
+        return Err(f"malformed LOCKED_100 ffi_max clause `{tok}` (expected `(ffi_max=<N>)`)")
+    }
+    let n = tok.len()
+    if n <= 10 {
+        return Err(f"empty ffi_max value in `{tok}`")
+    }
+    let v = parse_nonneg_int_strict(tok[9..n - 1])?
+    if v < 0 {
+        return Err(f"negative ffi_max in `{tok}`")
+    }
+    Ok(v)
+}
+
+/// Splits a line on ASCII spaces/tabs while skipping consecutive separators.
+pure fn split_ws_tokens(line Text) List[Text]
+    ensures result.len() <= line.len()
+{
+    var toks List[Text] = []
+    let n = line.len()
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n && toks.len() <= i
+    {
+        if line.byte_at(i).match(32 | 9 | 13) {
+            i += 1
+            continue
+        }
+        let st = i
+        i += 1
+        while i < n && !line.byte_at(i).match(32 | 9 | 13)
+            invariant i > st && i <= n && toks.len() <= st
+        {
+            i += 1
+        }
+        toks.push(line[st..i])
+    }
+    toks
+}
+
+/// Splits `raw` into lines without trailing `\r`.
+pure fn split_lines_pure(raw Text) List[Text]
+    ensures result.len() <= raw.len() + 1
+{
+    var lines List[Text] = []
+    let n = raw.len()
+    var st = 0
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n && st >= 0 && lines.len() <= i
+    {
+        if raw.byte_at(i) == 10 {
+            if st <= i {
+                let end_idx = if i > st && raw.byte_at(i - 1) == 13 { i - 1 } else { i }
+                lines.push(raw[st..end_idx])
+            }
+            st = i + 1
+        }
+        i += 1
+    }
+    if st <= n {
+        let end_idx = if n > st && raw.byte_at(n - 1) == 13 { n - 1 } else { n }
+        lines.push(raw[st..end_idx])
+    }
+    lines
+}
+
+impl AllowlistManifest {
+    pub pure fn has_locked(self, pkg Text) Bool {
+        var i = 0
+        while i < self.locked.len()
+            invariant i >= 0 && i <= self.locked.len()
+        {
+            if self.locked[i].pkg == pkg { return true }
+            i += 1
+        }
+        false
+    }
+
+    pub pure fn locked_ffi_max(self, pkg Text) Int
+        ensures result >= -1
+    {
+        var i = 0
+        while i < self.locked.len()
+            invariant i >= 0 && i <= self.locked.len()
+        {
+            if self.locked[i].pkg == pkg {
+                let fm = self.locked[i].ffi_max
+                if fm >= 0 { return fm }
+                return -1
+            }
+            i += 1
+        }
+        -1
+    }
+
+    pub pure fn has_allowed_pkg(self, pkg Text) Bool {
+        var i = 0
+        while i < self.allowed.len()
+            invariant i >= 0 && i <= self.allowed.len()
+        {
+            if self.allowed[i].pkg == pkg { return true }
+            i += 1
+        }
+        false
+    }
+
+    pub pure fn has_allowed_fn(self, pkg Text, fn_name Text) Bool
+        ensures !result || self.allowed.len() > 0
+    {
+        var i = 0
+        while i < self.allowed.len()
+            invariant i >= 0 && i <= self.allowed.len()
+        {
+            if self.allowed[i].pkg == pkg && self.allowed[i].fn_name == fn_name {
+                return true
+            }
+            i += 1
+        }
+        false
+    }
+
+    /// Strict fail-closed parser for `verify/proof_coverage_allowlist.txt`.
+    pub pure fn parse(raw Text) Result[AllowlistManifest, Text]
+        ensures match result { Ok(m) => m.locked_count >= 0 && m.allowed_count >= 0, Err(_) => true }
+    {
+        let lines = split_lines_pure(raw)
+        var locked List[LockedPkg] = []
+        var allowed List[AllowlistEntry] = []
+        var li = 0
+        while li < lines.len()
+            invariant li >= 0 && li <= lines.len()
+        {
+            let tr = lines[li].trim()
+            if tr.is_empty() || tr.starts_with("#") {
+                li += 1
+                continue
+            }
+            let toks = split_ws_tokens(tr)
+            if toks.len() == 0 {
+                li += 1
+                continue
+            }
+            let kw = toks[0]
+            if kw == "LOCKED_100" {
+                if toks.len() != 3 {
+                    return Err(f"line {li + 1}: LOCKED_100 requires `<pkg> (ffi_max=<N>)`, got `{tr}`")
+                }
+                let pkg = toks[1]
+                let ffi_max = parse_ffi_max_clause(toks[2])?
+                if ffi_max < 0 {
+                    return Err(f"line {li + 1}: negative ffi_max for `{pkg}`")
+                }
+                var j = 0
+                while j < locked.len()
+                    invariant j >= 0 && j <= locked.len()
+                {
+                    if locked[j].pkg == pkg {
+                        return Err(f"line {li + 1}: duplicate LOCKED_100 entry for package `{pkg}`")
+                    }
+                    j += 1
+                }
+                var k = 0
+                while k < allowed.len()
+                    invariant k >= 0 && k <= allowed.len()
+                {
+                    if allowed[k].pkg == pkg {
+                        return Err(f"line {li + 1}: package `{pkg}` cannot be both LOCKED_100 and ALLOWLIST")
+                    }
+                    k += 1
+                }
+                locked.push(LockedPkg { pkg, ffi_max })
+            } else if kw == "ALLOWLIST" {
+                if toks.len() != 3 {
+                    return Err(f"line {li + 1}: ALLOWLIST requires `<pkg> <fn_name>`, got `{tr}`")
+                }
+                let pkg = toks[1]
+                let fn_name = toks[2]
+                var j = 0
+                while j < locked.len()
+                    invariant j >= 0 && j <= locked.len()
+                {
+                    if locked[j].pkg == pkg {
+                        return Err(f"line {li + 1}: package `{pkg}` is LOCKED_100 and cannot have ALLOWLIST entries")
+                    }
+                    j += 1
+                }
+                var k = 0
+                while k < allowed.len()
+                    invariant k >= 0 && k <= allowed.len()
+                {
+                    if allowed[k].pkg == pkg && allowed[k].fn_name == fn_name {
+                        return Err(f"line {li + 1}: duplicate ALLOWLIST entry `{pkg}` `{fn_name}`")
+                    }
+                    k += 1
+                }
+                allowed.push(AllowlistEntry { pkg, fn_name })
+            } else {
+                return Err(f"line {li + 1}: unknown allowlist directive `{kw}`")
+            }
+            li += 1
+        }
+        let lc = locked.len()
+        let ac = allowed.len()
+        Ok(AllowlistManifest { locked, allowed, locked_count = lc, allowed_count = ac })
+    }
+
+    /// Monotonic shrink-only ratchet check (`self` = base manifest, `head` = candidate manifest).
+    /// Rejects ANY added `ALLOWLIST` entry, ANY `LOCKED_100` downgrade/removal, or ANY raised `ffi_max`.
+    pub pure fn audit_ratchet(self, head AllowlistManifest) Result[Int, Text]
+        ensures match result { Ok(removed) => removed >= 0, Err(_) => true }
+    {
+        // 1. Every LOCKED_100 package in base must stay LOCKED_100 in head with ffi_max <= base.ffi_max.
+        var bi = 0
+        while bi < self.locked.len()
+            invariant bi >= 0 && bi <= self.locked.len()
+        {
+            let bp = self.locked[bi]
+            let h_ffi = head.locked_ffi_max(bp.pkg)
+            if h_ffi < 0 {
+                return Err(
+                    f"ratchet violation: LOCKED_100 package `{bp.pkg}` was downgraded or removed from LOCKED_100"
+                )
+            }
+            if h_ffi > bp.ffi_max {
+                return Err(
+                    f"ratchet violation: LOCKED_100 package `{bp.pkg}` raised ffi_max from {bp.ffi_max} to {h_ffi}"
+                )
+            }
+            bi += 1
+        }
+        // 2. Every ALLOWLIST entry in head must already exist in base (shrink-only).
+        var hi = 0
+        while hi < head.allowed.len()
+            invariant hi >= 0 && hi <= head.allowed.len()
+        {
+            let he = head.allowed[hi]
+            if !self.has_allowed_fn(he.pkg, he.fn_name) {
+                return Err(
+                    f"ratchet violation: new ALLOWLIST entry `{he.pkg} {he.fn_name}` added (allowlist is shrink-only)"
+                )
+            }
+            hi += 1
+        }
+        if head.allowed.len() > self.allowed.len() {
+            return Err("ratchet violation: ALLOWLIST entry count grew")
+        }
+        let removed = self.allowed.len() - head.allowed.len()
+        if removed < 0 {
+            return Err("ratchet violation: negative shrink delta")
+        }
+        Ok(removed)
+    }
+
+    /// Fail-closed per-package coverage check against a parsed Stage-3 proof-coverage report.
+    pub pure fn audit_pkg_coverage(self, pkg Text, report CovPkgReport) Result[Int, Text]
+        ensures match result { Ok(proved) => proved >= 0, Err(_) => true }
+    {
+        let ffi_cap = self.locked_ffi_max(pkg)
+        if ffi_cap >= 0 {
+            var ffi_seen = 0
+            var i = 0
+            while i < report.uncovered.len()
+                invariant i >= 0 && i <= report.uncovered.len() && ffi_seen >= 0 && ffi_seen <= i
+            {
+                let u = report.uncovered[i]
+                if !u.is_ffi {
+                    return Err(
+                        f"LOCKED_100 violation in `{pkg}`: non-FFI function `{u.fn_name}` uncovered ({u.gap_reason})"
+                    )
+                }
+                ffi_seen += 1
+                i += 1
+            }
+            if ffi_seen > ffi_cap {
+                return Err(
+                    f"LOCKED_100 violation in `{pkg}`: {ffi_seen} FFI leaves exceed ffi_max={ffi_cap}"
+                )
+            }
+            return Ok(report.proved_fns)
+        }
+        if self.has_allowed_pkg(pkg) {
+            var i = 0
+            while i < report.uncovered.len()
+                invariant i >= 0 && i <= report.uncovered.len()
+            {
+                let u = report.uncovered[i]
+                if !self.has_allowed_fn(pkg, u.fn_name) {
+                    return Err(
+                        f"ALLOWLIST violation in `{pkg}`: unlisted uncovered function `{u.fn_name}` ({u.gap_reason})"
+                    )
+                }
+                i += 1
+            }
+            return Ok(report.proved_fns)
+        }
+        // Unlisted / newly added package MUST be 100.0% covered!
+        if report.uncovered.len() > 0 {
+            let first = report.uncovered[0]
+            return Err(
+                f"unlisted package `{pkg}` must be 100.0% covered, but `{first.fn_name}` is uncovered ({first.gap_reason})"
+            )
+        }
+        Ok(report.proved_fns)
+    }
+    /// Audits all `<pkg> <json_path>` lines listed in `<cov_dir>/index.txt` against `self` fail-closed.
+    pub fn audit_cov_dir(self, cov_dir Text) Result[Int, Text]
+        ensures match result { Ok(pkgs) => pkgs >= 0, Err(_) => true }
+    {
+        let idx_path = f"{cov_dir}/index.txt"
+        let raw = match fs.read(idx_path) {
+            Ok(s) => s
+            Err(e) => return Err(f"failed to read coverage index `{idx_path}`: {e.message()}")
+        }
+        let lines = split_lines_pure(raw)
+        var audited_pkgs = 0
+        var seen_locked List[Bool] = []
+        var si = 0
+        while si < self.locked.len()
+            invariant si >= 0 && si <= self.locked.len() && seen_locked.len() == si
+        {
+            seen_locked.push(false)
+            si += 1
+        }
+        var i = 0
+        while i < lines.len()
+            invariant i >= 0 && i <= lines.len() && audited_pkgs >= 0 && seen_locked.len() == self.locked.len()
+        {
+            let tr = lines[i].trim()
+            if tr.is_empty() || tr.starts_with("#") {
+                i += 1
+                continue
+            }
+            let toks = split_ws_tokens(tr)
+            if toks.len() != 2 {
+                return Err(f"malformed line in `{idx_path}`: expected `<pkg> <json_path>`, got `{tr}`")
+            }
+            let pkg = toks[0]
+            let jpath = toks[1]
+            let jraw = match fs.read(jpath) {
+                Ok(s) => s
+                Err(e) => return Err(f"failed to read coverage report `{jpath}` for `{pkg}`: {e.message()}")
+            }
+            let rep = CovPkgReport.parse_json(jraw)?
+            discard self.audit_pkg_coverage(pkg, rep)?
+            if audited_pkgs < 1000000000 { audited_pkgs += 1 }
+            var li = 0
+            while li < self.locked.len()
+                invariant li >= 0 && li <= self.locked.len() && seen_locked.len() == self.locked.len()
+            {
+                if li < seen_locked.len() && self.locked[li].pkg == pkg {
+                    seen_locked[li] = true
+                }
+                li += 1
+            }
+            i += 1
+        }
+        var li = 0
+        while li < self.locked.len()
+            invariant li >= 0 && li <= self.locked.len() && seen_locked.len() == self.locked.len()
+        {
+            if li < seen_locked.len() && !seen_locked[li] {
+                return Err(f"LOCKED_100 package `{self.locked[li].pkg}` missing from `{idx_path}`")
+            }
+            li += 1
+        }
+        Ok(audited_pkgs)
+    }
+}
+
+record JsonStrTok {
+    val Text
+    next_i Int
+    where self.next_i >= 0
+}
+
+/// Pure JSON string literal extractor starting at `pos` (where `src.byte_at(pos) == 34` `"`).
+/// Returns `JsonStrTok { val, next_i }` where `next_i` points immediately after the closing quote.
+pure fn read_json_string_at(src Text, pos Int) Result[JsonStrTok, Text]
+    ensures match result { Ok(t) => t.next_i >= 1, Err(_) => true }
+{
+    let n = src.len()
+    if pos < 0 || pos >= n || src.byte_at(pos) != 34 {
+        return Err("expected JSON string opening quote")
+    }
+    let tb = text.TextBuilder.new()
+    var i = pos + 1
+    while i < n
+        invariant i >= 1 && i > pos && i <= n
+    {
+        let b = src.byte_at(i)
+        if b == 92 {
+            if i + 1 >= n {
+                return Err("unterminated escape in JSON string")
+            }
+            let esc = src.byte_at(i + 1)
+            if esc == 34 {
+                tb.push("\"")
+            } else if esc == 92 {
+                tb.push("\\")
+            } else {
+                tb.push(src[i + 1..i + 2])
+            }
+            i += 2
+            continue
+        }
+        if b == 34 {
+            return Ok(JsonStrTok { val = tb.finish(), next_i = i + 1 })
+        }
+        tb.push(src[i..i + 1])
+        i += 1
+    }
+    Err("unterminated JSON string")
+}
+
+/// Scans an individual JSON object slice `obj` for `"<key>" : "<string_value>"`.
+pure fn extract_json_string_field(obj Text, key Text) Result[JsonStrTok, Text]
+    ensures match result { Ok(t) => t.next_i >= 1, Err(_) => true }
+{
+    let n = obj.len()
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+    {
+        if obj.byte_at(i) == 34 {
+            let kt = read_json_string_at(obj, i)?
+            let next_i = kt.next_i
+            if next_i <= i || next_i > n {
+                return Err("JSON key cursor out of range")
+            }
+            var j = next_i
+            while j < n && obj.byte_at(j).match(32 | 9 | 10 | 13)
+                invariant j >= next_i && j <= n
+            {
+                j += 1
+            }
+            if j < n && obj.byte_at(j) == 58 {
+                j += 1
+                while j < n && obj.byte_at(j).match(32 | 9 | 10 | 13)
+                    invariant j > next_i && j <= n
+                {
+                    j += 1
+                }
+                if kt.val == key {
+                    if j < n && obj.byte_at(j) == 34 {
+                        let vt = read_json_string_at(obj, j)?
+                        if vt.next_i >= 1 && vt.next_i <= n {
+                            return Ok(vt)
+                        }
+                        return Err(f"JSON value cursor for `{key}` exceeded object slice")
+                    }
+                    return Err(f"JSON field `{key}` is not a string")
+                }
+                i = j
+                continue
+            }
+            i = next_i
+            continue
+        }
+        i += 1
+    }
+    Err(f"missing JSON string field `{key}`")
+}
+
+impl CovPkgReport {
+    /// Parses a Stage-3 `tautc --proof-coverage-out` JSON report fail-closed.
+    pub pure fn parse_json(json_raw Text) Result[CovPkgReport, Text]
+        ensures match result { Ok(r) => r.total_fns >= 0 && r.proved_fns >= 0, Err(_) => true }
+    {
+        let n = json_raw.len()
+        // Locate `"entries"` key and opening `[`
+        var arr_pos = -1
+        var i = 0
+        while i < n
+            invariant i >= 0 && i <= n && arr_pos >= -1 && arr_pos < n
+        {
+            if json_raw.byte_at(i) == 34 {
+                let st = read_json_string_at(json_raw, i)?
+                let next_i = st.next_i
+                if next_i <= i || next_i > n {
+                    return Err("JSON cursor out of range")
+                }
+                if st.val == "entries" {
+                    var j = next_i
+                    while j < n && json_raw.byte_at(j).match(32 | 9 | 10 | 13)
+                        invariant j >= next_i && j <= n
+                    {
+                        j += 1
+                    }
+                    if j < n && json_raw.byte_at(j) == 58 {
+                        j += 1
+                        while j < n && json_raw.byte_at(j).match(32 | 9 | 10 | 13)
+                            invariant j > next_i && j <= n
+                        {
+                            j += 1
+                        }
+                        if j < n && json_raw.byte_at(j) == 91 {
+                            arr_pos = j + 1
+                            break
+                        }
+                    }
+                }
+                i = next_i
+                continue
+            }
+            i += 1
+        }
+        if arr_pos < 0 {
+            return Err("invalid proof-coverage JSON: missing `entries` array")
+        }
+
+        var total = 0
+        var proved = 0
+        var uncovered List[UncoveredFn] = []
+        var pos = arr_pos
+        while pos < n
+            invariant pos >= 0 && pos <= n && total >= 0 && proved >= 0 && proved <= total && total <= n
+        {
+            while pos < n && json_raw.byte_at(pos).match(32 | 9 | 10 | 13 | 44)
+                invariant pos >= 0 && pos <= n
+            {
+                pos += 1
+            }
+            if pos >= n {
+                return Err("unterminated `entries` array in proof-coverage JSON")
+            }
+            let b = json_raw.byte_at(pos)
+            if b == 93 {
+                return Ok(CovPkgReport { total_fns = total, proved_fns = proved, uncovered })
+            }
+            if b != 123 {
+                return Err("expected `{` object inside proof-coverage `entries` array")
+            }
+            let obj_start = pos
+            var depth = 0
+            var in_str = false
+            while pos < n
+                invariant pos >= obj_start && pos <= n && depth >= 0
+            {
+                let ch = json_raw.byte_at(pos)
+                if in_str {
+                    if ch == 92 && pos + 1 < n {
+                        pos += 2
+                        continue
+                    }
+                    if ch == 34 {
+                        in_str = false
+                    }
+                    pos += 1
+                    continue
+                }
+                if ch == 34 {
+                    in_str = true
+                    pos += 1
+                    continue
+                }
+                if ch == 123 {
+                    if depth < 1000000 { depth += 1 }
+                } else if ch == 125 {
+                    if depth == 0 {
+                        return Err("unmatched `}` in proof-coverage JSON object")
+                    }
+                    depth -= 1
+                    if depth == 0 {
+                        pos += 1
+                        break
+                    }
+                }
+                pos += 1
+            }
+            if depth != 0 || pos <= obj_start {
+                return Err("unterminated `{...}` object in proof-coverage `entries`")
+            }
+            let obj = json_raw[obj_start..pos]
+            let fn_name = extract_json_string_field(obj, "fn_name")?.val
+            let bucket = extract_json_string_field(obj, "bucket")?.val
+            let gap_reason = extract_json_string_field(obj, "gap_reason")?.val
+            if total >= n {
+                return Err("proof-coverage entry count exceeded JSON byte length")
+            }
+            total += 1
+            if bucket == "AutoProvedByKernel" || bucket == "ExternalLeanProved" {
+                proved += 1
+            } else {
+                let is_ffi = gap_reason == "unsafe_or_extern"
+                uncovered.push(UncoveredFn { fn_name, is_ffi, gap_reason })
+            }
+        }
+        Err("unexpected EOF while scanning proof-coverage `entries`")
+    }
+}
+
+/// 7-control fail-closed self-test for A-12 Per-Package 100% Lock & Shrink-Only Ratchet.
+pub pure fn run_proof_coverage_ratchet_self_test() Result[Int, Text]
+    ensures match result { Ok(n) => n == 7, Err(_) => true }
+{
+    let base_txt = "# Base manifest\nLOCKED_100 wasm (ffi_max=0)\nLOCKED_100 binary (ffi_max=0)\nALLOWLIST engine/memory LinearMemory.close\nALLOWLIST engine/memory LinearMemory.atomic_fence\n"
+    let base = AllowlistManifest.parse(base_txt)?
+
+    // Control 1 (positive): valid monotonic shrink (remove 1 allowlist entry + promote new LOCKED_100)
+    let shrunk_txt = "LOCKED_100 wasm (ffi_max=0)\nLOCKED_100 binary (ffi_max=0)\nLOCKED_100 component (ffi_max=0)\nALLOWLIST engine/memory LinearMemory.close\n"
+    let shrunk = AllowlistManifest.parse(shrunk_txt)?
+    let removed = base.audit_ratchet(shrunk)?
+    if removed != 1 {
+        return Err("ratchet self-test control 1 failed: expected removed=1")
+    }
+
+    // Control 2 (negative): adding 1 new ALLOWLIST entry MUST fail closed!
+    let added_txt = "LOCKED_100 wasm (ffi_max=0)\nLOCKED_100 binary (ffi_max=0)\nALLOWLIST engine/memory LinearMemory.close\nALLOWLIST engine/memory LinearMemory.atomic_fence\nALLOWLIST engine/memory LinearMemory.new_bug\n"
+    let added = AllowlistManifest.parse(added_txt)?
+    if base.audit_ratchet(added).is_ok() {
+        return Err("ratchet self-test control 2 failed: adding 1 ALLOWLIST entry was not rejected")
+    }
+
+    // Control 3 (negative): downgrading 1 LOCKED_100 package to ALLOWLIST MUST fail closed!
+    let downgrade_txt = "LOCKED_100 wasm (ffi_max=0)\nALLOWLIST binary Reader.read_byte\nALLOWLIST engine/memory LinearMemory.close\nALLOWLIST engine/memory LinearMemory.atomic_fence\n"
+    let downgrade = AllowlistManifest.parse(downgrade_txt)?
+    if base.audit_ratchet(downgrade).is_ok() {
+        return Err("ratchet self-test control 3 failed: LOCKED_100 -> ALLOWLIST downgrade was not rejected")
+    }
+
+    // Control 4 (negative): raising ffi_max cap from 0 to 1 on a LOCKED_100 package MUST fail closed!
+    let raised_ffi_txt = "LOCKED_100 wasm (ffi_max=1)\nLOCKED_100 binary (ffi_max=0)\nALLOWLIST engine/memory LinearMemory.close\nALLOWLIST engine/memory LinearMemory.atomic_fence\n"
+    let raised_ffi = AllowlistManifest.parse(raised_ffi_txt)?
+    if base.audit_ratchet(raised_ffi).is_ok() {
+        return Err("ratchet self-test control 4 failed: raising ffi_max was not rejected")
+    }
+
+    // Control 5 (negative): dropping 1 LOCKED_100 package below 100% (1 non-FFI gap in JSON) MUST fail closed!
+    let dropped_json = "{\"entries\":[{\"fn_name\":\"FeatureSet.mvp\",\"bucket\":\"AutoProvedByKernel\",\"gap_reason\":\"none\"},{\"fn_name\":\"FeatureSet.regressed\",\"bucket\":\"NeedsProofOrSpec\",\"gap_reason\":\"missing_ensures\"}]}"
+    let dropped_rep = CovPkgReport.parse_json(dropped_json)?
+    if base.audit_pkg_coverage("wasm", dropped_rep).is_ok() {
+        return Err("ratchet self-test control 5 failed: LOCKED_100 package drop below 100% was not rejected")
+    }
+
+    // Control 6 (negative): unlisted uncovered function in an allowlisted package MUST fail closed!
+    let extra_uncov_json = "{\"entries\":[{\"fn_name\":\"LinearMemory.close\",\"bucket\":\"NeedsProofOrSpec\",\"gap_reason\":\"missing_ensures\"},{\"fn_name\":\"LinearMemory.grow\",\"bucket\":\"NeedsProofOrSpec\",\"gap_reason\":\"unproved_obligation\"}]}"
+    let extra_rep = CovPkgReport.parse_json(extra_uncov_json)?
+    if base.audit_pkg_coverage("engine/memory", extra_rep).is_ok() {
+        return Err("ratchet self-test control 6 failed: unlisted uncovered fn in allowlisted pkg was not rejected")
+    }
+
+    // Control 7 (negative): newly added/unlisted package with < 100% coverage MUST fail closed!
+    let new_pkg_json = "{\"entries\":[{\"fn_name\":\"NewPkg.unproved\",\"bucket\":\"NeedsProofOrSpec\",\"gap_reason\":\"missing_ensures\"}]}"
+    let new_pkg_rep = CovPkgReport.parse_json(new_pkg_json)?
+    if base.audit_pkg_coverage("brand_new_pkg", new_pkg_rep).is_ok() {
+        return Err("ratchet self-test control 7 failed: unlisted package < 100% was not rejected")
+    }
+
+    Ok(7)
+}
+
+/// Validates `verify/proof_coverage_allowlist.txt` syntax, uniqueness, and that every listed package exists.
+pub fn load_and_check_allowlist(path Text) Result[AllowlistManifest, Text]
+    ensures match result { Ok(m) => m.locked_count >= 0 && m.allowed_count >= 0, Err(_) => true }
+{
+    let raw = match fs.read(path) {
+        Ok(s) => s
+        Err(e) => return Err(f"failed to read `{path}`: {e.message()}")
+    }
+    let manifest = AllowlistManifest.parse(raw)?
+    var i = 0
+    while i < manifest.locked.len()
+        invariant i >= 0 && i <= manifest.locked.len()
+    {
+        let p = manifest.locked[i].pkg
+        if !fs.exists(p) {
+            return Err(f"LOCKED_100 package `{p}` in `{path}` does not exist")
+        }
+        i += 1
+    }
+    var j = 0
+    while j < manifest.allowed.len()
+        invariant j >= 0 && j <= manifest.allowed.len()
+    {
+        let p = manifest.allowed[j].pkg
+        if !fs.exists(p) {
+            return Err(f"ALLOWLIST package `{p}` in `{path}` does not exist")
+        }
+        j += 1
+    }
+    Ok(manifest)
+}

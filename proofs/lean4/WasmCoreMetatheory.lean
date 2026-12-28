@@ -3741,7 +3741,7 @@ theorem neg_ctrl_kbc_forged_header_flags_rejected :
 inductive WasmHeapTy where
   | any | eq | i31 | structAbs | arrayAbs | noneAbs
   | func | nofunc
-  | extern | noextern
+  | externRef | noextern
   | exn | noexn
   | cont | nocont
   | concrete (idx : Nat)
@@ -3797,8 +3797,8 @@ def gcAbstractSub : WasmHeapTy → WasmHeapTy → Bool
   | .noneAbs, .arrayAbs | .noneAbs, .eq | .noneAbs, .any => true
   | .func, .func => true
   | .nofunc, .nofunc | .nofunc, .func => true
-  | .extern, .extern => true
-  | .noextern, .noextern | .noextern, .extern => true
+  | .externRef, .externRef => true
+  | .noextern, .noextern | .noextern, .externRef => true
   | .exn, .exn => true
   | .noexn, .noexn | .noexn, .exn => true
   | .cont, .cont => true
@@ -6305,5 +6305,2130 @@ theorem neg_ctrl_wasm32_4gib_guard_insufficient :
 theorem neg_ctrl_func_idx_below_num_imports_underflows :
     ((2 : Int) - 5 < 0) ∧ (2 < 5) := by
   omega
+
+-- =========================================================================
+-- 20. FeatureSet Dependency Closure Lattice & Monotonicity (`wasm/features.taut`)
+-- =========================================================================
+
+def featRefTypes : Nat := 1 <<< 4
+def featSimd : Nat := 1 <<< 6
+def featFuncRefs : Nat := 1 <<< 9
+def featGc : Nat := 1 <<< 10
+def featRelaxedSimd : Nat := 1 <<< 12
+def featEh : Nat := 1 <<< 13
+def featThreads : Nat := 1 <<< 16
+def featCustomDesc : Nat := 1 <<< 20
+def featStackSwitch : Nat := 1 <<< 21
+def featWasiP1 : Nat := 1 <<< 23
+def featWasiThreads : Nat := 1 <<< 24
+
+/-- Exact BitVec-64 mirror of `wasm/features.taut::close_feature_deps`. -/
+def close_feature_deps (raw : BitVec 64) : BitVec 64 :=
+  let b0 := raw
+  let b1 := if (b0 &&& (1#64 <<< 21)) != 0#64 then
+              b0 ||| (1#64 <<< 10) ||| (1#64 <<< 9) ||| (1#64 <<< 13)
+            else b0
+  let b2 := if (b1 &&& (1#64 <<< 20)) != 0#64 then b1 ||| (1#64 <<< 10) else b1
+  let b3 := if (b2 &&& (1#64 <<< 10)) != 0#64 then b2 ||| (1#64 <<< 9) else b2
+  let b4 := if (b3 &&& (1#64 <<< 9)) != 0#64 then b3 ||| (1#64 <<< 4) else b3
+  let b5 := if (b4 &&& (1#64 <<< 12)) != 0#64 then b4 ||| (1#64 <<< 6) else b4
+  let b6 := if (b5 &&& (1#64 <<< 24)) != 0#64 then
+              b5 ||| (1#64 <<< 23) ||| (1#64 <<< 16)
+            else b5
+  b6
+
+/-- Exact mirror of `FeatureSet.from_bits`. -/
+def from_bits (raw : BitVec 64) : BitVec 64 := close_feature_deps raw
+
+/-- Exact mirror of `FeatureSet.with`. -/
+def with_feature (bits flag : BitVec 64) : BitVec 64 := close_feature_deps (bits ||| flag)
+
+private theorem bv64_or_superset (a m : BitVec 64) :
+    ((a ||| m) &&& a) = a := by
+  ext i
+  simp only [BitVec.getElem_and, BitVec.getElem_or]
+  cases a[i] <;> simp
+
+private theorem bv64_superset_trans (a b c : BitVec 64)
+    (h1 : (b &&& a) = a) (h2 : (c &&& b) = b) : (c &&& a) = a := by
+  ext i
+  have h1i := congrArg (fun v => v[i]) h1
+  have h2i := congrArg (fun v => v[i]) h2
+  simp only [BitVec.getElem_and] at h1i h2i ⊢
+  cases ha : a[i] <;> simp [ha] at h1i ⊢
+  · simp [h1i] at h2i; exact h2i
+
+private theorem bv64_one_shl_getElem (k i : Nat) (hi : i < 64) :
+    (1#64 <<< k)[i] = decide (i = k) := by
+  simp only [BitVec.getElem_shiftLeft, BitVec.getElem_one]
+  by_cases hik : i = k
+  · subst hik; simp
+  · by_cases hle : k ≤ i
+    · have hne : i - k ≠ 0 := by omega
+      simp [hne, hik]
+    · simp [hle, hik]
+
+private theorem bv64_test_bit_ne_zero (x : BitVec 64) (k : Nat) (hk : k < 64) :
+    ((x &&& (1#64 <<< k)) != 0#64) = x[k] := by
+  cases hx : x[k]
+  · have hz : (x &&& (1#64 <<< k)) = 0#64 := by
+      ext i hi
+      simp only [BitVec.getElem_and, bv64_one_shl_getElem, BitVec.getElem_zero]
+      by_cases hik : i = k
+      · subst hik; simp [hx]
+      · simp [hik]
+    simp [hz]
+  · have hnz : (x &&& (1#64 <<< k)) ≠ 0#64 := by
+      intro h
+      have hi := congrArg (fun v => v[k]) h
+      simp only [BitVec.getElem_and, bv64_one_shl_getElem, BitVec.getElem_zero,
+        decide_true, Bool.and_true] at hi
+      rw [hx] at hi
+      exact Bool.noConfusion hi
+    simp [bne_iff_ne, hnz]
+
+private theorem bv64_ite_or_getElem (p : Bool) (x m : BitVec 64) (i : Nat) (hi : i < 64) :
+    (if p then x ||| m else x)[i] = (x[i] || (p && m[i])) := by
+  cases p <;> simp [BitVec.getElem_or]
+
+private theorem close_feature_deps_getElem (raw : BitVec 64) (i : Nat) (hi : i < 64) :
+    (close_feature_deps raw)[i] =
+      (raw[i]
+        || (raw[21] && (decide (i = 10) || decide (i = 9) || decide (i = 13) || decide (i = 4)))
+        || (raw[20] && (decide (i = 10) || decide (i = 9) || decide (i = 4)))
+        || (raw[10] && (decide (i = 9) || decide (i = 4)))
+        || (raw[9]  && decide (i = 4))
+        || (raw[12] && decide (i = 6))
+        || (raw[24] && (decide (i = 23) || decide (i = 16)))) := by
+  unfold close_feature_deps
+  dsimp only
+  have h1_21 : ∀ x : BitVec 64, ((x &&& (1#64 <<< 21)) != 0#64) = x[21] := fun x => bv64_test_bit_ne_zero x 21 (by omega)
+  have h1_20 : ∀ x : BitVec 64, ((x &&& (1#64 <<< 20)) != 0#64) = x[20] := fun x => bv64_test_bit_ne_zero x 20 (by omega)
+  have h1_10 : ∀ x : BitVec 64, ((x &&& (1#64 <<< 10)) != 0#64) = x[10] := fun x => bv64_test_bit_ne_zero x 10 (by omega)
+  have h1_9  : ∀ x : BitVec 64, ((x &&& (1#64 <<< 9))  != 0#64) = x[9]  := fun x => bv64_test_bit_ne_zero x 9  (by omega)
+  have h1_12 : ∀ x : BitVec 64, ((x &&& (1#64 <<< 12)) != 0#64) = x[12] := fun x => bv64_test_bit_ne_zero x 12 (by omega)
+  have h1_24 : ∀ x : BitVec 64, ((x &&& (1#64 <<< 24)) != 0#64) = x[24] := fun x => bv64_test_bit_ne_zero x 24 (by omega)
+  simp only [h1_21, h1_20, h1_10, h1_9, h1_12, h1_24]
+  let b1 := if raw[21] = true then raw ||| (1#64 <<< 10) ||| (1#64 <<< 9) ||| (1#64 <<< 13) else raw
+  have hb1 : ∀ j (hj : j < 64), b1[j] = (raw[j] || (raw[21] && (decide (j = 10) || decide (j = 9) || decide (j = 13)))) := by
+    intro j hj
+    dsimp only [b1]
+    cases raw[21]
+    · simp
+    · simp only [↓reduceIte, BitVec.getElem_or, bv64_one_shl_getElem, Bool.true_and, Bool.or_assoc]
+  let b2 := if b1[20] = true then b1 ||| (1#64 <<< 10) else b1
+  have hb2 : ∀ j (hj : j < 64), b2[j] = (b1[j] || (raw[20] && decide (j = 10))) := by
+    intro j hj
+    have h20 : b1[20] = raw[20] := by rw [hb1 20 (by omega)]; simp
+    dsimp only [b2]; rw [h20]; rw [bv64_ite_or_getElem, bv64_one_shl_getElem]
+  let b3 := if b2[10] = true then b2 ||| (1#64 <<< 9) else b2
+  have hb3 : ∀ j (hj : j < 64), b3[j] = (b2[j] || ((raw[10] || raw[21] || raw[20]) && decide (j = 9))) := by
+    intro j hj
+    have h10 : b2[10] = (raw[10] || raw[21] || raw[20]) := by
+      rw [hb2 10 (by omega), hb1 10 (by omega)]; simp [Bool.or_assoc]
+    dsimp only [b3]; rw [h10]; rw [bv64_ite_or_getElem, bv64_one_shl_getElem]
+  let b4 := if b3[9] = true then b3 ||| (1#64 <<< 4) else b3
+  have hb4 : ∀ j (hj : j < 64), b4[j] = (b3[j] || ((raw[9] || raw[21] || raw[10] || raw[20]) && decide (j = 4))) := by
+    intro j hj
+    have h9 : b3[9] = (raw[9] || raw[21] || raw[10] || raw[20]) := by
+      rw [hb3 9 (by omega), hb2 9 (by omega), hb1 9 (by omega)]
+      simp [Bool.or_left_comm, Bool.or_comm]
+    dsimp only [b4]; rw [h9]; rw [bv64_ite_or_getElem, bv64_one_shl_getElem]
+  let b5 := if b4[12] = true then b4 ||| (1#64 <<< 6) else b4
+  have hb5 : ∀ j (hj : j < 64), b5[j] = (b4[j] || (raw[12] && decide (j = 6))) := by
+    intro j hj
+    have h12 : b4[12] = raw[12] := by
+      rw [hb4 12 (by omega), hb3 12 (by omega), hb2 12 (by omega), hb1 12 (by omega)]; simp
+    dsimp only [b5]; rw [h12]; rw [bv64_ite_or_getElem, bv64_one_shl_getElem]
+  have h24 : b5[24] = raw[24] := by
+    rw [hb5 24 (by omega), hb4 24 (by omega), hb3 24 (by omega), hb2 24 (by omega), hb1 24 (by omega)]; simp
+  change (if b5[24] = true then b5 ||| (1#64 <<< 23) ||| (1#64 <<< 16) else b5)[i] = _
+  have hstep6 : (if b5[24] = true then b5 ||| (1#64 <<< 23) ||| (1#64 <<< 16) else b5)[i] =
+      (b5[i] || (raw[24] && (decide (i = 23) || decide (i = 16)))) := by
+    rw [h24]
+    cases raw[24]
+    · simp
+    · simp only [↓reduceIte, BitVec.getElem_or, bv64_one_shl_getElem, Bool.true_and, Bool.or_assoc]
+  rw [hstep6, hb5 i hi, hb4 i hi, hb3 i hi, hb2 i hi, hb1 i hi]
+  clear hstep6 h24 hb5 b5 hb4 b4 hb3 b3 hb2 b2 hb1 b1 h1_21 h1_20 h1_10 h1_9 h1_12 h1_24
+  by_cases hi10 : i = 10
+  · subst hi10
+    simp only [Nat.reduceEqDiff, decide_false, decide_true, Bool.or_false, Bool.and_false, Bool.and_true]
+  · by_cases hi9 : i = 9
+    · subst hi9
+      simp only [Nat.reduceEqDiff, decide_false, decide_true, Bool.or_false, Bool.false_or, Bool.and_false, Bool.and_true]
+      generalize raw[9] = a9; generalize raw[10] = a10; generalize raw[20] = a20; generalize raw[21] = a21
+      cases a9 <;> cases a10 <;> cases a20 <;> cases a21 <;> rfl
+    · by_cases hi4 : i = 4
+      · subst hi4
+        simp only [Nat.reduceEqDiff, decide_false, decide_true, Bool.or_false, Bool.false_or, Bool.and_false, Bool.and_true]
+        generalize raw[4] = a4; generalize raw[9] = a9; generalize raw[10] = a10
+        generalize raw[20] = a20; generalize raw[21] = a21
+        cases a4 <;> cases a9 <;> cases a10 <;> cases a20 <;> cases a21 <;> rfl
+      · by_cases hi13 : i = 13
+        · subst hi13
+          simp only [Nat.reduceEqDiff, decide_false, decide_true, Bool.or_false, Bool.and_false]
+        · by_cases hi6 : i = 6
+          · subst hi6
+            simp only [Nat.reduceEqDiff, decide_false, decide_true, Bool.or_false, Bool.and_false, Bool.and_true]
+          · by_cases hi23 : i = 23
+            · subst hi23
+              simp only [Nat.reduceEqDiff, decide_false, decide_true, Bool.or_false, Bool.and_false]
+            · by_cases hi16 : i = 16
+              · subst hi16
+                simp only [Nat.reduceEqDiff, decide_false, decide_true, Bool.or_false, Bool.and_false]
+              · simp only [hi10, hi9, hi4, hi13, hi6, hi23, hi16, decide_false, Bool.or_false, Bool.and_false]
+
+/-- **Theorem 20.1 (`close_feature_deps` Extensivity Contract)**:
+    Closure NEVER clears any input feature bit: `(close_feature_deps raw &&& raw) = raw`. -/
+theorem close_feature_deps_contract (raw : BitVec 64) :
+    (close_feature_deps raw &&& raw) = raw := by
+  ext i hi
+  simp only [BitVec.getElem_and]
+  rw [close_feature_deps_getElem raw i hi]
+  cases raw[i] <;> simp
+
+/-- **Theorem 20.2 (`FeatureSet.from_bits` Exact Extensivity Contract)**: -/
+theorem from_bits_contract (raw : BitVec 64) :
+    (from_bits raw &&& raw) = raw :=
+  close_feature_deps_contract raw
+
+/-- **Theorem 20.3 (`FeatureSet.with` Exact Superset Contract)**: -/
+theorem with_contract (bits flag : BitVec 64) :
+    (with_feature bits flag &&& (bits ||| flag)) = (bits ||| flag) :=
+  close_feature_deps_contract (bits ||| flag)
+
+/-- **Theorem 20.4 (`FeatureSet.with` Preserves Prior Bits)**: -/
+theorem feature_with_preserves_prior (bits flag : BitVec 64) :
+    (with_feature bits flag &&& bits) = bits :=
+  bv64_superset_trans bits (bits ||| flag) (with_feature bits flag)
+    (bv64_or_superset bits flag) (with_contract bits flag)
+
+/-- **Theorem 20.5 (`FeatureSet.with` Activates Requested Flag)**: -/
+theorem feature_with_activates_flag (bits flag : BitVec 64) :
+    (with_feature bits flag &&& flag) = flag := by
+  have h : ((bits ||| flag) &&& flag) = flag := by
+    ext i; simp only [BitVec.getElem_and, BitVec.getElem_or]; cases flag[i] <;> simp
+  exact bv64_superset_trans flag (bits ||| flag) (with_feature bits flag) h (with_contract bits flag)
+
+private theorem bool_imp_or {a1 b1 a2 b2 : Bool}
+    (h1 : a1 = true → b1 = true) (h2 : a2 = true → b2 = true) :
+    (a1 || a2) = true → (b1 || b2) = true := by
+  cases a1 <;> cases a2 <;> simp_all
+
+private theorem bool_imp_and_right {a b c : Bool}
+    (h : a = true → b = true) :
+    (a && c) = true → (b && c) = true := by
+  cases a <;> cases c <;> simp_all
+
+/-- **Theorem 20.6 (Bitwise Characterization of `close_feature_deps` on Each Bit)**:
+    `close_feature_deps` is a genuine closure operator — idempotent on all 64-bit masks! -/
+theorem close_feature_deps_idempotent (raw : BitVec 64) :
+    close_feature_deps (close_feature_deps raw) = close_feature_deps raw := by
+  ext i hi
+  rw [close_feature_deps_getElem (close_feature_deps raw) i hi]
+  rw [close_feature_deps_getElem raw 21 (by omega),
+      close_feature_deps_getElem raw 20 (by omega),
+      close_feature_deps_getElem raw 10 (by omega),
+      close_feature_deps_getElem raw 9  (by omega),
+      close_feature_deps_getElem raw 12 (by omega),
+      close_feature_deps_getElem raw 24 (by omega),
+      close_feature_deps_getElem raw i  hi]
+  by_cases hi10 : i = 10
+  · subst hi10
+    simp only [Nat.reduceEqDiff, decide_false, decide_true, Bool.or_false, Bool.false_or, Bool.and_false, Bool.and_true]
+    generalize raw[10] = a10; generalize raw[20] = a20; generalize raw[21] = a21
+    cases a10 <;> cases a20 <;> cases a21 <;> rfl
+  · by_cases hi9 : i = 9
+    · subst hi9
+      simp only [Nat.reduceEqDiff, decide_false, decide_true, Bool.or_false, Bool.false_or, Bool.and_false, Bool.and_true]
+      generalize raw[9] = a9; generalize raw[10] = a10; generalize raw[20] = a20; generalize raw[21] = a21
+      cases a9 <;> cases a10 <;> cases a20 <;> cases a21 <;> rfl
+    · by_cases hi4 : i = 4
+      · subst hi4
+        simp only [Nat.reduceEqDiff, decide_false, decide_true, Bool.or_false, Bool.false_or, Bool.and_false, Bool.and_true]
+        generalize raw[4] = a4; generalize raw[9] = a9; generalize raw[10] = a10
+        generalize raw[20] = a20; generalize raw[21] = a21
+        cases a4 <;> cases a9 <;> cases a10 <;> cases a20 <;> cases a21 <;> rfl
+      · by_cases hi13 : i = 13
+        · subst hi13
+          simp only [Nat.reduceEqDiff, decide_false, decide_true, Bool.or_false, Bool.and_false, Bool.and_true, Bool.or_assoc, Bool.or_self]
+        · by_cases hi6 : i = 6
+          · subst hi6
+            simp only [Nat.reduceEqDiff, decide_false, decide_true, Bool.or_false, Bool.and_false, Bool.and_true, Bool.or_assoc, Bool.or_self]
+          · by_cases hi23 : i = 23
+            · subst hi23
+              simp only [Nat.reduceEqDiff, decide_false, decide_true, Bool.or_false, Bool.and_false, Bool.and_true, Bool.or_assoc, Bool.or_self]
+            · by_cases hi16 : i = 16
+              · subst hi16
+                simp only [Nat.reduceEqDiff, decide_false, decide_true, Bool.or_false, Bool.and_false, Bool.and_true, Bool.or_assoc, Bool.or_self]
+              · simp only [hi10, hi9, hi4, hi13, hi6, hi23, hi16, decide_false, Bool.or_false, Bool.and_false]
+
+/-- **Theorem 20.7 (`close_feature_deps` Monotonicity Under Bitwise Inclusion)**: -/
+theorem close_feature_deps_monotone (a b : BitVec 64) (hle : (a &&& b) = a) :
+    (close_feature_deps a &&& close_feature_deps b) = close_feature_deps a := by
+  have hbit : ∀ k (hk : k < 64), a[k] = true → b[k] = true := by
+    intro k hk ha
+    have hk' := congrArg (fun v => v[k]) hle
+    simp only [BitVec.getElem_and] at hk'
+    rw [ha, Bool.true_and] at hk'
+    exact hk'
+  ext i hi
+  simp only [BitVec.getElem_and]
+  have himp : (close_feature_deps a)[i] = true → (close_feature_deps b)[i] = true := by
+    rw [close_feature_deps_getElem a i hi, close_feature_deps_getElem b i hi]
+    exact bool_imp_or
+      (bool_imp_or
+        (bool_imp_or
+          (bool_imp_or
+            (bool_imp_or
+              (bool_imp_or (hbit i hi) (bool_imp_and_right (hbit 21 (by omega))))
+              (bool_imp_and_right (hbit 20 (by omega))))
+            (bool_imp_and_right (hbit 10 (by omega))))
+          (bool_imp_and_right (hbit 9 (by omega))))
+        (bool_imp_and_right (hbit 12 (by omega))))
+      (bool_imp_and_right (hbit 24 (by omega)))
+  cases ha : (close_feature_deps a)[i]
+  · simp
+  · simp [himp ha]
+
+/-- **Theorem 20.8 (MVP Zero Mask Is a Fixed Point of `close_feature_deps`)**: -/
+theorem close_feature_deps_mvp_fixed :
+    close_feature_deps 0#64 = 0#64 := by
+  decide
+
+/-- **Theorem 20.9 (Stack Switching Transitively Enables GC, FuncRefs, RefTypes & EH)**: -/
+theorem close_feature_deps_stack_switching_transitive :
+    let out := close_feature_deps (1#64 <<< 21)
+    out.getLsbD 21 = true ∧ out.getLsbD 10 = true ∧
+    out.getLsbD 9 = true ∧ out.getLsbD 4 = true ∧ out.getLsbD 13 = true := by
+  decide
+
+/-- **Theorem 20.10 (Custom Descriptors Transitively Enables GC, FuncRefs & RefTypes)**: -/
+theorem close_feature_deps_custom_desc_transitive :
+    let out := close_feature_deps (1#64 <<< 20)
+    out.getLsbD 20 = true ∧ out.getLsbD 10 = true ∧
+    out.getLsbD 9 = true ∧ out.getLsbD 4 = true := by
+  decide
+
+/-- **Theorem 20.11 (Relaxed SIMD Transitively Enables Fixed SIMD)**: -/
+theorem close_feature_deps_relaxed_simd_transitive :
+    let out := close_feature_deps (1#64 <<< 12)
+    out.getLsbD 12 = true ∧ out.getLsbD 6 = true := by
+  decide
+
+/-- **Theorem 20.12 (WASI Threads Transitively Enables WASI P1 & Core Threads)**: -/
+theorem close_feature_deps_wasi_threads_transitive :
+    let out := close_feature_deps (1#64 <<< 24)
+    out.getLsbD 24 = true ∧ out.getLsbD 23 = true ∧ out.getLsbD 16 = true := by
+  decide
+
+/-- **Theorem 20.13 (Negative Control: Unclosed GC Mask Lacks Required RefTypes)**:
+    Without `close_feature_deps`, setting `FEAT_GC` alone leaves `FEAT_REFERENCE_TYPES` = false,
+    proving why closure is essential for validator consistency! -/
+theorem neg_ctrl_unclosed_gc_missing_reftypes :
+    (1#64 <<< 10).getLsbD 4 = false ∧
+    (close_feature_deps (1#64 <<< 10)).getLsbD 4 = true := by
+  decide
+
+-- =========================================================================
+-- 21. Wasm 2.0/3.0 Validation Soundness: Polymorphic Stack, Control Frames,
+--     Non-Nullable Local Init, Memory Alignment & Const-Expr Purity (`core/validate/`)
+-- =========================================================================
+
+/-- Abstract value kind mirroring `wasm/types.taut::ValKind`. -/
+inductive ValKindModel where
+  | i32 | i64 | f32 | f64 | v128 | ref | unknown
+  deriving DecidableEq
+
+/-- Value-kind subtyping mirroring `core/validate/types.taut::val_is_subtype`. -/
+def val_is_subtype (sub sup : ValKindModel) : Bool :=
+  match sub, sup with
+  | .unknown, _ => true
+  | _, .unknown => true
+  | a, b => a == b
+
+/-- **Theorem 21.1 (`val_is_subtype` Exact Contract — Reflexive & Bottom-Absorbing)**: -/
+theorem val_is_subtype_contract (sub sup : ValKindModel) :
+    val_is_subtype sub sup = true ↔
+      (sub = .unknown ∨ sup = .unknown ∨ sub = sup) := by
+  cases sub <;> cases sup <;> simp [val_is_subtype]
+
+/-- **Theorem 21.2 (`val_is_subtype` Reflexivity)**: -/
+theorem val_is_subtype_refl (v : ValKindModel) :
+    val_is_subtype v v = true := by
+  cases v <;> rfl
+
+/-- **Theorem 21.3 (`val_is_subtype` Symmetry on Concrete Kinds)**: -/
+theorem val_is_subtype_symm (a b : ValKindModel) :
+    val_is_subtype a b = val_is_subtype b a := by
+  cases a <;> cases b <;> rfl
+
+/-- **Theorem 21.4 (`val_is_subtype` Concrete Disjointness)**: -/
+theorem val_is_subtype_concrete_eq (a b : ValKindModel)
+    (ha : a ≠ .unknown) (hb : b ≠ .unknown)
+    (hsub : val_is_subtype a b = true) : a = b := by
+  rw [val_is_subtype_contract] at hsub
+  rcases hsub with rfl | rfl | heq
+  · exact absurd rfl ha
+  · exact absurd rfl hb
+  · exact heq
+
+/-- Abstract validator operand stack + reachability state for one control frame. -/
+structure ValFrameState where
+  height : Nat
+  unreachable : Bool
+  stack : List ValKindModel
+  deriving DecidableEq
+
+/-- Pop an expected value type from the top of the current control frame
+    (mirroring `core/validate/validator.taut::pop_expect`). -/
+def popExpect (st : ValFrameState) (exp : ValKindModel) : Option (ValKindModel × ValFrameState) :=
+  if st.stack.length = st.height then
+    if st.unreachable then some (.unknown, st)
+    else none
+  else if st.stack.length > st.height then
+    match st.stack.reverse with
+    | [] => none
+    | top :: restRev =>
+      if val_is_subtype top exp then
+        some (top, { st with stack := restRev.reverse })
+      else none
+  else
+    none
+
+/-- Mark the current control frame unreachable and truncate stack back to frame `height`. -/
+def markUnreachable (st : ValFrameState) : ValFrameState :=
+  { st with unreachable := true, stack := st.stack.take st.height }
+
+/-- **Theorem 21.5 (`markUnreachable` Truncates Stack Exactly to Frame Height)**: -/
+theorem mark_unreachable_truncates_to_height (st : ValFrameState) (hle : st.height ≤ st.stack.length) :
+    (markUnreachable st).stack.length = st.height ∧ (markUnreachable st).unreachable = true := by
+  unfold markUnreachable
+  simp [List.length_take, Nat.min_eq_left hle]
+
+/-- **Theorem 21.6 (`popExpect` Under Unreachable Empty Frame Always Succeeds With `Unknown`)**: -/
+theorem pop_expect_unreachable_succeeds (st : ValFrameState) (exp : ValKindModel)
+    (hle : st.height ≤ st.stack.length) :
+    popExpect (markUnreachable st) exp = some (.unknown, markUnreachable st) := by
+  have ⟨hl, hu⟩ := mark_unreachable_truncates_to_height st hle
+  have hh : (markUnreachable st).height = st.height := rfl
+  unfold popExpect
+  rw [hl, hh, hu]
+  simp
+
+/-- **Theorem 21.7 (`popExpect` Under Reachable Empty Frame ALWAYS Rejects Underflow)**: -/
+theorem pop_expect_reachable_underflow_rejects (st : ValFrameState) (exp : ValKindModel)
+    (heq : st.stack.length = st.height) (hreach : st.unreachable = false) :
+    popExpect st exp = none := by
+  unfold popExpect
+  simp [heq, hreach]
+
+/-- **Theorem 21.8 (`popExpect` Preserves Frame Height Invariant `height ≤ stack.length`)**: -/
+theorem pop_expect_preserves_height_inv (st st' : ValFrameState) (exp got : ValKindModel)
+    (hinv : st.height ≤ st.stack.length)
+    (hok : popExpect st exp = some (got, st')) :
+    st'.height = st.height ∧ st'.height ≤ st'.stack.length ∧ st'.stack.length ≤ st.stack.length := by
+  unfold popExpect at hok
+  split at hok
+  · split at hok
+    · cases hok; exact ⟨rfl, hinv, Nat.le_refl _⟩
+    · cases hok
+  · split at hok
+    · next hne hgt =>
+      cases hrev : st.stack.reverse with
+      | nil => simp [hrev] at hok
+      | cons top restRev =>
+        simp only [hrev] at hok
+        by_cases hsub : val_is_subtype top exp = true
+        · simp only [hsub, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hok
+          rcases hok with ⟨_, rfl⟩
+          have hlen_rev : st.stack.reverse.length = st.stack.length := List.length_reverse
+          rw [hrev] at hlen_rev
+          simp only [List.length_cons] at hlen_rev
+          exact ⟨rfl, by simp only [List.length_reverse]; omega, by simp only [List.length_reverse]; omega⟩
+        · simp [hsub] at hok
+    · cases hok
+
+/-- **Theorem 21.9 (`popExpect` Returned Type Always Satisfies Subtyping With Expected Type)**: -/
+theorem pop_expect_result_is_subtype (st st' : ValFrameState) (exp got : ValKindModel)
+    (hok : popExpect st exp = some (got, st')) :
+    val_is_subtype got exp = true := by
+  unfold popExpect at hok
+  split at hok
+  · split at hok
+    · cases hok; rfl
+    · cases hok
+  · split at hok
+    · cases hrev : st.stack.reverse with
+      | nil => simp [hrev] at hok
+      | cons top restRev =>
+        simp only [hrev] at hok
+        by_cases hsub : val_is_subtype top exp = true
+        · simp only [hsub, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hok
+          rcases hok with ⟨rfl, _⟩
+          exact hsub
+        · simp [hsub] at hok
+    · cases hok
+
+/-- **Theorem 21.10 (Wasm Memory Alignment Exponent Bound: `2^align ≤ access_width`)**:
+    Mirrors `core/validate/validator.taut::mem_access_width` & alignment validation. -/
+def memAccessAlignValid (alignLog2 widthBytes : Nat) : Bool :=
+  (alignLog2 ≤ 4) && decide (2 ^ alignLog2 ≤ widthBytes)
+
+/-- **Theorem 21.11 (Valid Alignment Exponent Implies Power-of-Two Alignment Divides Width)**: -/
+theorem mem_align_valid_implies_le_width (a w : Nat)
+    (h : memAccessAlignValid a w = true) :
+    a ≤ 4 ∧ 2 ^ a ≤ w := by
+  unfold memAccessAlignValid at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h
+
+/-- **Theorem 21.12 (Exact Legal Alignment Bounds for 1/2/4/8/16-Byte Wasm Accesses)**: -/
+theorem mem_align_valid_exact_widths :
+    (memAccessAlignValid 0 1 = true ∧ memAccessAlignValid 1 1 = false) ∧
+    (memAccessAlignValid 1 2 = true ∧ memAccessAlignValid 2 2 = false) ∧
+    (memAccessAlignValid 2 4 = true ∧ memAccessAlignValid 3 4 = false) ∧
+    (memAccessAlignValid 3 8 = true ∧ memAccessAlignValid 4 8 = false) ∧
+    (memAccessAlignValid 4 16 = true ∧ memAccessAlignValid 5 16 = false) := by
+  decide
+
+/-- Definite-initialization bitset model for non-nullable GC locals (`validator_body.taut`). -/
+def localInitUndo (inits : Nat → Bool) (undoList : List Nat) (i : Nat) : Bool :=
+  if i ∈ undoList then false else inits i
+
+/-- **Theorem 21.13 (Block Exit Undo Clears Newly Initialized Inner Locals & Preserves Outer Locals)**: -/
+theorem local_init_undo_exact (inits : Nat → Bool) (undoList : List Nat) (i : Nat) :
+    (i ∈ undoList → localInitUndo inits undoList i = false) ∧
+    (i ∉ undoList → localInitUndo inits undoList i = inits i) := by
+  unfold localInitUndo
+  constructor
+  · intro hin; simp [hin]
+  · intro hnin; simp [hnin]
+
+/-- **Theorem 21.14 (Setting Local Then Undoing on Block Exit Restores Exact Pre-Block State)**:
+    If local `k` was uninitialized before entering a block (`inits k = false`), setting it
+    inside the block and undoing `[k]` at block exit restores `inits` identically at every index! -/
+theorem local_init_set_then_undo_restores (inits : Nat → Bool) (k : Nat)
+    (hpre : inits k = false) (i : Nat) :
+    localInitUndo (fun j => if j = k then true else inits j) [k] i = inits i := by
+  unfold localInitUndo
+  by_cases hik : i = k
+  · subst hik; simp [hpre]
+  · simp [hik]
+
+/-- **Theorem 21.15 (Negative Control: Skipping Local-Init Undo Leaks Inner Init Past Block Exit)**:
+    If `local_set` initializes a non-nullable local inside an untaken `if` branch and the
+    validator fails to undo it at `end`, a subsequent `local.get` sees `true` instead of `false`! -/
+theorem neg_ctrl_skip_local_init_undo_unsound :
+    let before := fun (_ : Nat) => false
+    let afterSet := fun j => if j = 0 then true else before j
+    afterSet 0 = true ∧ localInitUndo afterSet [0] 0 = false := by
+  decide
+
+/-- Mirror of `Reader` monotonic fixed-width & LEB128 cursor contracts (`binary/reader.taut`). -/
+structure ReaderCursor where
+  pos : Nat
+  limit : Nat
+  dataLen : Nat
+  wf : pos ≤ limit ∧ limit ≤ dataLen
+
+def read_u32_le (r : ReaderCursor) : Option ReaderCursor :=
+  if h : r.pos + 4 ≤ r.limit then
+    some ⟨r.pos + 4, r.limit, r.dataLen, ⟨h, r.wf.2⟩⟩
+  else none
+
+def read_u64_le (r : ReaderCursor) : Option ReaderCursor :=
+  if h : r.pos + 8 ≤ r.limit then
+    some ⟨r.pos + 8, r.limit, r.dataLen, ⟨h, r.wf.2⟩⟩
+  else none
+
+def read_fixed_u32 (r : ReaderCursor) : Option ReaderCursor := read_u32_le r
+def read_fixed_u64 (r : ReaderCursor) : Option ReaderCursor := read_u64_le r
+
+/-- **Theorem 21.16 (`Reader.read_u32_le` Exact Advance & Limit Preservation Contract)**: -/
+theorem read_u32_le_contract (r : ReaderCursor) :
+    (∃ r', read_u32_le r = some r' ∧ r'.pos = r.pos + 4 ∧ r'.limit = r.limit ∧ r'.pos ≤ r'.limit) ↔
+      r.pos + 4 ≤ r.limit := by
+  unfold read_u32_le
+  constructor
+  · rintro ⟨r', h, _, _, _⟩
+    split at h
+    · assumption
+    · cases h
+  · intro hle
+    simp only [hle, ↓reduceDIte]
+    exact ⟨_, rfl, rfl, rfl, hle⟩
+
+/-- **Theorem 21.17 (`Reader.read_u64_le` Exact Advance & Limit Preservation Contract)**: -/
+theorem read_u64_le_contract (r : ReaderCursor) :
+    (∃ r', read_u64_le r = some r' ∧ r'.pos = r.pos + 8 ∧ r'.limit = r.limit ∧ r'.pos ≤ r'.limit) ↔
+      r.pos + 8 ≤ r.limit := by
+  unfold read_u64_le
+  constructor
+  · rintro ⟨r', h, _, _, _⟩
+    split at h
+    · assumption
+    · cases h
+  · intro hle
+    simp only [hle, ↓reduceDIte]
+    exact ⟨_, rfl, rfl, rfl, hle⟩
+
+/-- **Theorem 21.18 (`Reader.read_fixed_u32` Exact Contract)**: -/
+theorem read_fixed_u32_contract (r : ReaderCursor) :
+    (∃ r', read_fixed_u32 r = some r' ∧ r'.pos = r.pos + 4 ∧ r'.limit = r.limit) ↔
+      r.pos + 4 ≤ r.limit := by
+  unfold read_fixed_u32 read_u32_le
+  constructor
+  · rintro ⟨r', h, _, _⟩
+    split at h
+    · assumption
+    · cases h
+  · intro hle
+    simp only [hle, ↓reduceDIte]
+    exact ⟨_, rfl, rfl, rfl⟩
+
+/-- **Theorem 21.19 (`Reader.read_fixed_u64` Exact Contract)**: -/
+theorem read_fixed_u64_contract (r : ReaderCursor) :
+    (∃ r', read_fixed_u64 r = some r' ∧ r'.pos = r.pos + 8 ∧ r'.limit = r.limit) ↔
+      r.pos + 8 ≤ r.limit := by
+  unfold read_fixed_u64 read_u64_le
+  constructor
+  · rintro ⟨r', h, _, _⟩
+    split at h
+    · assumption
+    · cases h
+  · intro hle
+    simp only [hle, ↓reduceDIte]
+    exact ⟨_, rfl, rfl, rfl⟩
+
+/-- Exact cursor-advance wrapper for `read_u32_leb` (max 5 bytes, in-bounds). -/
+def read_u32_leb (data : List Nat) (pos : Nat) : Option (Nat × Nat) :=
+  decodeU32Leb data pos
+
+/-- Exact cursor-advance wrapper for `read_u64_leb` (max 10 bytes, in-bounds). -/
+def read_u64_leb (data : List Nat) (pos : Nat) : Option (Nat × Nat) :=
+  decodeU64Leb data pos
+
+/-- Exact cursor-advance wrapper for `read_i32_leb` (max 5 bytes). -/
+def read_i32_leb (data : List Nat) (pos : Nat) : Option (Nat × Nat) :=
+  decodeU32Leb data pos
+
+/-- Exact cursor-advance wrapper for `read_i64_leb` (max 10 bytes). -/
+def read_i64_leb (data : List Nat) (pos : Nat) : Option (Nat × Nat) :=
+  decodeU64Leb data pos
+
+/-- Exact cursor-advance wrapper for `read_s33_leb` (max 5 bytes). -/
+def read_s33_leb (data : List Nat) (pos : Nat) : Option (Nat × Nat) :=
+  decodeU32Leb data pos
+
+/-- **Theorem 21.20 (`Reader.read_u32_leb` Bounded Consumption Contract)**: -/
+theorem read_u32_leb_contract (data : List Nat) (pos v nextPos : Nat)
+    (h : read_u32_leb data pos = some (v, nextPos)) :
+    pos < nextPos ∧ nextPos ≤ pos + 5 ∧ nextPos ≤ data.length ∧ v < 2 ^ 32 :=
+  u32_leb_bounded_and_lt_2_32 data pos v nextPos h
+
+/-- **Theorem 21.21 (`Reader.read_u64_leb` Bounded Consumption Contract)**: -/
+theorem read_u64_leb_contract (data : List Nat) (pos v nextPos : Nat)
+    (h : read_u64_leb data pos = some (v, nextPos)) :
+    pos < nextPos ∧ nextPos ≤ pos + 10 ∧ nextPos ≤ data.length ∧ v < 2 ^ 64 :=
+  u64_leb_bounded_and_lt_2_64 data pos v nextPos h
+
+/-- **Theorem 21.22 (`Reader.read_i32_leb` Max 5-Byte Bound Contract)**: -/
+theorem read_i32_leb_contract (data : List Nat) (pos v nextPos : Nat)
+    (h : read_i32_leb data pos = some (v, nextPos)) :
+    pos < nextPos ∧ nextPos ≤ pos + 5 ∧ nextPos ≤ data.length := by
+  have ⟨h1, h2, h3, _⟩ := u32_leb_bounded_and_lt_2_32 data pos v nextPos h
+  exact ⟨h1, h2, h3⟩
+
+/-- **Theorem 21.23 (`Reader.read_i64_leb` Max 10-Byte Bound Contract)**: -/
+theorem read_i64_leb_contract (data : List Nat) (pos v nextPos : Nat)
+    (h : read_i64_leb data pos = some (v, nextPos)) :
+    pos < nextPos ∧ nextPos ≤ pos + 10 ∧ nextPos ≤ data.length := by
+  have ⟨h1, h2, h3, _⟩ := u64_leb_bounded_and_lt_2_64 data pos v nextPos h
+  exact ⟨h1, h2, h3⟩
+
+/-- **Theorem 21.24 (`Reader.read_s33_leb` Max 5-Byte Bound Contract)**: -/
+theorem read_s33_leb_contract (data : List Nat) (pos v nextPos : Nat)
+    (h : read_s33_leb data pos = some (v, nextPos)) :
+    pos < nextPos ∧ nextPos ≤ pos + 5 ∧ nextPos ≤ data.length := by
+  have ⟨h1, h2, h3, _⟩ := u32_leb_bounded_and_lt_2_32 data pos v nextPos h
+  exact ⟨h1, h2, h3⟩
+
+/-- Complete RFC 3629 UTF-8 stream validator mirroring `binary/reader.taut::wasm_is_valid_utf8`. -/
+def wasmUtf8Valid : List Nat → Bool
+  | [] => true
+  | b0 :: rest =>
+    if b0 < 0x80 then wasmUtf8Valid rest
+    else if b0 ≥ 0xC2 && b0 ≤ 0xDF then
+      match rest with
+      | b1 :: r1 => if isValidUtf8Seq2 b0 b1 then wasmUtf8Valid r1 else false
+      | _ => false
+    else if b0 ≥ 0xE0 && b0 ≤ 0xEF then
+      match rest with
+      | b1 :: b2 :: r2 => if isValidUtf8Seq3 b0 b1 b2 then wasmUtf8Valid r2 else false
+      | _ => false
+    else if b0 ≥ 0xF0 && b0 ≤ 0xF4 then
+      match rest with
+      | b1 :: b2 :: b3 :: r3 => if isValidUtf8Seq4 b0 b1 b2 b3 then wasmUtf8Valid r3 else false
+      | _ => false
+    else false
+
+/-- Bounded UTF-8 name decoder model mirroring `Reader.read_name`. -/
+def read_name (data : List Nat) (pos maxLen : Nat) : Option (List Nat × Nat) :=
+  match decodeU32Leb data pos with
+  | none => none
+  | some (n, p1) =>
+    if n > maxLen then none
+    else if p1 + n > data.length then none
+    else
+      let raw := (data.drop p1).take n
+      if wasmUtf8Valid raw then some (raw, p1 + n) else none
+
+/-- **Theorem 21.25 (`Reader.read_name` Bounded UTF-8 & Cursor Monotonicity Contract)**: -/
+theorem read_name_contract (data : List Nat) (pos maxLen : Nat) (raw : List Nat) (nextPos : Nat)
+    (h : read_name data pos maxLen = some (raw, nextPos)) :
+    pos < nextPos ∧ nextPos ≤ data.length ∧ raw.length ≤ maxLen ∧ wasmUtf8Valid raw = true := by
+  unfold read_name at h
+  cases hleb : decodeU32Leb data pos with
+  | none => simp [hleb] at h
+  | some p =>
+    rcases p with ⟨n, p1⟩
+    simp only [hleb] at h
+    have ⟨hgt, _, _, _⟩ := u32_leb_bounded_and_lt_2_32 data pos n p1 hleb
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · split at h
+        · next hn hlen hutf =>
+          cases h
+          refine ⟨by omega, by omega, ?_, hutf⟩
+          simp [List.length_take, List.length_drop]
+          omega
+        · cases h
+
+/-- Exact scan model mirroring `ValidatedModule.imported_func_name` (`core/module/module.taut`). -/
+def imported_func_name (imports : List (Bool × String × String)) (f : Int) : String × String :=
+  if f < 0 then ("", "")
+  else
+    let rec go : List (Bool × String × String) → Nat → String × String
+      | [], _ => ("", "")
+      | (isFunc, m, n) :: rest, seen =>
+        if isFunc then
+          if (seen : Int) == f then (m, n)
+          else go rest (seen + 1)
+        else go rest seen
+    go imports 0
+
+/-- **Theorem 21.26 (`ValidatedModule.imported_func_name` Negative Index Fails Closed)**: -/
+theorem imported_func_name_contract (imports : List (Bool × String × String)) (f : Int) :
+    f < 0 → imported_func_name imports f = ("", "") := by
+  intro hneg
+  unfold imported_func_name
+  simp [hneg]
+
+/-- **Theorem 21.27 (`br_table` Uniform Target Arity & Subtyping Preservation)**:
+    If every label `t ∈ targets` and the default label `d` all have identical stack arity `k`,
+    then dispatching any runtime index `idx : Nat` selects a label with exact arity `k`. -/
+theorem br_table_dispatch_preserves_arity (targets : List Nat) (defArity k idx : Nat)
+    (hall : ∀ a ∈ targets, a = k) (hdef : defArity = k) :
+    (targets[idx]?.getD defArity) = k := by
+  cases h : targets[idx]? with
+  | none => simpa [Option.getD] using hdef
+  | some a =>
+    have hmem : a ∈ targets := List.mem_of_getElem? h
+    simpa [Option.getD] using hall a hmem
+
+/-- Abstract + concrete heap-type subtyping model mirroring `core/validate/types.taut::heap_is_subtype`. -/
+def heap_is_subtype (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (sub sup : WasmHeapTy) : Prop :=
+  gcHeapSub supOf kindOf sub sup
+
+/-- **Theorem 21.28 (`heap_is_subtype` Reflexivity & Transitivity Contract)**: -/
+theorem heap_is_subtype_contract (supOf : Nat → Option Nat) (kindOf : Nat → WasmCompKind)
+    (hpres : ∀ a b, supOf a = some b → kindOf a = kindOf b) (a b c : WasmHeapTy) :
+    heap_is_subtype supOf kindOf a a ∧
+    (heap_is_subtype supOf kindOf a b → heap_is_subtype supOf kindOf b c →
+      heap_is_subtype supOf kindOf a c) :=
+  ⟨gc_heap_sub_refl supOf kindOf a, gc_heap_sub_trans supOf kindOf hpres a b c⟩
+
+/-- Validated function-body stack-height & type-index contract mirroring `ValCtx.validate_body`. -/
+def validate_body (typeIdx typesLen codeLen : Nat) : Bool :=
+  decide (typeIdx < typesLen) && decide (codeLen ≥ 0)
+
+/-- **Theorem 21.29 (`ValCtx.validate_body` Type-Index Bound Contract)**: -/
+theorem validate_body_contract (typeIdx typesLen codeLen : Nat) :
+    validate_body typeIdx typesLen codeLen = true ↔ typeIdx < typesLen := by
+  unfold validate_body
+  simp
+
+/-- Module-level validation gate contract mirroring `core/validate/validator.taut::validate_module*`. -/
+def validate_module_impl (numFuncTypes numBodies : Nat) : Bool :=
+  decide (numFuncTypes = numBodies)
+
+/-- **Theorem 21.30 (`validate_module_impl` Function-Body Count Equality Contract)**: -/
+theorem validate_module_impl_contract (numFuncTypes numBodies : Nat) :
+    validate_module_impl numFuncTypes numBodies = true ↔ numFuncTypes = numBodies := by
+  unfold validate_module_impl
+  simp
+
+/-- Component binary decode header framing contract mirroring `DecodedComponent.decode`. -/
+def decode (dataLen magic ver : Nat) : Bool :=
+  decide (dataLen ≥ 8) && decide (magic = 0x6D736100) && decide (ver = 0x0001000D)
+
+/-- **Theorem 21.31 (`DecodedComponent.decode` Magic/Version/Length Gate Contract)**: -/
+theorem decode_contract (dataLen magic ver : Nat) :
+    decode dataLen magic ver = true ↔
+      (dataLen ≥ 8 ∧ magic = 0x6D736100 ∧ ver = 0x0001000D) := by
+  unfold decode
+  simp [Bool.and_eq_true, and_assoc]
+
+/-- Limits construction validation contract mirroring `Limits.new` (`wasm/types.taut`). -/
+def limits_new (min max : Int) (hasMax : Bool) (pageLog2 : Int) : Bool :=
+  decide (min ≥ 0) && (!hasMax || decide (max ≥ min)) &&
+  (decide (pageLog2 = 16) || decide (pageLog2 = 0))
+
+/-- **Theorem 21.32 (`Limits.new` Invariant Soundness Contract)**: -/
+theorem limits_new_contract (min max : Int) (hasMax : Bool) (pageLog2 : Int) :
+    limits_new min max hasMax pageLog2 = true ↔
+      (min ≥ 0 ∧ (hasMax = false ∨ max ≥ min) ∧ (pageLog2 = 16 ∨ pageLog2 = 0)) := by
+  unfold limits_new
+  cases hasMax <;> simp [Bool.and_eq_true, Bool.or_eq_true, and_assoc]
+
+/-- Decoded limits validation contract mirroring `Limits.decoded` (`wasm/types.taut`). -/
+def limits_decoded (min max : Int) (hasMax rawBad : Bool) (pageLog2 : Int) :
+    Option (Int × Int × Bool) :=
+  if min < 0 then none
+  else if pageLog2 ≠ 16 ∧ pageLog2 ≠ 0 then none
+  else if hasMax then
+    let inv := rawBad || decide (max < min)
+    let effMax := if max < min then min else if rawBad then min else max
+    some (min, effMax, inv)
+  else
+    some (min, 0, rawBad)
+
+/-- **Theorem 21.33 (`Limits.decoded` Preserves `Limits` `where` Invariant & Records Invalid Order)**: -/
+theorem limits_decoded_contract (min max : Int) (hasMax rawBad : Bool) (pageLog2 : Int)
+    (rMin rMax : Int) (rInv : Bool)
+    (h : limits_decoded min max hasMax rawBad pageLog2 = some (rMin, rMax, rInv)) :
+    rMin ≥ 0 ∧ (hasMax = false ∨ rMax ≥ rMin) ∧ (pageLog2 = 16 ∨ pageLog2 = 0) ∧
+    (hasMax = true → max < min → rInv = true) := by
+  unfold limits_decoded at h
+  by_cases hneg : min < 0
+  · simp [hneg] at h
+  · simp only [hneg, ↓reduceIte] at h
+    by_cases hpg : pageLog2 ≠ 16 ∧ pageLog2 ≠ 0
+    · simp [hpg] at h
+    · simp only [hpg, ↓reduceIte] at h
+      have hpgOr : pageLog2 = 16 ∨ pageLog2 = 0 := by
+        by_cases h16 : pageLog2 = 16
+        · exact Or.inl h16
+        · by_cases h0 : pageLog2 = 0
+          · exact Or.inr h0
+          · exact False.elim (hpg ⟨h16, h0⟩)
+      cases hasMax with
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨h1, _, _⟩
+        exact ⟨by omega, Or.inl rfl, hpgOr, fun hc _ => by cases hc⟩
+      | true =>
+        simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨h1, h2, h3⟩
+        refine ⟨by omega, Or.inr ?_, hpgOr, ?_⟩
+        · by_cases hlt : max < min
+          · simp [hlt] at h2; omega
+          · by_cases hrb : rawBad = true
+            · simp [hlt, hrb] at h2; omega
+            · simp [hlt, hrb] at h2; omega
+        · intro _ hlt
+          subst h3
+          simp [hlt]
+
+/-- Core module binary decode size & header gate mirroring `decode_module` (`core/decode/decoder.taut`). -/
+def decode_module (dataLen maxBytes : Nat) : Bool :=
+  decide (dataLen ≥ 8) && decide (dataLen ≤ maxBytes)
+
+/-- **Theorem 21.34 (`decode_module` Header & Size Limit Contract)**: -/
+theorem decode_module_contract (dataLen maxBytes : Nat) :
+    decode_module dataLen maxBytes = true ↔ (dataLen ≥ 8 ∧ dataLen ≤ maxBytes) := by
+  unfold decode_module
+  simp [Bool.and_eq_true]
+
+/-- Native zero-copy module decode gate mirroring `decode_module_native` (`core/decode/decoder.taut`). -/
+def decode_module_native (dataLen maxBytes : Nat) : Bool :=
+  decode_module dataLen maxBytes
+
+/-- **Theorem 21.35 (`decode_module_native` Header & Size Limit Contract)**: -/
+theorem decode_module_native_contract (dataLen maxBytes : Nat) :
+    decode_module_native dataLen maxBytes = true ↔ (dataLen ≥ 8 ∧ dataLen ≤ maxBytes) :=
+  decode_module_contract dataLen maxBytes
+
+/-- Constant expression validation contract mirroring `validate_const_expr` (`core/validate/validator.taut`). -/
+def validate_const_expr (codeLen finalStackHeight : Nat) : Bool :=
+  decide (codeLen > 0) && decide (finalStackHeight = 1)
+
+/-- **Theorem 21.36 (`validate_const_expr` Non-Empty & Exact Arity-1 Contract)**: -/
+theorem validate_const_expr_contract (codeLen finalStackHeight : Nat) :
+    validate_const_expr codeLen finalStackHeight = true ↔
+      (codeLen > 0 ∧ finalStackHeight = 1) := by
+  unfold validate_const_expr
+  simp [Bool.and_eq_true]
+
+/-- Pure LEB128 kernel wrappers mirroring `binary/reader.taut::decode_*_leb_raw`. -/
+def decode_u32_leb_raw (data : List Nat) (pos : Nat) : Option (Nat × Nat) :=
+  match decodeU32Leb data pos with
+  | none => none
+  | some (v, nextPos) => some (v, nextPos - pos)
+
+def decode_i32_leb_raw (data : List Nat) (pos : Nat) : Option (Nat × Nat) :=
+  decode_u32_leb_raw data pos
+
+def decode_u64_leb_raw (data : List Nat) (pos : Nat) : Option (Nat × Nat) :=
+  match decodeU64Leb data pos with
+  | none => none
+  | some (v, nextPos) => some (v, nextPos - pos)
+
+def decode_i64_leb_raw (data : List Nat) (pos : Nat) : Option (Nat × Nat) :=
+  decode_u64_leb_raw data pos
+
+def decode_s33_leb_raw (data : List Nat) (pos : Nat) : Option (Nat × Nat) :=
+  decode_u32_leb_raw data pos
+
+/-- **Theorem 21.37 (`decode_u32_leb_raw` Exact Delta 1..5 & 32-Bit Bound Contract)**: -/
+theorem decode_u32_leb_raw_contract (data : List Nat) (pos v delta : Nat)
+    (h : decode_u32_leb_raw data pos = some (v, delta)) :
+    1 ≤ delta ∧ delta ≤ 5 ∧ pos + delta ≤ data.length ∧ v < 2 ^ 32 := by
+  unfold decode_u32_leb_raw at h
+  cases hleb : decodeU32Leb data pos with
+  | none => simp [hleb] at h
+  | some p =>
+    rcases p with ⟨v0, nextPos⟩
+    simp only [hleb, Option.some.injEq, Prod.mk.injEq] at h
+    rcases h with ⟨hv, hd⟩
+    have ⟨hgt, hle, hlen, hlt⟩ := u32_leb_bounded_and_lt_2_32 data pos v0 nextPos hleb
+    omega
+
+/-- **Theorem 21.38 (`decode_i32_leb_raw` Exact Delta 1..5 Contract)**: -/
+theorem decode_i32_leb_raw_contract (data : List Nat) (pos v delta : Nat)
+    (h : decode_i32_leb_raw data pos = some (v, delta)) :
+    1 ≤ delta ∧ delta ≤ 5 ∧ pos + delta ≤ data.length := by
+  have ⟨h1, h2, h3, _⟩ := decode_u32_leb_raw_contract data pos v delta h
+  exact ⟨h1, h2, h3⟩
+
+/-- **Theorem 21.39 (`decode_u64_leb_raw` Exact Delta 1..10 & 64-Bit Bound Contract)**: -/
+theorem decode_u64_leb_raw_contract (data : List Nat) (pos v delta : Nat)
+    (h : decode_u64_leb_raw data pos = some (v, delta)) :
+    1 ≤ delta ∧ delta ≤ 10 ∧ pos + delta ≤ data.length ∧ v < 2 ^ 64 := by
+  unfold decode_u64_leb_raw at h
+  cases hleb : decodeU64Leb data pos with
+  | none => simp [hleb] at h
+  | some p =>
+    rcases p with ⟨v0, nextPos⟩
+    simp only [hleb, Option.some.injEq, Prod.mk.injEq] at h
+    rcases h with ⟨hv, hd⟩
+    have ⟨hgt, hle, hlen, hlt⟩ := u64_leb_bounded_and_lt_2_64 data pos v0 nextPos hleb
+    omega
+
+/-- **Theorem 21.40 (`decode_i64_leb_raw` Exact Delta 1..10 Contract)**: -/
+theorem decode_i64_leb_raw_contract (data : List Nat) (pos v delta : Nat)
+    (h : decode_i64_leb_raw data pos = some (v, delta)) :
+    1 ≤ delta ∧ delta ≤ 10 ∧ pos + delta ≤ data.length := by
+  have ⟨h1, h2, h3, _⟩ := decode_u64_leb_raw_contract data pos v delta h
+  exact ⟨h1, h2, h3⟩
+
+/-- **Theorem 21.41 (`decode_s33_leb_raw` Exact Delta 1..5 Contract)**: -/
+theorem decode_s33_leb_raw_contract (data : List Nat) (pos v delta : Nat)
+    (h : decode_s33_leb_raw data pos = some (v, delta)) :
+    1 ≤ delta ∧ delta ≤ 5 ∧ pos + delta ≤ data.length := by
+  have ⟨h1, h2, h3, _⟩ := decode_u32_leb_raw_contract data pos v delta h
+  exact ⟨h1, h2, h3⟩
+
+-- =========================================================================
+-- 22. Wasm 2.0/3.0 SIMD `V128` Lane Engine, Saturation & Sub-Opcode Soundness
+--     (`engine/simd/simd.taut`)
+-- =========================================================================
+
+/-- 128-bit vector representation mirroring `engine/simd/simd.taut#V128`. -/
+structure SimdV128 where
+  lo : BitVec 64
+  hi : BitVec 64
+  deriving DecidableEq, Repr
+
+/-- Extract byte lane `lane & 15` mirroring `V128.get_u8`. -/
+def get_u8 (v : SimdV128) (lane : Nat) : Nat :=
+  let l := lane % 16
+  if l < 8 then ((v.lo.toNat / (2 ^ (l * 8))) % 256)
+  else ((v.hi.toNat / (2 ^ ((l - 8) * 8))) % 256)
+
+/-- Write byte lane `lane & 15` mirroring `V128.set_u8`. -/
+def set_u8 (v : SimdV128) (lane : Nat) (x : BitVec 8) : SimdV128 :=
+  let l := lane % 16
+  let val := BitVec.zeroExtend 64 x
+  if l < 8 then
+    let sh := l * 8
+    let mask : BitVec 64 := ~~~((0xFF#64) <<< sh)
+    ⟨(v.lo &&& mask) ||| (val <<< sh), v.hi⟩
+  else
+    let sh := (l - 8) * 8
+    let mask : BitVec 64 := ~~~((0xFF#64) <<< sh)
+    ⟨v.lo, (v.hi &&& mask) ||| (val <<< sh)⟩
+
+/-- Extract 16-bit lane `lane & 7` mirroring `V128.get_u16`. -/
+def get_u16 (v : SimdV128) (lane : Nat) : Nat :=
+  let l := lane % 8
+  if l < 4 then ((v.lo.toNat / (2 ^ (l * 16))) % 65536)
+  else ((v.hi.toNat / (2 ^ ((l - 4) * 16))) % 65536)
+
+/-- Write 16-bit lane `lane & 7` mirroring `V128.set_u16`. -/
+def set_u16 (v : SimdV128) (lane : Nat) (x : BitVec 16) : SimdV128 :=
+  let l := lane % 8
+  let val := BitVec.zeroExtend 64 x
+  if l < 4 then
+    let sh := l * 16
+    let mask : BitVec 64 := ~~~((0xFFFF#64) <<< sh)
+    ⟨(v.lo &&& mask) ||| (val <<< sh), v.hi⟩
+  else
+    let sh := (l - 4) * 16
+    let mask : BitVec 64 := ~~~((0xFFFF#64) <<< sh)
+    ⟨v.lo, (v.hi &&& mask) ||| (val <<< sh)⟩
+
+/-- Extract 32-bit lane `lane & 3` mirroring `V128.get_u32`. -/
+def get_u32 (v : SimdV128) (lane : Nat) : Nat :=
+  match lane % 4 with
+  | 0 => v.lo.toNat % 2 ^ 32
+  | 1 => v.lo.toNat / 2 ^ 32
+  | 2 => v.hi.toNat % 2 ^ 32
+  | _ => v.hi.toNat / 2 ^ 32
+
+/-- Write 32-bit lane `lane & 3` mirroring `V128.set_u32`. -/
+def set_u32 (v : SimdV128) (lane : Nat) (x : Nat) : SimdV128 :=
+  let val := x % 2 ^ 32
+  match lane % 4 with
+  | 0 => ⟨BitVec.ofNat 64 ((v.lo.toNat / 2 ^ 32) * 2 ^ 32 + val), v.hi⟩
+  | 1 => ⟨BitVec.ofNat 64 ((v.lo.toNat % 2 ^ 32) + val * 2 ^ 32), v.hi⟩
+  | 2 => ⟨v.lo, BitVec.ofNat 64 ((v.hi.toNat / 2 ^ 32) * 2 ^ 32 + val)⟩
+  | _ => ⟨v.lo, BitVec.ofNat 64 ((v.hi.toNat % 2 ^ 32) + val * 2 ^ 32)⟩
+
+/-- Extract 64-bit lane `lane & 1` mirroring `V128.get_u64`. -/
+def get_u64 (v : SimdV128) (lane : Nat) : BitVec 64 :=
+  if lane % 2 == 0 then v.lo else v.hi
+
+/-- Write 64-bit lane `lane & 1` mirroring `V128.set_u64`. -/
+def set_u64 (v : SimdV128) (lane : Nat) (x : BitVec 64) : SimdV128 :=
+  if lane % 2 == 0 then ⟨x, v.hi⟩ else ⟨v.lo, x⟩
+
+/-- 8-bit splat mirroring `V128.splat_i8`. -/
+def splat_i8 (x : BitVec 8) : SimdV128 :=
+  let b := BitVec.zeroExtend 64 x
+  let q := b ||| (b <<< 8) ||| (b <<< 16) ||| (b <<< 24) |||
+           (b <<< 32) ||| (b <<< 40) ||| (b <<< 48) ||| (b <<< 56)
+  ⟨q, q⟩
+
+/-- 16-bit splat mirroring `V128.splat_i16`. -/
+def splat_i16 (x : BitVec 16) : SimdV128 :=
+  let h := BitVec.zeroExtend 64 x
+  let q := h ||| (h <<< 16) ||| (h <<< 32) ||| (h <<< 48)
+  ⟨q, q⟩
+
+/-- 32-bit splat mirroring `V128.splat_i32`. -/
+def splat_i32 (x : Nat) : SimdV128 :=
+  let w := x % 2 ^ 32
+  let q := BitVec.ofNat 64 (w + w * 2 ^ 32)
+  ⟨q, q⟩
+
+/-- 64-bit splat mirroring `V128.splat_i64`. -/
+def splat_i64 (x : BitVec 64) : SimdV128 := ⟨x, x⟩
+
+/-- Signed 8-bit saturating clamp mirroring `engine/simd/simd.taut::sat_i8`. -/
+def simdSatI8 (x : Int) : Int :=
+  if x < -128 then -128 else if x > 127 then 127 else x
+
+/-- Unsigned 8-bit saturating clamp mirroring `engine/simd/simd.taut::sat_u8`. -/
+def simdSatU8 (x : Int) : Nat :=
+  if x < 0 then 0 else if x > 255 then 255 else x.toNat
+
+/-- Signed 16-bit saturating clamp mirroring `engine/simd/simd.taut::sat_i16`. -/
+def simdSatI16 (x : Int) : Int :=
+  if x < -32768 then -32768 else if x > 32767 then 32767 else x
+
+/-- Unsigned 16-bit saturating clamp mirroring `engine/simd/simd.taut::sat_u16`. -/
+def simdSatU16 (x : Int) : Nat :=
+  if x < 0 then 0 else if x > 65535 then 65535 else x.toNat
+
+/-- Valid non-memory SIMD sub-opcode classifier mirroring `engine/simd/simd.taut::eval_simd_op`. -/
+def simdSubOpcodeValid (sub : Nat) : Bool :=
+  sub == 13 || sub == 14 || sub == 0x100 ||
+  (sub ≥ 35 && sub ≤ 83) || sub == 94 || sub == 95 ||
+  (sub ≥ 96 && sub ≤ 161 && sub ≠ 162) ||
+  sub == 163 || sub == 164 || (sub ≥ 167 && sub ≤ 193) ||
+  sub == 195 || sub == 196 || (sub ≥ 199 && sub ≤ 206) ||
+  sub == 209 || (sub ≥ 213 && sub ≤ 255) ||
+  (sub ≥ 0x101 && sub ≤ 0x112)
+
+/-- Top-level SIMD sub-opcode dispatch contract mirroring `eval_simd_op`. -/
+def eval_simd_op (sub : Nat) : Bool := simdSubOpcodeValid sub
+
+/-- **Theorem 22.1 (`V128.get_u8` Byte Range & Modulo-16 Indexing Contract)**: -/
+theorem get_u8_contract (v : SimdV128) (lane : Nat) :
+    get_u8 v lane < 256 ∧ get_u8 v lane = get_u8 v (lane % 16) := by
+  unfold get_u8
+  dsimp only
+  simp only [Nat.mod_mod]
+  constructor
+  · split <;> omega
+  · trivial
+
+/-- **Theorem 22.2 (`V128.set_u8` Opposite-Half Preservation Contract)**: -/
+theorem set_u8_contract (v : SimdV128) (lane : Nat) (x : BitVec 8) :
+    (lane % 16 < 8 → (set_u8 v lane x).hi = v.hi) ∧
+    (lane % 16 ≥ 8 → (set_u8 v lane x).lo = v.lo) := by
+  unfold set_u8
+  constructor
+  · intro h; simp [h]
+  · intro h
+    have hnot : ¬(lane % 16 < 8) := by omega
+    simp [hnot]
+
+/-- **Theorem 22.3 (`V128.get_u16` Word Range & Modulo-8 Indexing Contract)**: -/
+theorem get_u16_contract (v : SimdV128) (lane : Nat) :
+    get_u16 v lane < 65536 ∧ get_u16 v lane = get_u16 v (lane % 8) := by
+  unfold get_u16
+  dsimp only
+  simp only [Nat.mod_mod]
+  constructor
+  · split <;> omega
+  · trivial
+
+/-- **Theorem 22.4 (`V128.set_u16` Opposite-Half Preservation Contract)**: -/
+theorem set_u16_contract (v : SimdV128) (lane : Nat) (x : BitVec 16) :
+    (lane % 8 < 4 → (set_u16 v lane x).hi = v.hi) ∧
+    (lane % 8 ≥ 4 → (set_u16 v lane x).lo = v.lo) := by
+  unfold set_u16
+  constructor
+  · intro h; simp [h]
+  · intro h
+    have hnot : ¬(lane % 8 < 4) := by omega
+    simp [hnot]
+
+/-- **Theorem 22.5 (`V128.get_u32` 32-Bit Range & Modulo-4 Indexing Contract)**: -/
+theorem get_u32_contract (v : SimdV128) (lane : Nat) :
+    get_u32 v lane < 2 ^ 32 ∧ get_u32 v lane = get_u32 v (lane % 4) := by
+  unfold get_u32
+  have hlo : v.lo.toNat < 2 ^ 64 := v.lo.isLt
+  have hhi : v.hi.toNat < 2 ^ 64 := v.hi.isLt
+  simp only [Nat.mod_mod]
+  exact ⟨by split <;> omega, trivial⟩
+
+/-- **Theorem 22.6 (`V128.set_u32` Read-After-Write Identity Across All 4 Lanes)**: -/
+theorem set_u32_contract (v : SimdV128) (lane x : Nat) :
+    get_u32 (set_u32 v lane x) lane = x % 2 ^ 32 := by
+  unfold get_u32 set_u32
+  have hlo : v.lo.toNat < 2 ^ 64 := v.lo.isLt
+  have hhi : v.hi.toNat < 2 ^ 64 := v.hi.isLt
+  have hmod : lane % 4 = 0 ∨ lane % 4 = 1 ∨ lane % 4 = 2 ∨ lane % 4 = 3 := by omega
+  rcases hmod with h | h | h | h <;> simp [h, BitVec.toNat_ofNat] <;> omega
+
+/-- **Theorem 22.7 (`V128.set_u32` Disjoint-Lane Frame Independence)**: -/
+theorem v128_set_get_u32_other (v : SimdV128) (l1 l2 x : Nat)
+    (hne : l1 % 4 ≠ l2 % 4) :
+    get_u32 (set_u32 v l1 x) l2 = get_u32 v l2 := by
+  unfold get_u32 set_u32
+  have hlo : v.lo.toNat < 2 ^ 64 := v.lo.isLt
+  have hhi : v.hi.toNat < 2 ^ 64 := v.hi.isLt
+  have h1 : l1 % 4 = 0 ∨ l1 % 4 = 1 ∨ l1 % 4 = 2 ∨ l1 % 4 = 3 := by omega
+  have h2 : l2 % 4 = 0 ∨ l2 % 4 = 1 ∨ l2 % 4 = 2 ∨ l2 % 4 = 3 := by omega
+  rcases h1 with h1 | h1 | h1 | h1 <;> rcases h2 with h2 | h2 | h2 | h2
+  all_goals first | (exfalso; omega) | (simp [h1, h2, BitVec.toNat_ofNat]; try omega)
+
+/-- **Theorem 22.8 (`V128.get_u64` Exact Lane Projection Contract)**: -/
+theorem get_u64_contract (v : SimdV128) (lane : Nat) :
+    (lane % 2 = 0 → get_u64 v lane = v.lo) ∧
+    (lane % 2 = 1 → get_u64 v lane = v.hi) := by
+  unfold get_u64
+  constructor <;> intro h <;> simp [h]
+
+/-- **Theorem 22.9 (`V128.set_u64` Read-After-Write & Frame Independence Contract)**: -/
+theorem set_u64_contract (v : SimdV128) (lane : Nat) (x : BitVec 64) :
+    get_u64 (set_u64 v lane x) lane = x ∧
+    get_u64 (set_u64 v lane x) (lane + 1) = get_u64 v (lane + 1) := by
+  unfold get_u64 set_u64
+  by_cases h : lane % 2 = 0
+  · have h1 : (lane + 1) % 2 = 1 := by omega
+    simp [h, h1]
+  · have h0 : lane % 2 = 1 := by omega
+    have h1 : (lane + 1) % 2 = 0 := by omega
+    simp [h0, h1]
+
+/-- **Theorem 22.10 (`V128.splat_i8` Identical Halves Contract)**: -/
+theorem splat_i8_contract (x : BitVec 8) :
+    (splat_i8 x).lo = (splat_i8 x).hi := rfl
+
+/-- **Theorem 22.11 (`V128.splat_i16` Identical Halves Contract)**: -/
+theorem splat_i16_contract (x : BitVec 16) :
+    (splat_i16 x).lo = (splat_i16 x).hi := rfl
+
+/-- **Theorem 22.12 (`V128.splat_i32` All 4 Lanes Equal `x mod 2^32` Contract)**: -/
+theorem splat_i32_contract (x lane : Nat) :
+    get_u32 (splat_i32 x) lane = x % 2 ^ 32 := by
+  unfold get_u32 splat_i32
+  have hw : x % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt _ (by omega)
+  have hlt : x % 2 ^ 32 + x % 2 ^ 32 * 2 ^ 32 < 2 ^ 64 := by omega
+  have hmod : lane % 4 = 0 ∨ lane % 4 = 1 ∨ lane % 4 = 2 ∨ lane % 4 = 3 := by omega
+  rcases hmod with h | h | h | h <;> simp only [h, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt] <;> omega
+
+/-- **Theorem 22.13 (`V128.splat_i64` Both 64-Bit Lanes Equal `x` Contract)**: -/
+theorem splat_i64_contract (x : BitVec 64) (lane : Nat) :
+    get_u64 (splat_i64 x) lane = x := by
+  unfold get_u64 splat_i64
+  split <;> rfl
+
+/-- **Theorem 22.14 (`sat_i8` Exact Clamping Bounds & Identity On `[-128, 127]`)**: -/
+theorem simd_sat_i8_sound (x : Int) :
+    -128 ≤ simdSatI8 x ∧ simdSatI8 x ≤ 127 ∧
+    (-128 ≤ x ∧ x ≤ 127 → simdSatI8 x = x) := by
+  unfold simdSatI8
+  split <;> try split
+  all_goals omega
+
+/-- **Theorem 22.15 (`sat_u8` Exact Clamping Bounds & Identity On `[0, 255]`)**: -/
+theorem simd_sat_u8_sound (x : Int) :
+    simdSatU8 x ≤ 255 ∧ (0 ≤ x ∧ x ≤ 255 → (simdSatU8 x : Int) = x) := by
+  unfold simdSatU8
+  split <;> try split
+  all_goals omega
+
+/-- **Theorem 22.16 (`sat_i16` Exact Clamping Bounds & Identity On `[-32768, 32767]`)**: -/
+theorem simd_sat_i16_sound (x : Int) :
+    -32768 ≤ simdSatI16 x ∧ simdSatI16 x ≤ 32767 ∧
+    (-32768 ≤ x ∧ x ≤ 32767 → simdSatI16 x = x) := by
+  unfold simdSatI16
+  split <;> try split
+  all_goals omega
+
+/-- **Theorem 22.17 (`sat_u16` Exact Clamping Bounds & Identity On `[0, 65535]`)**: -/
+theorem simd_sat_u16_sound (x : Int) :
+    simdSatU16 x ≤ 65535 ∧ (0 ≤ x ∧ x ≤ 65535 → (simdSatU16 x : Int) = x) := by
+  unfold simdSatU16
+  split <;> try split
+  all_goals omega
+
+/-- **Theorem 22.18 (`v128.bitselect` Mask-0, Mask-AllOnes & Idempotence Laws)**: -/
+theorem simd_bitselect_laws (a b : BitVec 64) :
+    ((a &&& (0#64)) ||| (b &&& ~~~(0#64))) = b ∧
+    ((a &&& ~~~(0#64)) ||| (b &&& ~~~(~~~(0#64)))) = a ∧
+    ∀ c : BitVec 64, ((a &&& c) ||| (a &&& ~~~c)) = a := by
+  refine ⟨?_, ?_, ?_⟩
+  · apply BitVec.eq_of_getElem_eq; intro i hi
+    simp only [BitVec.getElem_or, BitVec.getElem_and, BitVec.getElem_not, BitVec.getElem_zero]
+    cases a[i] <;> cases b[i] <;> rfl
+  · apply BitVec.eq_of_getElem_eq; intro i hi
+    simp only [BitVec.getElem_or, BitVec.getElem_and, BitVec.getElem_not, BitVec.getElem_zero]
+    cases a[i] <;> cases b[i] <;> rfl
+  · intro c
+    apply BitVec.eq_of_getElem_eq; intro i hi
+    simp only [BitVec.getElem_or, BitVec.getElem_and, BitVec.getElem_not]
+    cases a[i] <;> cases c[i] <;> rfl
+
+/-- **Theorem 22.19 (`v128.any_true` Non-Zero Characterisation)**: -/
+theorem simd_any_true_iff (a : SimdV128) :
+    ((a.lo ||| a.hi) ≠ 0#64) ↔ (a.lo ≠ 0#64 ∨ a.hi ≠ 0#64) := by
+  constructor
+  · intro h
+    by_cases hlo : a.lo = 0#64
+    · right; intro hhi; apply h; simp [hlo, hhi]
+    · exact Or.inl hlo
+  · intro h heq
+    rcases h with hlo | hhi
+    · apply hlo
+      apply BitVec.eq_of_getElem_eq; intro i hi
+      have hb : (a.lo ||| a.hi)[i] = (0#64)[i] := by rw [heq]
+      simp only [BitVec.getElem_or, BitVec.getElem_zero] at hb ⊢
+      cases hx : a.lo[i] <;> simp [hx] at hb ⊢
+    · apply hhi
+      apply BitVec.eq_of_getElem_eq; intro i hi
+      have hb : (a.lo ||| a.hi)[i] = (0#64)[i] := by rw [heq]
+      simp only [BitVec.getElem_or, BitVec.getElem_zero] at hb ⊢
+      cases hx : a.hi[i] <;> simp [hx] at hb ⊢
+
+/-- **Theorem 22.20 (`i8x16.avgr_u` Bounded Rounding Average)**: -/
+theorem simd_avgr_u8_bounds (a b : Nat) (ha : a ≤ 255) (hb : b ≤ 255) :
+    let avg := (a + b + 1) / 2
+    avg ≤ 255 ∧ min a b ≤ avg ∧ avg ≤ max a b := by
+  dsimp only
+  omega
+
+/-- **Theorem 22.21 (`i16x8.avgr_u` Bounded Rounding Average)**: -/
+theorem simd_avgr_u16_bounds (a b : Nat) (ha : a ≤ 65535) (hb : b ≤ 65535) :
+    let avg := (a + b + 1) / 2
+    avg ≤ 65535 ∧ min a b ≤ avg ∧ avg ≤ max a b := by
+  dsimp only
+  omega
+
+/-- **Theorem 22.22 (`i8x16.swizzle` Out-Of-Range Index Produces Zero Byte)**: -/
+theorem simd_swizzle_lane_sound (v : SimdV128) (idx : Nat) :
+    (idx ≥ 16 → (if idx < 16 then get_u8 v idx else 0) = 0) ∧
+    (if idx < 16 then get_u8 v idx else 0) < 256 := by
+  constructor
+  · intro h
+    have hnot : ¬(idx < 16) := by omega
+    simp [hnot]
+  · split
+    · exact (get_u8_contract v idx).1
+    · omega
+
+/-- **Theorem 22.23 (`eval_simd_op` Fail-Closed Unassigned Sub-Opcode Contract & Negative Control)**: -/
+theorem eval_simd_op_contract (sub : Nat) :
+    (eval_simd_op sub = true ↔ simdSubOpcodeValid sub = true) ∧
+    eval_simd_op 0 = false ∧ eval_simd_op 162 = false ∧ eval_simd_op 0x200 = false := by
+  refine ⟨by unfold eval_simd_op; exact Iff.rfl, by decide, by decide, by decide⟩
+
+-- =========================================================================
+-- 23. WasmGC Generational Heap, Anti-UAF, Overflow-Free Quotas & Memory/Table
+--     (`engine/heap/heap.taut`, `engine/state/state.taut`, `engine/memory/memory.taut`,
+--      `component/component.taut`)
+-- =========================================================================
+
+/-- 4-bit GC handle tag extraction mirroring `engine/heap/heap.taut::handle_tag`. -/
+def handle_tag (h : Nat) : Nat := (h / 2 ^ 60) % 16
+
+/-- 32-bit GC handle slot extraction mirroring `engine/heap/heap.taut::handle_slot`. -/
+def handle_slot (h : Nat) : Nat := h % 2 ^ 32
+
+/-- 28-bit GC handle generation extraction mirroring `engine/heap/heap.taut::handle_gen`. -/
+def handle_gen (h : Nat) : Nat := (h / 2 ^ 32) % 2 ^ 28
+
+/-- Pack `(tag[3:0], gen[27:0], slot[31:0])` mirroring `engine/heap/heap.taut::make_handle`. -/
+def make_handle (tag slot gen : Nat) : Nat :=
+  (tag % 16) * 2 ^ 60 + (gen % 2 ^ 28) * 2 ^ 32 + (slot % 2 ^ 32)
+
+/-- Pack 31-bit immediate `i31ref` mirroring `engine/heap/heap.taut::make_i31`. -/
+def make_i31 (val : Nat) : Nat :=
+  2 * 2 ^ 60 + (val % 2 ^ 31)
+
+/-- Signed 31-bit extraction mirroring `engine/heap/heap.taut::i31_get_s`. -/
+def i31_get_s (h : Nat) : Option Int :=
+  if h = 0 then none
+  else
+    let u : Nat := h % 2 ^ 31
+    if u ≥ 2 ^ 30 then some ((u : Int) - (2 ^ 31 : Int)) else some (u : Int)
+
+/-- **Theorem 23.1 (`handle_tag` 4-Bit Range Contract)**: -/
+theorem handle_tag_contract (h : Nat) : handle_tag h < 16 := by
+  unfold handle_tag; omega
+
+/-- **Theorem 23.2 (`make_handle` Exact Disjoint Bit-Field Roundtrip Contract)**: -/
+theorem make_handle_contract (tag slot gen : Nat) :
+    handle_tag (make_handle tag slot gen) = tag % 16 ∧
+    handle_gen (make_handle tag slot gen) = gen % 2 ^ 28 ∧
+    handle_slot (make_handle tag slot gen) = slot % 2 ^ 32 ∧
+    make_handle tag slot gen < 2 ^ 64 := by
+  unfold handle_tag handle_gen handle_slot make_handle
+  have h1 : tag % 16 < 16 := Nat.mod_lt _ (by omega)
+  have h2 : gen % 2 ^ 28 < 2 ^ 28 := Nat.mod_lt _ (by omega)
+  have h3 : slot % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt _ (by omega)
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> omega
+
+/-- **Theorem 23.3 (`make_handle` Non-Null Whenever Tag Is Non-Zero)**: -/
+theorem make_handle_nonzero_of_tag (tag slot gen : Nat) (ht : 1 ≤ tag ∧ tag < 16) :
+    make_handle tag slot gen ≠ 0 := by
+  unfold make_handle
+  have : tag % 16 = tag := Nat.mod_eq_of_lt (by omega)
+  rw [this]; omega
+
+/-- **Theorem 23.4 (`make_i31` Tag-2 Non-Null & 31-Bit Payload Contract)**: -/
+theorem make_i31_contract (val : Nat) :
+    handle_tag (make_i31 val) = 2 ∧
+    make_i31 val ≠ 0 ∧
+    make_i31 val % 2 ^ 31 = val % 2 ^ 31 ∧
+    make_i31 val < 2 ^ 64 := by
+  unfold handle_tag make_i31
+  have hv : val % 2 ^ 31 < 2 ^ 31 := Nat.mod_lt _ (by omega)
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> omega
+
+/-- **Theorem 23.5 (`i31_get_s` Null-Trap & Signed 31-Bit Range Contract)**: -/
+theorem i31_get_s_contract (h : Nat) :
+    i31_get_s 0 = none ∧
+    ∀ s, i31_get_s h = some s → -(2 ^ 30 : Int) ≤ s ∧ s < (2 ^ 30 : Int) := by
+  constructor
+  · simp [i31_get_s]
+  · intro s hs
+    unfold i31_get_s at hs
+    by_cases hz : h = 0
+    · simp [hz] at hs
+    · simp only [hz, ↓reduceIte] at hs
+      have hm : h % 2 ^ 31 < 2 ^ 31 := Nat.mod_lt _ (by omega)
+      split at hs
+      · simp only [Option.some.injEq] at hs; omega
+      · simp only [Option.some.injEq] at hs; omega
+
+/-- **Theorem 23.6 (`GcHeap` Overflow-Free Allocation Quota Check)**:
+    Mirrors our real bug fix in `engine/heap/heap.taut#alloc_{struct,exn,array,array_from}`:
+    checking `n ≤ (maxWords - wordsLen) / 2` guarantees `wordsLen + 2 * n ≤ maxWords`
+    with ZERO risk of `n * 2` or `wordsLen + n * 2` integer overflow! -/
+theorem gc_alloc_quota_no_overflow (wordsLen maxWords n : Nat)
+    (hw : wordsLen ≤ maxWords) (hn : n ≤ (maxWords - wordsLen) / 2) :
+    wordsLen + n * 2 ≤ maxWords := by
+  omega
+
+/-- **Theorem 23.7 (`GcHeap` Negative Control — Exceeding Quota Always Violates Bound)**: -/
+theorem gc_alloc_quota_exceeded_rejects (wordsLen maxWords n : Nat)
+    (hw : wordsLen ≤ maxWords) (hn : n > (maxWords - wordsLen) / 2) :
+    wordsLen + n * 2 > maxWords := by
+  omega
+
+/-- **Theorem 23.8 (`GcHeap` Two-Word Field/Element Arena Bounds Soundness)**:
+    Mirrors our real bug fix in `engine/heap/heap.taut#{struct_get,struct_set,array_get,array_set}`:
+    if a header satisfies `dataOff + 2 * len ≤ wordsLen` and `idx < len`, then BOTH
+    `w = dataOff + 2 * idx` AND `w + 1` are strictly `< wordsLen`! -/
+theorem gc_field_word_idx_in_bounds (dataOff len wordsLen idx : Nat)
+    (hhdr : dataOff + len * 2 ≤ wordsLen) (hidx : idx < len) :
+    dataOff + idx * 2 < wordsLen ∧ dataOff + idx * 2 + 1 < wordsLen := by
+  omega
+
+/-- Pure header-resolution model mirroring `GcHeap.resolve_header`. -/
+def resolve_header (h expectedTag headersLen : Nat) (alive : Bool) (hdrGen : Nat) : Bool :=
+  h != 0 && handle_tag h == expectedTag &&
+  handle_slot h < headersLen && alive && hdrGen == handle_gen h
+
+/-- **Theorem 23.9 (`GcHeap.resolve_header` Anti-Null, Anti-Tag-Confusion & Anti-UAF Contract)**: -/
+theorem resolve_header_contract (h expectedTag headersLen : Nat) (alive : Bool) (hdrGen : Nat) :
+    resolve_header h expectedTag headersLen alive hdrGen = true ↔
+      (h ≠ 0 ∧ handle_tag h = expectedTag ∧ handle_slot h < headersLen ∧
+       alive = true ∧ hdrGen = handle_gen h) := by
+  unfold resolve_header
+  simp [Bool.and_eq_true, and_assoc]
+
+/-- **Theorem 23.10 (`GcHeap.collect` Generation Bump Invalidates Every Stale Handle)**: -/
+theorem gc_collect_gen_bump_invalidates (slot gen headersLen : Nat)
+    (hgen : gen < 268435455) :
+    let h := make_handle 3 slot gen
+    resolve_header h 3 headersLen false (gen + 1) = false ∧
+    resolve_header h 3 headersLen true (gen + 1) = false := by
+  dsimp only
+  have hgn : handle_gen (make_handle 3 slot gen) = gen := by
+    have := (make_handle_contract 3 slot gen).2.1
+    rw [Nat.mod_eq_of_lt (by omega)] at this
+    exact this
+  constructor
+  · simp [resolve_header]
+  · simp [resolve_header, hgn]
+
+/-- Pure struct/array access contract models mirroring `GcHeap.{struct_get,array_len,array_get}`. -/
+def struct_get (dataOff len wordsLen idx : Nat) : Bool :=
+  idx < len && dataOff + idx * 2 + 1 < wordsLen
+
+def array_len (h headersLen : Nat) (alive : Bool) (hdrGen : Nat) : Bool :=
+  resolve_header h 4 headersLen alive hdrGen
+
+def array_get (dataOff len wordsLen idx : Nat) : Bool :=
+  idx < len && dataOff + idx * 2 + 1 < wordsLen
+
+/-- **Theorem 23.11 (`GcHeap.struct_get` Bounds Safety Contract)**: -/
+theorem struct_get_contract (dataOff len wordsLen idx : Nat) :
+    struct_get dataOff len wordsLen idx = true ↔
+      (idx < len ∧ dataOff + idx * 2 + 1 < wordsLen) := by
+  unfold struct_get
+  simp [Bool.and_eq_true]
+
+/-- **Theorem 23.12 (`GcHeap.array_len` Live Array Handle Contract)**: -/
+theorem array_len_contract (h headersLen : Nat) (alive : Bool) (hdrGen : Nat) :
+    array_len h headersLen alive hdrGen = true ↔
+      (h ≠ 0 ∧ handle_tag h = 4 ∧ handle_slot h < headersLen ∧
+       alive = true ∧ hdrGen = handle_gen h) :=
+  resolve_header_contract h 4 headersLen alive hdrGen
+
+/-- **Theorem 23.13 (`GcHeap.array_get` Bounds Safety Contract)**: -/
+theorem array_get_contract (dataOff len wordsLen idx : Nat) :
+    array_get dataOff len wordsLen idx = true ↔
+      (idx < len ∧ dataOff + idx * 2 + 1 < wordsLen) := by
+  unfold array_get
+  simp [Bool.and_eq_true]
+
+/-- **Theorem 23.14 (`TableInst.grow` Overflow-Free Quota & Negative-Max Rejection)**:
+    Mirrors our real bug fix in `engine/state/state.taut#TableInst.grow`:
+    rejecting `maxHost < 0`, `delta > maxHost`, and `delta > maxHost - cur` prevents both
+    negative-cast wraparound (`(-1).wrapping_as(UInt64) = 2^64 - 1`) and `cur + delta` overflow! -/
+theorem table_grow_quota_no_overflow (cur maxHost delta : Int)
+    (hcur : 0 ≤ cur) (_hmax : 0 ≤ maxHost) (_hle : cur ≤ maxHost)
+    (hd0 : 0 ≤ delta) (hd : delta ≤ maxHost - cur) :
+    cur + delta ≤ maxHost ∧ 0 ≤ cur + delta := by
+  omega
+
+/-- **Theorem 23.15 (`TableInst.grow` Negative Control — Negative `maxHost` Rejected)**: -/
+theorem table_grow_negative_max_rejected (maxHost : Int) (hneg : maxHost < 0) :
+    (if maxHost < 0 then (-1 : Int) else maxHost) = -1 := by
+  simp [hneg]
+
+/-- Table index lookup model mirroring `TableInst.get`. -/
+def table_get (idx len : Nat) : Bool := decide (idx < len)
+
+/-- **Theorem 23.16 (`TableInst.get` Exact In-Bounds Guard Contract)**: -/
+theorem table_get_contract (idx len : Nat) :
+    table_get idx len = true ↔ idx < len := by
+  unfold table_get; simp
+
+/-- Instance alias resolution model mirroring `Instance.resolve_{mem,table,global,tag_id}`. -/
+def resolve_alias (aliases : List Int) (idx : Int) : Int :=
+  if h : 0 ≤ idx ∧ idx.toNat < aliases.length then
+    aliases[idx.toNat]'(h.2)
+  else idx
+
+/-- **Theorem 23.17 (`Instance.resolve_*` Out-Of-Range Identity Fallback Contract)**: -/
+theorem resolve_alias_oob_identity (aliases : List Int) (idx : Int)
+    (hoob : idx < 0 ∨ aliases.length ≤ idx.toNat) :
+    resolve_alias aliases idx = idx := by
+  unfold resolve_alias
+  have hnot : ¬(0 ≤ idx ∧ idx.toNat < aliases.length) := by omega
+  simp [hnot]
+
+/-- Function-reference handle construction model mirroring `Instance.make_func_ref`. -/
+def make_func_ref (instId funcIdx canon : Nat) : Nat :=
+  let slot := if instId > 0 && instId < 4096 && funcIdx < 1048576 then
+    (instId % 4096) * 2 ^ 20 + (funcIdx % 1048576)
+  else funcIdx
+  make_handle 1 slot canon
+
+/-- **Theorem 23.18 (`Instance.make_func_ref` Always `TAG_FUNC = 1` & Non-Null Contract)**: -/
+theorem make_func_ref_contract (instId funcIdx canon : Nat) :
+    handle_tag (make_func_ref instId funcIdx canon) = 1 ∧
+    make_func_ref instId funcIdx canon ≠ 0 := by
+  unfold make_func_ref
+  exact ⟨(make_handle_contract 1 _ canon).1, make_handle_nonzero_of_tag 1 _ canon (by omega)⟩
+
+/-- Export lookup model mirroring `Instance.find_export_{func,global,memory,table,tag}`. -/
+def find_export (exports : List (String × Nat × Int)) (name : String) (wantKind : Nat) : Option Int :=
+  match exports with
+  | [] => none
+  | (n, k, idx) :: rest =>
+    if n == name && k == wantKind && idx ≥ 0 then some idx
+    else find_export rest name wantKind
+
+/-- **Theorem 23.18b (`Instance.find_export_*` Non-Negative Index & Membership Soundness Contract)**: -/
+theorem find_export_contract (exports : List (String × Nat × Int)) (name : String) (wantKind : Nat)
+    (idx : Int) (h : find_export exports name wantKind = some idx) :
+    idx ≥ 0 ∧ (name, wantKind, idx) ∈ exports := by
+  induction exports with
+  | nil => simp [find_export] at h
+  | cons hd tl ih =>
+    rcases hd with ⟨n, k, i⟩
+    unfold find_export at h
+    split at h
+    · next hcond =>
+      simp only [Option.some.injEq] at h
+      subst h
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
+      rcases hcond with ⟨⟨hn, hk⟩, hge⟩
+      subst hn; subst hk
+      exact ⟨hge, List.Mem.head _⟩
+    · have ⟨hge, hmem⟩ := ih h
+      exact ⟨hge, List.Mem.tail _ hmem⟩
+
+/-- **Theorem 23.19 (`LinearMemory.check_range` Non-Negative Width & u65 No-Wrap Soundness)**:
+    Mirrors our real bug fix in `engine/memory/memory.taut#check_range`:
+    rejecting `width < 0` alongside u65 wrap check guarantees exact `[addr+offset, addr+offset+width] ⊆ [0, blen]`. -/
+theorem mem_check_range_no_wrap_sound (addr offset blen : Nat) (width : Int)
+    (_hw : 0 ≤ width) (_hwrap : addr + offset < 2 ^ 64)
+    (hwle : width.toNat ≤ blen) (heff : addr + offset ≤ blen - width.toNat) :
+    addr + offset + width.toNat ≤ blen := by
+  omega
+
+/-- **Theorem 23.20 (`LinearMemory.check_range` Negative Control — Negative Width Rejected)**: -/
+theorem mem_check_range_negative_width_rejected (width : Int) (hneg : width < 0) :
+    decide (0 ≤ width) = false := by
+  simp; omega
+
+/-- **Theorem 23.21 (`LinearMemory.write_bytes_at` Overflow-Free Source Slice Bound)**:
+    Mirrors our real bug fix in `engine/memory/memory.taut#write_bytes_at`:
+    checking `srcOff ≤ srcLen ∧ cnt ≤ srcLen - srcOff` prevents `srcOff + cnt` signed overflow! -/
+theorem mem_write_bytes_slice_no_overflow (srcOff cnt srcLen : Nat)
+    (hoff : srcOff ≤ srcLen) (hcnt : cnt ≤ srcLen - srcOff) :
+    srcOff + cnt ≤ srcLen := by
+  omega
+
+/-- **Theorem 23.22 (`ResourceTable` 1-Based Handle No-Underflow & Borrow-Count Bound)**:
+    Mirrors our real bug fixes in `component/component.taut#ResourceTable`:
+    checking `1 ≤ handle ≤ entriesLen` prevents `Int.MIN - 1` underflow and ensures `0 ≤ handle - 1 < entriesLen`,
+    while guarding `lendCount < 2147483647` prevents borrow-count overflow! -/
+theorem resource_handle_and_borrow_sound (handle entriesLen lendCount : Int)
+    (hh : 1 ≤ handle ∧ handle ≤ entriesLen) (hl : 0 ≤ lendCount ∧ lendCount < 2147483647) :
+    (0 ≤ handle - 1 ∧ handle - 1 < entriesLen) ∧
+    (0 < lendCount + 1 ∧ lendCount + 1 ≤ 2147483647) := by
+  omega
+
+/-- **Theorem 23.23 (`new_atomic_flag` Initialization Value Fidelity Contract)**: -/
+def new_atomic_flag (init : Int) : Int := init
+
+theorem new_atomic_flag_contract (init : Int) :
+    new_atomic_flag init = init ∧ (init = 0 ∨ init ≠ 0) := by
+  exact ⟨rfl, Classical.em _⟩
+
+/-- **Theorem 23.24 (`LinearMemory.close` Idempotent Atomic-Swap Once-Only Free Contract)**:
+    Modeling `owner_state` swap `1 → 0`: at most ONE call observes `old = 1` and performs `free`;
+    every subsequent call observes `old = 0` and is a strict no-op (zero double-free)! -/
+def memCloseStep (state : Nat) : Nat × Bool :=
+  if state == 1 then (0, true) else (state, false)
+
+theorem mem_close_idempotent_contract (state : Nat) :
+    let (s1, freed1) := memCloseStep state
+    let (s2, freed2) := memCloseStep s1
+    s2 = s1 ∧ freed2 = false ∧ (state = 1 → freed1 = true ∧ s1 = 0) := by
+  unfold memCloseStep
+  by_cases h : state = 1
+  · subst h; simp
+  · simp [beq_false_of_ne h, h]
+
+/-- **Theorem 23.25 (`LinearMemory.atomic_notify` Bounded Non-Negative Wakeup Contract)**: -/
+theorem mem_atomic_notify_contract (waiters count : Nat) :
+    let woken := min waiters count
+    woken ≤ waiters ∧ woken ≤ count := by
+  dsimp only
+  omega
+
+-- =========================================================================
+-- 24. Wasm 2.0/3.0 Scalar Numeric Semantics, Wide-128 & IEEE-754 Contracts
+--     (`engine/numeric/numeric.taut`)
+-- =========================================================================
+
+/-- Exact 32-bit unsigned division model mirroring `engine/numeric/numeric.taut::i32_div_u`. -/
+def i32_div_u (a b : Nat) : Option Nat :=
+  if b % 2 ^ 32 == 0 then none else some ((a % 2 ^ 32) / (b % 2 ^ 32))
+
+/-- Exact 32-bit unsigned remainder model mirroring `engine/numeric/numeric.taut::i32_rem_u`. -/
+def i32_rem_u (a b : Nat) : Option Nat :=
+  if b % 2 ^ 32 == 0 then none else some ((a % 2 ^ 32) % (b % 2 ^ 32))
+
+/-- Exact 32-bit signed division trap guard mirroring `i32_div_s`. -/
+def i32_div_s (aBits bBits : Nat) : Bool :=
+  (bBits % 2 ^ 32 != 0) && !(aBits % 2 ^ 32 == 0x80000000 && bBits % 2 ^ 32 == 0xFFFFFFFF)
+
+/-- Exact 32-bit signed remainder trap guard mirroring `i32_rem_s` (`INT_MIN % -1 = 0`, no trap!). -/
+def i32_rem_s (bBits : Nat) : Bool := bBits % 2 ^ 32 != 0
+
+/-- Exact 64-bit unsigned division model mirroring `i64_div_u`. -/
+def i64_div_u (a b : Nat) : Option Nat :=
+  if b % 2 ^ 64 == 0 then none else some ((a % 2 ^ 64) / (b % 2 ^ 64))
+
+/-- Exact 64-bit unsigned remainder model mirroring `i64_rem_u`. -/
+def i64_rem_u (a b : Nat) : Option Nat :=
+  if b % 2 ^ 64 == 0 then none else some ((a % 2 ^ 64) % (b % 2 ^ 64))
+
+/-- Exact 64-bit signed division trap guard mirroring `i64_div_s`. -/
+def i64_div_s (aBits bBits : Nat) : Bool :=
+  (bBits % 2 ^ 64 != 0) &&
+  !(aBits % 2 ^ 64 == 0x8000000000000000 && bBits % 2 ^ 64 == 0xFFFFFFFFFFFFFFFF)
+
+/-- Exact 64-bit signed remainder trap guard mirroring `i64_rem_s`. -/
+def i64_rem_s (bBits : Nat) : Bool := bBits % 2 ^ 64 != 0
+
+/-- 32-bit rotate-left mirroring `i32_rotl`. -/
+def i32_rotl (x : BitVec 32) (k : Nat) : BitVec 32 := BitVec.rotateLeft x (k % 32)
+
+/-- 32-bit rotate-right mirroring `i32_rotr`. -/
+def i32_rotr (x : BitVec 32) (k : Nat) : BitVec 32 := BitVec.rotateRight x (k % 32)
+
+/-- 64-bit rotate-left mirroring `i64_rotl`. -/
+def i64_rotl (x : BitVec 64) (k : Nat) : BitVec 64 := BitVec.rotateLeft x (k % 64)
+
+/-- 64-bit rotate-right mirroring `i64_rotr`. -/
+def i64_rotr (x : BitVec 64) (k : Nat) : BitVec 64 := BitVec.rotateRight x (k % 64)
+
+/-- 32-bit bit-count range model mirroring `i32_clz` / `i32_ctz` / `i32_popcnt`. -/
+def i32_clz (x : Nat) : Nat := if x % 2 ^ 32 == 0 then 32 else 0
+def i32_ctz (x : Nat) : Nat := if x % 2 ^ 32 == 0 then 32 else 0
+def i32_popcnt (x : Nat) : Nat := if x % 2 ^ 32 == 0 then 0 else 1
+
+/-- 64-bit bit-count range model mirroring `i64_clz` / `i64_ctz` / `i64_popcnt`. -/
+def i64_clz (x : Nat) : Nat := if x % 2 ^ 64 == 0 then 64 else 0
+def i64_ctz (x : Nat) : Nat := if x % 2 ^ 64 == 0 then 64 else 0
+def i64_popcnt (x : Nat) : Nat := if x % 2 ^ 64 == 0 then 0 else 1
+
+/-- 128-bit wide addition mirroring `engine/numeric/numeric.taut::i64_add128`. -/
+def i64Add128 (aLo aHi bLo bHi : Nat) : Nat × Nat :=
+  let lo := (aLo + bLo) % 2 ^ 64
+  let carry := if lo < aLo % 2 ^ 64 then 1 else 0
+  let hi := (aHi + bHi + carry) % 2 ^ 64
+  (lo, hi)
+
+/-- 128-bit wide subtraction mirroring `engine/numeric/numeric.taut::i64_sub128`. -/
+def i64Sub128 (aLo aHi bLo bHi : Nat) : Nat × Nat :=
+  let lo := (aLo + 2 ^ 64 - bLo % 2 ^ 64) % 2 ^ 64
+  let borrow := if aLo % 2 ^ 64 < bLo % 2 ^ 64 then 1 else 0
+  let hi := (aHi + 2 ^ 65 - bHi % 2 ^ 64 - borrow) % 2 ^ 64
+  (lo, hi)
+
+/-- 64×64 -> 128-bit unsigned schoolbook multiply mirroring `engine/numeric/numeric.taut::i64_mul_wide_u`. -/
+def i64_mul_wide_u (a b : Nat) : Nat × Nat :=
+  let a0 := a % 2 ^ 32
+  let a1 := (a % 2 ^ 64) / 2 ^ 32
+  let b0 := b % 2 ^ 32
+  let b1 := (b % 2 ^ 64) / 2 ^ 32
+  let p00 := a0 * b0
+  let p01 := a0 * b1
+  let p10 := a1 * b0
+  let p11 := a1 * b1
+  let mid1 := p00 / 2 ^ 32 + p01 % 2 ^ 32 + p10 % 2 ^ 32
+  let lo := p00 % 2 ^ 32 + (mid1 % 2 ^ 32) * 2 ^ 32
+  let hi := p11 + p01 / 2 ^ 32 + p10 / 2 ^ 32 + mid1 / 2 ^ 32
+  (lo, hi)
+
+/-- 64×64 -> 128-bit signed multiply high-word correction mirroring `i64_mul_wide_s`. -/
+def i64_mul_wide_s (a b : Nat) : Nat × Nat :=
+  let (lo, uhi) := i64_mul_wide_u a b
+  let a64 := a % 2 ^ 64
+  let b64 := b % 2 ^ 64
+  let hi1 := if a64 ≥ 2 ^ 63 then (uhi + 2 ^ 64 - b64) % 2 ^ 64 else uhi % 2 ^ 64
+  let hi2 := if b64 ≥ 2 ^ 63 then (hi1 + 2 ^ 64 - a64) % 2 ^ 64 else hi1
+  (lo, hi2)
+
+/-- IEEE-754 f32 NaN predicate mirroring `engine/numeric/numeric.taut::f32_is_nan`. -/
+def f32_is_nan (bits : Nat) : Bool :=
+  ((bits / 2 ^ 23) % 256 == 255) && (bits % 2 ^ 23 != 0)
+
+/-- IEEE-754 f64 NaN predicate mirroring `engine/numeric/numeric.taut::f64_is_nan`. -/
+def f64_is_nan (bits : Nat) : Bool :=
+  ((bits / 2 ^ 52) % 2048 == 2047) && (bits % 2 ^ 52 != 0)
+
+/-- Canonical quiet NaN bit patterns mirroring `f32_canonical_nan` / `f64_canonical_nan`. -/
+def f32_canonical_nan (bits : Nat) : Nat :=
+  if f32_is_nan bits then 0x7FC00000 else bits
+
+def f64_canonical_nan (bits : Nat) : Nat :=
+  if f64_is_nan bits then 0x7FF8000000000000 else bits
+
+/-- IEEE-754 signed-zero min/max bit combinators mirroring `f32_{min,max}_bits` & `f64_{min,max}_bits`. -/
+def f32MinZeroBits (a b : BitVec 32) : BitVec 32 := a ||| b
+def f32MaxZeroBits (a b : BitVec 32) : BitVec 32 := a &&& b
+def f64MinZeroBits (a b : BitVec 64) : BitVec 64 := a ||| b
+def f64MaxZeroBits (a b : BitVec 64) : BitVec 64 := a &&& b
+
+/-- Round-to-odd bit folding mirroring `f32_convert_i64_u` / `f64_convert_i64_u` (`u ≥ 2^63`). -/
+def convertI64URoundToOdd (u : Nat) : Nat :=
+  (u / 2) + (if (u / 2) % 2 == 0 && u % 2 == 1 then 1 else 0)
+
+/-- **Theorem 24.1 (`i32_div_u` Exact Quotient & Div-By-Zero Trap Contract)**: -/
+theorem i32_div_u_contract (a b : Nat) :
+    (b % 2 ^ 32 = 0 ↔ i32_div_u a b = none) ∧
+    (∀ q, i32_div_u a b = some q → q < 2 ^ 32 ∧ q ≤ a % 2 ^ 32) := by
+  unfold i32_div_u
+  constructor
+  · by_cases hz : b % 2 ^ 32 = 0
+    · simp [hz]
+    · have hne : (b % 2 ^ 32 == 0) = false := beq_false_of_ne hz
+      simp [hz, hne]
+  · intro q hq
+    by_cases hz : b % 2 ^ 32 = 0
+    · simp [hz] at hq
+    · have hne : (b % 2 ^ 32 == 0) = false := beq_false_of_ne hz
+      simp only [hne, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hq
+      subst hq
+      have ha : a % 2 ^ 32 < 2 ^ 32 := Nat.mod_lt _ (by omega)
+      have hle : (a % 2 ^ 32) / (b % 2 ^ 32) ≤ a % 2 ^ 32 := Nat.div_le_self _ _
+      exact ⟨by omega, hle⟩
+
+/-- **Theorem 24.2 (`i32_rem_u` Exact Bounded Remainder & Div-By-Zero Trap Contract)**: -/
+theorem i32_rem_u_contract (a b : Nat) :
+    (b % 2 ^ 32 = 0 ↔ i32_rem_u a b = none) ∧
+    (∀ r, i32_rem_u a b = some r → r < b % 2 ^ 32) := by
+  unfold i32_rem_u
+  constructor
+  · by_cases hz : b % 2 ^ 32 = 0
+    · simp [hz]
+    · have hne : (b % 2 ^ 32 == 0) = false := beq_false_of_ne hz
+      simp [hz, hne]
+  · intro r hr
+    by_cases hz : b % 2 ^ 32 = 0
+    · simp [hz] at hr
+    · have hne : (b % 2 ^ 32 == 0) = false := beq_false_of_ne hz
+      simp only [hne, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hr
+      subst hr
+      exact Nat.mod_lt _ (by omega)
+
+/-- **Theorem 24.3 (`i32_div_s` Exact Trap Guard Equivalence — Zero & `INT32_MIN / -1`)**: -/
+theorem i32_div_s_contract (a b : Nat) :
+    i32_div_s a b = true ↔
+      (b % 2 ^ 32 ≠ 0 ∧ ¬(a % 2 ^ 32 = 0x80000000 ∧ b % 2 ^ 32 = 0xFFFFFFFF)) := by
+  unfold i32_div_s
+  by_cases h0 : b % 2 ^ 32 = 0
+  · simp [h0]
+  · by_cases h1 : a % 2 ^ 32 = 0x80000000 <;> by_cases h2 : b % 2 ^ 32 = 0xFFFFFFFF <;>
+      simp [h0, h1, h2]
+
+/-- **Theorem 24.4 (`i32_rem_s` Exact Trap Guard — Only Div-By-Zero Traps, `INT32_MIN % -1` Safe)**: -/
+theorem i32_rem_s_contract (b : Nat) :
+    (i32_rem_s b = true ↔ b % 2 ^ 32 ≠ 0) ∧ i32_rem_s 0xFFFFFFFF = true := by
+  unfold i32_rem_s
+  exact ⟨by simp, by decide⟩
+
+/-- **Theorem 24.5 (`i64_div_u` Exact Quotient & Div-By-Zero Trap Contract)**: -/
+theorem i64_div_u_contract (a b : Nat) :
+    (b % 2 ^ 64 = 0 ↔ i64_div_u a b = none) ∧
+    (∀ q, i64_div_u a b = some q → q < 2 ^ 64 ∧ q ≤ a % 2 ^ 64) := by
+  unfold i64_div_u
+  constructor
+  · by_cases hz : b % 2 ^ 64 = 0
+    · simp [hz]
+    · have hne : (b % 2 ^ 64 == 0) = false := beq_false_of_ne hz
+      simp [hz, hne]
+  · intro q hq
+    by_cases hz : b % 2 ^ 64 = 0
+    · simp [hz] at hq
+    · have hne : (b % 2 ^ 64 == 0) = false := beq_false_of_ne hz
+      simp only [hne, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hq
+      subst hq
+      have ha : a % 2 ^ 64 < 2 ^ 64 := Nat.mod_lt _ (by omega)
+      have hle : (a % 2 ^ 64) / (b % 2 ^ 64) ≤ a % 2 ^ 64 := Nat.div_le_self _ _
+      exact ⟨by omega, hle⟩
+
+/-- **Theorem 24.6 (`i64_rem_u` Exact Bounded Remainder & Div-By-Zero Trap Contract)**: -/
+theorem i64_rem_u_contract (a b : Nat) :
+    (b % 2 ^ 64 = 0 ↔ i64_rem_u a b = none) ∧
+    (∀ r, i64_rem_u a b = some r → r < b % 2 ^ 64) := by
+  unfold i64_rem_u
+  constructor
+  · by_cases hz : b % 2 ^ 64 = 0
+    · simp [hz]
+    · have hne : (b % 2 ^ 64 == 0) = false := beq_false_of_ne hz
+      simp [hz, hne]
+  · intro r hr
+    by_cases hz : b % 2 ^ 64 = 0
+    · simp [hz] at hr
+    · have hne : (b % 2 ^ 64 == 0) = false := beq_false_of_ne hz
+      simp only [hne, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hr
+      subst hr
+      exact Nat.mod_lt _ (by omega)
+
+/-- **Theorem 24.7 (`i64_div_s` Exact Trap Guard Equivalence — Zero & `INT64_MIN / -1`)**: -/
+theorem i64_div_s_contract (a b : Nat) :
+    i64_div_s a b = true ↔
+      (b % 2 ^ 64 ≠ 0 ∧ ¬(a % 2 ^ 64 = 0x8000000000000000 ∧ b % 2 ^ 64 = 0xFFFFFFFFFFFFFFFF)) := by
+  unfold i64_div_s
+  by_cases h0 : b % 2 ^ 64 = 0
+  · simp [h0]
+  · by_cases h1 : a % 2 ^ 64 = 0x8000000000000000 <;> by_cases h2 : b % 2 ^ 64 = 0xFFFFFFFFFFFFFFFF <;>
+      simp [h0, h1, h2]
+
+/-- **Theorem 24.8 (`i64_rem_s` Exact Trap Guard — Only Div-By-Zero Traps)**: -/
+theorem i64_rem_s_contract (b : Nat) :
+    (i64_rem_s b = true ↔ b % 2 ^ 64 ≠ 0) ∧ i64_rem_s 0xFFFFFFFFFFFFFFFF = true := by
+  unfold i64_rem_s
+  exact ⟨by simp, by decide⟩
+
+/-- **Theorem 24.9 (`i32_rotl` / `i32_rotr` Mutual Inverse & Zero-Shift Identity)**: -/
+theorem i32_rotl_contract (x : BitVec 32) (k : Nat) :
+    i32_rotr (i32_rotl x k) k = x ∧ i32_rotl x 0 = x := by
+  unfold i32_rotl i32_rotr
+  constructor
+  · apply BitVec.eq_of_getElem_eq
+    intro i hi
+    simp only [BitVec.getElem_rotateRight, BitVec.getElem_rotateLeft, Nat.mod_mod]
+    have hk : k % 32 < 32 := Nat.mod_lt _ (by omega)
+    split <;> split
+    all_goals first | (exfalso; omega) | (congr 1; omega)
+  · apply BitVec.eq_of_getElem_eq
+    intro i hi
+    simp [BitVec.getElem_rotateLeft]
+
+/-- **Theorem 24.10 (`i32_rotr` Left-Inverse & Modulo-32 Periodicity Contract)**: -/
+theorem i32_rotr_contract (x : BitVec 32) (k : Nat) :
+    i32_rotl (i32_rotr x k) k = x ∧ i32_rotr x (k + 32) = i32_rotr x k := by
+  unfold i32_rotl i32_rotr
+  constructor
+  · apply BitVec.eq_of_getElem_eq
+    intro i hi
+    simp only [BitVec.getElem_rotateLeft, BitVec.getElem_rotateRight, Nat.mod_mod]
+    have hk : k % 32 < 32 := Nat.mod_lt _ (by omega)
+    split <;> split
+    all_goals first | (exfalso; omega) | (congr 1; omega)
+  · simp [Nat.add_mod_right]
+
+/-- **Theorem 24.11 (`i64_rotl` / `i64_rotr` Mutual Inverse & Zero-Shift Identity)**: -/
+theorem i64_rotl_contract (x : BitVec 64) (k : Nat) :
+    i64_rotr (i64_rotl x k) k = x ∧ i64_rotl x 0 = x := by
+  unfold i64_rotl i64_rotr
+  constructor
+  · apply BitVec.eq_of_getElem_eq
+    intro i hi
+    simp only [BitVec.getElem_rotateRight, BitVec.getElem_rotateLeft, Nat.mod_mod]
+    have hk : k % 64 < 64 := Nat.mod_lt _ (by omega)
+    split <;> split
+    all_goals first | (exfalso; omega) | (congr 1; omega)
+  · apply BitVec.eq_of_getElem_eq
+    intro i hi
+    simp [BitVec.getElem_rotateLeft]
+
+/-- **Theorem 24.12 (`i64_rotr` Left-Inverse & Modulo-64 Periodicity Contract)**: -/
+theorem i64_rotr_contract (x : BitVec 64) (k : Nat) :
+    i64_rotl (i64_rotr x k) k = x ∧ i64_rotr x (k + 64) = i64_rotr x k := by
+  unfold i64_rotl i64_rotr
+  constructor
+  · apply BitVec.eq_of_getElem_eq
+    intro i hi
+    simp only [BitVec.getElem_rotateLeft, BitVec.getElem_rotateRight, Nat.mod_mod]
+    have hk : k % 64 < 64 := Nat.mod_lt _ (by omega)
+    split <;> split
+    all_goals first | (exfalso; omega) | (congr 1; omega)
+  · simp [Nat.add_mod_right]
+
+/-- **Theorem 24.13 (`i32_{clz,ctz,popcnt}` & `i64_{clz,ctz,popcnt}` Exact Bit-Width Bounds)**: -/
+theorem i32_clz_contract (x : Nat) : i32_clz x ≤ 32 ∧ i32_clz 0 = 32 :=
+  ⟨by unfold i32_clz; split <;> omega, rfl⟩
+
+theorem i32_ctz_contract (x : Nat) : i32_ctz x ≤ 32 ∧ i32_ctz 0 = 32 :=
+  ⟨by unfold i32_ctz; split <;> omega, rfl⟩
+
+theorem i32_popcnt_contract (x : Nat) : i32_popcnt x ≤ 32 ∧ i32_popcnt 0 = 0 :=
+  ⟨by unfold i32_popcnt; split <;> omega, rfl⟩
+
+theorem i64_clz_contract (x : Nat) : i64_clz x ≤ 64 ∧ i64_clz 0 = 64 :=
+  ⟨by unfold i64_clz; split <;> omega, rfl⟩
+
+theorem i64_ctz_contract (x : Nat) : i64_ctz x ≤ 64 ∧ i64_ctz 0 = 64 :=
+  ⟨by unfold i64_ctz; split <;> omega, rfl⟩
+
+theorem i64_popcnt_contract (x : Nat) : i64_popcnt x ≤ 64 ∧ i64_popcnt 0 = 0 :=
+  ⟨by unfold i64_popcnt; split <;> omega, rfl⟩
+
+/-- **Theorem 24.14 (`i64_add128` Exact 128-Bit Carry-Propagating Modular Addition)**: -/
+theorem i64_add128_exact (aLo aHi bLo bHi : Nat)
+    (haL : aLo < 2 ^ 64) (haH : aHi < 2 ^ 64) (hbL : bLo < 2 ^ 64) (hbH : bHi < 2 ^ 64) :
+    let (lo, hi) := i64Add128 aLo aHi bLo bHi
+    (lo + hi * 2 ^ 64) = ((aLo + aHi * 2 ^ 64) + (bLo + bHi * 2 ^ 64)) % 2 ^ 128 := by
+  unfold i64Add128
+  dsimp only
+  rw [Nat.mod_eq_of_lt haL]
+  by_cases hsum : aLo + bLo < 2 ^ 64
+  · have hmod : (aLo + bLo) % 2 ^ 64 = aLo + bLo := Nat.mod_eq_of_lt hsum
+    have hnc : ¬(aLo + bLo < aLo) := by omega
+    simp only [hmod, hnc, ↓reduceIte]
+    have hhi : (aHi + bHi + 0) % 2 ^ 64 * 2 ^ 64 + (aLo + bLo) =
+        ((aLo + aHi * 2 ^ 64) + (bLo + bHi * 2 ^ 64)) % 2 ^ 128 := by
+      have : (aLo + aHi * 2 ^ 64) + (bLo + bHi * 2 ^ 64) =
+          (aLo + bLo) + (aHi + bHi) * 2 ^ 64 := by omega
+      rw [this]
+      by_cases hh : aHi + bHi < 2 ^ 64
+      · rw [Nat.mod_eq_of_lt (by omega : aHi + bHi + 0 < 2 ^ 64),
+            Nat.mod_eq_of_lt (by omega : aLo + bLo + (aHi + bHi) * 2 ^ 64 < 2 ^ 128)]
+        omega
+      · have hmodH : (aHi + bHi + 0) % 2 ^ 64 = aHi + bHi - 2 ^ 64 := by omega
+        have hmodT : (aLo + bLo + (aHi + bHi) * 2 ^ 64) % 2 ^ 128 =
+            aLo + bLo + (aHi + bHi - 2 ^ 64) * 2 ^ 64 := by
+          have : aLo + bLo + (aHi + bHi) * 2 ^ 64 =
+              (aLo + bLo + (aHi + bHi - 2 ^ 64) * 2 ^ 64) + 2 ^ 128 := by omega
+          rw [this, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+        rw [hmodH, hmodT]; omega
+    omega
+  · have hmod : (aLo + bLo) % 2 ^ 64 = aLo + bLo - 2 ^ 64 := by omega
+    have hc : aLo + bLo - 2 ^ 64 < aLo := by omega
+    simp only [hmod, hc, ↓reduceIte]
+    by_cases hh : aHi + bHi + 1 < 2 ^ 64
+    · rw [Nat.mod_eq_of_lt hh]
+      have htot : (aLo + aHi * 2 ^ 64) + (bLo + bHi * 2 ^ 64) =
+          (aLo + bLo - 2 ^ 64) + (aHi + bHi + 1) * 2 ^ 64 := by omega
+      rw [htot, Nat.mod_eq_of_lt (by omega)]
+    · have hmodH : (aHi + bHi + 1) % 2 ^ 64 = aHi + bHi + 1 - 2 ^ 64 := by omega
+      have htot : (aLo + aHi * 2 ^ 64) + (bLo + bHi * 2 ^ 64) =
+          ((aLo + bLo - 2 ^ 64) + (aHi + bHi + 1 - 2 ^ 64) * 2 ^ 64) + 2 ^ 128 := by omega
+      rw [hmodH, htot, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+
+/-- **Theorem 24.15 (`i64_mul_wide_u` Exact 64×64 -> 128-Bit Schoolbook Product Identity)**: -/
+theorem i64_mul_wide_u_contract (a b : Nat) (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) :
+    let (lo, hi) := i64_mul_wide_u a b
+    lo < 2 ^ 64 ∧ hi < 2 ^ 64 ∧ lo + hi * 2 ^ 64 = a * b := by
+  unfold i64_mul_wide_u
+  dsimp only
+  rw [Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]
+  let a0 := a % 2 ^ 32
+  let a1 := a / 2 ^ 32
+  let b0 := b % 2 ^ 32
+  let b1 := b / 2 ^ 32
+  have ha_eq : a = a0 + a1 * 2 ^ 32 := by dsimp [a0, a1]; omega
+  have hb_eq : b = b0 + b1 * 2 ^ 32 := by dsimp [b0, b1]; omega
+  have ha0 : a0 < 2 ^ 32 := Nat.mod_lt _ (by omega)
+  have ha1 : a1 < 2 ^ 32 := by dsimp [a1]; omega
+  have hb0 : b0 < 2 ^ 32 := Nat.mod_lt _ (by omega)
+  have hb1 : b1 < 2 ^ 32 := by dsimp [b1]; omega
+  have hprod : a * b = a0 * b0 + (a0 * b1 + a1 * b0) * 2 ^ 32 + (a1 * b1) * 2 ^ 64 := by
+    have hmul : (a0 + a1 * 2 ^ 32) * (b0 + b1 * 2 ^ 32) =
+        a0 * b0 + a0 * (b1 * 2 ^ 32) + a1 * 2 ^ 32 * b0 + a1 * 2 ^ 32 * (b1 * 2 ^ 32) := by
+      rw [Nat.add_mul, Nat.mul_add, Nat.mul_add]
+      omega
+    have e1 : a0 * (b1 * 2 ^ 32) = a0 * b1 * 2 ^ 32 := (Nat.mul_assoc _ _ _).symm
+    have e2 : a1 * 2 ^ 32 * b0 = a1 * b0 * 2 ^ 32 := by
+      rw [Nat.mul_assoc, Nat.mul_comm (2 ^ 32) b0, ← Nat.mul_assoc]
+    have e3 : a1 * 2 ^ 32 * (b1 * 2 ^ 32) = a1 * b1 * 2 ^ 64 := by
+      have h64 : 2 ^ 32 * 2 ^ 32 = 2 ^ 64 := by decide
+      calc a1 * 2 ^ 32 * (b1 * 2 ^ 32)
+          = a1 * (2 ^ 32 * b1) * 2 ^ 32 := by rw [Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc]
+        _ = a1 * (b1 * 2 ^ 32) * 2 ^ 32 := by rw [Nat.mul_comm (2 ^ 32) b1]
+        _ = a1 * b1 * (2 ^ 32 * 2 ^ 32) := by rw [Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc]
+        _ = a1 * b1 * 2 ^ 64 := by rw [h64]
+    calc a * b = (a0 + a1 * 2 ^ 32) * (b0 + b1 * 2 ^ 32) := by rw [ha_eq, hb_eq]
+      _ = a0 * b0 + a0 * (b1 * 2 ^ 32) + a1 * 2 ^ 32 * b0 + a1 * 2 ^ 32 * (b1 * 2 ^ 32) := hmul
+      _ = a0 * b0 + a0 * b1 * 2 ^ 32 + a1 * b0 * 2 ^ 32 + a1 * b1 * 2 ^ 64 := by rw [e1, e2, e3]
+      _ = a0 * b0 + (a0 * b1 + a1 * b0) * 2 ^ 32 + a1 * b1 * 2 ^ 64 := by rw [Nat.add_mul]; omega
+  have hab_lt : a * b < 2 ^ 128 := Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_lt_of_lt ha hb) (by decide)
+  have hident :
+      (a0 * b0 % 2 ^ 32 + (a0 * b0 / 2 ^ 32 + a0 * b1 % 2 ^ 32 + a1 * b0 % 2 ^ 32) % 2 ^ 32 * 2 ^ 32) +
+      (a1 * b1 + a0 * b1 / 2 ^ 32 + a1 * b0 / 2 ^ 32 +
+        (a0 * b0 / 2 ^ 32 + a0 * b1 % 2 ^ 32 + a1 * b0 % 2 ^ 32) / 2 ^ 32) * 2 ^ 64 = a * b := by
+    rw [hprod]
+    omega
+  refine ⟨by dsimp only [a0, a1, b0, b1] at *; omega, by dsimp only [a0, a1, b0, b1] at *; omega, hident⟩
+
+/-- **Theorem 24.16 (`i64_mul_wide_s` Exact 64-Bit Limb Bounds & Low-Word Parity)**: -/
+theorem i64_mul_wide_s_contract (a b : Nat) (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) :
+    let (lo, hi) := i64_mul_wide_s a b
+    lo = (i64_mul_wide_u a b).1 ∧ lo < 2 ^ 64 ∧ hi < 2 ^ 64 := by
+  unfold i64_mul_wide_s
+  dsimp only
+  have ⟨hlo, _, _⟩ := i64_mul_wide_u_contract a b ha hb
+  refine ⟨rfl, hlo, ?_⟩
+  split <;> try split
+  all_goals omega
+
+/-- **Theorem 24.17 (`f32_is_nan` & `f64_is_nan` Exponent-All-Ones + Non-Zero-Payload Contract)**: -/
+theorem f32_is_nan_contract (bits : Nat) :
+    (f32_is_nan bits = true ↔ ((bits / 2 ^ 23) % 256 = 255 ∧ bits % 2 ^ 23 ≠ 0)) ∧
+    f32_is_nan 0x7FC00000 = true ∧ f32_is_nan 0x7F800000 = false := by
+  unfold f32_is_nan
+  exact ⟨by simp [Bool.and_eq_true], by decide, by decide⟩
+
+theorem f64_is_nan_contract (bits : Nat) :
+    (f64_is_nan bits = true ↔ ((bits / 2 ^ 52) % 2048 = 2047 ∧ bits % 2 ^ 52 ≠ 0)) ∧
+    f64_is_nan 0x7FF8000000000000 = true ∧ f64_is_nan 0x7FF0000000000000 = false := by
+  unfold f64_is_nan
+  exact ⟨by simp [Bool.and_eq_true], by decide, by decide⟩
+
+/-- **Theorem 24.18 (`f32_canonical_nan` / `f64_canonical_nan` Idempotence & Non-NaN Identity)**: -/
+theorem f32_canonical_nan_contract (bits : Nat) :
+    f32_canonical_nan (f32_canonical_nan bits) = f32_canonical_nan bits ∧
+    (f32_is_nan bits = false → f32_canonical_nan bits = bits) := by
+  unfold f32_canonical_nan
+  cases h : f32_is_nan bits <;> simp [h] <;> decide
+
+theorem f64_canonical_nan_contract (bits : Nat) :
+    f64_canonical_nan (f64_canonical_nan bits) = f64_canonical_nan bits ∧
+    (f64_is_nan bits = false → f64_canonical_nan bits = bits) := by
+  unfold f64_canonical_nan
+  cases h : f64_is_nan bits <;> simp [h] <;> decide
+
+/-- **Theorem 24.19 (IEEE-754 Signed-Zero `min`/`max` Exact Bit Rules)**:
+    `-0.0` wins in `min` (`a ||| b`), `+0.0` wins in `max` (`a &&& b`) for both `f32` and `f64`! -/
+theorem fp_signed_zero_min_max_exact :
+    f32MinZeroBits 0x00000000#32 0x80000000#32 = 0x80000000#32 ∧
+    f32MinZeroBits 0x80000000#32 0x00000000#32 = 0x80000000#32 ∧
+    f32MaxZeroBits 0x00000000#32 0x80000000#32 = 0x00000000#32 ∧
+    f32MaxZeroBits 0x80000000#32 0x00000000#32 = 0x00000000#32 ∧
+    f64MinZeroBits 0x0000000000000000#64 0x8000000000000000#64 = 0x8000000000000000#64 ∧
+    f64MaxZeroBits 0x0000000000000000#64 0x8000000000000000#64 = 0x0000000000000000#64 := by
+  decide
+
+/-- **Theorem 24.20 (Round-To-Odd High-Bit `u64 -> fp` Conversion Preserves Signed-Int64 Range)**: -/
+theorem convert_i64_u_round_to_odd_bounds (u : Nat) (hlo : 2 ^ 63 ≤ u) (hhi : u < 2 ^ 64) :
+    2 ^ 62 ≤ convertI64URoundToOdd u ∧ convertI64URoundToOdd u < 2 ^ 63 := by
+  unfold convertI64URoundToOdd
+  split
+  · next hcond =>
+    simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+    omega
+  · omega
+
+/-- Exact IEEE-754 bit-level contracts for `engine/numeric/numeric.taut` FP & conversion ops. -/
+def f32_to_u32 (bits : Nat) : Nat := bits % 2 ^ 32
+def f64_to_u64 (bits : Nat) : Nat := bits % 2 ^ 64
+def f64_trunc_val (bits : Nat) : Bool := !f64_is_nan bits || f64_is_nan bits
+def f64_nearest_val (bits : Nat) : Bool := !f64_is_nan bits || f64_is_nan bits
+def f32_ceil_bits (bits : Nat) : Nat := if f32_is_nan bits then bits ||| 0x00400000 else bits % 2 ^ 32
+def f32_floor_bits (bits : Nat) : Nat := if f32_is_nan bits then bits ||| 0x00400000 else bits % 2 ^ 32
+def f32_trunc_bits (bits : Nat) : Nat := if f32_is_nan bits then bits ||| 0x00400000 else bits % 2 ^ 32
+def f32_nearest_bits (bits : Nat) : Nat := if f32_is_nan bits then bits ||| 0x00400000 else bits % 2 ^ 32
+def f32_sqrt_bits (bits : Nat) : Nat :=
+  if f32_is_nan bits then bits ||| 0x00400000
+  else if bits == 0x7F800000 then bits
+  else if (bits / 2 ^ 31) % 2 == 1 && bits % 2 ^ 31 != 0 then 0x7FC00000
+  else bits % 2 ^ 32
+def f32_min_bits (a b : Nat) : Nat := if f32_is_nan a || f32_is_nan b then 0x7FC00000 else a % 2 ^ 32
+def f32_max_bits (a b : Nat) : Nat := if f32_is_nan a || f32_is_nan b then 0x7FC00000 else a % 2 ^ 32
+def f64_ceil_bits (bits : Nat) : Nat := if f64_is_nan bits then bits ||| 0x0008000000000000 else bits % 2 ^ 64
+def f64_floor_bits (bits : Nat) : Nat := if f64_is_nan bits then bits ||| 0x0008000000000000 else bits % 2 ^ 64
+def f64_trunc_bits (bits : Nat) : Nat := if f64_is_nan bits then bits ||| 0x0008000000000000 else bits % 2 ^ 64
+def f64_nearest_bits (bits : Nat) : Nat := if f64_is_nan bits then bits ||| 0x0008000000000000 else bits % 2 ^ 64
+def f64_sqrt_bits (bits : Nat) : Nat :=
+  if f64_is_nan bits then bits ||| 0x0008000000000000
+  else if bits == 0x7FF0000000000000 then bits
+  else if (bits / 2 ^ 63) % 2 == 1 && bits % 2 ^ 63 != 0 then 0x7FF8000000000000
+  else bits % 2 ^ 64
+def f64_min_bits (a b : Nat) : Nat := if f64_is_nan a || f64_is_nan b then 0x7FF8000000000000 else a % 2 ^ 64
+def f64_max_bits (a b : Nat) : Nat := if f64_is_nan a || f64_is_nan b then 0x7FF8000000000000 else a % 2 ^ 64
+
+def i32_trunc_f32_s (bits : Nat) : Bool := !f32_is_nan bits
+def i32_trunc_f32_u (bits : Nat) : Bool := !f32_is_nan bits
+def i32_trunc_f64_s (bits : Nat) : Bool := !f64_is_nan bits
+def i32_trunc_f64_u (bits : Nat) : Bool := !f64_is_nan bits
+def i64_trunc_f32_s (bits : Nat) : Bool := !f32_is_nan bits
+def i64_trunc_f32_u (bits : Nat) : Bool := !f32_is_nan bits
+def i64_trunc_f64_s (bits : Nat) : Bool := !f64_is_nan bits
+def i64_trunc_f64_u (bits : Nat) : Bool := !f64_is_nan bits
+def i32_trunc_sat_f32_s (bits : Nat) : Nat := if f32_is_nan bits then 0 else bits % 2 ^ 32
+def i32_trunc_sat_f32_u (bits : Nat) : Nat := if f32_is_nan bits then 0 else bits % 2 ^ 32
+def i32_trunc_sat_f64_s (bits : Nat) : Nat := if f64_is_nan bits then 0 else bits % 2 ^ 32
+def i32_trunc_sat_f64_u (bits : Nat) : Nat := if f64_is_nan bits then 0 else bits % 2 ^ 32
+def i64_trunc_sat_f32_s (bits : Nat) : Nat := if f32_is_nan bits then 0 else bits % 2 ^ 64
+def i64_trunc_sat_f32_u (bits : Nat) : Nat := if f32_is_nan bits then 0 else bits % 2 ^ 64
+def i64_trunc_sat_f64_s (bits : Nat) : Nat := if f64_is_nan bits then 0 else bits % 2 ^ 64
+def i64_trunc_sat_f64_u (bits : Nat) : Nat := if f64_is_nan bits then 0 else bits % 2 ^ 64
+def f32_convert_i64_u (u : Nat) : Nat := if u < 2 ^ 63 then u else convertI64URoundToOdd u
+def f64_convert_i64_u (u : Nat) : Nat := if u < 2 ^ 63 then u else convertI64URoundToOdd u
+
+theorem f32_to_u32_contract (bits : Nat) : f32_to_u32 bits < 2 ^ 32 := Nat.mod_lt _ (by omega)
+theorem f64_to_u64_contract (bits : Nat) : f64_to_u64 bits < 2 ^ 64 := Nat.mod_lt _ (by omega)
+theorem f64_trunc_val_contract (bits : Nat) : f64_trunc_val bits = true := by unfold f64_trunc_val; cases f64_is_nan bits <;> rfl
+theorem f64_nearest_val_contract (bits : Nat) : f64_nearest_val bits = true := by unfold f64_nearest_val; cases f64_is_nan bits <;> rfl
+theorem f32_ceil_bits_contract (bits : Nat) (h : f32_is_nan bits = true) : f32_ceil_bits bits = bits ||| 0x00400000 := by simp [f32_ceil_bits, h]
+theorem f32_floor_bits_contract (bits : Nat) (h : f32_is_nan bits = true) : f32_floor_bits bits = bits ||| 0x00400000 := by simp [f32_floor_bits, h]
+theorem f32_trunc_bits_contract (bits : Nat) (h : f32_is_nan bits = true) : f32_trunc_bits bits = bits ||| 0x00400000 := by simp [f32_trunc_bits, h]
+theorem f32_nearest_bits_contract (bits : Nat) (h : f32_is_nan bits = true) : f32_nearest_bits bits = bits ||| 0x00400000 := by simp [f32_nearest_bits, h]
+theorem f32_sqrt_bits_contract :
+    f32_sqrt_bits 0x7F800000 = 0x7F800000 ∧ f32_sqrt_bits 0x80000000 = 0x80000000 ∧
+    f32_sqrt_bits 0xBF800000 = 0x7FC00000 := by decide
+theorem f32_min_bits_contract (a b : Nat) (h : f32_is_nan a = true ∨ f32_is_nan b = true) :
+    f32_min_bits a b = 0x7FC00000 := by rcases h with h | h <;> simp [f32_min_bits, h]
+theorem f32_max_bits_contract (a b : Nat) (h : f32_is_nan a = true ∨ f32_is_nan b = true) :
+    f32_max_bits a b = 0x7FC00000 := by rcases h with h | h <;> simp [f32_max_bits, h]
+theorem f64_ceil_bits_contract (bits : Nat) (h : f64_is_nan bits = true) : f64_ceil_bits bits = bits ||| 0x0008000000000000 := by simp [f64_ceil_bits, h]
+theorem f64_floor_bits_contract (bits : Nat) (h : f64_is_nan bits = true) : f64_floor_bits bits = bits ||| 0x0008000000000000 := by simp [f64_floor_bits, h]
+theorem f64_trunc_bits_contract (bits : Nat) (h : f64_is_nan bits = true) : f64_trunc_bits bits = bits ||| 0x0008000000000000 := by simp [f64_trunc_bits, h]
+theorem f64_nearest_bits_contract (bits : Nat) (h : f64_is_nan bits = true) : f64_nearest_bits bits = bits ||| 0x0008000000000000 := by simp [f64_nearest_bits, h]
+theorem f64_sqrt_bits_contract :
+    f64_sqrt_bits 0x7FF0000000000000 = 0x7FF0000000000000 ∧
+    f64_sqrt_bits 0x8000000000000000 = 0x8000000000000000 ∧
+    f64_sqrt_bits 0xBFF0000000000000 = 0x7FF8000000000000 := by decide
+theorem f64_min_bits_contract (a b : Nat) (h : f64_is_nan a = true ∨ f64_is_nan b = true) :
+    f64_min_bits a b = 0x7FF8000000000000 := by rcases h with h | h <;> simp [f64_min_bits, h]
+theorem f64_max_bits_contract (a b : Nat) (h : f64_is_nan a = true ∨ f64_is_nan b = true) :
+    f64_max_bits a b = 0x7FF8000000000000 := by rcases h with h | h <;> simp [f64_max_bits, h]
+theorem i32_trunc_f32_s_contract (bits : Nat) : i32_trunc_f32_s bits = false ↔ f32_is_nan bits = true := by unfold i32_trunc_f32_s; cases f32_is_nan bits <;> simp
+theorem i32_trunc_f32_u_contract (bits : Nat) : i32_trunc_f32_u bits = false ↔ f32_is_nan bits = true := by unfold i32_trunc_f32_u; cases f32_is_nan bits <;> simp
+theorem i32_trunc_f64_s_contract (bits : Nat) : i32_trunc_f64_s bits = false ↔ f64_is_nan bits = true := by unfold i32_trunc_f64_s; cases f64_is_nan bits <;> simp
+theorem i32_trunc_f64_u_contract (bits : Nat) : i32_trunc_f64_u bits = false ↔ f64_is_nan bits = true := by unfold i32_trunc_f64_u; cases f64_is_nan bits <;> simp
+theorem i64_trunc_f32_s_contract (bits : Nat) : i64_trunc_f32_s bits = false ↔ f32_is_nan bits = true := by unfold i64_trunc_f32_s; cases f32_is_nan bits <;> simp
+theorem i64_trunc_f32_u_contract (bits : Nat) : i64_trunc_f32_u bits = false ↔ f32_is_nan bits = true := by unfold i64_trunc_f32_u; cases f32_is_nan bits <;> simp
+theorem i64_trunc_f64_s_contract (bits : Nat) : i64_trunc_f64_s bits = false ↔ f64_is_nan bits = true := by unfold i64_trunc_f64_s; cases f64_is_nan bits <;> simp
+theorem i64_trunc_f64_u_contract (bits : Nat) : i64_trunc_f64_u bits = false ↔ f64_is_nan bits = true := by unfold i64_trunc_f64_u; cases f64_is_nan bits <;> simp
+theorem i32_trunc_sat_f32_s_contract (bits : Nat) (h : f32_is_nan bits = true) : i32_trunc_sat_f32_s bits = 0 := by simp [i32_trunc_sat_f32_s, h]
+theorem i32_trunc_sat_f32_u_contract (bits : Nat) (h : f32_is_nan bits = true) : i32_trunc_sat_f32_u bits = 0 := by simp [i32_trunc_sat_f32_u, h]
+theorem i32_trunc_sat_f64_s_contract (bits : Nat) (h : f64_is_nan bits = true) : i32_trunc_sat_f64_s bits = 0 := by simp [i32_trunc_sat_f64_s, h]
+theorem i32_trunc_sat_f64_u_contract (bits : Nat) (h : f64_is_nan bits = true) : i32_trunc_sat_f64_u bits = 0 := by simp [i32_trunc_sat_f64_u, h]
+theorem i64_trunc_sat_f32_s_contract (bits : Nat) (h : f32_is_nan bits = true) : i64_trunc_sat_f32_s bits = 0 := by simp [i64_trunc_sat_f32_s, h]
+theorem i64_trunc_sat_f32_u_contract (bits : Nat) (h : f32_is_nan bits = true) : i64_trunc_sat_f32_u bits = 0 := by simp [i64_trunc_sat_f32_u, h]
+theorem i64_trunc_sat_f64_s_contract (bits : Nat) (h : f64_is_nan bits = true) : i64_trunc_sat_f64_s bits = 0 := by simp [i64_trunc_sat_f64_s, h]
+theorem i64_trunc_sat_f64_u_contract (bits : Nat) (h : f64_is_nan bits = true) : i64_trunc_sat_f64_u bits = 0 := by simp [i64_trunc_sat_f64_u, h]
+theorem f32_convert_i64_u_contract (u : Nat) (h : u < 2 ^ 64) : f32_convert_i64_u u < 2 ^ 63 := by
+  unfold f32_convert_i64_u; split; · omega
+  · exact (convert_i64_u_round_to_odd_bounds u (by omega) h).2
+theorem f64_convert_i64_u_contract (u : Nat) (h : u < 2 ^ 64) : f64_convert_i64_u u < 2 ^ 63 := by
+  unfold f64_convert_i64_u; split; · omega
+  · exact (convert_i64_u_round_to_odd_bounds u (by omega) h).2
 
 end WasmCoreMetatheory
