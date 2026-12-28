@@ -42,7 +42,9 @@ pub pure fn k2_fact_i64_range_valid(lo Int, hi Int) Bool {
 
 /// Constant signed divisor overflow-freedom check (`c != 0 && c != -1`),
 /// proved by `WasmCoreMetatheory.lean#kbc_sdiv_const_divisor_always_safe`.
-pub pure fn k2_fact_const_sdiv_no_overflow(is64 Bool, c_val UInt64) Bool {
+pub pure fn k2_fact_const_sdiv_no_overflow(is64 Bool, c_val UInt64) Bool
+    ensures !result || c_val != 0u64
+{
     let neg1 = if is64 { 0xFFFFFFFFFFFFFFFFu64 } else { 0xFFFFFFFFu64 }
     c_val != 0u64 && c_val != neg1
 }
@@ -293,6 +295,9 @@ pure fn k2_attach_fact_packed_load(
 }
 
 /// Fact-aware Wasm32 linear memory 0 effective address lowering (`k2_emit_mem0_addr_ex` companion).
+/// Also folds proven non-wrapping `base + const_off` (`addr_shift == 0 && addr_off > 0`) into
+/// `ptr_add(m0, zext(base)) + (addr_off + moff)` so Kova shares the base pointer and emits
+/// single-instruction immediate-offset loads/stores (`[x_base, #imm]`).
 pure fn k2_emit_mem0_addr_val_facts(
     inout fb ksdk.KbcBuilder,
     entry_m0 Int,
@@ -301,14 +306,36 @@ pure fn k2_emit_mem0_addr_val_facts(
     moff UInt64,
     nbytes Int,
     emit_v2_facts Bool,
-) Int {
+) Int
+    ensures result >= -1
+{
     if !a.is_const && a.addr_base >= 0 && a.addr_shift > 0 {
-        return k2_emit_decomposed_affine_ptr(fb, entry_m0, a, moff)
+        let dp = k2_emit_decomposed_affine_ptr(fb, entry_m0, a, moff)
+        if dp >= -1 { return dp }
+        return -1
+    }
+    if !a.is_const && a.src_local < 0 && a.addr_base >= 0 && a.addr_shift == 0 && a.addr_off > 0u64
+        && a.addr_off <= 0xFFFFFFFFu64 && moff <= 0xFFFFFFFFu64
+        && a.addr_idx < 0 && a.addr_off_vid < 0 {
+        let total_off = a.addr_off.wrapping_add(moff)
+        let u32_max_u64 = a.u32_max.wrapping_as(UInt64)
+        let base_u32_max = if u32_max_u64 >= a.addr_off {
+            (u32_max_u64.wrapping_sub(a.addr_off)).wrapping_as(UInt32)
+        } else {
+            0xFFFFFFFFu32
+        }
+        let r_off = k2_emit_mem0_addr_ex_facts(
+            fb, entry_m0, a.addr_base, false, 0u64, base_u32_max, false, total_off, nbytes, emit_v2_facts
+        )
+        if r_off >= -1 { return r_off }
+        return -1
     }
     let single_use = commute_small_off && a.src_local < 0 && moff <= 8u64
-    k2_emit_mem0_addr_ex_facts(
+    let r_ex = k2_emit_mem0_addr_ex_facts(
         fb, entry_m0, a.vid, a.is_const, a.const_val, a.u32_max, single_use, moff, nbytes, emit_v2_facts
     )
+    if r_ex >= -1 { return r_ex }
+    -1
 }
 
 pure fn k2_emit_mem0_addr_ex_facts(
@@ -322,14 +349,19 @@ pure fn k2_emit_mem0_addr_ex_facts(
     moff UInt64,
     nbytes Int,
     emit_v2_facts Bool,
-) Int {
-    let m0 = k2_get_m0_vid(fb, entry_m0)
+) Int
+    ensures result >= -1
+{
+    let m0 = if entry_m0 >= 0 { entry_m0 } else { fb.emit_pinned_get(1, ksdk.K_TY_PTR) }
     if addr_is_const {
-        let ea = (addr_const & 0xFFFFFFFFu64) + moff
+        let ea = (addr_const & 0xFFFFFFFFu64).wrapping_add(moff)
         if ea == 0u64 { return m0 }
-        if ea <= 0x7FFFFFFFu64 { return fb.ptr_add_off(m0, ea.as(Int)) }
+        if ea <= 0x7FFFFFFFu64 {
+            let p_ea = fb.ptr_add_off(m0, ea.as(Int))
+            return if p_ea >= -1 { p_ea } else { -1 }
+        }
         let c_ea = fb.const_int(ksdk.K_TY_I64, ea)
-        if k2_fact_mem32_ea_range_valid(moff) {
+        if k2_fact_mem32_ea_range_valid(moff) && ea <= 0x1FFFFFFFEu64 {
             k2_attach_fact_i64_range(
                 fb, emit_v2_facts, c_ea, ea.as(Int), ea.as(Int),
                 ksdk.KbcFactEvidenceKind.FrontendReceipt, "wasmvm.mem0_const_ea"
@@ -340,10 +372,11 @@ pure fn k2_emit_mem0_addr_ex_facts(
     let off64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, addr_vid)
     k2_attach_fact_mem0_off64(fb, emit_v2_facts, off64, u32_max)
     if moff == 0u64 { return fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, m0, off64) }
-    let nb = if nbytes > 0 { nbytes.as(UInt64) } else { 1u64 }
-    if !single_use_addr && (moff <= 255u64 || (moff <= 255u64 * nb && (moff % nb) == 0u64)) {
+    let nb = if nbytes > 0 && nbytes <= 16 { nbytes.as(UInt64) } else { 1u64 }
+    if !single_use_addr && (moff <= 255u64 || (nb > 0u64 && moff <= 255u64 * nb && (moff % nb) == 0u64)) {
         let p0 = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, m0, off64)
-        return fb.ptr_add_off(p0, moff.wrapping_as(Int))
+        let p1 = fb.ptr_add_off(p0, moff.wrapping_as(Int))
+        return if p1 >= -1 { p1 } else { -1 }
     }
     let base_m = if moff <= 0x7FFFFFFFu64 {
         fb.ptr_add_off(m0, moff.as(Int))
@@ -362,10 +395,16 @@ pure fn k2_emit_mem0_addr_ex_facts(
 ///   - header version == `KBC_VER_V2_VAL` (2) and `KBC_FLAG_HAS_FACTS` is set,
 ///   - every attached `KbcFact` passes SHA-256 certificate verification,
 ///   - zero facts authorize FMA contraction or fast-FP reassociation (`DEF-295`).
-pub pure fn k2_decode_and_verify_kbc_v2_facts(kbc Bytes) Result[(ksdk.KbcDecodedModule, Int), Text] {
+pub pure fn k2_decode_and_verify_kbc_v2_facts(kbc Bytes) Result[(ksdk.KbcDecodedModule, Int), Text]
+    ensures match result { Ok(_) => kbc.len() >= 16, Err(_) => true }
+{
+    if kbc.len() < 16 {
+        return Err("kbc v2 buffer too short for header")
+    }
     let decoded = ksdk.KbcDecodedModule.decode(kbc)?
-    if decoded.version != ksdk.KBC_VER_V2_VAL {
-        return Err(f"expected .kbc v2 (version={ksdk.KBC_VER_V2_VAL}), got version={decoded.version}")
+    let want_ver = ksdk.KBC_VER_V2_VAL
+    if decoded.version != want_ver {
+        return Err(f"expected .kbc v2 (version={want_ver}), got version={decoded.version}")
     }
     if (decoded.flags & ksdk.KBC_FLAG_HAS_FACTS) == 0 {
         return Err("expected KBC_FLAG_HAS_FACTS (128) set on .kbc v2 proof-carrying module")

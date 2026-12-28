@@ -17,12 +17,10 @@
 //   Core 3.0 interpreter semantics (`GuestException`, `last_exn_tag`, cross-module imported tags).
 
 import std.collections
+import std.verify
 import taut_kit.kova_sdk as ksdk
 import wasmvm.wasm.{WasmError, TrapCode, TagIdx}
-import wasmvm.core.module.{
-    ValidatedModule, ValidatedFunc,
-    OP_LOOP, OP_TRY_TABLE, OP_THROW, OP_THROW_REF,
-}
+import wasmvm.core.module.{ValidatedModule, ValidatedFunc, OP_LOOP, OP_TRY_TABLE}
 
 const K2_EXN_TAG_BIT UInt64 = 0x80000000u64
 
@@ -32,6 +30,7 @@ pub pure fn k2_eh_clause_matches(kind Int, clause_tag Int, thrown_tag Int) Bool 
 }
 
 /// Pure `exnref` header word encoding (bit 31 set to remain strictly disjoint from GC struct/array headers).
+@verify.lean("proofs/lean4/WasmInterpJitEquiv.lean#k2_eh_encode_header_contract")
 pub pure fn k2_eh_encode_header(tag_idx Int, nvals Int) UInt64
     requires tag_idx >= 0 && tag_idx < 0x7FFFFFFF && nvals >= 0
 {
@@ -39,7 +38,9 @@ pub pure fn k2_eh_encode_header(tag_idx Int, nvals Int) UInt64
 }
 
 /// Resolve KIR parameter types for local tag `tag_idx` (fails closed on imported tags or `v128` payloads).
-pure fn k2_eh_tag_param_tys(vm ValidatedModule, tag_idx Int) Result[List[Int], WasmError] {
+pure fn k2_eh_tag_param_tys(vm ValidatedModule, tag_idx Int) Result[List[Int], WasmError]
+    ensures match result { Ok(_) => tag_idx >= 0, Err(_) => true }
+{
     let raw = vm.raw()
     if raw.num_imported_tags > 0 {
         return Err(WasmError.native_unavailable("imported tags fall back to Core 3.0 interpreter"))
@@ -68,7 +69,9 @@ pure fn k2_eh_emit_alloc_exn(
     glob_tys List[Int],
     cur_globals List[Int],
     dirty_gmask UInt64,
-) Result[Int, WasmError] {
+) Result[Int, WasmError]
+    ensures match result { Ok(_) => tag_idx >= 0 && tag_idx < 0x7FFFFFFF, Err(_) => true }
+{
     if tag_idx < 0 || tag_idx >= 0x7FFFFFFF {
         return Err(WasmError.native_unavailable("tag index exceeds 31-bit exnref header"))
     }
@@ -80,7 +83,9 @@ pure fn k2_eh_emit_alloc_exn(
     if nvals > 0 {
         let obj_p = fb.emit_int_to_ptr(exn_h)
         var k = 0
-        while k < nvals {
+        while k < nvals
+            invariant k >= 0 && k <= nvals
+        {
             let slot_p = fb.ptr_add_off(obj_p, 8 + k * 8)
             k2_gc_store_slot(fb, slot_p, vals[k])
             k += 1
@@ -90,12 +95,13 @@ pure fn k2_eh_emit_alloc_exn(
 }
 
 /// Emit direct SSA control transfer from a matched catch handler to target block `tidx`.
+/// Returns `Some(updated_block)` when `blocks[tidx]` metadata must be updated by the caller.
 pure fn k2_eh_emit_jump_to_target(
     inout fb ksdk.KbcBuilder,
     entry_ctx Int,
     tidx Int,
     catch_vids List[Int],
-    inout blocks List[K2Block],
+    blocks List[K2Block],
     cur_locals List[Int],
     ssa FuncSsaScan,
     glob_tys List[Int],
@@ -103,7 +109,9 @@ pure fn k2_eh_emit_jump_to_target(
     dirty_gmask UInt64,
     tre_acc_vid Int,
     tre_acc_op UInt16,
-) Result[Unit, WasmError] {
+) Result[Option[K2Block], WasmError]
+    ensures match result { Ok(_) => tidx >= 0 && tidx < blocks.len(), Err(_) => true }
+{
     if tidx < 0 || tidx >= blocks.len() {
         return Err(WasmError.native_unavailable("bad try_table catch target"))
     }
@@ -112,18 +120,22 @@ pure fn k2_eh_emit_jump_to_target(
             catch_vids, blocks[tidx].head_phis, cur_locals, blocks[tidx].head_gphis, cur_globals
         )
         fb.emit_jmp_args(blocks[tidx].head_bb, targs)
+        return Ok(None)
     } else if blocks[tidx].end_bb < 0 {
         k2_flush_dirty_globals_readonly(fb, entry_ctx, ssa.gslots, glob_tys, cur_globals, dirty_gmask)
         k2_emit_func_ret_acc(fb, catch_vids, tre_acc_vid, tre_acc_op)
+        return Ok(None)
     } else {
         let targs = append_phi_vids_all(
             catch_vids, blocks[tidx].end_phis, cur_locals, blocks[tidx].end_gphis, cur_globals
         )
         fb.emit_jmp_args(blocks[tidx].end_bb, targs)
-        blocks[tidx].end_dirty = blocks[tidx].end_dirty | dirty_gmask
-        blocks[tidx].end_reachable = true
+        var tb = blocks[tidx]
+        tb.end_dirty = tb.end_dirty | dirty_gmask
+        tb.end_reachable = true
+        tb.invalidate_end_u32()
+        return Ok(Some(tb))
     }
-    Ok(())
 }
 
 /// Lower `OP_TRY_TABLE` opening onto the structured `blocks` stack (lexical scope expires automatically on `OP_END`).
@@ -147,23 +159,37 @@ pure fn k2_lower_try_table_open(
     dirty_gmask UInt64,
     inout blocks List[K2Block],
     stk List[K2Val],
-) Result[Unit, WasmError] {
+) Result[Unit, WasmError]
+    ensures blocks.len() >= old(blocks.len()) && blocks.len() <= old(blocks.len()) + 1
+{
     if vm.raw().num_imported_tags > 0 {
         return Err(WasmError.native_unavailable("imported tags fall back to Core 3.0 interpreter"))
     }
-    let (bpt, brt) = match wasm_block_sig_kir(imm_a, vm, allow_v128) {
+    let sig_opt = wasm_block_sig_kir(imm_a, vm, allow_v128)
+    let (bpt, brt) = match sig_opt {
         Some(p) => p
         None => return Err(WasmError.native_unavailable("unsupported try_table signature"))
     }
     let packed_c = imm_b.wrapping_as(UInt64)
     let cstart = (packed_c & 0xFFFFFFFFu64).wrapping_as(Int)
     let ccnt = (packed_c >> 32).wrapping_as(Int)
-    if cstart < 0 || ccnt < 0 || cstart + ccnt > vf.body.catch_pool.len() {
+    let cplen = vf.body.catch_pool.len()
+    if cstart < 0 || ccnt < 0 || cstart > cplen || ccnt > cplen - cstart {
         return Err(WasmError.native_unavailable("invalid try_table catch_pool range"))
     }
-    let bid = ssa.blk_id_at[pc]
-    let epc = if bid >= 0 && bid < ssa.blk_end_pc.len() { ssa.blk_end_pc[bid] } else { clen }
-    let ephis = ssa.collect_phi_locals(bid, nlocals, epc)
+    let bid_at = ssa.blk_id_at
+    var bid = -1
+    if pc >= 0 && pc < bid_at.len() {
+        bid = bid_at[pc]
+    } else {
+        return Err(WasmError.native_unavailable("invalid try_table pc"))
+    }
+    let end_pc = ssa.blk_end_pc
+    var epc = clen
+    if bid >= 0 && bid < end_pc.len() {
+        epc = end_pc[bid]
+    }
+    let ephis = ssa.collect_blk_end_phi_locals(bid, nlocals, epc)
     let egphis = ssa.collect_phi_globals(bid, epc, glob_muts, dirty_gmask)
     let ebb = fb.new_block_with_params(append_phi_tys_all(brt, ephis, local_tys, egphis, ssa.gslots, glob_tys))
     blocks.push(K2Block {
@@ -211,51 +237,70 @@ pure fn k2_lower_throw(
     inout blocks List[K2Block],
     inout stk List[K2Val],
     inout unreach Bool,
-) Result[Unit, WasmError] {
+) Result[Unit, WasmError]
+    ensures blocks.len() == old(blocks.len())
+{
     let ptys = k2_eh_tag_param_tys(vm, tag_idx)?
     let nvals = ptys.len()
     var vals_rev List[K2Val] = []
     var k = 0
-    while k < nvals {
+    while k < nvals
+        invariant k >= 0 && k <= nvals && vals_rev.len() == k && blocks.len() == old(blocks.len())
+    {
         vals_rev.push(pop_k2(stk))
         k += 1
     }
     var vals List[K2Val] = []
     var r = nvals - 1
-    while r >= 0 {
+    while r >= 0
+        invariant r >= -1 && r < vals_rev.len() && blocks.len() == old(blocks.len())
+    {
         vals.push(vals_rev[r])
         r -= 1
     }
 
+    let cpool = vf.body.catch_pool
     var bi = blocks.len() - 1
-    while bi >= 0 {
-        if blocks[bi].opcode == OP_TRY_TABLE {
+    while bi >= 0
+        invariant bi >= -1 && blocks.len() == old(blocks.len())
+    {
+        if bi < blocks.len() && blocks[bi].opcode == OP_TRY_TABLE {
             let ps = blocks[bi].try_pool_start
             let pn = blocks[bi].try_pool_count
-            var ci = 0
-            while ci < pn {
-                let cl = vf.body.catch_pool[ps + ci]
-                let ck = cl.kind.as(Int)
-                if k2_eh_clause_matches(ck, cl.tag_idx.as(Int), tag_idx) {
-                    let tidx = bi - 1 - (cl.label_idx.as(Int))
-                    var cvids List[Int] = []
-                    if ck == 0 || ck == 1 {
-                        for _, v in vals { cvids.push(v.vid) }
+            if ps >= 0 && pn >= 0 && ps <= cpool.len() && pn <= cpool.len() - ps {
+                var ci = 0
+                while ci < pn
+                    invariant ci >= 0 && ci <= pn && blocks.len() == old(blocks.len())
+                {
+                    let cidx = ps + ci
+                    if cidx >= 0 && cidx < cpool.len() {
+                        let cl = cpool[cidx]
+                        let ck = cl.kind.as(Int)
+                        if k2_eh_clause_matches(ck, cl.tag_idx.as(Int), tag_idx) {
+                            let tidx = bi - 1 - (cl.label_idx.as(Int))
+                            var cvids List[Int] = []
+                            if ck == 0 || ck == 1 {
+                                for _, v in vals { cvids.push(v.vid) }
+                            }
+                            if ck == 1 || ck == 3 {
+                                let exn_h = k2_eh_emit_alloc_exn(
+                                    fb, entry_ctx, tag_idx, vals, ssa, glob_tys, cur_globals, dirty_gmask
+                                )?
+                                cvids.push(exn_h)
+                            }
+                            match k2_eh_emit_jump_to_target(
+                                fb, entry_ctx, tidx, cvids, blocks, cur_locals, ssa,
+                                glob_tys, cur_globals, dirty_gmask, tre_acc_vid, tre_acc_op
+                            )? {
+                                Some(tb) => if tidx >= 0 && tidx < blocks.len() { blocks[tidx] = tb }
+                                None => {}
+                            }
+                            unreach = true
+                            return Ok(())
+                        }
                     }
-                    if ck == 1 || ck == 3 {
-                        let exn_h = k2_eh_emit_alloc_exn(
-                            fb, entry_ctx, tag_idx, vals, ssa, glob_tys, cur_globals, dirty_gmask
-                        )?
-                        cvids.push(exn_h)
-                    }
-                    k2_eh_emit_jump_to_target(
-                        fb, entry_ctx, tidx, cvids, blocks, cur_locals, ssa,
-                        glob_tys, cur_globals, dirty_gmask, tre_acc_vid, tre_acc_op
-                    )?
-                    unreach = true
-                    return Ok(())
+                    ci += 1
                 }
-                ci += 1
             }
         }
         bi -= 1
@@ -279,7 +324,9 @@ pure fn k2_lower_throw_ref(
     inout blocks List[K2Block],
     inout stk List[K2Val],
     inout unreach Bool,
-) Result[Unit, WasmError] {
+) Result[Unit, WasmError]
+    ensures blocks.len() == old(blocks.len())
+{
     let raw = vm.raw()
     if raw.num_imported_tags > 0 {
         return Err(WasmError.native_unavailable("imported tags fall back to Core 3.0 interpreter"))
@@ -300,54 +347,75 @@ pure fn k2_lower_throw_ref(
     let mask31 = fb.const_int(ksdk.K_TY_I32, 0x7FFFFFFFu64)
     let thrown_tag = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I32, raw_tag, mask31)
 
+    let cpool = vf.body.catch_pool
     let ntags = raw.tags.len()
     var covered = List.filled(ntags, false)
     var bi = blocks.len() - 1
-    while bi >= 0 {
-        if blocks[bi].opcode == OP_TRY_TABLE {
+    while bi >= 0
+        invariant bi >= -1 && covered.len() == ntags && blocks.len() == old(blocks.len())
+    {
+        if bi < blocks.len() && blocks[bi].opcode == OP_TRY_TABLE {
             let ps = blocks[bi].try_pool_start
             let pn = blocks[bi].try_pool_count
-            var ci = 0
-            while ci < pn {
-                let cl = vf.body.catch_pool[ps + ci]
-                let ck = cl.kind.as(Int)
-                let tidx = bi - 1 - (cl.label_idx.as(Int))
-                if ck == 2 || ck == 3 {
-                    let cvids = if ck == 3 { [exn_v.vid] } else { [] }
-                    k2_eh_emit_jump_to_target(
-                        fb, entry_ctx, tidx, cvids, blocks, cur_locals, ssa,
-                        glob_tys, cur_globals, dirty_gmask, tre_acc_vid, tre_acc_op
-                    )?
-                    unreach = true
-                    return Ok(())
-                }
-                let ctag = cl.tag_idx.as(Int)
-                if ctag >= 0 && ctag < ntags && !covered[ctag] {
-                    covered[ctag] = true
-                    let ptys = k2_eh_tag_param_tys(vm, ctag)?
-                    let c_id = fb.const_int(ksdk.K_TY_I32, ctag.as(UInt64))
-                    let is_m = fb.emit_icmp(ksdk.K_ICMP_EQ, thrown_tag, c_id)
-                    let hit_bb = fb.new_block()
-                    let miss_bb = fb.new_block()
-                    fb.emit_br_args(is_m, ksdk.K_FLAG_NONE, hit_bb, [], miss_bb, [])
-                    fb.switch_to(hit_bb)
-                    var cvids List[Int] = []
-                    var pk = 0
-                    while pk < ptys.len() {
-                        let kty = ptys[pk]
-                        let align = if kty == ksdk.K_TY_I32 || kty == ksdk.K_TY_F32 { 4 } else { 8 }
-                        let sp = fb.ptr_add_off(obj_p, 8 + pk * 8)
-                        cvids.push(fb.load_ty_flags(sp, kty, align, ksdk.K_FLAG_INVARIANT))
-                        pk += 1
+            if ps >= 0 && pn >= 0 && ps <= cpool.len() && pn <= cpool.len() - ps {
+                var ci = 0
+                while ci < pn
+                    invariant ci >= 0 && ci <= pn && covered.len() == ntags && blocks.len() == old(blocks.len())
+                {
+                    let cidx = ps + ci
+                    if cidx >= 0 && cidx < cpool.len() {
+                        let cl = cpool[cidx]
+                        let ck = cl.kind.as(Int)
+                        let tidx = bi - 1 - (cl.label_idx.as(Int))
+                        if ck == 2 || ck == 3 {
+                            let cvids = if ck == 3 { [exn_v.vid] } else { [] }
+                            match k2_eh_emit_jump_to_target(
+                                fb, entry_ctx, tidx, cvids, blocks, cur_locals, ssa,
+                                glob_tys, cur_globals, dirty_gmask, tre_acc_vid, tre_acc_op
+                            )? {
+                                Some(tb) => if tidx >= 0 && tidx < blocks.len() { blocks[tidx] = tb }
+                                None => {}
+                            }
+                            unreach = true
+                            return Ok(())
+                        }
+                        let ctag = cl.tag_idx.as(Int)
+                        if ctag >= 0 && ctag < ntags && ctag < covered.len() && !covered[ctag] {
+                            covered[ctag] = true
+                            let ptys = k2_eh_tag_param_tys(vm, ctag)?
+                            if ptys.len() > 65536 {
+                                return Err(WasmError.native_unavailable("tag arity exceeds Tier-2 EH bound"))
+                            }
+                            let c_id = fb.const_int(ksdk.K_TY_I32, ctag.as(UInt64))
+                            let is_m = fb.emit_icmp(ksdk.K_ICMP_EQ, thrown_tag, c_id)
+                            let hit_bb = fb.new_block()
+                            let miss_bb = fb.new_block()
+                            fb.emit_br_args(is_m, ksdk.K_FLAG_NONE, hit_bb, [], miss_bb, [])
+                            fb.switch_to(hit_bb)
+                            var cvids List[Int] = []
+                            var pk = 0
+                            while pk < ptys.len()
+                                invariant pk >= 0 && pk <= ptys.len()
+                            {
+                                let kty = ptys[pk]
+                                let align = if kty == ksdk.K_TY_I32 || kty == ksdk.K_TY_F32 { 4 } else { 8 }
+                                let sp = fb.ptr_add_off(obj_p, 8 + pk * 8)
+                                cvids.push(fb.load_ty_flags(sp, kty, align, ksdk.K_FLAG_INVARIANT))
+                                pk += 1
+                            }
+                            if ck == 1 { cvids.push(exn_v.vid) }
+                            match k2_eh_emit_jump_to_target(
+                                fb, entry_ctx, tidx, cvids, blocks, cur_locals, ssa,
+                                glob_tys, cur_globals, dirty_gmask, tre_acc_vid, tre_acc_op
+                            )? {
+                                Some(tb) => if tidx >= 0 && tidx < blocks.len() { blocks[tidx] = tb }
+                                None => {}
+                            }
+                            fb.switch_to(miss_bb)
+                        }
                     }
-                    if ck == 1 { cvids.push(exn_v.vid) }
-                    k2_eh_emit_jump_to_target(
-                        fb, entry_ctx, tidx, cvids, blocks, cur_locals, ssa,
-                        glob_tys, cur_globals, dirty_gmask, tre_acc_vid, tre_acc_op
-                    )?
-                    fb.switch_to(miss_bb)
+                    ci += 1
                 }
-                ci += 1
             }
         }
         bi -= 1
@@ -355,7 +423,13 @@ pure fn k2_lower_throw_ref(
     // Check closed-world totality: if every local tag in the module was covered above, the residual
     // miss_bb is unreachable (every valid non-null exnref has tag in `0..ntags-1`).
     var all_cov = ntags > 0
-    for _, c in covered { if !c { all_cov = false } }
+    var cov_i = 0
+    while cov_i < covered.len()
+        invariant cov_i >= 0 && cov_i <= covered.len() && blocks.len() == old(blocks.len())
+    {
+        if !covered[cov_i] { all_cov = false }
+        cov_i += 1
+    }
     if all_cov {
         fb.emit_trap()
         unreach = true

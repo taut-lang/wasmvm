@@ -1,0 +1,496 @@
+// vm/kova_tier2_opt_formal_test.taut — Executable FTDD Unit, 4-Tier Differential Parity &
+// Adversarial Negative-Control Suite for Pillar A (`DEF-290`, C-ABI Handles) & Pillar B (`OPT-B1`..`OPT-B5`).
+//
+// Verifies bit-exact parity (`Stack` == `Reg` == `Tier-1` == `Kova Tier-2`, `live == 0`) across:
+//   1. OPT-B1: Interprocedural call-graph effect summary (`k2_analyze_call_graph`) & pure-call reload elision
+//   2. OPT-B2: Budgeted 2-tier leaf inlining (`k2_leaf_inline_tier`) & trapping-leaf dirty-global flush
+//   3. OPT-B3: Forward `[L+0] -> [L+4]` pair-load coalescing + intervening-store/br_if/div_s negative controls
+//   4. OPT-B4: Local constant propagation, algebraic identity folds, `rem_u(x,0)` trap & `0xFFFFFFFC+4` wrap trap
+//   5. OPT-B5: Basic-block-local `block_m0` & RMW `last_ptr` caching + `memory.grow`/different-`moff` invalidation
+//   6. DEF-290: `cabi_norm_i32` / `cabi_norm_u32` upper-32-bit garbage invariance & handle kind/gen anti-confusion
+
+import std.collections
+import std.testing
+import wasmvm.wasm.{TrapCode, FeatureSet}
+import wasmvm.core.module.{
+    OP_I32_ADD, OP_I32_LOAD, OP_I32_STORE, OP_I32_DIV_S, OP_BR_IF, OP_CALL, OP_LOCAL_SET, OP_LOCAL_GET,
+    OP_I32_LT_U, OP_I32_GT_U, OP_I32_LE_U, OP_I32_GE_U,
+}
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.compiler.codegen.{
+    build_wasm_module_kbc, k2_analyze_call_graph, k2_leaf_inline_tier, k2_op_preserves_fwd_pair_load,
+    K2Bit256, k2_fold_wrap_mask_cmp, k2_is_arm64_single_run_mask32, k2_canonicalize_bounded_and_mask,
+}
+
+// 1. Direct unit tests & negative controls on Pillar A (`DEF-290`, C-ABI handles) & Pillar B pure kernels
+@test
+fn test_pillar_ab_pure_kernels_and_cabi_norm_neg_controls() {
+    // DEF-290: `cabi_norm_i32` exact boundaries & sign extension
+    assert cabi_norm_i32(0i32) == 0
+    assert cabi_norm_i32(1i32) == 1
+    assert cabi_norm_i32(-1i32) == -1
+    assert cabi_norm_i32(2147483647i32) == 2147483647
+    assert cabi_norm_i32(-2147483648i32) == -2147483648
+    assert cabi_norm_u32(0u32) == 0u64
+    assert cabi_norm_u32(4294967295u32) == 4294967295u64
+    assert cabi_norm_u32(0x80000000u32) == 2147483648u64
+
+    // C-ABI Handle packing/unpacking roundtrip + cross-kind & zero-gen rejection negative controls
+    let h_eng = pack_handle_raw(HandleKind.Engine, 7u32, 42)
+    let h_mod = pack_handle_raw(HandleKind.Module, 7u32, 42)
+    assert h_eng != 0usize
+    assert h_eng != h_mod
+    match unpack_handle_raw(h_eng, HandleKind.Engine) {
+        Some((slot, gen)) => {
+            assert slot == 42
+            assert gen == 7u32
+        }
+        None => panic("expected valid Engine handle unpack")
+    }
+    // Negative controls: cross-kind unpack, null handle, and zero-generation handle MUST fail closed!
+    assert unpack_handle_raw(h_eng, HandleKind.Module).is_none()
+    assert unpack_handle_raw(0usize, HandleKind.Engine).is_none()
+    let h_zero_gen = pack_handle_raw(HandleKind.Instance, 0u32, 0)
+    assert unpack_handle_raw(h_zero_gen, HandleKind.Instance).is_none()
+
+    // OPT-B2: `k2_leaf_inline_tier` budget bounds & negative controls
+    let (in_loop_a, always_a) = k2_leaf_inline_tier(2, 512, 32, true)
+    assert in_loop_a && !always_a
+    let (in_loop_small, always_small) = k2_leaf_inline_tier(14, 27, 4, false)
+    assert in_loop_small && always_small
+    // Negative controls: looping leaf never always-small; budget overflow > 1024 rejected; 0 callers rejected
+    let (in_loop_lp, always_lp) = k2_leaf_inline_tier(5, 20, 4, true)
+    assert in_loop_lp && !always_lp
+    let (in_loop_ovf, always_ovf) = k2_leaf_inline_tier(24, 50, 8, false)
+    assert !in_loop_ovf && !always_ovf
+    let (in_loop_z, always_z) = k2_leaf_inline_tier(0, 10, 2, false)
+    assert !in_loop_z && !always_z
+
+    // OPT-B3: Forward `[L+0] -> [L+4]` safety filter positive + negative controls
+    assert k2_op_preserves_fwd_pair_load(OP_I32_ADD, 0i64, 0)
+    assert k2_op_preserves_fwd_pair_load(OP_LOCAL_GET, 0i64, 0)
+    assert k2_op_preserves_fwd_pair_load(OP_LOCAL_SET, 2i64, 0)
+    // Negative controls: overwriting base local, store, load, br_if, call, div_s MUST all reject!
+    assert !k2_op_preserves_fwd_pair_load(OP_LOCAL_SET, 0i64, 0)
+    assert !k2_op_preserves_fwd_pair_load(OP_I32_STORE, 0i64, 0)
+    assert !k2_op_preserves_fwd_pair_load(OP_I32_LOAD, 0i64, 0)
+    assert !k2_op_preserves_fwd_pair_load(OP_BR_IF, 0i64, 0)
+    assert !k2_op_preserves_fwd_pair_load(OP_CALL, 0i64, 0)
+    assert !k2_op_preserves_fwd_pair_load(OP_I32_DIV_S, 0i64, 0)
+}
+
+// 2. OPT-B1 & OPT-B2: Call-graph transitive effect analysis + pure-call reload elision + leaf inlining parity
+@test
+fn test_opt_b1_b2_call_graph_and_leaf_inlining_parity() {
+    // Type 0: (i32, i32) -> i32; Type 1: (i32) -> i32
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [
+            2u8,
+            0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,
+            0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8,
+    ])
+    // 6 funcs: 0=pure_leaf(T1), 1=grow_leaf(T1), 2=gset_leaf(T1), 3=trans_both(T0), 4=pure_caller(T0), 5=gset_caller(T0)
+    diff_push_section(m, 3u8, [6u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8])
+    diff_push_section(m, 5u8, [1u8, 0x00u8, 1u8])
+    // 1 mutable i32 global initialized to 10
+    diff_push_section(m, 6u8, [1u8, 0x7Fu8, 1u8, 0x41u8, 10u8, 0x0Bu8])
+    diff_push_section(m, 7u8, [
+            3u8,
+            9u8, 0x70u8, 0x75u8, 0x72u8, 0x65u8, 0x5Fu8, 0x63u8, 0x61u8, 0x6Cu8, 0x6Cu8, 0x00u8, 4u8, // "pure_call"
+            9u8, 0x67u8, 0x73u8, 0x65u8, 0x74u8, 0x5Fu8, 0x63u8, 0x61u8, 0x6Cu8, 0x6Cu8, 0x00u8, 5u8, // "gset_call"
+            9u8, 0x74u8, 0x72u8, 0x61u8, 0x6Eu8, 0x73u8, 0x5Fu8, 0x62u8, 0x6Fu8, 0x74u8, 0x00u8, 3u8, // "trans_bot"
+    ])
+
+    // fn 0: pure_leaf(x) = (x * 3) + 7 (loop-free, 6 ops -> eligible for OPT-B2 always-small & OPT-B1 pure!)
+    let f0 List[UInt8] = [0u8, 0x20u8, 0u8, 0x41u8, 3u8, 0x6Cu8, 0x41u8, 7u8, 0x6Au8, 0x0Bu8]
+    // fn 1: grow_leaf(delta) = memory.grow(delta)
+    let f1 List[UInt8] = [0u8, 0x20u8, 0u8, 0x40u8, 0u8, 0x0Bu8]
+    // fn 2: gset_leaf(v) = { global.set 0 (global.get 0 + v); global.get 0 }
+    let f2 List[UInt8] = [
+        0u8, 0x23u8, 0u8, 0x20u8, 0u8, 0x6Au8, 0x24u8, 0u8, 0x23u8, 0u8, 0x0Bu8,
+    ]
+    // fn 3: trans_both(a0, a1) = grow_leaf(0) + gset_leaf(a0) + pure_leaf(a1)
+    let f3 List[UInt8] = [
+        0u8, 0x41u8, 0u8, 0x10u8, 1u8, 0x20u8, 0u8, 0x10u8, 2u8, 0x6Au8,
+        0x20u8, 1u8, 0x10u8, 0u8, 0x6Au8, 0x0Bu8,
+    ]
+    // fn 4: pure_caller(a0, a1): sets global0 = a0, calls pure_leaf(a1) in loop, reads global0 (OPT-B1 skips reload!)
+    let f4 List[UInt8] = [
+        1u8, 2u8, 0x7Fu8, // locals 2=i, 3=acc
+        0x20u8, 0u8, 0x24u8, 0u8, // global.set 0 (a0)
+        0x03u8, 0x40u8,
+        0x20u8, 3u8, 0x20u8, 1u8, 0x10u8, 0u8, 0x6Au8, 0x23u8, 0u8, 0x6Au8, 0x21u8, 3u8,
+        0x20u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 2u8, 0x41u8, 4u8, 0x49u8, 0x0Du8, 0u8,
+        0x0Bu8,
+        0x20u8, 3u8, 0x0Bu8,
+    ]
+    // fn 5: gset_caller(a0, a1): sets global0 = a0, calls gset_leaf(a1) (MUST reload global0!), returns global0 + call_res
+    let f5 List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x24u8, 0u8, // global.set 0 (a0)
+        0x20u8, 1u8, 0x10u8, 2u8, // call gset_leaf(a1) -> mutates global0 to a0 + a1!
+        0x23u8, 0u8, 0x6Au8,      // + global.get 0 (MUST observe a0 + a1, NOT stale a0!)
+        0x0Bu8,
+    ]
+
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1, f2, f3, f4, f5]))
+    let wb = diff_bytes(m)
+
+    // Verify exact interprocedural call-graph summary facts
+    let raw = match decode_module(wb, FeatureSet.core3(), DecodeLimits.standard()) {
+        Ok(rm) => rm
+        Err(e) => panic(f"decode failed: {e.display()}")
+    }
+    let vm = match validate_module(raw, FeatureSet.core3()) {
+        Ok(v) => v
+        Err(e) => panic(f"validate failed: {e.display()}")
+    }
+    let cg = k2_analyze_call_graph(vm)
+    assert !cg.may_grow_mem[0] && !cg.may_write_global[0]
+    assert cg.may_grow_mem[1] && !cg.may_write_global[1]
+    assert !cg.may_grow_mem[2] && cg.may_write_global[2]
+    assert cg.may_grow_mem[3] && cg.may_write_global[3]
+    assert !cg.may_grow_mem[4] && cg.may_write_global[4]
+    assert !cg.may_grow_mem[5] && cg.may_write_global[5]
+    match build_wasm_module_kbc(vm) {
+        Ok(_) => {}
+        Err(e) => panic(f"KBC build failed: {e.display()}")
+    }
+
+    // 4-tier bit-exact parity: pure_call(5, 4) = 4 * ((4*3+7) + 5) = 96; gset_call(20, 7) = 27 + 27 = 54
+    assert_t2_parity_i32(wb, "pure_call", 5u32, 4u32, 96u32, true, "OPT-B1/B2 pure callee + small inline")
+    assert_t2_parity_i32(wb, "gset_call", 20u32, 7u32, 54u32, true, "OPT-B1 global-writing callee MUST reload")
+    // trans_bot(3, 5): grow(0)=1 + gset(3)=(10+3=13) + pure(5)=(5*3+7=22) = 36
+    assert_t2_parity_i32(wb, "trans_bot", 3u32, 5u32, 36u32, true, "OPT-B1 transitive grow+gset parity")
+}
+
+// 3. OPT-B3, OPT-B4 & OPT-B5: Forward pair-load, const/alg fold, RMW ptr cache + adversarial negative controls
+@test
+fn test_opt_b3_b4_b5_parity_and_adversarial_neg_controls() {
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8])
+    diff_push_section(m, 3u8, [7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    diff_push_section(m, 5u8, [1u8, 0x00u8, 1u8]) // 1-page memory (65536 bytes)
+    diff_push_section(m, 7u8, [
+            7u8,
+            8u8, 0x66u8, 0x77u8, 0x64u8, 0x5Fu8, 0x70u8, 0x61u8, 0x69u8, 0x72u8, 0x00u8, 0u8, // "fwd_pair"
+            8u8, 0x66u8, 0x77u8, 0x64u8, 0x5Fu8, 0x62u8, 0x72u8, 0x69u8, 0x66u8, 0x00u8, 1u8, // "fwd_brif"
+            8u8, 0x66u8, 0x77u8, 0x64u8, 0x5Fu8, 0x73u8, 0x74u8, 0x6Fu8, 0x72u8, 0x00u8, 2u8, // "fwd_stor"
+            8u8, 0x61u8, 0x6Cu8, 0x67u8, 0x5Fu8, 0x66u8, 0x6Fu8, 0x6Cu8, 0x64u8, 0x00u8, 3u8, // "alg_fold"
+            8u8, 0x72u8, 0x65u8, 0x6Du8, 0x5Fu8, 0x7Au8, 0x65u8, 0x72u8, 0x6Fu8, 0x00u8, 4u8, // "rem_zero"
+            8u8, 0x72u8, 0x6Du8, 0x77u8, 0x5Fu8, 0x63u8, 0x61u8, 0x63u8, 0x68u8, 0x00u8, 5u8, // "rmw_cach"
+            8u8, 0x72u8, 0x6Du8, 0x77u8, 0x5Fu8, 0x67u8, 0x72u8, 0x6Fu8, 0x77u8, 0x00u8, 6u8, // "rmw_grow"
+    ])
+
+    // fn 0 ("fwd_pair"): [a0+0]=0x10203040, [a0+4]=0x05060708; forward load [a0+0], pure add, load [a0+4] -> OPT-B3!
+    let f0 List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x41u8, 0xC0u8, 0xE0u8, 0x80u8, 0x81u8, 0x01u8, 0x36u8, 2u8, 0u8, // [a0+0]=0x10203040
+        0x20u8, 0u8, 0x41u8, 0x88u8, 0x8Eu8, 0x98u8, 0x28u8, 0x36u8, 2u8, 4u8,         // [a0+4]=0x05060708
+        0x20u8, 0u8, 0x28u8, 2u8, 0u8, // load [a0+0]
+        0x20u8, 1u8, 0x6Au8,           // + a1 (pure non-trapping op between loads!)
+        0x20u8, 0u8, 0x28u8, 2u8, 4u8, // load [a0+4] -> OPT-B3 forward coalesced!
+        0x73u8,                        // ^
+        0x0Bu8,
+    ]
+
+    // fn 1 ("fwd_brif"): NEGATIVE CONTROL for OPT-B3 — intervening `br_if` at `a0 = 65532` (`mem_len - 4`)
+    //   when `a1 == 1` MUST exit cleanly with `[a0+0]` and NEVER speculatively trap on `[a0+4]`!
+    let f1 List[UInt8] = [
+        0u8,
+        0x02u8, 0x7Fu8,
+        0x20u8, 0u8, 0x28u8, 2u8, 0u8, // load [a0+0] (in bounds at 65532!)
+        0x20u8, 1u8, 0x0Du8, 0u8,      // if a1 != 0 return [a0+0]! (MUST block OPT-B3!)
+        0x20u8, 0u8, 0x28u8, 2u8, 4u8, // load [a0+4] (OOB at 65532, only reached when a1 == 0!)
+        0x6Au8,
+        0x0Bu8,
+        0x0Bu8,
+    ]
+
+    // fn 2 ("fwd_stor"): NEGATIVE CONTROL for OPT-B3 — intervening store to [a0+4] MUST block coalescing!
+    let f2 List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x41u8, 10u8, 0x36u8, 2u8, 0u8,
+        0x20u8, 0u8, 0x41u8, 20u8, 0x36u8, 2u8, 4u8,
+        0x20u8, 0u8, 0x28u8, 2u8, 0u8,              // load [a0+0] == 10
+        0x20u8, 0u8, 0x20u8, 1u8, 0x36u8, 2u8, 4u8, // store [a0+4] = a1 (MUST block OPT-B3!)
+        0x20u8, 0u8, 0x28u8, 2u8, 4u8,              // load [a0+4] == a1
+        0x6Au8,
+        0x0Bu8,
+    ]
+
+    // fn 3 ("alg_fold"): OPT-B4 local const prop + algebraic identities (`x+0`, `x-x`, `x*1`, `x*0`, `x&-1`, `x^x`)
+    //   + constant folding (`local2 = 17; local3 = 5; (local2 + local3) * 2 = 44`) + single-use `base + const` addr
+    let f3 List[UInt8] = [
+        1u8, 2u8, 0x7Fu8, // locals 2, 3 (zero-initialized -> const 0!)
+        0x41u8, 17u8, 0x21u8, 2u8,
+        0x41u8, 5u8, 0x21u8, 3u8,
+        // acc = ((a0 + 0) * 1) + (a1 - a1) + (a1 * 0) + (a0 & -1) + (a1 ^ a1) + ((l2 + l3) * 2) + (l2 %u l3)
+        0x20u8, 0u8, 0x41u8, 0u8, 0x6Au8, 0x41u8, 1u8, 0x6Cu8,
+        0x20u8, 1u8, 0x20u8, 1u8, 0x6Bu8, 0x6Au8,
+        0x20u8, 1u8, 0x41u8, 0u8, 0x6Cu8, 0x6Au8,
+        0x20u8, 0u8, 0x41u8, 0x7Fu8, 0x71u8, 0x6Au8, // a0 & -1
+        0x20u8, 1u8, 0x20u8, 1u8, 0x73u8, 0x6Au8,    // a1 ^ a1
+        0x20u8, 2u8, 0x20u8, 3u8, 0x6Au8, 0x41u8, 2u8, 0x6Cu8, 0x6Au8, // (17+5)*2 = 44
+        0x20u8, 2u8, 0x20u8, 3u8, 0x70u8, 0x6Au8,    // 17 %u 5 = 2
+        0x0Bu8,
+    ]
+
+    // fn 4 ("rem_zero"): NEGATIVE CONTROL for OPT-B4 — constant `42 %u 0` MUST NOT fold and MUST trap DivByZero!
+    let f4 List[UInt8] = [
+        1u8, 1u8, 0x7Fu8, // local 2 = 0 (zero-initialized const 0!)
+        0x41u8, 42u8, 0x20u8, 2u8, 0x70u8, // i32.rem_u 42 0 -> MUST trap IntegerDivideByZero!
+        0x0Bu8,
+    ]
+
+    // fn 5 ("rmw_cach"): OPT-B5 same-address RMW (`load [a0+4]; add a1; store [a0+4]`) + different-`moff` `[a0+0]`!
+    let f5 List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x41u8, 33u8, 0x36u8, 2u8, 0u8, // [a0+0] = 33
+        0x20u8, 0u8, 0x41u8, 10u8, 0x36u8, 2u8, 4u8, // [a0+4] = 10
+        0x20u8, 0u8, 0x20u8, 0u8, 0x28u8, 2u8, 4u8, 0x20u8, 1u8, 0x6Au8, 0x36u8, 2u8, 4u8, // [a0+4] += a1 (RMW hit!)
+        0x20u8, 0u8, 0x28u8, 2u8, 4u8, // reload [a0+4] (RMW hit!)
+        0x20u8, 0u8, 0x28u8, 2u8, 0u8, // load [a0+0] (different moff -> MUST miss last_ptr!)
+        0x6Au8,                        // (10 + a1) + 33
+        0x0Bu8,
+    ]
+
+    // fn 6 ("rmw_grow"): NEGATIVE CONTROL for OPT-B5 — `memory.grow(1)` between accesses MUST invalidate `block_m0`!
+    let f6 List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x41u8, 15u8, 0x36u8, 2u8, 0u8, // [a0+0] = 15 (populates block_m0 & last_ptr)
+        0x41u8, 1u8, 0x40u8, 0u8, 0x1Au8,            // memory.grow(1); drop (MUST clear block_m0 & last_ptr!)
+        // Write and read on page 2 (offset 65536 + a0): only works if m0 was reloaded after grow!
+        0x20u8, 0u8, 0x41u8, 0x80u8, 0x80u8, 0x04u8, 0x6Au8, 0x20u8, 1u8, 0x36u8, 2u8, 0u8,
+        0x20u8, 0u8, 0x28u8, 2u8, 0u8,
+        0x20u8, 0u8, 0x41u8, 0x80u8, 0x80u8, 0x04u8, 0x6Au8, 0x28u8, 2u8, 0u8,
+        0x6Au8, // 15 + a1
+        0x0Bu8,
+    ]
+
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1, f2, f3, f4, f5, f6]))
+    let wb = diff_bytes(m)
+
+    // Positive 4-tier parity checks
+    let exp_fwd = (0x10203040u32 + 7u32) ^ 0x05060708u32
+    assert_t2_parity_i32(wb, "fwd_pair", 64u32, 7u32, exp_fwd, true, "OPT-B3 forward [L+0]->[L+4] pair load")
+    assert_t2_parity_i32(wb, "fwd_brif", 65532u32, 1u32, 0u32, true, "OPT-B3 br_if at mem_len-4 MUST NOT trap")
+    assert_t2_parity_i32(wb, "fwd_stor", 64u32, 77u32, 87u32, true, "OPT-B3 intervening store blocks pair load")
+    // alg_fold(13, 999) = 13 + 0 + 0 + 13 + 0 + 44 + 2 = 72
+    assert_t2_parity_i32(wb, "alg_fold", 13u32, 999u32, 72u32, true, "OPT-B4 const prop + algebraic identities")
+    assert_t2_parity_i32(wb, "rmw_cach", 64u32, 25u32, 68u32, true, "OPT-B5 RMW last_ptr hit + diff-moff miss")
+    assert_t2_parity_i32(wb, "rmw_grow", 64u32, 41u32, 56u32, true, "OPT-B5 memory.grow invalidates block_m0")
+
+    // Adversarial trap negative controls (all tiers trap identically!)
+    assert_t2_trap_i32(wb, "fwd_brif", 65532u32, 0u32, TrapCode.OutOfBoundsMemoryAccess, "OPT-B3 br_if untaken OOB")
+    assert_t2_trap_i32(wb, "rem_zero", 0u32, 0u32, TrapCode.IntegerDivideByZero, "OPT-B4 rem_u by const 0 traps")
+}
+
+// 4. Wave 2 (`OPT-W1`, `OPT-W2`, `OPT-W3`, `OPT-W4`): Pure kernel unit tests & adversarial negative controls
+@test
+fn test_wave2_pure_kernels_and_negative_controls() {
+    // OPT-W1: `K2Bit256` lattice operations, `has_new_bits`, & out-of-range safety
+    let e = K2Bit256.empty()
+    let a = e.set_bit(0).set_bit(65).set_bit(130).set_bit(255)
+    assert a.test_bit(0) && a.test_bit(65) && a.test_bit(130) && a.test_bit(255)
+    assert !a.test_bit(1) && !a.test_bit(256) && !a.test_bit(-1)
+    assert a.has_new_bits(e)
+    assert !a.has_new_bits(a)
+    assert !a.has_new_bits(K2Bit256.all_ones())
+    let b = a.clear_bit(65)
+    assert !b.test_bit(65) && b.test_bit(0) && b.test_bit(255)
+    assert a.has_new_bits(b) && !b.has_new_bits(a)
+    let oob = b.set_bit(256).clear_bit(-1)
+    assert oob.w0 == b.w0 && oob.w1 == b.w1 && oob.w2 == b.w2 && oob.w3 == b.w3
+
+    // OPT-W2: `k2_fold_wrap_mask_cmp` exact byte/short folds across all 4 unsigned ops
+    let neg58 = (0u64).wrapping_sub(58u64) & 0xFFFFFFFFu64
+    let (ok_gt, s_gt, w_gt, inv_gt) = k2_fold_wrap_mask_cmp(OP_I32_GT_U, neg58, 0xFFu32, 245u64)
+    assert ok_gt && s_gt == 48u32 && w_gt == 10u32 && !inv_gt
+    let (ok_lt, s_lt, w_lt, inv_lt) = k2_fold_wrap_mask_cmp(OP_I32_LT_U, neg58, 0xFFu32, 246u64)
+    assert ok_lt && s_lt == 48u32 && w_lt == 10u32 && inv_lt
+    let (ok_ge, s_ge, w_ge, inv_ge) = k2_fold_wrap_mask_cmp(OP_I32_GE_U, neg58, 0xFFu32, 246u64)
+    assert ok_ge && s_ge == 48u32 && w_ge == 10u32 && !inv_ge
+    let (ok_le, s_le, w_le, inv_le) = k2_fold_wrap_mask_cmp(OP_I32_LE_U, neg58, 0xFFu32, 245u64)
+    assert ok_le && s_le == 48u32 && w_le == 10u32 && inv_le
+    // Negative controls: non-{0xFF, 0xFFFF} mask & out-of-range cmp_c MUST fail closed!
+    let (ok_bad_m, _, _, _) = k2_fold_wrap_mask_cmp(OP_I32_GT_U, neg58, 0x7Fu32, 10u64)
+    assert !ok_bad_m
+    let (ok_bad_c, _, _, _) = k2_fold_wrap_mask_cmp(OP_I32_LT_U, neg58, 0xFFu32, 0u64)
+    assert !ok_bad_c
+    let (ok_bad_c2, _, _, _) = k2_fold_wrap_mask_cmp(OP_I32_GT_U, neg58, 0xFFu32, 255u64)
+    assert !ok_bad_c2
+
+    // OPT-W2: ARM64 logical-immediate single-run detector & bounded `i32.and` canonicalization
+    assert !k2_is_arm64_single_run_mask32(0u32)
+    assert !k2_is_arm64_single_run_mask32(0xFFFFFFFFu32)
+    assert !k2_is_arm64_single_run_mask32(0xDFu32)
+    assert k2_is_arm64_single_run_mask32(0xFFFFFFDFu32)
+    assert k2_canonicalize_bounded_and_mask(0xFFu32, 0xDFu32) == 0xFFFFFFDFu32
+    // Negative control: unbounded `u32_max = 0x1FF` (> 0xFF) MUST NOT rewrite `0xDF` to `0xFFFFFFDF`!
+    assert k2_canonicalize_bounded_and_mask(0x1FFu32, 0xDFu32) == 0xDFu32
+    assert k2_canonicalize_bounded_and_mask(0xFFFFFFFFu32, 0xDFu32) == 0xDFu32
+
+    // OPT-W3: Extended straight-line leaf budget (<=64 ops, <=24 callers, <=10 locals, <=1024 total)
+    let (il_w3, al_w3) = k2_leaf_inline_tier(16, 44, 4, false)
+    assert il_w3 && al_w3
+    let (il_lp, al_lp) = k2_leaf_inline_tier(16, 44, 4, true)
+    assert il_lp && !al_lp
+}
+
+// 5. Wave 2 (`OPT-W1`, `OPT-W2`, `OPT-W2b`, `OPT-W3`, `OPT-W5`): End-to-End 4-Tier Bit-Exact Parity & Negative Controls
+@test
+fn test_wave2_end_to_end_4tier_parity_and_neg_controls() {
+    // Type 0: (i32, i32) -> i32; Type 1: (i32) -> i32
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [
+            2u8,
+            0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,
+            0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8,
+    ])
+    // 7 funcs:
+    //   0: leaf_rc(x) -> (x * 5 + 3) (inlined via OP_RETURN_CALL!)
+    //   1: opt_w1_live(n, seed) -> dead local phi omission + live loop-carried phi + if-no-else liveness
+    //   2: opt_w2_ascii(ptr, idx) -> load8_u + nested block w/ dead-branch overwrite + wrap-cmp + 0xDF mask!
+    //   3: opt_w2_unb(x, dummy) -> NEGATIVE CONTROL: unbounded x (>255) MUST NOT mis-fold wrap-cmp or 0xDF!
+    //   4: opt_w3_rcall(x, y) -> sets global 0, tail-calls leaf_rc(x + y) via OP_RETURN_CALL
+    //   5: opt_w5_arb(base, sel) -> arbitrary-offset [base+8] <-> [base+12] forward & reverse pair-load!
+    //   6: opt_w5_oob(base, early) -> NEGATIVE CONTROL: [base+8] with intervening br_if at mem_len-12 MUST NOT trap!
+    diff_push_section(m, 3u8, [7u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    diff_push_section(m, 5u8, [1u8, 0x00u8, 1u8]) // 1-page memory (65536 bytes)
+    diff_push_section(m, 6u8, [1u8, 0x7Fu8, 1u8, 0x41u8, 0u8, 0x0Bu8])
+    diff_push_section(m, 7u8, [
+            6u8,
+            8u8, 0x77u8, 0x31u8, 0x5Fu8, 0x6Cu8, 0x69u8, 0x76u8, 0x65u8, 0x31u8, 0x00u8, 1u8, // "w1_live1"
+            8u8, 0x77u8, 0x32u8, 0x5Fu8, 0x61u8, 0x73u8, 0x63u8, 0x69u8, 0x69u8, 0x00u8, 2u8, // "w2_ascii"
+            8u8, 0x77u8, 0x32u8, 0x5Fu8, 0x75u8, 0x6Eu8, 0x62u8, 0x6Eu8, 0x64u8, 0x00u8, 3u8, // "w2_unbnd"
+            8u8, 0x77u8, 0x33u8, 0x5Fu8, 0x72u8, 0x63u8, 0x61u8, 0x6Cu8, 0x6Cu8, 0x00u8, 4u8, // "w3_rcall"
+            8u8, 0x77u8, 0x35u8, 0x5Fu8, 0x61u8, 0x72u8, 0x62u8, 0x38u8, 0x31u8, 0x00u8, 5u8, // "w5_arb81"
+            8u8, 0x77u8, 0x35u8, 0x5Fu8, 0x6Fu8, 0x6Fu8, 0x62u8, 0x38u8, 0x31u8, 0x00u8, 6u8, // "w5_oob81"
+    ])
+
+    // fn 0: leaf_rc(x) = x * 5 + 3
+    let f0 List[UInt8] = [0u8, 0x20u8, 0u8, 0x41u8, 5u8, 0x6Cu8, 0x41u8, 3u8, 0x6Au8, 0x0Bu8]
+
+    // fn 1 ("w1_live1"): locals 2=i, 3=acc, 4=dead_tmp; loop uses dead_tmp (dead across back-edge!)
+    //   and if-without-else updates acc (MUST stay live across false branch!).
+    let f1 List[UInt8] = [
+        1u8, 3u8, 0x7Fu8,
+        0x20u8, 1u8, 0x21u8, 3u8, // acc = seed
+        0x03u8, 0x40u8,           // loop
+        0x20u8, 2u8, 0x41u8, 7u8, 0x6Cu8, 0x21u8, 4u8, // dead_tmp = i * 7 (killed before back-edge!)
+        0x20u8, 2u8, 0x41u8, 1u8, 0x71u8,              // if (i & 1) != 0 { acc += dead_tmp } (if-no-else!)
+        0x04u8, 0x40u8,
+        0x20u8, 3u8, 0x20u8, 4u8, 0x6Au8, 0x21u8, 3u8,
+        0x0Bu8,
+        0x20u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 2u8, 0x20u8, 0u8, 0x49u8, 0x0Du8, 0u8,
+        0x0Bu8,
+        0x20u8, 3u8, 0x0Bu8,
+    ]
+
+    // fn 2 ("w2_ascii"): stores a1 (byte) at [a0], loads via i32.load8_u into local 2 (u32_max=255),
+    //   enters nested blocks where an early-exit branch overwrites local 2 with 9999 and jumps to outer block,
+    //   then AFTER inner block closes (testing OPT-W2b end_u32_max preservation!), evaluates:
+    //   is_digit = (((c + -58) & 0xFF) >u 245) and upper = (c & 0xDF); returns (is_digit << 8) | upper!
+    let f2 List[UInt8] = [
+        1u8, 1u8, 0x7Fu8, // local 2 = c
+        0x20u8, 0u8, 0x20u8, 1u8, 0x3Au8, 0u8, 0u8, // i32.store8 [a0] = a1
+        0x20u8, 0u8, 0x2Du8, 0u8, 0u8, 0x21u8, 2u8, // local 2 = i32.load8_u [a0] (u32_max = 255)
+        0x02u8, 0x40u8, // outer block
+        0x02u8, 0x40u8, // inner block
+        0x20u8, 2u8, 0x41u8, 0u8, 0x46u8, // if c == 0 -> overwrite local 2 with 9999 & br 1 (outer!)
+        0x04u8, 0x40u8,
+        0x41u8, 0x8Fu8, 0xCEu8, 0x00u8, 0x21u8, 2u8, // local 2 = 9999 (SLEB128)
+        0x0Cu8, 2u8,                         // br 2 (exits outer block! NEVER reaches inner end_bb!)
+        0x0Bu8,
+        0x0Bu8, // end inner block: OPT-W2b keeps local 2 u32_max == 255!
+        // is_digit = (((c + -58) & 255) >u 245)
+        0x20u8, 2u8, 0x41u8, 0x46u8, 0x6Au8, // c + (-58) (SLEB -58 = 0x46)
+        0x41u8, 0xFFu8, 0x01u8, 0x71u8,      // & 255
+        0x41u8, 0xF5u8, 0x01u8, 0x4Bu8,      // >u 245
+        0x41u8, 8u8, 0x74u8,                 // << 8
+        // upper = c & 0xDF (canonicalized to 0xFFFFFFDF!)
+        0x20u8, 2u8, 0x41u8, 0xDFu8, 0x01u8, 0x71u8, // & 0xDF (SLEB 223 = 0xDF 0x01)
+        0x72u8,                              // |
+        0x0Fu8,                              // return
+        0x0Bu8, // end outer block (reached when c == 0 -> returns local 2 == 9999)
+        0x20u8, 2u8, 0x0Bu8,
+    ]
+
+    // fn 3 ("w2_unbnd"): NEGATIVE CONTROL — parameter a0 is UNBOUNDED (`0x130`, `0x141`),
+    //   computes ((((a0 + -58) & 255) >u 245) << 12) | (a0 & 0xDF). Must NOT mis-fold!
+    let f3 List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x41u8, 0x46u8, 0x6Au8, // a0 + (-58)
+        0x41u8, 0xFFu8, 0x01u8, 0x71u8,      // & 255
+        0x41u8, 0xF5u8, 0x01u8, 0x4Bu8,      // >u 245
+        0x41u8, 12u8, 0x74u8,                // << 12
+        0x20u8, 0u8, 0x41u8, 0xDFu8, 0x01u8, 0x71u8, // a0 & 0xDF
+        0x72u8,
+        0x0Bu8,
+    ]
+
+    // fn 4 ("w3_rcall"): global.set 0 a0; return_call leaf_rc(a0 + a1) (OPT-W3 OP_RETURN_CALL leaf inline!)
+    let f4 List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x24u8, 0u8,
+        0x20u8, 0u8, 0x20u8, 1u8, 0x6Au8,
+        0x12u8, 0u8, // OP_RETURN_CALL 0
+        0x0Bu8,
+    ]
+
+    // fn 5 ("w5_arb81"): stores [a0+8]=0x11223344, [a0+12]=0x55667788;
+    //   if a1==0: forward pair [a0+8] then [a0+12]; else: reverse pair [a0+12] then [a0+8]!
+    let f5 List[UInt8] = [
+        0u8,
+        0x20u8, 0u8, 0x41u8, 0xC4u8, 0xE6u8, 0x88u8, 0x89u8, 0x01u8, 0x36u8, 2u8, 8u8,  // [a0+8] = 0x11223344
+        0x20u8, 0u8, 0x41u8, 0x88u8, 0xEFu8, 0x99u8, 0xABu8, 0x05u8, 0x36u8, 2u8, 12u8, // [a0+12] = 0x55667788
+        0x20u8, 1u8, 0x04u8, 0x7Fu8,
+        // reverse: load [a0+12], add 1, load [a0+8], xor
+        0x20u8, 0u8, 0x28u8, 2u8, 12u8, 0x41u8, 1u8, 0x6Au8, 0x20u8, 0u8, 0x28u8, 2u8, 8u8, 0x73u8,
+        0x05u8,
+        // forward: load [a0+8], add 2, load [a0+12], xor
+        0x20u8, 0u8, 0x28u8, 2u8, 8u8, 0x41u8, 2u8, 0x6Au8, 0x20u8, 0u8, 0x28u8, 2u8, 12u8, 0x73u8,
+        0x0Bu8,
+        0x0Bu8,
+    ]
+
+    // fn 6 ("w5_oob81"): NEGATIVE CONTROL — [a0+8] with intervening br_if at a0 = 65524 (65524+8+4 = 65536 OK,
+    //   65524+12+4 = 65540 OOB!). When a1 != 0 MUST return cleanly without speculative OOB trap!
+    let f6 List[UInt8] = [
+        0u8,
+        0x02u8, 0x7Fu8,
+        0x20u8, 0u8, 0x28u8, 2u8, 8u8,
+        0x20u8, 1u8, 0x0Du8, 0u8,
+        0x20u8, 0u8, 0x28u8, 2u8, 12u8,
+        0x6Au8,
+        0x0Bu8,
+        0x0Bu8,
+    ]
+
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1, f2, f3, f4, f5, f6]))
+    let wb = diff_bytes(m)
+
+    // OPT-W1 parity: n=6, seed=10 -> odd i in {1,3,5}: 10 + 7 + 21 + 35 = 73
+    assert_t2_parity_i32(wb, "w1_live1", 6u32, 10u32, 73u32, true, "OPT-W1 exact liveness + if-no-else parity")
+    // OPT-W2 + OPT-W2b parity across ASCII boundaries: '0'(48), '9'(57), '/'(47), ':'(58), 'a'(97), 0(early-exit)
+    assert_t2_parity_i32(wb, "w2_ascii", 16u32, 48u32, (1u32 << 8) | (48u32 & 0xDFu32), true, "OPT-W2/W2b '0'")
+    assert_t2_parity_i32(wb, "w2_ascii", 16u32, 57u32, (1u32 << 8) | (57u32 & 0xDFu32), true, "OPT-W2/W2b '9'")
+    assert_t2_parity_i32(wb, "w2_ascii", 16u32, 47u32, 47u32 & 0xDFu32, true, "OPT-W2/W2b '/'")
+    assert_t2_parity_i32(wb, "w2_ascii", 16u32, 58u32, 58u32 & 0xDFu32, true, "OPT-W2/W2b ':'")
+    assert_t2_parity_i32(wb, "w2_ascii", 16u32, 97u32, 65u32, true, "OPT-W2/W2b 'a' -> 'A'")
+    assert_t2_parity_i32(wb, "w2_ascii", 16u32, 0u32, 9999u32, true, "OPT-W2b early-exit outer branch")
+    // OPT-W2 NEGATIVE CONTROLS: unbounded x=0x130 (digit low byte, >255!) & x=0x141 ('A'|0x100)
+    assert_t2_parity_i32(wb, "w2_unbnd", 0x130u32, 0u32, (1u32 << 12) | 0x10u32, true, "OPT-W2 neg ctrl 0x130")
+    assert_t2_parity_i32(wb, "w2_unbnd", 0x141u32, 0u32, 0x41u32, true, "OPT-W2 neg ctrl 0x141")
+    // OPT-W3 OP_RETURN_CALL leaf inlining parity: (7 + 9) * 5 + 3 = 83
+    assert_t2_parity_i32(wb, "w3_rcall", 7u32, 9u32, 83u32, true, "OPT-W3 OP_RETURN_CALL leaf inline")
+    // OPT-W5 arbitrary-offset [L+8] <-> [L+12] forward & reverse parity + OOB negative controls
+    let exp_w5_fwd = (0x11223344u32 + 2u32) ^ 0x55667788u32
+    let exp_w5_rev = (0x55667788u32 + 1u32) ^ 0x11223344u32
+    assert_t2_parity_i32(wb, "w5_arb81", 64u32, 0u32, exp_w5_fwd, true, "OPT-W5 forward [L+8]->[L+12]")
+    assert_t2_parity_i32(wb, "w5_arb81", 64u32, 1u32, exp_w5_rev, true, "OPT-W5 reverse [L+12]->[L+8]")
+    assert_t2_parity_i32(wb, "w5_oob81", 65524u32, 1u32, 0u32, true, "OPT-W5 neg ctrl br_if at mem_len-12")
+    assert_t2_trap_i32(wb, "w5_oob81", 65524u32, 0u32, TrapCode.OutOfBoundsMemoryAccess, "OPT-W5 untaken OOB traps")
+}
