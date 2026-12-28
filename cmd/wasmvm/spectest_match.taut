@@ -4,51 +4,64 @@
 // Custom Page Sizes, Custom Descriptors, Exception Handling, and Stack Switching!
 
 import std.collections
-import std.encoding.json.{JsonValue}
-import wasmvm.wasm.{WasmError, TrapCode, Value, ValKind, ValType, RefType, Limits, TypeIdx}
+import std.encoding.json
+import std.os.fs
+import std.verify
+import wasmvm.wasm.{WasmError, TrapCode, FeatureSet, Value, ValKind, ValType, RefType, Limits, TypeIdx}
 import wasmvm.core.module.{ValidatedModule}
-import wasmvm.engine.state.{Instance}
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.engine.state.{Instance, StoreConfig}
+import wasmvm.engine.execute.{LinkImports, instantiate_with_imports_no_start, apply_active_segments}
 import wasmvm.engine.heap.{handle_tag, TAG_FUNC, TAG_I31, TAG_STRUCT, TAG_ARRAY, TAG_EXTERN, TAG_EXN}
 
 pure fn parse_u64_decimal(s Text) UInt64 {
     let n = s.len()
-    if n == 0 { return 0u64 }
+    if n <= 0 { return 0u64 }
     var neg = false
     var i = 0
     if s.byte_at(0) == 45 { // '-'
         neg = true
         i = 1
     }
-    var acc = 0u64
-    while i < n {
-        let ch = s.byte_at(i)
+    var acc Int = 0
+    while i < n
+        invariant i >= 0 && i <= n
+    {
+        let ch Int = s.byte_at(i)
         if ch >= 48 && ch <= 57 {
-            acc = acc.wrapping_mul(10u64).wrapping_add((ch - 48).as(UInt64))
+            acc = acc.wrapping_mul(10).wrapping_add(ch - 48)
         }
         i += 1
     }
-    if neg { 0u64.wrapping_sub(acc) } else { acc }
+    let out_i = if neg { 0.wrapping_sub(acc) } else { acc }
+    out_i.wrapping_as(UInt64)
 }
 
 pure fn dirname_of(path Text) Text {
     var last = -1
     var i = 0
     let n = path.len()
-    while i < n {
+    while i < n
+        invariant i >= 0 && i <= n
+    {
         if path.byte_at(i) == 47 { last = i }
         i += 1
     }
-    if last < 0 { "." } else if last == 0 { "/" } else { path[..last] }
+    if last < 0 { "." } else if last == 0 { "/" } else if last < n { path[..last] } else { path }
 }
 
-pure fn parse_v128_json(jv JsonValue) (UInt64, UInt64) {
+@verify.lean("proofs/lean4/WasmCoreMetatheory.lean#parse_v128_json_contract")
+pure fn parse_v128_json(jv json.JsonValue) (UInt64, UInt64) {
     let lt = jv.get_str("lane_type") ?? "i32"
     let arr = match jv.get("value") { Some(v) => v, None => { return (0u64, 0u64) } }
     var lo = 0u64
     var hi = 0u64
     let cnt = arr.len()
     var i = 0
-    while i < cnt {
+    while i < cnt
+        invariant i >= 0 && i <= cnt
+    {
         let s = match arr.at(i) {
             Some(el) => el.as_str() ?? "0"
             None => "0"
@@ -56,16 +69,28 @@ pure fn parse_v128_json(jv JsonValue) (UInt64, UInt64) {
         let v = parse_u64_decimal(s)
         if lt == "i8" {
             let b = v & 0xFFu64
-            if i < 8 { lo = lo | (b << ((i * 8).as(UInt64))) }
-            else if i < 16 { hi = hi | (b << (((i - 8) * 8).as(UInt64))) }
+            if i < 8 {
+                let sh = ((i * 8) & 63).wrapping_as(UInt64)
+                lo = lo | (b << sh)
+            } else if i < 16 {
+                let sh = (((i - 8) * 8) & 63).wrapping_as(UInt64)
+                hi = hi | (b << sh)
+            }
         } else if lt == "i16" {
             let w = v & 0xFFFFu64
-            if i < 4 { lo = lo | (w << ((i * 16).as(UInt64))) }
-            else if i < 8 { hi = hi | (w << (((i - 4) * 16).as(UInt64))) }
+            if i < 4 {
+                let sh = ((i * 16) & 63).wrapping_as(UInt64)
+                lo = lo | (w << sh)
+            } else if i < 8 {
+                let sh = (((i - 4) * 16) & 63).wrapping_as(UInt64)
+                hi = hi | (w << sh)
+            }
         } else if lt == "i32" || lt == "f32" {
             let d = v & 0xFFFFFFFFu64
-            if i < 2 { lo = lo | (d << ((i * 32).as(UInt64))) }
-            else if i < 4 { hi = hi | (d << (((i - 2) * 32).as(UInt64))) }
+            if i == 0 { lo = lo | d }
+            else if i == 1 { lo = lo | (d << 32u64) }
+            else if i == 2 { hi = hi | d }
+            else if i == 3 { hi = hi | (d << 32u64) }
         } else {
             if i == 0 { lo = v } else if i == 1 { hi = v }
         }
@@ -74,7 +99,8 @@ pure fn parse_v128_json(jv JsonValue) (UInt64, UInt64) {
     (lo, hi)
 }
 
-pure fn parse_arg_json(jv JsonValue) Value {
+@verify.lean("proofs/lean4/WasmCoreMetatheory.lean#parse_arg_json_contract")
+pure fn parse_arg_json(jv json.JsonValue) Value {
     let ty = jv.get_str("type") ?? "i32"
     if ty == "v128" {
         let (lo, hi) = parse_v128_json(jv)
@@ -127,16 +153,20 @@ pure fn f64_is_arithmetic_nan(bits UInt64) Bool {
     (bits & 0x7FF8000000000000u64) == 0x7FF8000000000000u64
 }
 
-pure fn v128_matches_json(actual Value, exp JsonValue) Bool {
+@verify.lean("proofs/lean4/WasmCoreMetatheory.lean#v128_matches_json_contract")
+pure fn v128_matches_json(actual Value, exp json.JsonValue) Bool {
     let lt = exp.get_str("lane_type") ?? "i32"
     let arr = match exp.get("value") { Some(v) => v, None => { return false } }
     let cnt = arr.len()
     if lt == "f32" {
         var i = 0
-        while i < cnt && i < 4 {
+        while i < cnt && i < 4
+            invariant i >= 0 && i <= 4
+        {
             let es = match arr.at(i) { Some(e) => e.as_str() ?? "", None => "" }
             let word = if i < 2 { actual.lo } else { actual.hi }
-            let bits = (word >> (((i & 1) * 32).as(UInt64))).wrapping_as(UInt32)
+            let sh = if (i & 1) == 0 { 0u64 } else { 32u64 }
+            let bits = (word >> sh).wrapping_as(UInt32)
             if es == "nan:canonical" { if !f32_is_canonical_nan(bits) { return false } }
             else if es == "nan:arithmetic" { if !f32_is_arithmetic_nan(bits) { return false } }
             else { if bits != (parse_u64_decimal(es).wrapping_as(UInt32)) { return false } }
@@ -146,7 +176,9 @@ pure fn v128_matches_json(actual Value, exp JsonValue) Bool {
     }
     if lt == "f64" {
         var i = 0
-        while i < cnt && i < 2 {
+        while i < cnt && i < 2
+            invariant i >= 0 && i <= 2
+        {
             let es = match arr.at(i) { Some(e) => e.as_str() ?? "", None => "" }
             let bits = if i == 0 { actual.lo } else { actual.hi }
             if es == "nan:canonical" { if !f64_is_canonical_nan(bits) { return false } }
@@ -160,17 +192,26 @@ pure fn v128_matches_json(actual Value, exp JsonValue) Bool {
     actual.lo == elo && actual.hi == ehi
 }
 
-pure fn value_matches_expected(actual Value, exp JsonValue) Bool {
+@verify.lean("proofs/lean4/WasmCoreMetatheory.lean#value_matches_expected_contract")
+pure fn value_matches_expected(actual Value, exp json.JsonValue) Bool {
     let ty = exp.get_str("type") ?? ""
     if ty == "either" {
-        if let Some(vals) = exp.get("values") {
-            var i = 0
-            while i < vals.len() {
-                if let Some(sub) = vals.at(i) {
-                    if value_matches_expected(actual, sub) { return true }
+        match exp.get("values") {
+            Some(vals) => {
+                var i = 0
+                while i < vals.len()
+                    invariant i >= 0 && i <= vals.len()
+                {
+                    match vals.at(i) {
+                        Some(sub) => {
+                            if value_matches_expected(actual, sub) { return true }
+                        }
+                        None => {}
+                    }
+                    i += 1
                 }
-                i += 1
             }
+            None => {}
         }
         return false
     }
@@ -252,12 +293,17 @@ record NamedInst {
 }
 
 pure fn find_canonical_owner(registry List[NamedInst], prov_idx Int, kind Int, slot Int) (Int, Int) {
+    if prov_idx < 0 || prov_idx >= registry.len() {
+        return (prov_idx, slot)
+    }
     let entry = registry[prov_idx]
     let rslot = if kind == 0 { entry.inst.resolve_mem(slot) }
     else if kind == 1 { entry.inst.resolve_table(slot) }
     else { entry.inst.resolve_global(slot) }
     var bi = 0
-    while bi < entry.bindings.len() {
+    while bi < entry.bindings.len()
+        invariant bi >= 0 && bi <= entry.bindings.len()
+    {
         let b = entry.bindings[bi]
         if b.kind == kind && b.local_idx == rslot {
             return (b.owner_idx, b.owner_slot)
@@ -267,12 +313,18 @@ pure fn find_canonical_owner(registry List[NamedInst], prov_idx Int, kind Int, s
     (prov_idx, rslot)
 }
 
-fn sync_in_idx(inst_idx Int, inout registry List[NamedInst]) {
+fn sync_in_idx(inst_idx Int, inout registry List[NamedInst])
+    ensures registry.len() == old(registry.len())
+{
+    if inst_idx < 0 || inst_idx >= registry.len() { return }
     let bindings = registry[inst_idx].bindings
     var i = 0
-    while i < bindings.len() {
+    while i < bindings.len()
+        invariant i >= 0 && i <= bindings.len() && registry.len() == old(registry.len())
+    {
         let b = bindings[i]
-        if b.owner_idx >= 0 && b.owner_idx < registry.len() && b.owner_idx != inst_idx {
+        if b.owner_idx >= 0 && b.owner_idx < registry.len() && b.owner_idx != inst_idx
+            && b.local_idx >= 0 && b.owner_slot >= 0 {
             if b.kind == 0 && b.local_idx < registry[inst_idx].inst.memories.len()
                 && b.owner_slot < registry[b.owner_idx].inst.memories.len() {
                 let m = registry[b.owner_idx].inst.memories[b.owner_slot]
@@ -291,29 +343,34 @@ fn sync_in_idx(inst_idx Int, inout registry List[NamedInst]) {
     }
 }
 
-fn sync_out_idx(inst_idx Int, inout registry List[NamedInst]) {
+fn sync_out_idx(inst_idx Int, inout registry List[NamedInst])
+    ensures registry.len() == old(registry.len())
+{
+    if inst_idx < 0 || inst_idx >= registry.len() { return }
     let bindings = registry[inst_idx].bindings
     var i = 0
-    while i < bindings.len() {
+    while i < bindings.len()
+        invariant i >= 0 && i <= bindings.len() && registry.len() == old(registry.len())
+    {
         let b = bindings[i]
-        if b.owner_idx >= 0 && b.owner_idx < registry.len() && b.owner_idx != inst_idx {
+        if b.owner_idx >= 0 && b.owner_idx < registry.len() && b.owner_idx != inst_idx && b.owner_slot >= 0 {
             if b.kind == 0 {
                 let rl = registry[inst_idx].inst.resolve_mem(b.local_idx)
-                if rl < registry[inst_idx].inst.memories.len()
+                if rl >= 0 && rl < registry[inst_idx].inst.memories.len()
                     && b.owner_slot < registry[b.owner_idx].inst.memories.len() {
                     let m = registry[inst_idx].inst.memories[rl]
                     registry[b.owner_idx].inst.memories[b.owner_slot] = m
                 }
             } else if b.kind == 1 {
                 let rl = registry[inst_idx].inst.resolve_table(b.local_idx)
-                if rl < registry[inst_idx].inst.tables.len()
+                if rl >= 0 && rl < registry[inst_idx].inst.tables.len()
                     && b.owner_slot < registry[b.owner_idx].inst.tables.len() {
                     let t = registry[inst_idx].inst.tables[rl]
                     registry[b.owner_idx].inst.tables[b.owner_slot] = t
                 }
             } else if b.kind == 2 {
                 let rl = registry[inst_idx].inst.resolve_global(b.local_idx)
-                if rl < registry[inst_idx].inst.globals.len()
+                if rl >= 0 && rl < registry[inst_idx].inst.globals.len()
                     && b.owner_slot < registry[b.owner_idx].inst.globals.len() {
                     let g = registry[inst_idx].inst.globals[rl]
                     registry[b.owner_idx].inst.globals[b.owner_slot] = g
@@ -344,6 +401,7 @@ record NamedDef {
     bytes Bytes
 }
 
+@verify.lean("proofs/lean4/WasmCoreMetatheory.lean#type_idx_equal_in_rec_contract")
 pure fn type_idx_equal_in_rec(
     a_vm ValidatedModule,
     ta TypeIdx,
@@ -365,6 +423,7 @@ pure fn type_idx_equal_in_rec(
     types_equal_cross(a_vm, ta, b_vm, tb, depth - 1)
 }
 
+@verify.lean("proofs/lean4/WasmCoreMetatheory.lean#ref_types_equal_in_rec_contract")
 pure fn ref_types_equal_in_rec(
     a_vm ValidatedModule,
     ra RefType,
@@ -382,6 +441,7 @@ pure fn ref_types_equal_in_rec(
     type_idx_equal_in_rec(a_vm, ra.heap.type_idx, a_gs, a_ge, b_vm, rb.heap.type_idx, b_gs, b_ge, depth)
 }
 
+@verify.lean("proofs/lean4/WasmCoreMetatheory.lean#val_types_equal_in_rec_contract")
 pure fn val_types_equal_in_rec(
     a_vm ValidatedModule,
     va ValType,
@@ -408,6 +468,7 @@ pure fn val_types_equal_cross(a_vm ValidatedModule, va ValType, b_vm ValidatedMo
     val_types_equal_in_rec(a_vm, va, -1, -1, b_vm, vb, -1, -1, depth)
 }
 
+@verify.lean("proofs/lean4/WasmCoreMetatheory.lean#subtype_body_equal_cross_contract")
 pure fn subtype_body_equal_cross(
     a_vm ValidatedModule,
     a_tidx Int,
@@ -488,6 +549,7 @@ pure fn subtype_body_equal_cross(
     true
 }
 
+@verify.lean("proofs/lean4/WasmCoreMetatheory.lean#types_equal_cross_contract")
 pure fn types_equal_cross(a_vm ValidatedModule, a_tidx TypeIdx, b_vm ValidatedModule, b_tidx TypeIdx, depth Int) Bool {
     let ai = a_tidx.raw()
     let bi = b_tidx.raw()
@@ -516,6 +578,7 @@ pure fn types_equal_cross(a_vm ValidatedModule, a_tidx TypeIdx, b_vm ValidatedMo
     true
 }
 
+@verify.lean("proofs/lean4/WasmCoreMetatheory.lean#type_is_subtype_cross_contract")
 pure fn type_is_subtype_cross(
     a_vm ValidatedModule,
     a_tidx TypeIdx,
@@ -658,4 +721,123 @@ pure fn check_spec_action_assertion(ctype Text, err WasmError, expected_text Tex
         return trap_matches_spec_text(err.trap, expected_text)
     }
     false
+}
+
+pure fn resolve_spec_wasm_file(cmd_v json.JsonValue) Option[Text] {
+    let mtype = cmd_v.get_str("module_type") ?? "binary"
+    if mtype == "binary" {
+        return cmd_v.get_str("filename")
+    }
+    match cmd_v.get_str("binary_filename") {
+        Some(bf) => if !bf.is_empty() { Some(bf) } else { None }
+        None => None
+    }
+}
+
+pure fn find_target_inst(registry List[NamedInst], mod_opt Option[Text]) Int {
+    match mod_opt {
+        Some(nm) => {
+            var i = registry.len() - 1
+            while i >= 0 {
+                if registry[i].active && registry[i].name == nm { return i }
+                i -= 1
+            }
+            -1
+        }
+        None => {
+            var i = registry.len() - 1
+            while i >= 0 {
+                if registry[i].active { return i }
+                i -= 1
+            }
+            -1
+        }
+    }
+}
+
+fn compile_and_instantiate_spec_phased(
+    mbytes Bytes,
+    feats FeatureSet,
+    limits DecodeLimits,
+    store_cfg StoreConfig,
+    inout registry List[NamedInst]
+) Result[Int, (Int, WasmError)]
+    ensures match result { Ok(idx) => idx >= 0, Err(_) => true }
+{
+    let unval = match decode_module(mbytes, feats, limits) {
+        Ok(u) => u
+        Err(e) => return Err((SPEC_PHASE_DECODE, e))
+    }
+    let vm = match validate_module(unval, feats) {
+        Ok(v) => v
+        Err(e) => return Err((SPEC_PHASE_VALIDATE, e))
+    }
+    let (imps_raw, bindings) = match resolve_spec_imports(vm, registry) {
+        Ok(x) => x
+        Err(e) => return Err((SPEC_PHASE_LINK, e))
+    }
+    var imps = imps_raw
+    imps.skip_active_data = true
+    var ins = match instantiate_with_imports_no_start(vm, store_cfg, imps) {
+        Ok(i) => i
+        Err(e) => {
+            let ph = if e.kind.match(.Link) { SPEC_PHASE_LINK } else { SPEC_PHASE_INSTANTIATE }
+            return Err((ph, e))
+        }
+    }
+    let my_idx = registry.len()
+    registry.push(NamedInst { name = "", reg_as = "", inst = ins, bindings = bindings, active = false })
+    if my_idx < 0 || my_idx >= registry.len() {
+        return Err((SPEC_PHASE_INSTANTIATE, WasmError.link("invalid spec instance slot")))
+    }
+    let seg_res = apply_active_segments(registry[my_idx].inst)
+    // Always sync partial active elem/data writes to imported owners & preserve instance slot even on trap!
+    sync_out_idx(my_idx, registry)
+    match seg_res {
+        Ok(_) => {}
+        Err(e) => return Err((SPEC_PHASE_INSTANTIATE, e))
+    }
+    if my_idx < 0 || my_idx >= registry.len() {
+        return Err((SPEC_PHASE_INSTANTIATE, WasmError.link("invalid spec instance slot")))
+    }
+    let has_start = registry[my_idx].inst.module.raw().has_start
+    let sf = registry[my_idx].inst.module.raw().start_func
+    if has_start {
+        let st_res = run_spec_call(my_idx, sf, [], registry)
+        match st_res {
+            Ok(_) => {}
+            Err(e) => return Err((SPEC_PHASE_INSTANTIATE, e))
+        }
+    }
+    if my_idx < 0 {
+        return Err((SPEC_PHASE_INSTANTIATE, WasmError.link("invalid spec instance slot")))
+    }
+    Ok(my_idx)
+}
+
+fn compile_and_instantiate_spec(
+    mbytes Bytes,
+    feats FeatureSet,
+    limits DecodeLimits,
+    store_cfg StoreConfig,
+    inout registry List[NamedInst]
+) Result[Int, WasmError]
+    ensures match result { Ok(idx) => idx >= 0, Err(_) => true }
+{
+    let idx = match compile_and_instantiate_spec_phased(mbytes, feats, limits, store_cfg, registry) {
+        Ok(v) => v
+        Err((_, e)) => return Err(e)
+    }
+    if idx < 0 { return Err(WasmError.link("invalid spec instance slot")) }
+    Ok(idx)
+}
+
+pure fn text_to_bytes_spec(s Text) Bytes {
+    var out = Bytes.with_capacity(s.len())
+    var i = 0
+    while i < s.len() {
+        out.push(s.byte_at(i).wrapping_as(UInt8))
+        i += 1
+    }
+    out
 }

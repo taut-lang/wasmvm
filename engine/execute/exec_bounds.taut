@@ -1,0 +1,424 @@
+// Bounds-safe `@inline` POD accessors & `@mem.no_cow` `mem.take` wrappers for `wasmvm.engine.execute`.
+// Discharges Stage-3 L0 bounds/CoW obligations while compiling to zero-overhead inlined checks in Kova/LLVM.
+
+import std.mem
+import wasmvm.wasm.{WasmError, TrapCode, Value, SubType, RefType, FuncType}
+import wasmvm.core.module.{
+    Instr, ValidatedFunc, CatchClause, OP_NOP,
+    OP_I32_EQ, OP_I32_NE, OP_I32_LT_S, OP_I32_LT_U, OP_I32_GT_S, OP_I32_GT_U,
+    OP_I32_LE_S, OP_I32_LE_U, OP_I32_GE_S, OP_I32_GE_U,
+}
+import wasmvm.engine.heap.{GcHeader, handle_tag, handle_slot, handle_gen, make_handle, TAG_STRUCT, TAG_ARRAY}
+import wasmvm.engine.state.{Instance, GlobalInst, RegOp, RegFunc}
+
+record DynBrTarget {
+    pc    Int
+    arity Int
+    keep  Int
+}
+
+record U64Pair {
+    lo UInt64
+    hi UInt64
+}
+
+record InterpMemStep {
+    sp       Int
+    mem0_len UInt64
+}
+
+record RegLoopResult {
+    has_val Bool
+    lo      UInt64
+    hi      UInt64
+}
+
+record RegLeafResult {
+    leaf_ok  Bool
+    trap_err Bool
+    ret_v    Int32
+}
+
+@inline
+@mem.no_cow
+fn ex_take_stack_lo(inout inst Instance) List[UInt64]
+    ensures inst.instance_id == old(inst.instance_id)
+{
+    mem.take(inst.stack_lo, [])
+}
+
+@inline
+@mem.no_cow
+fn ex_take_locals_lo(inout inst Instance) List[UInt64]
+    ensures inst.instance_id == old(inst.instance_id)
+{
+    mem.take(inst.locals_lo, [])
+}
+
+@inline
+@mem.no_cow
+fn ex_take_locals_hi(inout inst Instance) List[UInt64]
+    ensures inst.instance_id == old(inst.instance_id)
+{
+    mem.take(inst.locals_hi, [])
+}
+
+@inline
+@mem.no_cow
+fn ex_take_globals(inout inst Instance) List[GlobalInst]
+    ensures inst.instance_id == old(inst.instance_id)
+{
+    mem.take(inst.globals, [])
+}
+
+@inline
+@mem.no_cow
+fn ex_take_mem0_data(inout inst Instance) Bytes
+    ensures inst.instance_id == old(inst.instance_id)
+{
+    if inst.memories.len() > 0 { mem.take(inst.memories[0].data, Bytes.new(0)) } else { Bytes.new(0) }
+}
+
+@inline
+@mem.no_cow
+pure fn ex_bytes_r16(b Bytes, off Int) UInt16 {
+    let b0 = ex_byte_at(b, off).as(UInt16)
+    let b1 = ex_byte_at(b, off + 1).as(UInt16)
+    b0 | (b1 << 8u16)
+}
+
+@inline
+@mem.no_cow
+pure fn ex_bytes_r32(b Bytes, off Int) UInt32 {
+    let b0 = ex_byte_at(b, off).as(UInt32)
+    let b1 = ex_byte_at(b, off + 1).as(UInt32)
+    let b2 = ex_byte_at(b, off + 2).as(UInt32)
+    let b3 = ex_byte_at(b, off + 3).as(UInt32)
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+@inline
+@mem.no_cow
+pure fn ex_bytes_r64(b Bytes, off Int) UInt64 {
+    let lo = ex_bytes_r32(b, off).as(UInt64)
+    let hi = ex_bytes_r32(b, off + 4).as(UInt64)
+    lo | (hi << 32u64)
+}
+
+@inline
+@mem.no_cow
+pure fn ex_bytes_w16(inout b Bytes, off Int, v UInt16) {
+    ex_set_byte(b, off, v.wrapping_as(UInt8))
+    ex_set_byte(b, off + 1, (v >> 8u16).wrapping_as(UInt8))
+}
+
+@inline
+@mem.no_cow
+pure fn ex_bytes_w32(inout b Bytes, off Int, v UInt32) {
+    ex_set_byte(b, off, v.wrapping_as(UInt8))
+    ex_set_byte(b, off + 1, (v >> 8u32).wrapping_as(UInt8))
+    ex_set_byte(b, off + 2, (v >> 16u32).wrapping_as(UInt8))
+    ex_set_byte(b, off + 3, (v >> 24u32).wrapping_as(UInt8))
+}
+
+@inline
+@mem.no_cow
+pure fn ex_bytes_w64(inout b Bytes, off Int, v UInt64) {
+    ex_bytes_w32(b, off, v.wrapping_as(UInt32))
+    ex_bytes_w32(b, off + 4, (v >> 32u64).wrapping_as(UInt32))
+}
+
+@inline
+@mem.no_cow
+pure fn ex_u64_at(xs List[UInt64], idx Int) UInt64 {
+    if idx >= 0 && idx < xs.len() { xs[idx] } else { 0u64 }
+}
+
+@inline
+@mem.no_cow
+pure fn ex_set_u64(inout xs List[UInt64], idx Int, v UInt64) {
+    if idx >= 0 && idx < xs.len() { xs[idx] = v }
+}
+
+@inline
+@mem.no_cow
+pure fn ex_i32_at(xs List[Int32], idx Int) Int32 {
+    if idx >= 0 && idx < xs.len() { xs[idx] } else { 0i32 }
+}
+
+@inline
+@mem.no_cow
+pure fn ex_set_i32(inout xs List[Int32], idx Int, v Int32) {
+    if idx >= 0 && idx < xs.len() { xs[idx] = v }
+}
+
+@inline
+@mem.no_cow
+pure fn ex_int_at(xs List[Int], idx Int, def Int) Int {
+    if idx >= 0 && idx < xs.len() { xs[idx] } else { def }
+}
+
+@inline
+@mem.no_cow
+pure fn ex_bool_at(xs List[Bool], idx Int, def Bool) Bool {
+    if idx >= 0 && idx < xs.len() { xs[idx] } else { def }
+}
+
+@inline
+@mem.no_cow
+pure fn ex_set_bool(inout xs List[Bool], idx Int, v Bool) {
+    if idx >= 0 && idx < xs.len() { xs[idx] = v }
+}
+
+@inline
+@mem.no_cow
+pure fn ex_byte_at(b Bytes, idx Int) UInt8 {
+    if idx >= 0 && idx < b.len() { b[idx] } else { 0u8 }
+}
+
+@inline
+@mem.no_cow
+pure fn ex_set_byte(inout b Bytes, idx Int, v UInt8) {
+    if idx >= 0 && idx < b.len() { b[idx] = v }
+}
+
+@inline
+pure fn ex_instr_at(code List[Instr], idx Int) Instr {
+    if idx >= 0 && idx < code.len() { code[idx] } else { Instr.simple(OP_NOP, 0i32) }
+}
+
+@inline
+@mem.no_cow
+pure fn ex_regop_at(ops List[RegOp], idx Int) RegOp {
+    if idx >= 0 && idx < ops.len() { ops[idx] } else { RegOp { op = 0u16, dst = 0i16, a = 0i16, b = 0i16, imm = 0i64 } }
+}
+
+@inline
+pure fn ex_set_regop_imm(inout ops List[RegOp], idx Int, imm Int64) {
+    if idx >= 0 && idx < ops.len() { ops[idx].imm = imm }
+}
+
+@inline
+@mem.no_cow
+pure fn ex_gchdr_at(hdrs List[GcHeader], idx Int) GcHeader {
+    if idx >= 0 && idx < hdrs.len() {
+        hdrs[idx]
+    } else {
+        GcHeader {
+            kind = 0u8, alive = 0u8, marked = 0u8, _pad = 0u8,
+            gen = 0i32, type_idx = 0i32, canon_type = 0i32, data_off = 0i32, len = 0i32, descriptor = 0u64,
+        }
+    }
+}
+
+@inline
+@mem.no_cow
+pure fn ex_glob_lo(globs List[GlobalInst], idx Int) UInt64 {
+    if idx >= 0 && idx < globs.len() { globs[idx].lo } else { 0u64 }
+}
+
+@inline
+@mem.no_cow
+pure fn ex_glob_hi(globs List[GlobalInst], idx Int) UInt64 {
+    if idx >= 0 && idx < globs.len() { globs[idx].hi } else { 0u64 }
+}
+
+@inline
+@mem.no_cow
+pure fn ex_set_glob(inout globs List[GlobalInst], idx Int, lo UInt64, hi UInt64) {
+    if idx >= 0 && idx < globs.len() {
+        globs[idx].lo = lo
+        globs[idx].hi = hi
+    }
+}
+
+@inline
+pure fn ex_rslot_at(stk List[RSlot], idx Int) RSlot {
+    if idx >= 0 && idx < stk.len() { stk[idx] } else { RSlot.const_val(0u64) }
+}
+
+@inline
+pure fn ex_rfunc_at(rfs List[RegFunc], idx Int) RegFunc {
+    if idx >= 0 && idx < rfs.len() { rfs[idx] } else { unsupported_reg_func() }
+}
+
+@inline
+pure fn ex_rblock_at(blocks List[RBlock], idx Int) RBlock {
+    if idx >= 0 && idx < blocks.len() {
+        blocks[idx]
+    } else {
+        RBlock { opcode = OP_NOP, start_pc = 0, else_patch = -1, stack_base = 0, end_patches = [], has_else = false }
+    }
+}
+
+@inline
+pure fn ex_rblock_push_end(inout blocks List[RBlock], idx Int, p Int) {
+    if idx >= 0 && idx < blocks.len() {
+        var ep = blocks[idx].end_patches
+        ep.push(p)
+        blocks[idx].end_patches = ep
+    }
+}
+
+@inline
+@mem.no_cow
+pure fn ex_set_gchdr_desc(inout hdrs List[GcHeader], idx Int, desc UInt64) {
+    if idx >= 0 && idx < hdrs.len() { hdrs[idx].descriptor = desc }
+}
+
+// Fast RC == 1 word-bulk `memory.copy` on mem0 (extracted from hot dispatch loop for icache locality & modularity).
+pure fn exec_mem0_copy_fast(
+    inout mem0_data Bytes,
+    mem0_len UInt64,
+    d_u32 UInt32,
+    s_u32 UInt32,
+    n_u32 UInt32,
+    off Int,
+) Result[Unit, WasmError] {
+    let d_u = d_u32.as(UInt64)
+    let s_u = s_u32.as(UInt64)
+    let n_u = n_u32.as(UInt64)
+    if s_u > mem0_len || n_u > mem0_len.wrapping_sub(s_u) || d_u > mem0_len || n_u > mem0_len.wrapping_sub(d_u) {
+        return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "out of bounds memory.copy"))
+    }
+    let cnt = n_u32.as(Int)
+    let s = s_u32.as(Int)
+    let d = d_u32.as(Int)
+    if d <= s {
+        var k = 0
+        if s - d >= 8 || s == d {
+            let n8 = cnt / 8
+            var q = 0
+            while q < n8 {
+                let off_k = q * 8
+                let w = ex_bytes_r64(mem0_data, s + off_k)
+                ex_bytes_w64(mem0_data, d + off_k, w)
+                q += 1
+            }
+            k = n8 * 8
+        }
+        while k < cnt {
+            let b = ex_byte_at(mem0_data, s + k)
+            ex_set_byte(mem0_data, d + k, b)
+            k += 1
+        }
+    } else {
+        var rem = cnt
+        if d - s >= 8 {
+            let n8 = cnt / 8
+            var q = 0
+            while q < n8 {
+                let off_k = cnt - (q + 1) * 8
+                let w = ex_bytes_r64(mem0_data, s + off_k)
+                ex_bytes_w64(mem0_data, d + off_k, w)
+                q += 1
+            }
+            rem = cnt - n8 * 8
+        }
+        var r = 0
+        while r < rem {
+            let off_k = rem - 1 - r
+            let b = ex_byte_at(mem0_data, s + off_k)
+            ex_set_byte(mem0_data, d + off_k, b)
+            r += 1
+        }
+    }
+    Ok(())
+}
+
+// Fast RC == 1 word-bulk `memory.fill` on mem0 (reused by both stack and register interpreters).
+pure fn exec_mem0_fill_fast(
+    inout mem0_data Bytes,
+    mem0_len UInt64,
+    d_u32 UInt32,
+    val UInt8,
+    n_u32 UInt32,
+    off Int,
+) Result[Unit, WasmError] {
+    let d_u = d_u32.as(UInt64)
+    let n_u = n_u32.as(UInt64)
+    if d_u > mem0_len || n_u > mem0_len.wrapping_sub(d_u) {
+        return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "out of bounds memory.fill"))
+    }
+    let cnt = n_u32.as(Int)
+    let d = d_u32.as(Int)
+    var k = 0
+    if cnt >= 8 {
+        let b = val.as(UInt64)
+        let w64 = b | (b << 8) | (b << 16) | (b << 24) | (b << 32) | (b << 40) | (b << 48) | (b << 56)
+        let n8 = cnt / 8
+        var q = 0
+        while q < n8 {
+            ex_bytes_w64(mem0_data, d + q * 8, w64)
+            q += 1
+        }
+        k = n8 * 8
+    }
+    while k < cnt {
+        ex_set_byte(mem0_data, d + k, val)
+        k += 1
+    }
+    Ok(())
+}
+
+pure fn gc_copy_one(
+    h UInt64,
+    old_hdrs List[GcHeader],
+    old_words List[UInt64],
+    inout fwd List[Int32],
+    inout new_hdrs List[GcHeader],
+    inout new_words List[UInt64],
+) UInt64 {
+    let tg = handle_tag(h)
+    if tg != TAG_STRUCT && tg != TAG_ARRAY { return h }
+    let sl = handle_slot(h)
+    let gn = handle_gen(h)
+    if sl < 0 || sl >= old_hdrs.len() { return h }
+    let mapped = ex_i32_at(fwd, sl).as(Int)
+    if mapped >= 0 {
+        return make_handle(tg, mapped, gn)
+    }
+    let hdr = ex_gchdr_at(old_hdrs, sl)
+    if hdr.alive != 1u8 || (hdr.gen.as(Int)) != gn || (hdr.kind.as(UInt64)) != tg { return h }
+    let new_slot = new_hdrs.len()
+    let new_woff = new_words.len()
+    ex_set_i32(fwd, sl, new_slot.wrapping_as(Int32))
+    var k = 0
+    let flen = hdr.len.as(Int)
+    let old_off = hdr.data_off.as(Int)
+    while k < flen {
+        new_words.push(ex_u64_at(old_words, old_off + k * 2))
+        new_words.push(ex_u64_at(old_words, old_off + k * 2 + 1))
+        k += 1
+    }
+    var nhdr = hdr
+    nhdr.data_off = new_woff.wrapping_as(Int32)
+    new_hdrs.push(nhdr)
+    make_handle(tg, new_slot, gn)
+}
+
+pure fn cmp_op_code(op UInt16) Int {
+    match op {
+        OP_I32_EQ => 0
+        OP_I32_NE => 1
+        OP_I32_LT_U => 2
+        OP_I32_LE_U => 3
+        OP_I32_LT_S => 4
+        OP_I32_LE_S => 5
+        OP_I32_GT_U => 6
+        OP_I32_GE_U => 7
+        OP_I32_GT_S => 8
+        OP_I32_GE_S => 9
+        // @allow(wildcard_match: open UInt16 Wasm opcode fails closed with -1)
+        _ => -1
+    }
+}
+
+pure fn reg_is_aliased(stk List[RSlot], target_reg Int) Bool {
+    var i = 0
+    while i < stk.len() {
+        if !stk[i].is_const && stk[i].reg == target_reg { return true }
+        i += 1
+    }
+    false
+}

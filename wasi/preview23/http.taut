@@ -1,527 +1,9 @@
-// WASI Preview 2 (`0.2.x`) & Preview 3 (`0.3.x`) HTTP Host Provider.
-// RFC-9110 validation, Content-Length enforcement, async subtask send deferral, and pure-Taut HTTP/1.1 client.
+// WASI Preview 2 (`0.2.x`) & Preview 3 (`0.3.x`) HTTP Host Dispatch Provider.
+// Types, RFC-9110 validators, and HTTP/1.1 client execution live in `http_client.taut`.
 
 import std.collections
-import std.os.net
 import wasmvm.wasm.{WasmError, Value}
-import wasmvm.platform.native.{poll_fd_readable, host_tcp_connect_timeout}
 import wasmvm.engine.state.{Instance}
-
-record CmHttpFields {
-    names List[Text]
-    vals List[Bytes]
-    immutable Bool
-}
-
-record CmHttpReqOpts {
-    connect_timeout_ms Int
-    first_byte_timeout_ms Int
-    between_bytes_timeout_ms Int
-}
-
-record CmHttpReq {
-    fields_h Int
-    method Text
-    has_scheme Bool
-    scheme Text
-    has_authority Bool
-    authority Text
-    has_path Bool
-    path_query Text
-    body_taken Bool
-    body_h Int
-    p3_body_stream_h Int
-    p3_trailers_fut_h Int
-    connect_timeout_ms Int = -1
-    first_byte_timeout_ms Int = -1
-    between_bytes_timeout_ms Int = -1
-}
-
-record CmHttpResp {
-    fields_h Int
-    status UInt16
-    body_taken Bool
-    body_h Int
-    p3_body_stream_h Int
-    p3_trailers_fut_h Int
-}
-
-record CmHttpBody {
-    buf Bytes
-    read_pos Int
-    has_content_len Bool
-    expected_len Int64
-    written Int64
-    stream_taken Bool
-    finished Bool
-}
-
-record CmHttpFutureResp {
-    consumed Bool
-    is_err Bool
-    err_tag UInt8
-    err_msg Text
-    resp_h Int
-    pending_req_idx Int
-}
-
-pure fn cm_is_tchar(b Int) Bool {
-    if b >= 48 && b <= 57 { return true }
-    if b >= 65 && b <= 90 { return true }
-    if b >= 97 && b <= 122 { return true }
-    b.match(33 | 35 | 36 | 37 | 38 | 39 | 42 | 43 | 45 | 46 | 94 | 95 | 96 | 124 | 126)
-}
-
-pure fn cm_is_valid_header_name(name Text) Bool {
-    if name.len() == 0 { return false }
-    var i = 0
-    while i < name.len() {
-        if !cm_is_tchar(name.byte_at(i)) { return false }
-        i += 1
-    }
-    true
-}
-
-pure fn cm_is_forbidden_header_name(name Text) Bool {
-    let low = cm_ascii_lower(name)
-    low.match("connection" | "keep-alive" | "proxy-authenticate" | "proxy-authorization" | "proxy-connection" | "te" |
-        "transfer-encoding" | "upgrade" | "host")
-}
-
-pure fn cm_is_forbidden_header_cfg(forbidden List[Text], name Text) Bool {
-    if cm_is_forbidden_header_name(name) { return true }
-    let low = cm_ascii_lower(name)
-    var i = 0
-    while i < forbidden.len() {
-        if cm_ascii_lower(forbidden[i]) == low { return true }
-        i += 1
-    }
-    false
-}
-
-pure fn cm_is_valid_header_value(val Bytes) Bool {
-    var i = 0
-    while i < val.len() {
-        let b = val[i].as(Int)
-        if b.match(0 | 10 | 13) || (b < 32 && b != 9) || b == 127 { return false }
-        i += 1
-    }
-    true
-}
-
-pure fn cm_is_valid_scheme(s Text) Bool {
-    if s.len() == 0 { return false }
-    let b0 = s.byte_at(0)
-    if !((b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122)) { return false }
-    var i = 1
-    while i < s.len() {
-        let b = s.byte_at(i)
-        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b.match(43 | 45 | 46)) {
-            return false
-        }
-        i += 1
-    }
-    true
-}
-
-pure fn cm_is_valid_authority(s Text) Bool {
-    let n = s.len()
-    if n == 0 { return false }
-    var colon = -1
-    var in_bracket = false
-    var i = 0
-    while i < n {
-        let b = s.byte_at(i)
-        if b <= 32 || b >= 127 || b.match(47 | 63 | 35 | 64) { return false }
-        if b == 91 { in_bracket = true }
-        else if b == 93 { in_bracket = false }
-        else if b == 58 && !in_bracket {
-            if colon >= 0 { return false }
-            colon = i
-        }
-        i += 1
-    }
-    if in_bracket { return false }
-    if colon >= 0 {
-        let plen = n - (colon + 1)
-        if plen == 0 || plen > 5 { return false }
-        var pval = 0
-        var pi = colon + 1
-        while pi < n {
-            let d = s.byte_at(pi)
-            if d < 48 || d > 57 { return false }
-            pval = pval * 10 + (d - 48)
-            pi += 1
-        }
-        if pval > 65535 { return false }
-    }
-    true
-}
-
-pure fn cm_is_valid_path_and_query(s Text) Bool {
-    let n = s.len()
-    if n == 0 { return false }
-    var i = 0
-    while i < n {
-        let b = s.byte_at(i)
-        if b <= 32 || b >= 127 || b == 35 { return false }
-        i += 1
-    }
-    true
-}
-
-impl CmHttpFields {
-    pure fn parse_content_length(self) (Bool, Int64) {
-        var i = 0
-        while i < self.names.len() {
-            if cm_ascii_lower(self.names[i]) == "content-length" {
-                let vb = self.vals[i]
-                if vb.len() == 0 { return (false, 0i64) }
-                var acc = 0i64
-                var k = 0
-                while k < vb.len() {
-                    let d = vb[k].as(Int)
-                    if d < 48 || d > 57 { return (false, 0i64) }
-                    acc = acc * 10i64 + ((d - 48).as(Int64))
-                    k += 1
-                }
-                return (true, acc)
-            }
-            i += 1
-        }
-        (false, 0i64)
-    }
-}
-
-pure fn cm_parse_hex_int(s Text) Int {
-    var acc = 0
-    var i = 0
-    while i < s.len() {
-        let b = s.byte_at(i)
-        if b.match(59 | 32 | 13 | 10) { break }
-        var d = -1
-        if b >= 48 && b <= 57 { d = b - 48 }
-        else if b >= 65 && b <= 70 { d = b - 55 }
-        else if b >= 97 && b <= 102 { d = b - 87 }
-        else { return -1 }
-        acc = (acc << 4) | d
-        i += 1
-    }
-    acc
-}
-
-pure fn cm_decode_chunked_body(raw Bytes) Option[Bytes] {
-    var out = Bytes.new(0)
-    var pos = 0
-    let crlf = Bytes.from_text("\r\n")
-    while pos < raw.len() {
-        let nl = cm_find_bytes_seq(raw, pos, crlf)
-        if nl < 0 { return None }
-        let csz = cm_parse_hex_int(cm_bytes_slice(raw, pos, nl).to_text())
-        if csz < 0 { return None }
-        pos = nl + 2
-        if csz == 0 { return Some(out) }
-        if pos + csz + 2 > raw.len() { return None }
-        out.append(cm_bytes_slice(raw, pos, pos + csz))
-        pos += csz + 2
-    }
-    None
-}
-
-// Bind P3 `Request.new` / `Response.new` Content-Length validation future onto an optional body stream.
-impl ComponentRuntime {
-    fn bind_p3_http_cl_stream(inout self,
-        fh Int,
-        body_sh Int,
-        inout inst Instance
-    ) Result[Int, WasmError] {
-        let f_rh = self.new_host_readable_future()?
-        let fidx = self.handles[f_rh].idx
-        var has_cl = false
-        var exp_cl = 0i64
-        if let Some(fhi) = self.handle_idx_of(fh, HandleKind.HttpFields) {
-            let (hc, ev) = self.http_fields[fhi].parse_content_length()
-            has_cl = hc
-            exp_cl = ev
-        }
-        if has_cl {
-            if let Some(st_idx) = self.handle_idx_of(body_sh, HandleKind.StreamRead) {
-                let st = self.streams[st_idx]
-                self.streams[st_idx] = {
-                    var ru = st
-                    ru.linked_future_idx = fidx
-                    ru.http_has_cl = true
-                    ru.http_expected_len = exp_cl
-                    ru
-                }
-                if !st.write_open {
-                    let got_n = (st.buf.len() - st.read_pos).as(Int64)
-                    let res_b = if got_n != exp_cl { cm_make_http_body_size_err_bytes(got_n.wrapping_as(UInt64)) } else { Bytes.zeroed(40) }
-                    discard self.resolve_future_bytes(fidx, res_b, inst)?
-                }
-            } else {
-                discard self.resolve_future_bytes(fidx, Bytes.zeroed(40), inst)?
-            }
-        } else {
-            discard self.resolve_future_bytes(fidx, Bytes.zeroed(40), inst)?
-        }
-        Ok(f_rh)
-    }
-}
-
-pure fn cm_http_ns_to_ms(ns UInt64) Int {
-    if ns == 0u64 { return 0 }
-    if ns >= 60000000000u64 { return 60000 }
-    ((ns + 999999u64) / 1000000u64).as(Int)
-}
-
-fn cm_http_resolve_ip_port(authority Text, scheme Text) Result[(Text, Int), UInt8] {
-    var host_part = authority
-    var port_part = if scheme == "https" { "443" } else { "80" }
-    if host_part.len() > 0 && host_part.byte_at(0) == 91 {
-        match host_part.find("]:") {
-            Some(pos) => {
-                port_part = host_part[pos + 2..]
-                host_part = host_part[1..pos]
-            }
-            None => {
-                if host_part.byte_at(host_part.len() - 1) == 93 {
-                    host_part = host_part[1..host_part.len() - 1]
-                }
-            }
-        }
-    } else if let Some(pos) = host_part.find(":") {
-        port_part = host_part[pos + 1..]
-        host_part = host_part[..pos]
-    }
-    let port_num = cm_parse_port_dec(port_part).as(Int)
-    if port_num <= 0 { return Err(19u8) }
-    var connect_ip = host_part
-    match cm_parse_ip(host_part) {
-        Some(ip) => { connect_ip = if ip.is_v6 { "127.0.0.1" } else { ip.to_text() } }
-        None => {
-            match cm_resolve_host_ips(host_part) {
-                Ok(ips) => {
-                    if ips.len() == 0 { return Err(1u8) }
-                    var picked = ""
-                    var ii = 0
-                    while ii < ips.len() {
-                        if !ips[ii].is_v6 {
-                            picked = ips[ii].to_text()
-                            break
-                        }
-                        ii += 1
-                    }
-                    connect_ip = if picked.len() > 0 { picked } else { "127.0.0.1" }
-                }
-                Err(_) => return Err(1u8)
-            }
-        }
-    }
-    Ok((connect_ip, port_num))
-}
-
-// Execute a real HTTP/1.1 outbound request via `std.os.net` + timed connect/read when `rt.config.allow_net == true`.
-impl ComponentRuntime {
-    fn http_execute_request(inout self, ridx Int) Result[Int, UInt8] {
-        let req = self.http_reqs[ridx]
-        if req.has_scheme && req.scheme != "http" && req.scheme != "https" { return Err(35u8) }
-        if !req.has_authority || req.authority.len() == 0 || !req.has_path || req.path_query.len() == 0 {
-            return Err(19u8)
-        }
-        if !self.config.allow_net { return Err(1u8) }
-
-        var dial_authority = req.authority
-        var rmi = 0
-        while rmi < self.config.http_remaps.len() {
-            let (from_a, to_a) = self.config.http_remaps[rmi]
-            if from_a == req.authority {
-                dial_authority = to_a
-                break
-            }
-            rmi += 1
-        }
-        let (connect_ip, connect_port) = cm_http_resolve_ip_port(dial_authority, req.scheme)?
-
-        var req_body = Bytes.new(0)
-        if let Some(bi) = self.handle_idx_of(req.body_h, HandleKind.HttpBody) {
-            let b = self.http_bodies[bi]
-            if b.has_content_len && b.written != b.expected_len { return Err(17u8) }
-            req_body = b.buf
-        } else if let Some(si) = self.handle_idx_of(req.p3_body_stream_h, HandleKind.StreamRead) {
-            req_body = self.streams[si].unread()
-        }
-
-        var has_cl_hdr = false
-        var cl_hdr_val = 0i64
-        if let Some(fi) = self.handle_idx_of(req.fields_h, HandleKind.HttpFields) {
-            let (hc, ev) = self.http_fields[fi].parse_content_length()
-            has_cl_hdr = hc
-            cl_hdr_val = ev
-        }
-        if has_cl_hdr && (req_body.len().as(Int64)) != cl_hdr_val { return Err(17u8) }
-
-        let fd = if req.connect_timeout_ms >= 0 {
-            host_tcp_connect_timeout(connect_ip, connect_port, req.connect_timeout_ms)
-        } else {
-            net.raw_tcp_connect(f"{connect_ip}:{connect_port}")
-        }
-        if fd == -2 { return Err(8u8) }
-        if fd < 0 { return Err(6u8) }
-
-        var wire = Bytes.from_text(f"{req.method} {req.path_query} HTTP/1.1\r\nHost: {req.authority}\r\nConnection: close\r\n")
-        if let Some(fi) = self.handle_idx_of(req.fields_h, HandleKind.HttpFields) {
-            let f = self.http_fields[fi]
-            var hi = 0
-            while hi < f.names.len() {
-                let low = cm_ascii_lower(f.names[hi])
-                if low != "host" && low != "connection" {
-                    wire.append(Bytes.from_text(f"{f.names[hi]}: "))
-                    wire.append(f.vals[hi])
-                    wire.append(Bytes.from_text("\r\n"))
-                }
-                hi += 1
-            }
-        }
-        if !has_cl_hdr && req_body.len() > 0 { wire.append(Bytes.from_text(f"Content-Length: {len(req_body)}\r\n")) }
-        wire.append(Bytes.from_text("\r\n"))
-        if req_body.len() > 0 { wire.append(req_body) }
-
-        var sent = 0
-        var write_failed = false
-        while sent < wire.len() {
-            let slice = if sent == 0 { wire } else { cm_bytes_slice(wire, sent, wire.len()) }
-            let wn = net.raw_write(fd, slice)
-            if wn <= 0 {
-                // RFC 9112 §9.6: server may have sent an early error reply (400/413/414/431)
-                // and half-closed/closed before the client finished uploading the body.
-                // Drain any readable HTTP response from `fd` before treating write failure as fatal!
-                write_failed = true
-                break
-            }
-            sent += wn
-        }
-
-        var raw_resp = Bytes.new(0)
-        var got_first = false
-        while true {
-            let rto = if !got_first { req.first_byte_timeout_ms } else { req.between_bytes_timeout_ms }
-            if rto >= 0 && !poll_fd_readable(fd, rto) {
-                net.raw_close(fd)
-                return Err(if write_failed && raw_resp.len() == 0 { 7u8 } else { 9u8 })
-            }
-            let chunk = net.raw_read(fd, 65536)
-            if chunk.len() == 0 { break }
-            got_first = true
-            raw_resp.append(chunk)
-            if raw_resp.len() > 33554432 { break }
-        }
-        net.raw_close(fd)
-
-        if raw_resp.len() == 0 && write_failed { return Err(7u8) }
-        if raw_resp.len() < 12 { return Err(35u8) }
-        let hdr_end = cm_find_bytes_seq(raw_resp, 0, Bytes.from_text("\r\n\r\n"))
-        if hdr_end < 0 { return Err(35u8) }
-        let crlf = Bytes.from_text("\r\n")
-        let first_nl = cm_find_bytes_seq(raw_resp, 0, crlf)
-        let status_line = cm_bytes_slice(
-            raw_resp,
-            0,
-            if first_nl >= 0 && first_nl < hdr_end { first_nl } else { hdr_end }
-        ).to_text()
-        if (!status_line.starts_with("HTTP/1.1 ") && !status_line.starts_with("HTTP/1.0 ")) || status_line.len() < 12 {
-            return Err(35u8)
-        }
-        let d0 = status_line.byte_at(9)
-        let d1 = status_line.byte_at(10)
-        let d2 = status_line.byte_at(11)
-        if d0 < 48 || d0 > 57 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 { return Err(35u8) }
-        let status_code = ((d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48)).as(UInt16)
-
-        var rnames List[Text] = []
-        var rvals List[Bytes] = []
-        var is_chunked = false
-        var hpos = if first_nl >= 0 && first_nl < hdr_end { first_nl + 2 } else { hdr_end }
-        while hpos < hdr_end {
-            let next_nl = cm_find_bytes_seq(raw_resp, hpos, crlf)
-            let lend = if next_nl >= 0 && next_nl <= hdr_end { next_nl } else { hdr_end }
-            var colon = -1
-            var ci = hpos
-            while ci < lend {
-                if raw_resp[ci] == 58u8 {
-                    colon = ci
-                    break
-                }
-                ci += 1
-            }
-            if colon > hpos {
-                let low = cm_ascii_lower(cm_trim_ascii_ws(cm_bytes_slice(raw_resp, hpos, colon)).to_text())
-                let hv = cm_trim_ascii_ws(cm_bytes_slice(raw_resp, colon + 1, lend))
-                if low == "transfer-encoding" && str_contains(cm_ascii_lower(hv.to_text()), "chunked") {
-                    is_chunked = true
-                }
-                rnames.push(low)
-                rvals.push(hv)
-            }
-            hpos = lend + 2
-        }
-
-        let rfields = CmHttpFields { names = rnames, vals = rvals, immutable = true }
-        let (resp_has_cl, resp_cl) = rfields.parse_content_length()
-        var body_bytes = cm_bytes_slice(raw_resp, hdr_end + 4, raw_resp.len())
-        if is_chunked {
-            match cm_decode_chunked_body(body_bytes) {
-                Some(dec) => { body_bytes = dec }
-                None => return Err(25u8)
-            }
-        } else if resp_has_cl && req.method != "HEAD" && (body_bytes.len().as(Int64)) != resp_cl {
-            return Err(28u8)
-        }
-
-        let fidx = self.http_fields.len()
-        self.http_fields.push(rfields)
-        let fh = match self.alloc_handle(HandleKind.HttpFields, fidx) { Ok(h) => h, Err(_) => return Err(38u8) }
-        let bidx = self.http_bodies.len()
-        self.http_bodies.push(CmHttpBody {
-                buf = body_bytes, read_pos = 0, has_content_len = resp_has_cl, expected_len = resp_cl,
-                written = body_bytes.len().as(Int64), stream_taken = false, finished = true,
-        })
-        let bh = match self.alloc_handle(HandleKind.HttpBody, bidx) { Ok(h) => h, Err(_) => return Err(38u8) }
-        let resp_idx = self.http_resps.len()
-        self.http_resps.push(CmHttpResp {
-                fields_h = fh, status = status_code, body_taken = false, body_h = bh, p3_body_stream_h = -1, p3_trailers_fut_h = -1,
-        })
-        let resp_h = match self.alloc_handle(HandleKind.HttpResp, resp_idx) { Ok(h) => h, Err(_) => return Err(38u8) }
-        Ok(resp_h)
-    }
-}
-
-impl ComponentRuntime {
-    fn write_http_send_result(inout self,
-        ridx Int,
-        retptr UInt32,
-        inout inst Instance
-    ) Result[Int, WasmError] {
-        discard inst.memories[0].fill(retptr.as(UInt64), 0u8, 40u64, -1)?
-        match self.http_execute_request(ridx) {
-            Ok(resp_h) => { discard cm_write_ok_u32(inst, retptr, 0u64, 8u64, resp_h.wrapping_as(UInt32))? }
-            Err(etag) => {
-                discard cm_write_err_u8(inst, retptr, 0u64, 8u64, etag)?
-                if etag == 17u8 {
-                    let req = self.http_reqs[ridx]
-                    var got_n = 0u64
-                    if let Some(si) = self.handle_idx_of(req.p3_body_stream_h, HandleKind.StreamRead) {
-                        let rst = self.streams[si]
-                        got_n = (rst.buf.len() - rst.read_pos).wrapping_as(UInt64)
-                    }
-                    discard inst.memories[0].store_u8((retptr.as(UInt64)) + 16u64, 0u64, 1u8, -1)?
-                    discard inst.memories[0].store_u64((retptr.as(UInt64)) + 24u64, 0u64, got_n, -1)?
-                }
-            }
-        }
-        Ok(0)
-    }
-}
 
 impl ComponentRuntime {
     fn dispatch_http_fields(inout self,
@@ -530,7 +12,10 @@ impl ComponentRuntime {
         inout inst Instance,
         is_p3 Bool,
         herr_off UInt64,
-    ) Result[Option[List[Value]], WasmError] {
+    ) Result[Option[List[Value]], WasmError]
+        ensures match result { Ok(_) => fn_name.len() > 0, Err(_) => true }
+    {
+        if fn_name.len() == 0 { return Err(WasmError.link("empty WASI http fields function name")) }
         let fill16 = if is_p3 { 16u64 } else { 0u64 }
 
         if fn_name == "[constructor]fields" {
@@ -540,21 +25,24 @@ impl ComponentRuntime {
             return Ok(Some([Value.i32(h.wrapping_as(Int32))]))
         }
         if fn_name == "[static]fields.from-list" {
-            let list_ptr = args[0].lo.wrapping_as(UInt32)
-            let list_len = (args[1].lo.wrapping_as(UInt32)).as(Int)
-            let retptr = args[2].lo.wrapping_as(UInt32)
+            let list_ptr = p23_arg_u32(args, 0)
+            let list_len = p23_arg_uint(args, 1)
+            let retptr = p23_arg_u32(args, 2)
+            if list_len > 65536 { return Err(WasmError.resource_limit("too many HTTP headers")) }
             var names List[Text] = []
             var vals List[Bytes] = []
             var err_code = -1
             var i = 0
-            while i < list_len {
-                let off = (list_ptr.as(UInt64)) + ((i * 16).as(UInt64))
-                let np = inst.memories[0].load_u32(off + 0u64, 0u64, -1)?
-                let nl = (inst.memories[0].load_u32(off + 4u64, 0u64, -1)?).as(Int)
-                let vp = inst.memories[0].load_u32(off + 8u64, 0u64, -1)?
-                let vl = (inst.memories[0].load_u32(off + 12u64, 0u64, -1)?).as(Int)
-                let nm = (inst.memories[0].read_slice(np.as(UInt64), nl, -1)?).to_text()
-                let vb = inst.memories[0].read_slice(vp.as(UInt64), vl, -1)?
+            while i < list_len
+                invariant i >= 0 && i <= list_len && list_len <= 65536 && fn_name.len() > 0
+            {
+                let off = p23_add_u64(list_ptr.as(UInt64), (i * 16).wrapping_as(UInt64))
+                let np = (p23_mem0_load_u32(inst, off)?).wrapping_as(UInt32)
+                let nl = ((p23_mem0_load_u32(inst, p23_add_u64(off, 4u64))?).wrapping_as(UInt32)).as(Int)
+                let vp = (p23_mem0_load_u32(inst, p23_add_u64(off, 8u64))?).wrapping_as(UInt32)
+                let vl = ((p23_mem0_load_u32(inst, p23_add_u64(off, 12u64))?).wrapping_as(UInt32)).as(Int)
+                let nm = (p23_mem0_read_slice(inst, np.as(UInt64), nl)?).to_text()
+                let vb = p23_mem0_read_slice(inst, vp.as(UInt64), vl)?
                 if !cm_is_valid_header_name(nm) || !cm_is_valid_header_value(vb) {
                     err_code = 0
                     break
@@ -578,15 +66,16 @@ impl ComponentRuntime {
             return Ok(Some([]))
         }
         if fn_name == "[method]fields.set" {
-            let fh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let nm = (inst.memories[0].read_slice((args[1].lo.wrapping_as(UInt32)).as(UInt64), (args[2].lo.wrapping_as(UInt32)).as(Int), -1)?).to_text()
-            let vp = args[3].lo.wrapping_as(UInt32)
-            let vl = (args[4].lo.wrapping_as(UInt32)).as(Int)
-            let retptr = args[5].lo.wrapping_as(UInt32)
+            let fh = p23_arg_uint(args, 0)
+            let nm = (p23_mem0_read_slice(inst, p23_arg_u32(args, 1).as(UInt64), p23_arg_uint(args, 2))?).to_text()
+            let vp = p23_arg_u32(args, 3)
+            let vl = p23_arg_uint(args, 4)
+            let retptr = p23_arg_u32(args, 5)
+            if vl > 65536 { return Err(WasmError.resource_limit("too many HTTP header values")) }
             var new_vals List[Bytes] = []
             var err_code = -1
             let fidx = self.handle_idx_of(fh, HandleKind.HttpFields) ?? -1
-            if fidx < 0 || self.http_fields[fidx].immutable {
+            if fidx < 0 || fidx >= self.http_fields.len() || self.http_fields[fidx].immutable {
                 err_code = 2
             } else if !cm_is_valid_header_name(nm) {
                 err_code = 0
@@ -594,11 +83,13 @@ impl ComponentRuntime {
                 err_code = 1
             } else {
                 var vi = 0
-                while vi < vl {
-                    let off = (vp.as(UInt64)) + ((vi * 8).as(UInt64))
-                    let ep = inst.memories[0].load_u32(off + 0u64, 0u64, -1)?
-                    let el = (inst.memories[0].load_u32(off + 4u64, 0u64, -1)?).as(Int)
-                    let eb = inst.memories[0].read_slice(ep.as(UInt64), el, -1)?
+                while vi < vl
+                    invariant vi >= 0 && vi <= vl && vl <= 65536 && fn_name.len() > 0
+                {
+                    let off = p23_add_u64(vp.as(UInt64), (vi * 8).wrapping_as(UInt64))
+                    let ep = (p23_mem0_load_u32(inst, off)?).wrapping_as(UInt32)
+                    let el = ((p23_mem0_load_u32(inst, p23_add_u64(off, 4u64))?).wrapping_as(UInt32)).as(Int)
+                    let eb = p23_mem0_read_slice(inst, ep.as(UInt64), el)?
                     if !cm_is_valid_header_value(eb) {
                         err_code = 0
                         break
@@ -607,45 +98,48 @@ impl ComponentRuntime {
                     vi += 1
                 }
             }
-            if err_code >= 0 {
-                discard cm_write_err_u8(inst, retptr, fill16, herr_off, err_code.wrapping_as(UInt8))?
+            if err_code >= 0 || fidx < 0 || fidx >= self.http_fields.len() {
+                let ec_u = if err_code >= 0 { err_code.wrapping_as(UInt8) } else { 2u8 }
+                discard cm_write_err_u8(inst, retptr, fill16, herr_off, ec_u)?
             } else {
                 let f = self.http_fields[fidx]
+                let fnames = f.names
+                let fvals = f.vals
                 let low = cm_ascii_lower(nm)
                 var onames List[Text] = []
                 var ovals List[Bytes] = []
                 var k = 0
-                while k < f.names.len() {
-                    if cm_ascii_lower(f.names[k]) != low {
-                        onames.push(f.names[k])
-                        ovals.push(f.vals[k])
+                while k < fnames.len() && k < fvals.len()
+                    invariant k >= 0 && fn_name.len() > 0
+                {
+                    if cm_ascii_lower(fnames[k]) != low {
+                        onames.push(fnames[k])
+                        ovals.push(fvals[k])
                     }
                     k += 1
                 }
                 var j = 0
-                while j < new_vals.len() {
+                while j < new_vals.len()
+                    invariant j >= 0 && fn_name.len() > 0
+                {
                     onames.push(nm)
                     ovals.push(new_vals[j])
                     j += 1
                 }
                 self.http_fields[fidx] = CmHttpFields { names = onames, vals = ovals, immutable = false }
-                if fill16 > 0u64 { discard inst.memories[0].fill(retptr.as(UInt64), 0u8, fill16, -1)? }
-                discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 0u8, -1)?
+                if fill16 > 0u64 { discard p23_mem0_fill(inst, retptr.as(UInt64), 0u8, fill16)? }
+                discard p23_mem0_store_u8(inst, retptr.as(UInt64), 0u8)?
             }
             return Ok(Some([]))
         }
         if fn_name == "[method]fields.append" {
-            let fh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let nm = (inst.memories[0].read_slice((args[1].lo.wrapping_as(UInt32)).as(UInt64), (args[2].lo.wrapping_as(UInt32)).as(Int), -1)?).to_text()
-            let vb = inst.memories[0].read_slice(
-                (args[3].lo.wrapping_as(UInt32)).as(UInt64),
-                (args[4].lo.wrapping_as(UInt32)).as(Int),
-                -1
-            )?
-            let retptr = args[5].lo.wrapping_as(UInt32)
+            let fh = p23_arg_uint(args, 0)
+            let nm = (p23_mem0_read_slice(inst, p23_arg_u32(args, 1).as(UInt64), p23_arg_uint(args, 2))?).to_text()
+            let vb = p23_mem0_read_slice(inst, p23_arg_u32(args, 3).as(UInt64), p23_arg_uint(args, 4))?
+            let retptr = p23_arg_u32(args, 5)
             var err_code = -1
             let fidx = self.handle_idx_of(fh, HandleKind.HttpFields) ?? -1
-            if fidx < 0 || self.http_fields[fidx].immutable {
+            if fidx < 0 || fidx >= self.http_fields.len() || self.http_fields[fidx].immutable {
                 err_code = 2
             } else if !cm_is_valid_header_name(nm) || !cm_is_valid_header_value(vb) {
                 err_code = 0
@@ -654,53 +148,60 @@ impl ComponentRuntime {
             } else if self.http_fields[fidx].names.len() >= 256 {
                 err_code = if is_p3 { 3 } else { 2 }
             }
-            if err_code >= 0 {
-                discard cm_write_err_u8(inst, retptr, fill16, herr_off, err_code.as(UInt8))?
+            if err_code >= 0 || fidx < 0 || fidx >= self.http_fields.len() {
+                let ec_u = if err_code >= 0 { err_code.wrapping_as(UInt8) } else { 2u8 }
+                discard cm_write_err_u8(inst, retptr, fill16, herr_off, ec_u)?
             } else {
                 var f = self.http_fields[fidx]
                 f.names.push(nm)
                 f.vals.push(vb)
                 self.http_fields[fidx] = f
-                if fill16 > 0u64 { discard inst.memories[0].fill(retptr.as(UInt64), 0u8, fill16, -1)? }
-                discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 0u8, -1)?
+                if fill16 > 0u64 { discard p23_mem0_fill(inst, retptr.as(UInt64), 0u8, fill16)? }
+                discard p23_mem0_store_u8(inst, retptr.as(UInt64), 0u8)?
             }
             return Ok(Some([]))
         }
         if fn_name == "[method]fields.delete" {
-            let fh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let nm = (inst.memories[0].read_slice((args[1].lo.wrapping_as(UInt32)).as(UInt64), (args[2].lo.wrapping_as(UInt32)).as(Int), -1)?).to_text()
-            let retptr = args[3].lo.wrapping_as(UInt32)
+            let fh = p23_arg_uint(args, 0)
+            let nm = (p23_mem0_read_slice(inst, p23_arg_u32(args, 1).as(UInt64), p23_arg_uint(args, 2))?).to_text()
+            let retptr = p23_arg_u32(args, 3)
             var err_code = -1
             let fidx = self.handle_idx_of(fh, HandleKind.HttpFields) ?? -1
-            if fidx < 0 || self.http_fields[fidx].immutable {
+            if fidx < 0 || fidx >= self.http_fields.len() || self.http_fields[fidx].immutable {
                 err_code = 2
             }
             else if !cm_is_valid_header_name(nm) { err_code = 0 }
             else if cm_is_forbidden_header_cfg(self.config.forbidden_headers, nm) { err_code = 1 }
-            if err_code >= 0 {
-                discard cm_write_err_u8(inst, retptr, fill16, herr_off, err_code.as(UInt8))?
+            if err_code >= 0 || fidx < 0 || fidx >= self.http_fields.len() {
+                let ec_u = if err_code >= 0 { err_code.wrapping_as(UInt8) } else { 2u8 }
+                discard cm_write_err_u8(inst, retptr, fill16, herr_off, ec_u)?
             } else {
                 let f = self.http_fields[fidx]
+                let fnames = f.names
+                let fvals = f.vals
                 let low = cm_ascii_lower(nm)
                 var onames List[Text] = []
                 var ovals List[Bytes] = []
                 var k = 0
-                while k < f.names.len() {
-                    if cm_ascii_lower(f.names[k]) != low {
-                        onames.push(f.names[k])
-                        ovals.push(f.vals[k])
+                while k < fnames.len() && k < fvals.len()
+                    invariant k >= 0 && fn_name.len() > 0
+                {
+                    if cm_ascii_lower(fnames[k]) != low {
+                        onames.push(fnames[k])
+                        ovals.push(fvals[k])
                     }
                     k += 1
                 }
                 self.http_fields[fidx] = CmHttpFields { names = onames, vals = ovals, immutable = false }
-                if fill16 > 0u64 { discard inst.memories[0].fill(retptr.as(UInt64), 0u8, fill16, -1)? }
-                discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 0u8, -1)?
+                if fill16 > 0u64 { discard p23_mem0_fill(inst, retptr.as(UInt64), 0u8, fill16)? }
+                discard p23_mem0_store_u8(inst, retptr.as(UInt64), 0u8)?
             }
             return Ok(Some([]))
         }
         if fn_name.match("[method]fields.has" | "[method]fields.get" | "[method]fields.entries"
             | "[method]fields.copy-all" | "[method]fields.clone") {
-            return self.dispatch_http_fields_read(fn_name, args, inst)
+            let r = self.dispatch_http_fields_read(fn_name, args, inst)?
+            return Ok(r)
         }
         Ok(None)
     }
@@ -711,96 +212,131 @@ impl ComponentRuntime {
         fn_name Text,
         args List[Value],
         inout inst Instance,
-    ) Result[Option[List[Value]], WasmError] {
+    ) Result[Option[List[Value]], WasmError]
+        ensures match result { Ok(_) => fn_name.len() > 0, Err(_) => true }
+    {
+        if fn_name.len() == 0 { return Err(WasmError.link("empty WASI http fields read function name")) }
         if fn_name == "[method]fields.has" {
-            let fh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let low = cm_ascii_lower((inst.memories[0].read_slice((args[1].lo.wrapping_as(UInt32)).as(UInt64), (args[2].lo.wrapping_as(UInt32)).as(Int), -1)?).to_text())
+            let fh = p23_arg_uint(args, 0)
+            let low = cm_ascii_lower((p23_mem0_read_slice(inst, p23_arg_u32(args, 1).as(UInt64), p23_arg_uint(args, 2))?).to_text())
             var has_it = false
-            if let Some(fidx) = self.handle_idx_of(fh, HandleKind.HttpFields) {
-                let f = self.http_fields[fidx]
-                var k = 0
-                while k < f.names.len() {
-                    if cm_ascii_lower(f.names[k]) == low {
-                        has_it = true
-                        break
+            match self.handle_idx_of(fh, HandleKind.HttpFields) {
+                Some(fidx) => {
+                    if fidx >= 0 && fidx < self.http_fields.len() {
+                        let f = self.http_fields[fidx]
+                        let fnames = f.names
+                        var k = 0
+                        while k < fnames.len()
+                            invariant k >= 0 && fn_name.len() > 0
+                        {
+                            if cm_ascii_lower(fnames[k]) == low {
+                                has_it = true
+                                break
+                            }
+                            k += 1
+                        }
                     }
-                    k += 1
                 }
+                None => {}
             }
             return Ok(Some([Value.i32(if has_it { 1i32 } else { 0i32 })]))
         }
         if fn_name == "[method]fields.get" {
-            let fh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let low = cm_ascii_lower((inst.memories[0].read_slice((args[1].lo.wrapping_as(UInt32)).as(UInt64), (args[2].lo.wrapping_as(UInt32)).as(Int), -1)?).to_text())
-            let retptr = args[3].lo.wrapping_as(UInt32)
+            let fh = p23_arg_uint(args, 0)
+            let low = cm_ascii_lower((p23_mem0_read_slice(inst, p23_arg_u32(args, 1).as(UInt64), p23_arg_uint(args, 2))?).to_text())
+            let retptr = p23_arg_u32(args, 3)
             var found List[Bytes] = []
-            if let Some(fidx) = self.handle_idx_of(fh, HandleKind.HttpFields) {
-                let f = self.http_fields[fidx]
-                var k = 0
-                while k < f.names.len() {
-                    if cm_ascii_lower(f.names[k]) == low { found.push(f.vals[k]) }
-                    k += 1
+            match self.handle_idx_of(fh, HandleKind.HttpFields) {
+                Some(fidx) => {
+                    if fidx >= 0 && fidx < self.http_fields.len() {
+                        let f = self.http_fields[fidx]
+                        let fnames = f.names
+                        let fvals = f.vals
+                        var k = 0
+                        while k < fnames.len() && k < fvals.len()
+                            invariant k >= 0 && fn_name.len() > 0
+                        {
+                            if cm_ascii_lower(fnames[k]) == low { found.push(fvals[k]) }
+                            k += 1
+                        }
+                    }
                 }
+                None => {}
             }
             let n = found.len()
-            let arr_p = if n > 0 { self.cabi_alloc(inst, 4, n * 8)? } else { 0u32 }
+            if n > 65536 { return Err(WasmError.resource_limit("too many HTTP header matches")) }
+            let arr_p = (if n > 0 { (self.cabi_alloc(inst, 4, n * 8)?).wrapping_as(UInt32) } else { 0u32 }).wrapping_as(UInt32)
             var i = 0
-            while i < n {
+            while i < n
+                invariant i >= 0 && i <= n && n <= 65536 && fn_name.len() > 0
+            {
+                if i >= found.len() { break }
                 let vb = found[i]
-                let vp = if vb.len() > 0 { self.cabi_alloc(inst, 1, vb.len())? } else { 0u32 }
-                if vb.len() > 0 { discard inst.memories[0].write_bytes_at(vp.as(UInt64), vb, 0, vb.len(), -1)? }
-                discard inst.memories[0].store_u32((arr_p.as(UInt64)) + ((i * 8).wrapping_as(UInt64)), 0u64, vp, -1)?
-                discard inst.memories[0].store_u32(
-                    (arr_p.as(UInt64)) + ((i * 8 + 4).wrapping_as(UInt64)),
-                    0u64,
-                    vb.len().wrapping_as(UInt32),
-                    -1
-                )?
+                let vp = (if vb.len() > 0 { (self.cabi_alloc(inst, 1, vb.len())?).wrapping_as(UInt32) } else { 0u32 }).wrapping_as(UInt32)
+                if vb.len() > 0 { discard p23_mem0_write_bytes(inst, vp.as(UInt64), vb, 0, vb.len())? }
+                let off_g = p23_add_u64(arr_p.as(UInt64), (i * 8).wrapping_as(UInt64))
+                discard p23_mem0_store_u32(inst, off_g, vp)?
+                discard p23_mem0_store_u32(inst, p23_add_u64(off_g, 4u64), vb.len().wrapping_as(UInt32))?
                 i += 1
             }
-            discard inst.memories[0].store_u32(retptr.as(UInt64), 0u64, arr_p, -1)?
-            discard inst.memories[0].store_u32((retptr.as(UInt64)) + 4u64, 0u64, n.wrapping_as(UInt32), -1)?
+            discard p23_mem0_store_u32(inst, retptr.as(UInt64), arr_p)?
+            discard p23_mem0_store_u32(inst, (retptr.as(UInt64)).wrapping_add(4u64), n.wrapping_as(UInt32))?
             return Ok(Some([]))
         }
         if fn_name == "[method]fields.entries" || fn_name == "[method]fields.copy-all" {
-            let fh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let retptr = args[1].lo.wrapping_as(UInt32)
+            let fh = p23_arg_uint(args, 0)
+            let retptr = p23_arg_u32(args, 1)
             var enames List[Text] = []
             var evals List[Bytes] = []
-            if let Some(fidx) = self.handle_idx_of(fh, HandleKind.HttpFields) {
-                let f = self.http_fields[fidx]
-                enames = f.names
-                evals = f.vals
+            match self.handle_idx_of(fh, HandleKind.HttpFields) {
+                Some(fidx) => {
+                    if fidx >= 0 && fidx < self.http_fields.len() {
+                        let f = self.http_fields[fidx]
+                        enames = f.names
+                        evals = f.vals
+                    }
+                }
+                None => {}
             }
-            let n = enames.len()
-            let arr_p = if n > 0 { self.cabi_alloc(inst, 4, n * 16)? } else { 0u32 }
+            let n = if enames.len() < evals.len() { enames.len() } else { evals.len() }
+            if n > 65536 { return Err(WasmError.resource_limit("too many HTTP header entries")) }
+            let arr_p = (if n > 0 { (self.cabi_alloc(inst, 4, n * 16)?).wrapping_as(UInt32) } else { 0u32 }).wrapping_as(UInt32)
             var i = 0
-            while i < n {
+            while i < n && i < enames.len() && i < evals.len()
+                invariant i >= 0 && i <= n && n <= 65536 && fn_name.len() > 0
+            {
                 let nb = Bytes.from_text(enames[i])
                 let vb = evals[i]
-                let np = if nb.len() > 0 { self.cabi_alloc(inst, 1, nb.len())? } else { 0u32 }
-                let vp = if vb.len() > 0 { self.cabi_alloc(inst, 1, vb.len())? } else { 0u32 }
-                if nb.len() > 0 { discard inst.memories[0].write_bytes_at(np.as(UInt64), nb, 0, nb.len(), -1)? }
-                if vb.len() > 0 { discard inst.memories[0].write_bytes_at(vp.as(UInt64), vb, 0, vb.len(), -1)? }
-                let off = (arr_p.as(UInt64)) + ((i * 16).wrapping_as(UInt64))
-                discard inst.memories[0].store_u32(off + 0u64, 0u64, np, -1)?
-                discard inst.memories[0].store_u32(off + 4u64, 0u64, nb.len().wrapping_as(UInt32), -1)?
-                discard inst.memories[0].store_u32(off + 8u64, 0u64, vp, -1)?
-                discard inst.memories[0].store_u32(off + 12u64, 0u64, vb.len().wrapping_as(UInt32), -1)?
+                let np = (if nb.len() > 0 { (self.cabi_alloc(inst, 1, nb.len())?).wrapping_as(UInt32) } else { 0u32 }).wrapping_as(UInt32)
+                let vp = (if vb.len() > 0 { (self.cabi_alloc(inst, 1, vb.len())?).wrapping_as(UInt32) } else { 0u32 }).wrapping_as(UInt32)
+                if nb.len() > 0 { discard p23_mem0_write_bytes(inst, np.as(UInt64), nb, 0, nb.len())? }
+                if vb.len() > 0 { discard p23_mem0_write_bytes(inst, vp.as(UInt64), vb, 0, vb.len())? }
+                let off = p23_add_u64(arr_p.as(UInt64), (i * 16).wrapping_as(UInt64))
+                discard p23_mem0_store_u32(inst, off, np)?
+                discard p23_mem0_store_u32(inst, p23_add_u64(off, 4u64), nb.len().wrapping_as(UInt32))?
+                discard p23_mem0_store_u32(inst, p23_add_u64(off, 8u64), vp)?
+                discard p23_mem0_store_u32(inst, p23_add_u64(off, 12u64), vb.len().wrapping_as(UInt32))?
                 i += 1
             }
-            discard inst.memories[0].store_u32(retptr.as(UInt64), 0u64, arr_p, -1)?
-            discard inst.memories[0].store_u32((retptr.as(UInt64)) + 4u64, 0u64, n.wrapping_as(UInt32), -1)?
+            discard p23_mem0_store_u32(inst, retptr.as(UInt64), arr_p)?
+            discard p23_mem0_store_u32(inst, (retptr.as(UInt64)).wrapping_add(4u64), n.wrapping_as(UInt32))?
             return Ok(Some([]))
         }
         if fn_name == "[method]fields.clone" {
-            let fh = (args[0].lo.wrapping_as(UInt32)).as(Int)
+            let fh = p23_arg_uint(args, 0)
             let idx = self.http_fields.len()
-            if let Some(fidx) = self.handle_idx_of(fh, HandleKind.HttpFields) {
-                let f = self.http_fields[fidx]
-                self.http_fields.push(CmHttpFields { names = f.names, vals = f.vals, immutable = false })
-            } else {
-                self.http_fields.push(CmHttpFields { names = [], vals = [], immutable = false })
+            match self.handle_idx_of(fh, HandleKind.HttpFields) {
+                Some(fidx) => {
+                    if fidx >= 0 && fidx < self.http_fields.len() {
+                        let f = self.http_fields[fidx]
+                        self.http_fields.push(CmHttpFields { names = f.names, vals = f.vals, immutable = false })
+                    } else {
+                        self.http_fields.push(CmHttpFields { names = [], vals = [], immutable = false })
+                    }
+                }
+                None => {
+                    self.http_fields.push(CmHttpFields { names = [], vals = [], immutable = false })
+                }
             }
             let nh = self.alloc_handle(HandleKind.HttpFields, idx)?
             return Ok(Some([Value.i32(nh.wrapping_as(Int32))]))
@@ -815,11 +351,19 @@ impl ComponentRuntime {
         args List[Value],
         inout inst Instance,
         is_p3 Bool,
-    ) Result[Option[List[Value]], WasmError] {
+    ) Result[Option[List[Value]], WasmError]
+        ensures match result { Ok(_) => fn_name.len() > 0, Err(_) => true }
+    {
+        if fn_name.len() == 0 { return Err(WasmError.link("empty WASI http req function name")) }
         if fn_name == "[constructor]outgoing-request" {
-            let fh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            if let Some(fidx) = self.handle_idx_of(fh, HandleKind.HttpFields) {
-                self.http_fields[fidx].immutable = true
+            let fh = p23_arg_uint(args, 0)
+            match self.handle_idx_of(fh, HandleKind.HttpFields) {
+                Some(fidx) => {
+                    if fidx >= 0 && fidx < self.http_fields.len() {
+                        self.http_fields[fidx].immutable = true
+                    }
+                }
+                None => {}
             }
             let idx = self.http_reqs.len()
             self.http_reqs.push(CmHttpReq { fields_h = fh, method = "GET", has_scheme = false, scheme = "", has_authority = false, authority = "", has_path = false, path_query = "", body_taken = false, body_h = 0, p3_body_stream_h = -1, p3_trailers_fut_h = -1 })
@@ -827,24 +371,34 @@ impl ComponentRuntime {
             return Ok(Some([Value.i32(rh.wrapping_as(Int32))]))
         }
         if fn_name == "[static]request.new" {
-            let fh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let body_sh = if (args[1].lo.wrapping_as(UInt32)) != 0u32 { (args[2].lo.wrapping_as(UInt32)).as(Int) } else { -1 }
-            let trailers_fh = (args[3].lo.wrapping_as(UInt32)).as(Int)
+            let fh = p23_arg_uint(args, 0)
+            let body_sh = if p23_arg_u32(args, 1) != 0u32 { p23_arg_uint(args, 2) } else { -1 }
+            let trailers_fh = p23_arg_uint(args, 3)
             var ct_ms = -1
             var fbt_ms = -1
             var bbt_ms = -1
-            if args.len() >= 6 && (args[4].lo.wrapping_as(UInt32)) != 0u32 {
-                let oh = (args[5].lo.wrapping_as(UInt32)).as(Int)
-                if let Some(oidx) = self.handle_idx_of(oh, HandleKind.HttpReqOpts) {
-                    let o = self.http_req_opts[oidx]
-                    ct_ms = o.connect_timeout_ms
-                    fbt_ms = o.first_byte_timeout_ms
-                    bbt_ms = o.between_bytes_timeout_ms
+            if args.len() >= 6 && p23_arg_u32(args, 4) != 0u32 {
+                let oh = p23_arg_uint(args, 5)
+                match self.handle_idx_of(oh, HandleKind.HttpReqOpts) {
+                    Some(oidx) => {
+                        if oidx >= 0 && oidx < self.http_req_opts.len() {
+                            let o = self.http_req_opts[oidx]
+                            ct_ms = o.connect_timeout_ms
+                            fbt_ms = o.first_byte_timeout_ms
+                            bbt_ms = o.between_bytes_timeout_ms
+                        }
+                    }
+                    None => {}
                 }
             }
-            let retptr = args[6].lo.wrapping_as(UInt32)
-            if let Some(fidx) = self.handle_idx_of(fh, HandleKind.HttpFields) {
-                self.http_fields[fidx].immutable = true
+            let retptr = p23_arg_u32(args, 6)
+            match self.handle_idx_of(fh, HandleKind.HttpFields) {
+                Some(fidx) => {
+                    if fidx >= 0 && fidx < self.http_fields.len() {
+                        self.http_fields[fidx].immutable = true
+                    }
+                }
+                None => {}
             }
             let idx = self.http_reqs.len()
             self.http_reqs.push(CmHttpReq {
@@ -855,97 +409,138 @@ impl ComponentRuntime {
             })
             let rh = self.alloc_handle(HandleKind.HttpReq, idx)?
             let f_rh = self.bind_p3_http_cl_stream(fh, body_sh, inst)?
-            discard inst.memories[0].store_u32(retptr.as(UInt64), 0u64, rh.wrapping_as(UInt32), -1)?
-            discard inst.memories[0].store_u32((retptr.as(UInt64)) + 4u64, 0u64, f_rh.wrapping_as(UInt32), -1)?
+            discard p23_mem0_store_u32(inst, retptr.as(UInt64), rh.wrapping_as(UInt32))?
+            discard p23_mem0_store_u32(inst, (retptr.as(UInt64)).wrapping_add(4u64), f_rh.wrapping_as(UInt32))?
             return Ok(Some([]))
         }
         if fn_name == "[method]outgoing-request.headers" || fn_name == "[method]request.get-headers" {
-            let rh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let fh = match self.handle_idx_of(rh, HandleKind.HttpReq) {
-                Some(ridx) => self.http_reqs[ridx].fields_h
-                None => 0
+            let rh = p23_arg_uint(args, 0)
+            var fh = 0
+            match self.handle_idx_of(rh, HandleKind.HttpReq) {
+                Some(ridx) => {
+                    if ridx >= 0 && ridx < self.http_reqs.len() { fh = self.http_reqs[ridx].fields_h }
+                }
+                None => {}
             }
             return Ok(Some([Value.i32(fh.wrapping_as(Int32))]))
         }
         if fn_name == "[method]outgoing-request.set-method" || fn_name == "[method]request.set-method" {
-            let rh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let tag = (args[1].lo.wrapping_as(UInt32)).as(Int)
+            let rh = p23_arg_uint(args, 0)
+            let tag = p23_arg_uint(args, 1)
             var mname = ""
             if tag == 0 { mname = "GET" } else if tag == 1 { mname = "HEAD" } else if tag == 2 { mname = "POST" }
             else if tag == 3 { mname = "PUT" } else if tag == 4 { mname = "DELETE" } else if tag == 5 { mname = "CONNECT" }
             else if tag == 6 { mname = "OPTIONS" } else if tag == 7 { mname = "TRACE" } else if tag == 8 { mname = "PATCH" }
             else {
-                mname = (inst.memories[0].read_slice((args[2].lo.wrapping_as(UInt32)).as(UInt64), (args[3].lo.wrapping_as(UInt32)).as(Int), -1)?).to_text()
+                mname = (p23_mem0_read_slice(inst, p23_arg_u32(args, 2).as(UInt64), p23_arg_uint(args, 3))?).to_text()
                 if !cm_is_valid_header_name(mname) { return Ok(Some([Value.i32(1i32)])) }
             }
-            if let Some(ridx) = self.handle_idx_of(rh, HandleKind.HttpReq) {
-                self.http_reqs[ridx].method = mname
+            match self.handle_idx_of(rh, HandleKind.HttpReq) {
+                Some(ridx) => {
+                    if ridx >= 0 && ridx < self.http_reqs.len() { self.http_reqs[ridx].method = mname }
+                }
+                None => {}
             }
             return Ok(Some([Value.i32(0i32)]))
         }
         if fn_name == "[method]outgoing-request.set-scheme" || fn_name == "[method]request.set-scheme" {
-            let rh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            if (args[1].lo.wrapping_as(UInt32)) == 0u32 {
-                if let Some(ridx) = self.handle_idx_of(rh, HandleKind.HttpReq) {
-                    self.http_reqs[ridx].has_scheme = false; self.http_reqs[ridx].scheme = ""
+            let rh = p23_arg_uint(args, 0)
+            if p23_arg_u32(args, 1) == 0u32 {
+                match self.handle_idx_of(rh, HandleKind.HttpReq) {
+                    Some(ridx) => {
+                        if ridx >= 0 && ridx < self.http_reqs.len() {
+                            self.http_reqs[ridx].has_scheme = false; self.http_reqs[ridx].scheme = ""
+                        }
+                    }
+                    None => {}
                 }
                 return Ok(Some([Value.i32(0i32)]))
             }
-            let tag = (args[2].lo.wrapping_as(UInt32)).as(Int)
+            let tag = p23_arg_uint(args, 2)
             let sname = if tag == 0 { "http" } else if tag == 1 { "https" } else {
-                (inst.memories[0].read_slice((args[3].lo.wrapping_as(UInt32)).as(UInt64), (args[4].lo.wrapping_as(UInt32)).as(Int), -1)?).to_text()
+                (p23_mem0_read_slice(inst, p23_arg_u32(args, 3).as(UInt64), p23_arg_uint(args, 4))?).to_text()
             }
             if tag >= 2 && !cm_is_valid_scheme(sname) { return Ok(Some([Value.i32(1i32)])) }
-            if let Some(ridx) = self.handle_idx_of(rh, HandleKind.HttpReq) {
-                self.http_reqs[ridx].has_scheme = true; self.http_reqs[ridx].scheme = sname
+            match self.handle_idx_of(rh, HandleKind.HttpReq) {
+                Some(ridx) => {
+                    if ridx >= 0 && ridx < self.http_reqs.len() {
+                        self.http_reqs[ridx].has_scheme = true; self.http_reqs[ridx].scheme = sname
+                    }
+                }
+                None => {}
             }
             return Ok(Some([Value.i32(0i32)]))
         }
         if fn_name == "[method]outgoing-request.set-authority" || fn_name == "[method]request.set-authority" {
-            let rh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            if (args[1].lo.wrapping_as(UInt32)) == 0u32 {
-                if let Some(ridx) = self.handle_idx_of(rh, HandleKind.HttpReq) {
-                    self.http_reqs[ridx].has_authority = false; self.http_reqs[ridx].authority = ""
+            let rh = p23_arg_uint(args, 0)
+            if p23_arg_u32(args, 1) == 0u32 {
+                match self.handle_idx_of(rh, HandleKind.HttpReq) {
+                    Some(ridx) => {
+                        if ridx >= 0 && ridx < self.http_reqs.len() {
+                            self.http_reqs[ridx].has_authority = false; self.http_reqs[ridx].authority = ""
+                        }
+                    }
+                    None => {}
                 }
                 return Ok(Some([Value.i32(0i32)]))
             }
-            let auth = (inst.memories[0].read_slice((args[2].lo.wrapping_as(UInt32)).as(UInt64), (args[3].lo.wrapping_as(UInt32)).as(Int), -1)?).to_text()
+            let auth = (p23_mem0_read_slice(inst, p23_arg_u32(args, 2).as(UInt64), p23_arg_uint(args, 3))?).to_text()
             if !cm_is_valid_authority(auth) { return Ok(Some([Value.i32(1i32)])) }
-            if let Some(ridx) = self.handle_idx_of(rh, HandleKind.HttpReq) {
-                self.http_reqs[ridx].has_authority = true; self.http_reqs[ridx].authority = auth
+            match self.handle_idx_of(rh, HandleKind.HttpReq) {
+                Some(ridx) => {
+                    if ridx >= 0 && ridx < self.http_reqs.len() {
+                        self.http_reqs[ridx].has_authority = true; self.http_reqs[ridx].authority = auth
+                    }
+                }
+                None => {}
             }
             return Ok(Some([Value.i32(0i32)]))
         }
         if fn_name == "[method]outgoing-request.set-path-with-query"
             || fn_name == "[method]request.set-path-with-query" {
-            let rh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            if (args[1].lo.wrapping_as(UInt32)) == 0u32 {
-                if let Some(ridx) = self.handle_idx_of(rh, HandleKind.HttpReq) {
-                    self.http_reqs[ridx].has_path = false; self.http_reqs[ridx].path_query = ""
+            let rh = p23_arg_uint(args, 0)
+            if p23_arg_u32(args, 1) == 0u32 {
+                match self.handle_idx_of(rh, HandleKind.HttpReq) {
+                    Some(ridx) => {
+                        if ridx >= 0 && ridx < self.http_reqs.len() {
+                            self.http_reqs[ridx].has_path = false; self.http_reqs[ridx].path_query = ""
+                        }
+                    }
+                    None => {}
                 }
                 return Ok(Some([Value.i32(0i32)]))
             }
-            let pq = (inst.memories[0].read_slice((args[2].lo.wrapping_as(UInt32)).as(UInt64), (args[3].lo.wrapping_as(UInt32)).as(Int), -1)?).to_text()
+            let pq = (p23_mem0_read_slice(inst, p23_arg_u32(args, 2).as(UInt64), p23_arg_uint(args, 3))?).to_text()
             if !cm_is_valid_path_and_query(pq) { return Ok(Some([Value.i32(1i32)])) }
-            if let Some(ridx) = self.handle_idx_of(rh, HandleKind.HttpReq) {
-                self.http_reqs[ridx].has_path = true; self.http_reqs[ridx].path_query = pq
+            match self.handle_idx_of(rh, HandleKind.HttpReq) {
+                Some(ridx) => {
+                    if ridx >= 0 && ridx < self.http_reqs.len() {
+                        self.http_reqs[ridx].has_path = true; self.http_reqs[ridx].path_query = pq
+                    }
+                }
+                None => {}
             }
             return Ok(Some([Value.i32(0i32)]))
         }
         if fn_name == "[method]outgoing-request.body" {
-            let rh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let retptr = args[1].lo.wrapping_as(UInt32)
+            let rh = p23_arg_uint(args, 0)
+            let retptr = p23_arg_u32(args, 1)
             let ridx = self.handle_idx_of(rh, HandleKind.HttpReq) ?? -1
-            if ridx < 0 || self.http_reqs[ridx].body_taken {
-                discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 1u8, -1)?
+            if ridx < 0 || ridx >= self.http_reqs.len() || self.http_reqs[ridx].body_taken {
+                discard p23_mem0_store_u8(inst, retptr.as(UInt64), 1u8)?
             } else {
                 let fh = self.http_reqs[ridx].fields_h
                 var has_cl = false
                 var exp_cl = 0i64
-                if let Some(fidx) = self.handle_idx_of(fh, HandleKind.HttpFields) {
-                    let (hc, ec) = self.http_fields[fidx].parse_content_length()
-                    has_cl = hc
-                    exp_cl = ec
+                match self.handle_idx_of(fh, HandleKind.HttpFields) {
+                    Some(fidx) => {
+                        if fidx >= 0 && fidx < self.http_fields.len() {
+                            let (hc, ec) = self.http_fields[fidx].parse_content_length()
+                            has_cl = hc
+                            exp_cl = ec
+                        }
+                    }
+                    None => {}
                 }
                 let bidx = self.http_bodies.len()
                 self.http_bodies.push(CmHttpBody { buf = Bytes.new(0), read_pos = 0, has_content_len = has_cl, expected_len = exp_cl, written = 0i64, stream_taken = false, finished = false })
@@ -961,9 +556,11 @@ impl ComponentRuntime {
             | "[method]incoming-response.headers" | "[method]response.get-headers"
             | "[method]outgoing-response.headers" | "[method]incoming-response.consume"
             | "[method]outgoing-response.body") {
-            return self.dispatch_http_resp(fn_name, args, inst)
+            let r = self.dispatch_http_resp(fn_name, args, inst)?
+            return Ok(r)
         }
-        self.dispatch_http_body_and_opts(fn_name, args, inst, is_p3)
+        let r = self.dispatch_http_body_and_opts(fn_name, args, inst, is_p3)?
+        Ok(r)
     }
 }
 
@@ -972,59 +569,73 @@ impl ComponentRuntime {
         fn_name Text,
         args List[Value],
         inout inst Instance,
-    ) Result[Option[List[Value]], WasmError] {
+    ) Result[Option[List[Value]], WasmError]
+        ensures match result { Ok(_) => fn_name.len() > 0, Err(_) => true }
+    {
+        if fn_name.len() == 0 { return Err(WasmError.link("empty WASI http resp function name")) }
         if fn_name == "[constructor]outgoing-response" {
-            let fh = (args[0].lo.wrapping_as(UInt32)).as(Int)
+            let fh = p23_arg_uint(args, 0)
             let idx = self.http_resps.len()
             self.http_resps.push(CmHttpResp { fields_h = fh, status = 200u16, body_taken = false, body_h = 0, p3_body_stream_h = -1, p3_trailers_fut_h = -1 })
             let rh = self.alloc_handle(HandleKind.HttpResp, idx)?
             return Ok(Some([Value.i32(rh.wrapping_as(Int32))]))
         }
         if fn_name == "[static]response.new" {
-            let fh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let body_sh = if (args[1].lo.wrapping_as(UInt32)) != 0u32 { (args[2].lo.wrapping_as(UInt32)).as(Int) } else { -1 }
-            let trailers_fh = (args[3].lo.wrapping_as(UInt32)).as(Int)
-            let retptr = args[4].lo.wrapping_as(UInt32)
+            let fh = p23_arg_uint(args, 0)
+            let body_sh = if p23_arg_u32(args, 1) != 0u32 { p23_arg_uint(args, 2) } else { -1 }
+            let trailers_fh = p23_arg_uint(args, 3)
+            let retptr = p23_arg_u32(args, 4)
             let idx = self.http_resps.len()
             self.http_resps.push(CmHttpResp { fields_h = fh, status = 200u16, body_taken = false, body_h = 0, p3_body_stream_h = body_sh, p3_trailers_fut_h = trailers_fh })
             let rh = self.alloc_handle(HandleKind.HttpResp, idx)?
             let f_rh = self.bind_p3_http_cl_stream(fh, body_sh, inst)?
-            discard inst.memories[0].store_u32(retptr.as(UInt64), 0u64, rh.wrapping_as(UInt32), -1)?
-            discard inst.memories[0].store_u32((retptr.as(UInt64)) + 4u64, 0u64, f_rh.wrapping_as(UInt32), -1)?
+            discard p23_mem0_store_u32(inst, retptr.as(UInt64), rh.wrapping_as(UInt32))?
+            discard p23_mem0_store_u32(inst, (retptr.as(UInt64)).wrapping_add(4u64), f_rh.wrapping_as(UInt32))?
             return Ok(Some([]))
         }
         if fn_name == "[method]incoming-response.status" || fn_name == "[method]response.get-status-code" {
-            let rh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let st = match self.handle_idx_of(rh, HandleKind.HttpResp) {
-                Some(ridx) => self.http_resps[ridx].status.as(Int)
-                None => 200
+            let rh = p23_arg_uint(args, 0)
+            var st = 200
+            match self.handle_idx_of(rh, HandleKind.HttpResp) {
+                Some(ridx) => {
+                    if ridx >= 0 && ridx < self.http_resps.len() { st = self.http_resps[ridx].status.as(Int) }
+                }
+                None => {}
             }
             return Ok(Some([Value.i32(st.wrapping_as(Int32))]))
         }
         if fn_name == "[method]outgoing-response.set-status-code" || fn_name == "[method]response.set-status-code" {
-            let rh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let code = (args[1].lo.wrapping_as(UInt32)).as(Int)
+            let rh = p23_arg_uint(args, 0)
+            let code = p23_arg_uint(args, 1)
             if code < 100 || code > 599 { return Ok(Some([Value.i32(1i32)])) }
-            if let Some(ridx) = self.handle_idx_of(rh, HandleKind.HttpResp) {
-                self.http_resps[ridx].status = code.as(UInt16)
+            match self.handle_idx_of(rh, HandleKind.HttpResp) {
+                Some(ridx) => {
+                    if ridx >= 0 && ridx < self.http_resps.len() {
+                        self.http_resps[ridx].status = code.wrapping_as(UInt16)
+                    }
+                }
+                None => {}
             }
             return Ok(Some([Value.i32(0i32)]))
         }
         if fn_name.match("[method]incoming-response.headers" | "[method]response.get-headers" |
             "[method]outgoing-response.headers") {
-            let rh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let fh = match self.handle_idx_of(rh, HandleKind.HttpResp) {
-                Some(ridx) => self.http_resps[ridx].fields_h
-                None => 0
+            let rh = p23_arg_uint(args, 0)
+            var fh = 0
+            match self.handle_idx_of(rh, HandleKind.HttpResp) {
+                Some(ridx) => {
+                    if ridx >= 0 && ridx < self.http_resps.len() { fh = self.http_resps[ridx].fields_h }
+                }
+                None => {}
             }
             return Ok(Some([Value.i32(fh.wrapping_as(Int32))]))
         }
         if fn_name == "[method]incoming-response.consume" {
-            let rh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let retptr = args[1].lo.wrapping_as(UInt32)
+            let rh = p23_arg_uint(args, 0)
+            let retptr = p23_arg_u32(args, 1)
             let ridx = self.handle_idx_of(rh, HandleKind.HttpResp) ?? -1
-            if ridx < 0 || self.http_resps[ridx].body_taken {
-                discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 1u8, -1)?
+            if ridx < 0 || ridx >= self.http_resps.len() || self.http_resps[ridx].body_taken {
+                discard p23_mem0_store_u8(inst, retptr.as(UInt64), 1u8)?
             } else {
                 let resp = self.http_resps[ridx]
                 self.http_resps[ridx] = {
@@ -1037,11 +648,11 @@ impl ComponentRuntime {
             return Ok(Some([]))
         }
         if fn_name == "[method]outgoing-response.body" {
-            let rh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let retptr = args[1].lo.wrapping_as(UInt32)
+            let rh = p23_arg_uint(args, 0)
+            let retptr = p23_arg_u32(args, 1)
             let ridx = self.handle_idx_of(rh, HandleKind.HttpResp) ?? -1
-            if ridx < 0 || self.http_resps[ridx].body_taken {
-                discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 1u8, -1)?
+            if ridx < 0 || ridx >= self.http_resps.len() || self.http_resps[ridx].body_taken {
+                discard p23_mem0_store_u8(inst, retptr.as(UInt64), 1u8)?
             } else {
                 let bidx = self.http_bodies.len()
                 self.http_bodies.push(CmHttpBody { buf = Bytes.new(0), read_pos = 0, has_content_len = false, expected_len = 0i64, written = 0i64, stream_taken = false, finished = false })
@@ -1061,14 +672,17 @@ impl ComponentRuntime {
         args List[Value],
         inout inst Instance,
         is_p3 Bool,
-    ) Result[Option[List[Value]], WasmError] {
+    ) Result[Option[List[Value]], WasmError]
+        ensures match result { Ok(_) => fn_name.len() > 0, Err(_) => true }
+    {
+        if fn_name.len() == 0 { return Err(WasmError.link("empty WASI http body function name")) }
         if fn_name == "[method]incoming-body.stream" || fn_name == "[method]outgoing-body.write" {
             let is_out = fn_name == "[method]outgoing-body.write"
-            let bh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let retptr = args[1].lo.wrapping_as(UInt32)
+            let bh = p23_arg_uint(args, 0)
+            let retptr = p23_arg_u32(args, 1)
             let bidx = self.handle_idx_of(bh, HandleKind.HttpBody) ?? -1
-            if bidx < 0 || self.http_bodies[bidx].stream_taken {
-                discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 1u8, -1)?
+            if bidx < 0 || bidx >= self.http_bodies.len() || self.http_bodies[bidx].stream_taken {
+                discard p23_mem0_store_u8(inst, retptr.as(UInt64), 1u8)?
             } else {
                 self.http_bodies[bidx].stream_taken = true
                 let sh = self.alloc_handle(if is_out { HandleKind.HttpOutStream } else { HandleKind.HttpInStream }, bidx)?
@@ -1078,65 +692,97 @@ impl ComponentRuntime {
         }
         if fn_name == "[static]incoming-body.finish" {
             let f_rh = self.new_host_readable_future()?
-            discard self.resolve_future_bytes(self.handles[f_rh].idx, Bytes.zeroed(40), inst)?
+            let fidx = self.handle_idx_of(f_rh, HandleKind.FutureRead) ?? -1
+            discard self.resolve_future_bytes(fidx, Bytes.zeroed(40), inst)?
             return Ok(Some([Value.i32(f_rh.wrapping_as(Int32))]))
         }
         if fn_name == "[static]response.consume-body" || fn_name == "[static]request.consume-body" {
             let is_resp = fn_name == "[static]response.consume-body"
-            let rh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let retptr = args[2].lo.wrapping_as(UInt32)
+            let rh = p23_arg_uint(args, 0)
+            let retptr = p23_arg_u32(args, 2)
             var s_rh = 0
             if is_resp {
-                if let Some(ridx) = self.handle_idx_of(rh, HandleKind.HttpResp) {
-                    let resp = self.http_resps[ridx]
-                    self.http_resps[ridx] = {
-                        var ru = resp
-                        ru.body_taken = true
-                        ru
+                match self.handle_idx_of(rh, HandleKind.HttpResp) {
+                    Some(ridx) => {
+                        if ridx >= 0 && ridx < self.http_resps.len() {
+                            let resp = self.http_resps[ridx]
+                            self.http_resps[ridx] = {
+                                var ru = resp
+                                ru.body_taken = true
+                                ru
+                            }
+                            if resp.p3_body_stream_h > 0 { s_rh = resp.p3_body_stream_h }
+                            else {
+                                match self.handle_idx_of(resp.body_h, HandleKind.HttpBody) {
+                                    Some(bi) => {
+                                        if bi >= 0 && bi < self.http_bodies.len() {
+                                            let b_buf = self.http_bodies[bi].buf
+                                            s_rh = self.new_host_readable_stream(b_buf, false)?
+                                        } else {
+                                            s_rh = self.new_host_readable_stream(Bytes.new(0), false)?
+                                        }
+                                    }
+                                    None => { s_rh = self.new_host_readable_stream(Bytes.new(0), false)? }
+                                }
+                            }
+                        } else {
+                            s_rh = self.new_host_readable_stream(Bytes.new(0), false)?
+                        }
                     }
-                    if resp.p3_body_stream_h > 0 { s_rh = resp.p3_body_stream_h }
-                    else if let Some(bi) = self.handle_idx_of(resp.body_h, HandleKind.HttpBody) {
-                        let b_buf = self.http_bodies[bi].buf
-                        s_rh = self.new_host_readable_stream(b_buf, false)?
-                    } else { s_rh = self.new_host_readable_stream(Bytes.new(0), false)? }
-                } else {
-                    s_rh = self.new_host_readable_stream(Bytes.new(0), false)?
+                    None => {
+                        s_rh = self.new_host_readable_stream(Bytes.new(0), false)?
+                    }
                 }
-            } else if let Some(ridx) = self.handle_idx_of(rh, HandleKind.HttpReq) {
-                let req = self.http_reqs[ridx]
-                self.http_reqs[ridx] = {
-                    var ru = req
-                    ru.body_taken = true
-                    ru
-                }
-                if req.p3_body_stream_h > 0 { s_rh = req.p3_body_stream_h }
-                else { s_rh = self.new_host_readable_stream(Bytes.new(0), false)? }
             } else {
-                s_rh = self.new_host_readable_stream(Bytes.new(0), false)?
+                match self.handle_idx_of(rh, HandleKind.HttpReq) {
+                    Some(ridx) => {
+                        if ridx >= 0 && ridx < self.http_reqs.len() {
+                            let req = self.http_reqs[ridx]
+                            self.http_reqs[ridx] = {
+                                var ru = req
+                                ru.body_taken = true
+                                ru
+                            }
+                            if req.p3_body_stream_h > 0 { s_rh = req.p3_body_stream_h }
+                            else { s_rh = self.new_host_readable_stream(Bytes.new(0), false)? }
+                        } else {
+                            s_rh = self.new_host_readable_stream(Bytes.new(0), false)?
+                        }
+                    }
+                    None => {
+                        s_rh = self.new_host_readable_stream(Bytes.new(0), false)?
+                    }
+                }
             }
             let f_rh = self.new_host_readable_future()?
-            discard self.resolve_future_bytes(self.handles[f_rh].idx, Bytes.zeroed(40), inst)?
-            discard inst.memories[0].store_u32(retptr.as(UInt64), 0u64, s_rh.wrapping_as(UInt32), -1)?
-            discard inst.memories[0].store_u32((retptr.as(UInt64)) + 4u64, 0u64, f_rh.wrapping_as(UInt32), -1)?
+            let fidx = self.handle_idx_of(f_rh, HandleKind.FutureRead) ?? -1
+            discard self.resolve_future_bytes(fidx, Bytes.zeroed(40), inst)?
+            discard p23_mem0_store_u32(inst, retptr.as(UInt64), s_rh.wrapping_as(UInt32))?
+            discard p23_mem0_store_u32(inst, (retptr.as(UInt64)).wrapping_add(4u64), f_rh.wrapping_as(UInt32))?
             return Ok(Some([]))
         }
         if fn_name == "[static]outgoing-body.finish" {
-            let bh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let retptr = args[3].lo.wrapping_as(UInt32)
-            discard inst.memories[0].fill(retptr.as(UInt64), 0u8, 40u64, -1)?
-            if let Some(bidx) = self.handle_idx_of(bh, HandleKind.HttpBody) {
-                let b = self.http_bodies[bidx]
-                self.http_bodies[bidx] = {
-                    var ru = b
-                    ru.finished = true
-                    ru
+            let bh = p23_arg_uint(args, 0)
+            let retptr = p23_arg_u32(args, 3)
+            discard p23_mem0_fill(inst, retptr.as(UInt64), 0u8, 40u64)?
+            match self.handle_idx_of(bh, HandleKind.HttpBody) {
+                Some(bidx) => {
+                    if bidx >= 0 && bidx < self.http_bodies.len() {
+                        let b = self.http_bodies[bidx]
+                        self.http_bodies[bidx] = {
+                            var ru = b
+                            ru.finished = true
+                            ru
+                        }
+                        if b.has_content_len && b.written != b.expected_len {
+                            discard cm_write_http_body_size_err(inst, retptr, b.written.wrapping_as(UInt64))?
+                            return Ok(Some([]))
+                        }
+                    }
                 }
-                if b.has_content_len && b.written != b.expected_len {
-                    discard cm_write_http_body_size_err(inst, retptr, b.written.wrapping_as(UInt64))?
-                    return Ok(Some([]))
-                }
+                None => {}
             }
-            discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 0u8, -1)?
+            discard p23_mem0_store_u8(inst, retptr.as(UInt64), 0u8)?
             return Ok(Some([]))
         }
         if fn_name == "[constructor]request-options" {
@@ -1147,33 +793,38 @@ impl ComponentRuntime {
         }
         if fn_name.match("[method]request-options.set-connect-timeout" |
             "[method]request-options.set-first-byte-timeout" | "[method]request-options.set-between-bytes-timeout") {
-            let oh = (args[0].lo.wrapping_as(UInt32)).as(Int)
+            let oh = p23_arg_uint(args, 0)
             let ms = if args.len() >= 3
-                && (args[1].lo.wrapping_as(UInt32)) != 0u32 { cm_http_ns_to_ms(args[2].lo) } else { -1 }
-            if let Some(oidx) = self.handle_idx_of(oh, HandleKind.HttpReqOpts) {
-                let o = self.http_req_opts[oidx]
-                if fn_name == "[method]request-options.set-connect-timeout" {
-                    self.http_req_opts[oidx] = {
-                        var ru = o
-                        ru.connect_timeout_ms = ms
-                        ru
-                    }
-                } else if fn_name == "[method]request-options.set-first-byte-timeout" {
-                    self.http_req_opts[oidx] = {
-                        var ru = o
-                        ru.first_byte_timeout_ms = ms
-                        ru
-                    }
-                } else {
-                    self.http_req_opts[oidx] = {
-                        var ru = o
-                        ru.between_bytes_timeout_ms = ms
-                        ru
+                && p23_arg_u32(args, 1) != 0u32 { cm_http_ns_to_ms(p23_arg_u64(args, 2)) } else { -1 }
+            match self.handle_idx_of(oh, HandleKind.HttpReqOpts) {
+                Some(oidx) => {
+                    if oidx >= 0 && oidx < self.http_req_opts.len() {
+                        let o = self.http_req_opts[oidx]
+                        if fn_name == "[method]request-options.set-connect-timeout" {
+                            self.http_req_opts[oidx] = {
+                                var ru = o
+                                ru.connect_timeout_ms = ms
+                                ru
+                            }
+                        } else if fn_name == "[method]request-options.set-first-byte-timeout" {
+                            self.http_req_opts[oidx] = {
+                                var ru = o
+                                ru.first_byte_timeout_ms = ms
+                                ru
+                            }
+                        } else {
+                            self.http_req_opts[oidx] = {
+                                var ru = o
+                                ru.between_bytes_timeout_ms = ms
+                                ru
+                            }
+                        }
                     }
                 }
+                None => {}
             }
             if is_p3 && args.len() >= 4 {
-                discard inst.memories[0].fill((args[3].lo.wrapping_as(UInt32)).as(UInt64), 0u8, 16u64, -1)?
+                discard p23_mem0_fill(inst, p23_arg_u32(args, 3).as(UInt64), 0u8, 16u64)?
                 return Ok(Some([]))
             }
             return Ok(Some([Value.i32(0i32)]))
@@ -1183,53 +834,68 @@ impl ComponentRuntime {
             return Ok(Some([Value.i32(ph.wrapping_as(Int32))]))
         }
         if fn_name == "[method]future-incoming-response.get" {
-            let fh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let retptr = args[1].lo.wrapping_as(UInt32)
-            if let Some(fidx) = self.handle_idx_of(fh, HandleKind.HttpFutureResp) {
-                var fr = self.http_future_resps[fidx]
-                if !fr.consumed && fr.pending_req_idx >= 0 {
-                    match self.http_execute_request(fr.pending_req_idx) {
-                        Ok(rh_out) => {
-                            fr.is_err = false
-                            fr.resp_h = rh_out
-                            fr.pending_req_idx = -1
-                        }
-                        Err(etag) => {
-                            fr.is_err = true
-                            fr.err_tag = etag
-                            fr.pending_req_idx = -1
+            let fh = p23_arg_uint(args, 0)
+            let retptr = p23_arg_u32(args, 1)
+            match self.handle_idx_of(fh, HandleKind.HttpFutureResp) {
+                Some(fidx) => {
+                    if fidx >= 0 && fidx < self.http_future_resps.len() {
+                        var fr = self.http_future_resps[fidx]
+                        if !fr.consumed && fr.pending_req_idx >= 0 {
+                            match self.http_execute_request(fr.pending_req_idx) {
+                                Ok(rh_out) => {
+                                    fr.is_err = false
+                                    fr.resp_h = rh_out
+                                    fr.pending_req_idx = -1
+                                }
+                                Err(etag) => {
+                                    fr.is_err = true
+                                    fr.err_tag = etag.wrapping_as(UInt8)
+                                    fr.pending_req_idx = -1
+                                }
+                            }
+                            if fidx >= 0 && fidx < self.http_future_resps.len() {
+                                self.http_future_resps[fidx] = fr
+                            }
                         }
                     }
-                    self.http_future_resps[fidx] = fr
                 }
+                None => {}
             }
-            discard inst.memories[0].fill(retptr.as(UInt64), 0u8, 48u64, -1)?
-            if let Some(fidx) = self.handle_idx_of(fh, HandleKind.HttpFutureResp) {
-                let fr = self.http_future_resps[fidx]
-                if fr.consumed {
-                    discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 1u8, -1)?
-                    discard inst.memories[0].store_u8((retptr.as(UInt64)) + 8u64, 0u64, 1u8, -1)?
-                } else {
-                    self.http_future_resps[fidx] = {
-                        var ru = fr
-                        ru.consumed = true
-                        ru
-                    }
-                    discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 1u8, -1)?
-                    discard inst.memories[0].store_u8((retptr.as(UInt64)) + 8u64, 0u64, 0u8, -1)?
-                    if fr.is_err {
-                        discard inst.memories[0].store_u8((retptr.as(UInt64)) + 16u64, 0u64, 1u8, -1)?
-                        discard inst.memories[0].store_u8((retptr.as(UInt64)) + 24u64, 0u64, fr.err_tag, -1)?
-                    } else {
-                        discard inst.memories[0].store_u8((retptr.as(UInt64)) + 16u64, 0u64, 0u8, -1)?
-                        discard inst.memories[0].store_u32(
-                            (retptr.as(UInt64)) + 24u64,
-                            0u64,
-                            fr.resp_h.wrapping_as(UInt32),
-                            -1
-                        )?
+            discard p23_mem0_fill(inst, retptr.as(UInt64), 0u8, 48u64)?
+            match self.handle_idx_of(fh, HandleKind.HttpFutureResp) {
+                Some(fidx) => {
+                    if fidx >= 0 && fidx < self.http_future_resps.len() {
+                        let fr = self.http_future_resps[fidx]
+                        if fr.consumed {
+                            discard p23_mem0_store_u8(inst, retptr.as(UInt64), 1u8)?
+                            discard p23_mem0_store_u8(inst, (retptr.as(UInt64)).wrapping_add(8u64), 1u8)?
+                        } else {
+                            self.http_future_resps[fidx] = {
+                                var ru = fr
+                                ru.consumed = true
+                                ru
+                            }
+                            discard p23_mem0_store_u8(inst, retptr.as(UInt64), 1u8)?
+                            discard p23_mem0_store_u8(inst, (retptr.as(UInt64)).wrapping_add(8u64), 0u8)?
+                            if fr.is_err {
+                                discard p23_mem0_store_u8(inst, (retptr.as(UInt64)).wrapping_add(16u64), 1u8)?
+                                discard p23_mem0_store_u8(
+                                    inst,
+                                    (retptr.as(UInt64)).wrapping_add(24u64),
+                                    fr.err_tag.wrapping_as(UInt8)
+                                )?
+                            } else {
+                                discard p23_mem0_store_u8(inst, (retptr.as(UInt64)).wrapping_add(16u64), 0u8)?
+                                discard p23_mem0_store_u32(
+                                    inst,
+                                    (retptr.as(UInt64)).wrapping_add(24u64),
+                                    fr.resp_h.wrapping_as(UInt32)
+                                )?
+                            }
+                        }
                     }
                 }
+                None => {}
             }
             return Ok(Some([]))
         }
@@ -1244,68 +910,87 @@ impl ComponentRuntime {
         fn_name Text,
         args List[Value],
         inout inst Instance,
-    ) Result[Option[List[Value]], WasmError] {
+    ) Result[Option[List[Value]], WasmError]
+        ensures match result { Ok(_) => fn_name.len() > 0, Err(_) => true }
+    {
+        if fn_name.len() == 0 { return Err(WasmError.link("empty WASI http function name")) }
         let is_p3 = str_contains(mod_name, "@0.3")
         let herr_off = if is_p3 { 4u64 } else { 1u64 }
 
         if base_mod == "wasi:http/types" {
             if fn_name == "http-error-code" {
-                let err_h = (args[0].lo.wrapping_as(UInt32)).as(Int)
-                let retptr = args[1].lo.wrapping_as(UInt32)
-                discard inst.memories[0].fill(retptr.as(UInt64), 0u8, 40u64, -1)?
-                if let Some(he) = self.handle_entry(err_h) {
-                    if he.kind == HandleKind.IoErr {
-                        let code = he.idx
-                        if code >= 1000 {
-                            let tag = (code - 1000).wrapping_as(UInt8)
-                            discard inst.memories[0].store_u8(retptr.as(UInt64), 0u64, 1u8, -1)?
-                            discard inst.memories[0].store_u8((retptr.as(UInt64)) + 8u64, 0u64, tag, -1)?
-                            if tag == 17u8 {
-                                discard inst.memories[0].store_u8((retptr.as(UInt64)) + 16u64, 0u64, 1u8, -1)?
-                                discard inst.memories[0].store_u64(
-                                    (retptr.as(UInt64)) + 24u64,
-                                    0u64,
-                                    he.extra.wrapping_as(UInt64),
-                                    -1
-                                )?
+                let err_h = p23_arg_uint(args, 0)
+                let retptr = p23_arg_u32(args, 1)
+                discard p23_mem0_fill(inst, retptr.as(UInt64), 0u8, 40u64)?
+                match self.handle_entry(err_h) {
+                    Some(he) => {
+                        if he.kind == HandleKind.IoErr {
+                            let code = he.idx
+                            if code >= 1000 {
+                                let tag = (code - 1000).wrapping_as(UInt8)
+                                discard p23_mem0_store_u8(inst, retptr.as(UInt64), 1u8)?
+                                discard p23_mem0_store_u8(inst, (retptr.as(UInt64)).wrapping_add(8u64), tag)?
+                                if tag == 17u8 {
+                                    discard p23_mem0_store_u8(inst, (retptr.as(UInt64)).wrapping_add(16u64), 1u8)?
+                                    discard p23_mem0_store_u64(
+                                        inst,
+                                        (retptr.as(UInt64)).wrapping_add(24u64),
+                                        he.extra.wrapping_as(UInt64)
+                                    )?
+                                }
                             }
                         }
                     }
+                    None => {}
                 }
                 return Ok(Some([]))
             }
-            if let Some(r) = self.dispatch_http_fields(fn_name, args, inst, is_p3, herr_off)? { return Ok(Some(r)) }
-            return self.dispatch_http_req_resp(fn_name, args, inst, is_p3)
+            match self.dispatch_http_fields(fn_name, args, inst, is_p3, herr_off)? {
+                Some(r) => return Ok(Some(r))
+                None => {}
+            }
+            let r = self.dispatch_http_req_resp(fn_name, args, inst, is_p3)?
+            return Ok(r)
         }
 
         if base_mod == "wasi:http/outgoing-handler" && fn_name == "handle" {
-            let rh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let retptr = args[3].lo.wrapping_as(UInt32)
+            let rh = p23_arg_uint(args, 0)
+            let retptr = p23_arg_u32(args, 3)
             var err_tag = 1u8
             var immediate_err = false
             var req_idx = -1
-            if let Some(ridx) = self.handle_idx_of(rh, HandleKind.HttpReq) {
-                req_idx = ridx
-                if (args[1].lo.wrapping_as(UInt32)) != 0u32 {
-                    let oh = (args[2].lo.wrapping_as(UInt32)).as(Int)
-                    if let Some(oidx) = self.handle_idx_of(oh, HandleKind.HttpReqOpts) {
-                        let o = self.http_req_opts[oidx]
-                        var ru = self.http_reqs[req_idx]
-                        ru.connect_timeout_ms = o.connect_timeout_ms
-                        ru.first_byte_timeout_ms = o.first_byte_timeout_ms
-                        ru.between_bytes_timeout_ms = o.between_bytes_timeout_ms
-                        self.http_reqs[req_idx] = ru
+            match self.handle_idx_of(rh, HandleKind.HttpReq) {
+                Some(ridx) => {
+                    if ridx >= 0 && ridx < self.http_reqs.len() {
+                        req_idx = ridx
+                        if p23_arg_u32(args, 1) != 0u32 {
+                            let oh = p23_arg_uint(args, 2)
+                            match self.handle_idx_of(oh, HandleKind.HttpReqOpts) {
+                                Some(oidx) => {
+                                    if oidx >= 0 && oidx < self.http_req_opts.len() {
+                                        let o = self.http_req_opts[oidx]
+                                        var ru = self.http_reqs[req_idx]
+                                        ru.connect_timeout_ms = o.connect_timeout_ms
+                                        ru.first_byte_timeout_ms = o.first_byte_timeout_ms
+                                        ru.between_bytes_timeout_ms = o.between_bytes_timeout_ms
+                                        self.http_reqs[req_idx] = ru
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        let req = self.http_reqs[req_idx]
+                        if req.has_scheme && req.scheme != "http" && req.scheme != "https" {
+                            err_tag = 35u8
+                            immediate_err = true
+                        } else if !req.has_authority || req.authority.len() == 0 || !req.has_path
+                            || req.path_query.len() == 0 {
+                            err_tag = 19u8
+                            immediate_err = true
+                        }
                     }
                 }
-                let req = self.http_reqs[req_idx]
-                if req.has_scheme && req.scheme != "http" && req.scheme != "https" {
-                    err_tag = 35u8
-                    immediate_err = true
-                }
-                else if !req.has_authority || req.authority.len() == 0 || !req.has_path || req.path_query.len() == 0 {
-                    err_tag = 19u8
-                    immediate_err = true
-                }
+                None => {}
             }
             if immediate_err {
                 discard cm_write_err_u8(inst, retptr, 40u64, 8u64, err_tag)?
@@ -1322,8 +1007,8 @@ impl ComponentRuntime {
         }
 
         if base_mod == "wasi:http/client" && (fn_name == "[async-lower]send" || fn_name == "send") {
-            let rh = (args[0].lo.wrapping_as(UInt32)).as(Int)
-            let retptr = args[1].lo.wrapping_as(UInt32)
+            let rh = p23_arg_uint(args, 0)
+            let retptr = p23_arg_u32(args, 1)
             let ridx = match self.handle_idx_of(rh, HandleKind.HttpReq) {
                 Some(v) => v
                 None => {
@@ -1331,19 +1016,26 @@ impl ComponentRuntime {
                     return Ok(Some(if fn_name == "[async-lower]send" { [Value.i32(2i32)] } else { [] }))
                 }
             }
+            if ridx < 0 || ridx >= self.http_reqs.len() {
+                discard cm_write_err_u8(inst, retptr, 40u64, 8u64, 38u8)?
+                return Ok(Some(if fn_name == "[async-lower]send" { [Value.i32(2i32)] } else { [] }))
+            }
             if fn_name == "[async-lower]send" {
                 let req = self.http_reqs[ridx]
-                if let Some(st_idx) = self.handle_idx_of(req.p3_body_stream_h, HandleKind.StreamRead) {
-                    if self.streams[st_idx].write_open {
-                        let sh = self.alloc_handle(HandleKind.Subtask, st_idx)?
-                        var ru = self.streams[st_idx]
-                        ru.pending_http_subtask = sh
-                        ru.pending_http_req_idx = ridx
-                        ru.pending_http_retptr = retptr
-                        ru.pending_http_done = false
-                        self.streams[st_idx] = ru
-                        return Ok(Some([Value.i32((((sh.wrapping_as(UInt32)) << 4) | 1u32).wrapping_as(Int32))]))
+                match self.handle_idx_of(req.p3_body_stream_h, HandleKind.StreamRead) {
+                    Some(st_idx) => {
+                        if st_idx >= 0 && st_idx < self.streams.len() && self.streams[st_idx].write_open {
+                            let sh = self.alloc_handle(HandleKind.Subtask, st_idx)?
+                            var ru = self.streams[st_idx]
+                            ru.pending_http_subtask = sh
+                            ru.pending_http_req_idx = ridx
+                            ru.pending_http_retptr = retptr
+                            ru.pending_http_done = false
+                            self.streams[st_idx] = ru
+                            return Ok(Some([Value.i32((((sh.wrapping_as(UInt32)) << 4) | 1u32).wrapping_as(Int32))]))
+                        }
                     }
+                    None => {}
                 }
             }
             discard self.write_http_send_result(ridx, retptr, inst)?

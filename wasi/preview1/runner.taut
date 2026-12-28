@@ -16,10 +16,12 @@ import wasmvm.engine.memory.{LinearMemory, SharedMemHandle, NULL_SHARED_MEM_HAND
 import wasmvm.engine.state.{Instance, StoreConfig}
 import wasmvm.engine.execute.{ExecSession, StepOutcome, LinkImports, instantiate_with_imports_no_start, resume_session}
 
-fn find_func_export_idx(inst Instance, export_name Text) FuncIdx {
+pure fn find_func_export_idx(inst Instance, export_name Text) FuncIdx {
     let exports = inst.module.exports()
     var ei = 0
-    while ei < exports.len() {
+    while ei < exports.len()
+        invariant ei >= 0 && ei <= exports.len()
+    {
         let ex = exports[ei]
         if ex.name == export_name && ex.kind.match(.Func) {
             return FuncIdx.from(ex.index)
@@ -29,13 +31,20 @@ fn find_func_export_idx(inst Instance, export_name Text) FuncIdx {
     NO_FUNC
 }
 
-fn join_spawned_threads(inout spawned List[sync.Thread]) {
+fn join_spawned_threads(inout spawned List[sync.Thread]) Int
+    ensures result >= 0
+{
+    var joined Int = 0
     var i = 0
-    while i < spawned.len() {
+    while i < spawned.len()
+        invariant i >= 0 && i <= spawned.len() && joined >= 0
+    {
         discard spawned[i].join()
+        if joined < 1000000000 { joined += 1 }
         i += 1
     }
     spawned = []
+    joined
 }
 
 fn wasi_thread_worker_entry(
@@ -46,12 +55,13 @@ fn wasi_thread_worker_entry(
     mem_max Int,
     mem_has_max Int,
     mem_page_log2 Int,
-) Int {
+) Int
+    ensures result >= 0 && result <= 1
+{
     let shm_handle = SharedMemHandle.from_usize(shm_raw.wrapping_as(USize))
     let mod_bytes = shm_handle.copy_module_bytes()
     let feats = FeatureSet.core3().with(FEAT_THREADS)
-    let unval_r = decode_module(mod_bytes, feats, DecodeLimits.standard())
-    let unval = match unval_r {
+    let unval = match decode_module(mod_bytes, feats, DecodeLimits.standard()) {
         Ok(u) => u
         Err(_) => {
             shm_handle.thread_done()
@@ -75,7 +85,9 @@ fn wasi_thread_worker_entry(
     let raw = vm.raw()
     var found_m = false
     var ii = 0
-    while ii < raw.imports.len() {
+    while ii < raw.imports.len()
+        invariant ii >= 0 && ii <= raw.imports.len()
+    {
         let imp = raw.imports[ii]
         if imp.kind.match(.Memory) {
             lim = imp.mem_ty.limits
@@ -116,11 +128,11 @@ fn wasi_thread_worker_entry(
         shm_handle, mem_min, mem_max, mem_has_max, mem_page_log2,
         spawned,
     )
-    proc.close_all_fds()
+    discard proc.close_all_fds()
     // Release active-thread concurrency slot BEFORE joining child workers so `max_threads`
     // is never starved by exited parents; main still waits for all descendants via `wait_all_workers()` + tree join!
     shm_handle.thread_done()
-    join_spawned_threads(spawned)
+    discard join_spawned_threads(spawned)
     0
 }
 
@@ -137,129 +149,155 @@ impl WasiP1Process {
         mem_page_log2 Int,
         close_on_done Bool,
         inout spawned List[sync.Thread],
-    ) Result[(Bool, Int), WasmError] {
+        inout out_exited Bool,
+    ) Result[Int, WasmError]
+        ensures match result { Ok(ec) => ec >= 0, Err(_) => true }
+    {
+        out_exited = false
         var session = ExecSession.start(inst, func_idx, args)?
         var host_res List[Value] = []
-        while true {
+        var steps Int = 0
+        while true
+            invariant steps >= 0
+        {
+            if steps < 2147483647 { steps += 1 }
             if shm_handle.is_valid() && shm_handle.is_cancelled() {
-                self.close_all_fds()
-                return Ok((true, shm_handle.exit_code()))
+                discard self.close_all_fds()
+                let sc Int = shm_handle.exit_code()
+                out_exited = true
+                return Ok(if sc >= 0 { sc } else { 1 })
             }
             let step_r = resume_session(inst, session, host_res)
             match step_r {
                 Err(e) => {
-                    self.close_all_fds()
+                    discard self.close_all_fds()
                     if e.kind.match(.Exit) {
-                        return Ok((true, e.exit_code))
+                        let ec Int = e.exit_code
+                        out_exited = true
+                        return Ok(if ec >= 0 { ec } else { 1 })
                     }
                     return Err(e)
                 }
-                Ok(StepOutcome.Done(_)) => {
-                    if close_on_done { self.close_all_fds() }
-                    return Ok((self.exited, if self.exited { self.exit_code } else { 0 }))
-                }
-                Ok(StepOutcome.HostCall(_, mod_name, fn_name, call_args)) => {
-                    if mod_name == "wasi" && fn_name == "thread-spawn" {
-                        if shm_handle.is_null() {
-                            host_res = [Value.i32(-1i32)]
+                Ok(outcome) => match outcome {
+                    StepOutcome.Done(_) => {
+                        if close_on_done { discard self.close_all_fds() }
+                        let ec Int = if self.exited { self.exit_code } else { 0 }
+                        out_exited = self.exited
+                        return Ok(if ec >= 0 { ec } else { 1 })
+                    }
+                    StepOutcome.HostCall(_, mod_name, fn_name, call_args) => {
+                        if mod_name == "wasi" && fn_name == "thread-spawn" {
+                            if shm_handle.is_null() {
+                                host_res = [Value.i32(-1i32)]
+                                continue
+                            }
+                            let tid Int = shm_handle.try_spawn()
+                            if tid < 0 {
+                                host_res = [Value.i32(-1i32)]
+                                continue
+                            }
+                            let arg_v Int = if call_args.len() > 0 { (call_args[0].lo.wrapping_as(Int)) & 0xFFFFFFFF } else { 0 }
+                            // Spawn genuine concurrent OS thread sharing `shm_handle` (captures ONLY plain Ints -> zero shared Perceus RC!)
+                            let h_cap = shm_handle.as_int()
+                            let t_cap = tid
+                            let a_cap = arg_v
+                            let mn_cap = mem_min
+                            let mx_cap = mem_max
+                            let hm_cap = mem_has_max
+                            let pl_cap = mem_page_log2
+                            let th = sync.thread_start(|| wasi_thread_worker_entry(h_cap, t_cap, a_cap, mn_cap, mx_cap, hm_cap, pl_cap))
+                            if !th.id().is_valid() {
+                                // Fail closed: roll back active-thread count so `wait_all_workers()` never deadlocks!
+                                shm_handle.thread_done()
+                                host_res = [Value.i32(-1i32)]
+                                continue
+                            }
+                            spawned.push(th)
+                            host_res = [Value.i32(tid.wrapping_as(Int32))]
                             continue
                         }
-                        let tid = shm_handle.try_spawn()
-                        if tid < 0 {
-                            host_res = [Value.i32(-1i32)]
+                        if mod_name == "bench" && (fn_name == "start" || fn_name == "end") {
+                            host_res = []
                             continue
                         }
-                        let arg_v = if call_args.len() > 0 { (call_args[0].lo.wrapping_as(UInt32)).as(Int) } else { 0 }
-                        // Spawn genuine concurrent OS thread sharing `shm_handle` (captures ONLY plain Ints -> zero shared Perceus RC!)
-                        let h_cap = shm_handle.as_int()
-                        let t_cap = tid
-                        let a_cap = arg_v
-                        let mn_cap = mem_min
-                        let mx_cap = mem_max
-                        let hm_cap = mem_has_max
-                        let pl_cap = mem_page_log2
-                        let th = sync.thread_start(|| wasi_thread_worker_entry(h_cap, t_cap, a_cap, mn_cap, mx_cap, hm_cap, pl_cap))
-                        if !th.id().is_valid() {
-                            // Fail closed: roll back active-thread count so `wait_all_workers()` never deadlocks!
-                            shm_handle.thread_done()
-                            host_res = [Value.i32(-1i32)]
-                            continue
+                        if mod_name != "wasi_snapshot_preview1" && mod_name != "wasi_unstable" {
+                            discard self.close_all_fds()
+                            return Err(WasmError.link(f"unsupported WASI import module `{mod_name}.{fn_name}`"))
                         }
-                        spawned.push(th)
-                        host_res = [Value.i32(tid.wrapping_as(Int32))]
-                        continue
-                    }
-                    if mod_name == "bench" && (fn_name == "start" || fn_name == "end") {
-                        host_res = []
-                        continue
-                    }
-                    if mod_name != "wasi_snapshot_preview1" && mod_name != "wasi_unstable" {
-                        self.close_all_fds()
-                        return Err(WasmError.link(f"unsupported WASI import module `{mod_name}.{fn_name}`"))
-                    }
-                    if inst.memories.len() == 0 {
-                        self.close_all_fds()
-                        return Err(WasmError.link("WASI guest missing exported linear memory 0"))
-                    }
-                    var u64_args List[UInt64] = []
-                    var ai = 0
-                    while ai < call_args.len() {
-                        u64_args.push(call_args[ai].lo)
-                        ai += 1
-                    }
-                    if shm_handle.is_valid() && fn_name == "poll_oneoff" && u64_args.len() >= 4 {
-                        let in_ptr = u64_args[0].wrapping_as(UInt32)
-                        let nsubs = (u64_args[2].wrapping_as(UInt32)).as(Int)
-                        if nsubs > 0 {
-                            let etype = inst.memories[0].load_u8((in_ptr.as(UInt64)) + 8u64, 0u64, -1)?
-                            if etype == 0u8 {
-                                let dur = inst.memories[0].load_u64(
-                                    (in_ptr.as(UInt64)) + 24u64,
-                                    0u64,
-                                    -1
-                                )?.wrapping_as(Int)
-                                let wait_ns = if dur > 0 && dur < 5000000000 { dur } else { 5000000000 }
-                                if shm_handle.wait_cancel(wait_ns) {
-                                    self.close_all_fds()
-                                    return Ok((true, shm_handle.exit_code()))
+                        if inst.memories.len() == 0 {
+                            discard self.close_all_fds()
+                            return Err(WasmError.link("WASI guest missing exported linear memory 0"))
+                        }
+                        var u64_args List[UInt64] = []
+                        var ai = 0
+                        while ai < call_args.len()
+                            invariant ai >= 0 && ai <= call_args.len()
+                        {
+                            u64_args.push(call_args[ai].lo.wrapping_as(UInt64))
+                            ai += 1
+                        }
+                        if shm_handle.is_valid() && fn_name == "poll_oneoff" && u64_args.len() >= 4 {
+                            let in_ptr = u64_args[0].wrapping_as(UInt32)
+                            let nsubs Int = (u64_args[2].wrapping_as(Int)) & 0xFFFFFFFF
+                            if nsubs > 0 {
+                                let etype = inst.memories[0].load_u8(in_ptr.as(UInt64), 8u64, -1)?
+                                if etype == 0u8 {
+                                    let dur Int = inst.memories[0].load_u64(
+                                        in_ptr.as(UInt64),
+                                        24u64,
+                                        -1
+                                    )?.wrapping_as(Int)
+                                    let wait_ns = if dur > 0 && dur < 5000000000 { dur } else { 5000000000 }
+                                    if shm_handle.wait_cancel(wait_ns) {
+                                        discard self.close_all_fds()
+                                        let sc Int = shm_handle.exit_code()
+                                        out_exited = true
+                                        return Ok(if sc >= 0 { sc } else { 1 })
+                                    }
                                 }
                             }
                         }
-                    }
-                    if shm_handle.is_valid() && fn_name == "fd_read" && u64_args.len() >= 4 {
-                        let rfd = (u64_args[0].wrapping_as(UInt32)).as(Int)
-                        if rfd >= 0 && rfd < self.fds.len() && self.fds[rfd].open
-                            && self.fds[rfd].kind.match(.StdIn) && self.fds[rfd].data.len() == 0 {
-                            if shm_handle.wait_cancel(5000000000) {
-                                self.close_all_fds()
-                                return Ok((true, shm_handle.exit_code()))
+                        if shm_handle.is_valid() && fn_name == "fd_read" && u64_args.len() >= 4 {
+                            let rfd Int = (u64_args[0].wrapping_as(Int)) & 0xFFFFFFFF
+                            if rfd >= 0 && rfd < self.fds.len() && self.fds[rfd].open
+                                && self.fds[rfd].kind.match(.StdIn) && self.fds[rfd].data.len() == 0 {
+                                if shm_handle.wait_cancel(5000000000) {
+                                    discard self.close_all_fds()
+                                    let sc Int = shm_handle.exit_code()
+                                    out_exited = true
+                                    return Ok(if sc >= 0 { sc } else { 1 })
+                                }
                             }
                         }
-                    }
-                    let call_out = self.dispatch(fn_name, u64_args, inst.memories[0])
-                    match call_out {
-                        Ok(errno) => {
-                            if fn_name == "proc_exit" {
-                                if shm_handle.is_valid() { shm_handle.request_exit(self.exit_code) }
-                                self.close_all_fds()
-                                return Ok((true, self.exit_code))
+                        let call_out = self.dispatch(fn_name, u64_args, inst.memories[0])
+                        match call_out {
+                            Ok(errno) => {
+                                if fn_name == "proc_exit" {
+                                    if shm_handle.is_valid() { shm_handle.request_exit(self.exit_code) }
+                                    discard self.close_all_fds()
+                                    let ec Int = self.exit_code
+                                    out_exited = true
+                                    return Ok(if ec >= 0 { ec } else { 1 })
+                                }
+                                host_res = [Value.i32(errno.wrapping_as(Int32))]
                             }
-                            host_res = [Value.i32(errno.wrapping_as(Int32))]
-                        }
-                        Err(e) => {
-                            if e.kind.match(.Exit) {
-                                if shm_handle.is_valid() { shm_handle.request_exit(e.exit_code) }
-                                self.close_all_fds()
-                                return Ok((true, e.exit_code))
+                            Err(e) => {
+                                if e.kind.match(.Exit) {
+                                    if shm_handle.is_valid() { shm_handle.request_exit(e.exit_code) }
+                                    discard self.close_all_fds()
+                                    let ec Int = e.exit_code
+                                    out_exited = true
+                                    return Ok(if ec >= 0 { ec } else { 1 })
+                                }
+                                discard self.close_all_fds()
+                                return Err(e)
                             }
-                            self.close_all_fds()
-                            return Err(e)
                         }
                     }
                 }
             }
         }
-        Ok((false, 0))
+        Ok(0)
     }
 
     fn run_export_shared(
@@ -273,7 +311,9 @@ impl WasiP1Process {
         mem_has_max Int,
         mem_page_log2 Int,
         inout spawned List[sync.Thread],
-    ) Result[Int, WasmError] {
+    ) Result[Int, WasmError]
+        ensures match result { Ok(ec) => ec >= 0, Err(_) => true }
+    {
         let entry_idx = find_func_export_idx(inst, export_name)
         if !entry_idx.is_valid() {
             return Err(WasmError.link(f"WASI export `{export_name}` not found"))
@@ -282,7 +322,8 @@ impl WasiP1Process {
         let mod_raw = inst.module.raw()
         if export_name != "wasi_thread_start" && mod_raw.has_start && !inst.start_executed {
             inst.start_executed = true
-            let (start_exited, start_ec) = self.run_func_shared(
+            var start_exited = false
+            let start_ec_raw = self.run_func_shared(
                 inst,
                 mod_raw.start_func,
                 [],
@@ -293,13 +334,16 @@ impl WasiP1Process {
                 mem_page_log2,
                 false,
                 spawned,
+                start_exited,
             )?
             if start_exited {
-                self.close_all_fds()
-                return Ok(start_ec)
+                discard self.close_all_fds()
+                let start_ec Int = start_ec_raw
+                return Ok(if start_ec >= 0 { start_ec } else { 1 })
             }
         }
-        let (_, ec) = self.run_func_shared(
+        var entry_exited = false
+        let ec_raw = self.run_func_shared(
             inst,
             entry_idx,
             args,
@@ -310,8 +354,10 @@ impl WasiP1Process {
             mem_page_log2,
             true,
             spawned,
+            entry_exited,
         )?
-        Ok(ec)
+        let ec Int = ec_raw
+        Ok(if ec >= 0 { ec } else { 1 })
     }
 
     pub fn run_export(
@@ -319,15 +365,31 @@ impl WasiP1Process {
         inout inst Instance,
         export_name Text,
         args List[Value]
-    ) Result[Int, WasmError] {
+    ) Result[Int, WasmError]
+        ensures match result { Ok(ec) => ec >= 0, Err(_) => true }
+    {
         var spawned List[sync.Thread] = []
         let res = self.run_export_shared(inst, export_name, args, NULL_SHARED_MEM_HANDLE, 0, 0, 0, 16, spawned)
-        join_spawned_threads(spawned)
-        res
+        discard join_spawned_threads(spawned)
+        match res {
+            Ok(ec_raw) => {
+                let ec Int = ec_raw
+                Ok(if ec >= 0 { ec } else { 1 })
+            }
+            Err(e) => Err(e)
+        }
     }
 
-    pub fn run_start(inout self, inout inst Instance) Result[Int, WasmError] {
-        self.run_export(inst, "_start", [])
+    pub fn run_start(inout self, inout inst Instance) Result[Int, WasmError]
+        ensures match result { Ok(ec) => ec >= 0, Err(_) => true }
+    {
+        match self.run_export(inst, "_start", []) {
+            Ok(ec_r) => {
+                let ec Int = ec_r
+                Ok(if ec >= 0 { ec } else { 1 })
+            }
+            Err(e) => Err(e)
+        }
     }
 }
 
@@ -338,18 +400,28 @@ fn run_wasi_native_fiber_call(
     imp_names List[Text],
     inout proc WasiP1Process,
     inout nmem LinearMemory,
-) Result[(Bool, Int), WasmError] {
-    var status = ctx.wasi_start(entry_addr)
-    while status == 1 {
-        let imp_idx = ctx.host_imp_idx()
-        if imp_idx < 0 || imp_idx >= imp_mods.len() {
+    inout out_exited Bool,
+) Result[Int, WasmError]
+    ensures match result { Ok(ec) => ec >= 0, Err(_) => true }
+{
+    out_exited = false
+    var status Int = ctx.wasi_start(entry_addr)
+    var steps Int = 0
+    while status == 1
+        invariant steps >= 0
+    {
+        if steps < 2147483647 { steps += 1 }
+        let imp_idx Int = ctx.host_imp_idx()
+        if imp_idx < 0 || imp_idx >= imp_mods.len() || imp_idx >= imp_names.len() {
             return Err(WasmError.link(f"invalid WASI native import index {imp_idx}"))
         }
-        let nargs = ctx.host_nargs()
+        let nargs Int = ctx.host_nargs()
         var u64_args List[UInt64] = []
         var ai = 0
-        while ai < nargs {
-            u64_args.push(ctx.host_arg(ai))
+        while ai < nargs
+            invariant ai >= 0
+        {
+            u64_args.push(ctx.host_arg(ai).wrapping_as(UInt64))
             ai += 1
         }
         let mname = imp_mods[imp_idx]
@@ -364,13 +436,17 @@ fn run_wasi_native_fiber_call(
         match proc.dispatch(fname, u64_args, nmem) {
             Ok(errno) => {
                 if fname == "proc_exit" {
-                    return Ok((true, proc.exit_code))
+                    let ec Int = proc.exit_code
+                    out_exited = true
+                    return Ok(if ec >= 0 { ec } else { 1 })
                 }
                 ctx.host_set_ret((errno.as(UInt32)).as(UInt64))
             }
             Err(e) => {
                 if e.kind.match(.Exit) {
-                    return Ok((true, e.exit_code))
+                    let ec Int = e.exit_code
+                    out_exited = true
+                    return Ok(if ec >= 0 { ec } else { 1 })
                 }
                 return Err(e)
             }
@@ -382,7 +458,8 @@ fn run_wasi_native_fiber_call(
         let trap = TrapCode.from_int(tc.wrapping_as(Int)) ?? TrapCode.Unreachable
         return Err(WasmError.trap_err(trap, -1, f"native WASI trap: {trap.name()}"))
     }
-    Ok((false, if proc.exited { proc.exit_code } else { 0 }))
+    let ec Int = if proc.exited { proc.exit_code } else { 0 }
+    Ok(if ec >= 0 { ec } else { 1 })
 }
 
 record PreparedWasiNative {
@@ -394,20 +471,25 @@ record PreparedWasiNative {
     imp_names List[Text]
 }
 
-fn prepare_wasi_native_arm64_from_vm(
+fn run_wasi_native_arm64_impl(
     vm ValidatedModule,
     wasm_bytes Bytes,
     features_bits Int,
     save_cache Bool,
     tier_mode Int,
-) Result[(PreparedWasiNative, PublishedCode, NativeCtx), WasmError] {
+    inout proc WasiP1Process,
+) Result[Int, WasmError]
+    ensures match result { Ok(ec) => ec >= 0, Err(_) => true }
+{
     if host_arch() != 1 {
         return Err(WasmError.native_unavailable("ARM64 WASI JIT requires ARM64 host"))
     }
     let raw = vm.raw()
-    var entry_idx = -1
+    var entry_idx Int = -1
     var ei = 0
-    while ei < raw.exports.len() {
+    while ei < raw.exports.len()
+        invariant ei >= 0 && ei <= raw.exports.len()
+    {
         let ex = raw.exports[ei]
         if ex.name == "_start" && ex.kind.match(.Func) {
             entry_idx = ex.index
@@ -423,6 +505,10 @@ fn prepare_wasi_native_arm64_from_vm(
     }
     if raw.num_imported_mems > 0 || raw.num_imported_tables > 0 || raw.num_imported_globals > 0 {
         return Err(WasmError.native_unavailable("WASI native JIT requires only function imports"))
+    }
+    let mem_lim = raw.memories[0].limits
+    if mem_lim.min < 0 || mem_lim.min > 65536 || mem_lim.max < 0 || mem_lim.max > 65536 {
+        return Err(WasmError.native_unavailable("WASI native JIT memory limits exceed 4 GiB"))
     }
     discard check_native_module_eligibility(vm)?
 
@@ -440,10 +526,9 @@ fn prepare_wasi_native_arm64_from_vm(
         compile_module_arm64_wasi_ex(vm, want_bytes)?
     }
     var pcode = pub_code
-    let mem_lim = raw.memories[0].limits
-    let mem_bytes = mem_lim.min * 65536
-    let mem_max_bytes = if mem_lim.has_max { mem_lim.max * 65536 } else { 65536 * 65536 }
-    let num_globals = raw.globals.len()
+    let mem_bytes Int = mem_lim.min * 65536
+    let mem_max_bytes Int = if mem_lim.has_max { mem_lim.max * 65536 } else { 65536 * 65536 }
+    let num_globals Int = raw.globals.len()
 
     var ctx = match NativeCtx.new_ex(mem_bytes, mem_max_bytes, 65536, num_globals, false) {
         Ok(c) => c
@@ -456,7 +541,9 @@ fn prepare_wasi_native_arm64_from_vm(
     var imp_mods List[Text] = []
     var imp_names List[Text] = []
     var ii = 0
-    while ii < raw.imports.len() {
+    while ii < raw.imports.len()
+        invariant ii >= 0 && ii <= raw.imports.len()
+    {
         let imp = raw.imports[ii]
         if imp.kind.match(.Func) {
             imp_mods.push(imp.module_name)
@@ -465,125 +552,138 @@ fn prepare_wasi_native_arm64_from_vm(
         ii += 1
     }
 
-    let global_inits = match init_native_globals(vm, ctx) {
-        Ok(gs) => gs
-        Err(e) => {
-            ctx.close()
-            pcode.unpublish()
-            return Err(e)
-        }
+    var global_inits List[UInt64] = []
+    var setup_err Option[WasmError] = None
+    match init_native_globals(vm, ctx, global_inits) {
+        Ok(_) => {}
+        Err(e) => { setup_err = Some(e) }
     }
 
     var tab_slots List[Int] = []
     var tab_code_offs List[Int] = []
     var tab_cids List[Int] = []
-    let table0_len = match init_native_table0_wasi(
-        vm,
-        meta.func_code_offs,
-        meta.canon_type_ids,
-        pcode.base_addr(),
-        ctx,
-        want_bytes,
-        tab_slots,
-        tab_code_offs,
-        tab_cids
-    ) {
-        Ok(tl) => tl
-        Err(e) => {
-            ctx.close()
-            pcode.unpublish()
-            return Err(e)
+    var table0_len Int = 0
+    if setup_err.is_none() {
+        match init_native_table0_wasi(
+            vm,
+            meta.func_code_offs,
+            meta.canon_type_ids,
+            pcode.base_addr(),
+            ctx,
+            want_bytes,
+            tab_slots,
+            tab_code_offs,
+            tab_cids
+        ) {
+            Ok(tl) => { table0_len = tl }
+            Err(e) => { setup_err = Some(e) }
         }
     }
 
     var data_mem_offs List[Int] = []
     var data_file_offs List[Int] = []
     var data_lens List[Int] = []
-    match init_native_active_data(
-        vm,
-        wasm_bytes,
-        mem_bytes,
-        ctx,
-        want_bytes,
-        data_mem_offs,
-        data_file_offs,
-        data_lens
-    ) {
-        Ok(_) => {}
-        Err(e) => {
-            ctx.close()
-            pcode.unpublish()
-            return Err(e)
+    if setup_err.is_none() {
+        match init_native_active_data(
+            vm,
+            wasm_bytes,
+            mem_bytes,
+            ctx,
+            want_bytes,
+            data_mem_offs,
+            data_file_offs,
+            data_lens
+        ) {
+            Ok(_) => {}
+            Err(e) => { setup_err = Some(e) }
         }
     }
 
-    let sf_i = raw.start_func.raw()
-    if raw.has_start && (sf_i < 0 || sf_i >= meta.func_code_offs.len()) {
-        ctx.close()
-        pcode.unpublish()
-        return Err(WasmError.native_unavailable("WASI start function offset out of range"))
-    }
+    let sf_i Int = raw.start_func.raw()
     let has_valid_start = raw.has_start
-    let start_coff = if has_valid_start { meta.func_code_offs[sf_i] } else { 0 }
-    if entry_idx >= meta.func_code_offs.len() {
-        ctx.close()
-        pcode.unpublish()
-        return Err(WasmError.native_unavailable("WASI entry function offset out of range"))
-    }
-    let entry_coff = meta.func_code_offs[entry_idx]
-
-    if want_bytes {
-        var global_inits_hi List[UInt64] = []
-        var ghi = 0
-        while ghi < global_inits.len() {
-            global_inits_hi.push(ctx.get_global_hi(GlobalIdx.from(ghi)))
-            ghi += 1
+    var start_coff Int = 0
+    var entry_coff Int = 0
+    if setup_err.is_none() {
+        if has_valid_start {
+            if sf_i < 0 || sf_i >= meta.func_code_offs.len() {
+                setup_err = Some(WasmError.native_unavailable("WASI start function offset out of range"))
+            } else {
+                start_coff = meta.func_code_offs[sf_i]
+            }
         }
-        let art = CachedWasiArtifact {
-            entry_code_off = entry_coff,
-            has_start = has_valid_start,
-            start_code_off = start_coff,
-            mem_min = mem_lim.min,
-            mem_max = mem_lim.max,
-            mem_has_max = mem_lim.has_max,
-            num_globals = num_globals,
-            table0_len = table0_len,
-            imp_mods = imp_mods,
-            imp_names = imp_names,
-            global_inits = global_inits,
-            global_inits_hi = global_inits_hi,
-            data_mem_offs = data_mem_offs,
-            data_file_offs = data_file_offs,
-            data_lens = data_lens,
-            tab_slots = tab_slots,
-            tab_code_offs = tab_code_offs,
-            tab_cids = tab_cids,
-            code_bytes = code_raw,
+    }
+    if setup_err.is_none() {
+        if entry_idx < 0 || entry_idx >= meta.func_code_offs.len() {
+            setup_err = Some(WasmError.native_unavailable("WASI entry function offset out of range"))
+        } else {
+            entry_coff = meta.func_code_offs[entry_idx]
         }
-        art.save_ex(wasm_bytes, features_bits, tier_mode)
     }
 
-    let prep = PreparedWasiNative {
-        entry_code_off = entry_coff,
-        has_start = has_valid_start,
-        start_code_off = start_coff,
-        mem_lim = mem_lim,
-        imp_mods = imp_mods,
-        imp_names = imp_names,
-    }
-    Ok((prep, pcode, ctx))
-}
+    let final_res Result[Int, WasmError] = match setup_err {
+        Some(e) => Err(e)
+        None => {
+            if want_bytes {
+                var global_inits_hi List[UInt64] = []
+                var ghi = 0
+                while ghi < global_inits.len()
+                    invariant ghi >= 0 && ghi <= global_inits.len()
+                {
+                    global_inits_hi.push(ctx.get_global_hi(GlobalIdx.from(ghi)))
+                    ghi += 1
+                }
+                let art = CachedWasiArtifact {
+                    entry_code_off = entry_coff,
+                    has_start = has_valid_start,
+                    start_code_off = start_coff,
+                    mem_min = mem_lim.min,
+                    mem_max = mem_lim.max,
+                    mem_has_max = mem_lim.has_max,
+                    num_globals = num_globals,
+                    table0_len = table0_len,
+                    imp_mods = imp_mods,
+                    imp_names = imp_names,
+                    global_inits = global_inits,
+                    global_inits_hi = global_inits_hi,
+                    data_mem_offs = data_mem_offs,
+                    data_file_offs = data_file_offs,
+                    data_lens = data_lens,
+                    tab_slots = tab_slots,
+                    tab_code_offs = tab_code_offs,
+                    tab_cids = tab_cids,
+                    code_bytes = code_raw,
+                }
+                discard art.save_ex(wasm_bytes, features_bits, tier_mode)
+            }
 
-fn prepare_wasi_native_arm64_from_bytes(
-    wasm_bytes Bytes,
-    features FeatureSet,
-    limits DecodeLimits,
-    save_cache Bool,
-    tier_mode Int,
-) Result[(PreparedWasiNative, PublishedCode, NativeCtx), WasmError] {
-    let unval = decode_module_native(wasm_bytes, features, limits)?
-    let vm = validate_module_native(unval, features)?
-    prepare_wasi_native_arm64_from_vm(vm, wasm_bytes, features.bits, save_cache, tier_mode)
+            let prep = PreparedWasiNative {
+                entry_code_off = entry_coff,
+                has_start = has_valid_start,
+                start_code_off = start_coff,
+                mem_lim = mem_lim,
+                imp_mods = imp_mods,
+                imp_names = imp_names,
+            }
+            let res = prep.exec(pcode, ctx, proc)
+            discard proc.close_all_fds()
+            match res {
+                Ok(ec_raw) => {
+                    let ec Int = ec_raw
+                    Ok(if ec >= 0 { ec } else { 1 })
+                }
+                Err(e) => Err(e)
+            }
+        }
+    }
+    ctx.close()
+    pcode.unpublish()
+    match final_res {
+        Ok(ec_r) => {
+            let ec Int = ec_r
+            Ok(if ec >= 0 { ec } else { 1 })
+        }
+        Err(e) => Err(e)
+    }
 }
 
 impl PreparedWasiNative {
@@ -592,38 +692,49 @@ impl PreparedWasiNative {
         inout pcode PublishedCode,
         inout ctx NativeCtx,
         inout proc WasiP1Process,
-    ) Result[Int, WasmError] {
+    ) Result[Int, WasmError]
+        ensures match result { Ok(ec) => ec >= 0, Err(_) => true }
+    {
         var nmem = LinearMemory.from_native_ctx(ctx.raw_addr(), self.mem_lim, 4294967296)
         let code_base = pcode.base_addr()
 
         if self.has_start {
             let st_addr = code_base.offset_by(self.start_code_off)
-            match run_wasi_native_fiber_call(ctx, st_addr, self.imp_mods, self.imp_names, proc, nmem) {
-                Ok((exited_now, ec)) => {
-                    if exited_now { return Ok(ec) }
+            var start_exited = false
+            match run_wasi_native_fiber_call(ctx, st_addr, self.imp_mods, self.imp_names, proc, nmem, start_exited) {
+                Ok(ec_raw) => {
+                    if start_exited {
+                        let ec Int = ec_raw
+                        return Ok(if ec >= 0 { ec } else { 1 })
+                    }
                 }
                 Err(e) => return Err(e)
             }
         }
 
         let start_addr = code_base.offset_by(self.entry_code_off)
-        match run_wasi_native_fiber_call(ctx, start_addr, self.imp_mods, self.imp_names, proc, nmem) {
-            Ok((_, ec)) => Ok(ec)
+        var entry_exited = false
+        match run_wasi_native_fiber_call(ctx, start_addr, self.imp_mods, self.imp_names, proc, nmem, entry_exited) {
+            Ok(ec_raw) => {
+                let ec Int = ec_raw
+                Ok(if ec >= 0 { ec } else { 1 })
+            }
             Err(e) => Err(e)
         }
     }
 }
 
 // Execute a complete multi-function WASI Preview 1 module natively on ARM64 JIT with symmetric fiber host trampoline!
-pub fn run_wasi_native_arm64(vm ValidatedModule, inout proc WasiP1Process) Result[Int, WasmError] {
-    let (prep, pub_code, native_ctx) = prepare_wasi_native_arm64_from_vm(vm, Bytes.new(0), 0, false, 0)?
-    var pcode = pub_code
-    var ctx = native_ctx
-    let res = prep.exec(pcode, ctx, proc)
-    proc.close_all_fds()
-    ctx.close()
-    pcode.unpublish()
-    res
+pub fn run_wasi_native_arm64(vm ValidatedModule, inout proc WasiP1Process) Result[Int, WasmError]
+    ensures match result { Ok(ec) => ec >= 0, Err(_) => true }
+{
+    match run_wasi_native_arm64_impl(vm, Bytes.new(0), 0, false, 0, proc) {
+        Ok(ec_r) => {
+            let ec Int = ec_r
+            Ok(if ec >= 0 { ec } else { 1 })
+        }
+        Err(e) => Err(e)
+    }
 }
 
 // Compile directly from `.wasm` bytes and release `UnvalidatedModule`/`ValidatedModule` BEFORE `_start` allocates guest memory!
@@ -634,19 +745,18 @@ pub fn run_wasi_native_arm64_from_bytes_ex(
     save_cache Bool,
     tier_mode Int,
     inout proc WasiP1Process,
-) Result[Int, WasmError] {
-    let (
-        prep,
-        pub_code,
-        native_ctx
-    ) = prepare_wasi_native_arm64_from_bytes(wasm_bytes, features, limits, save_cache, tier_mode)?
-    var pcode = pub_code
-    var ctx = native_ctx
-    let res = prep.exec(pcode, ctx, proc)
-    proc.close_all_fds()
-    ctx.close()
-    pcode.unpublish()
-    res
+) Result[Int, WasmError]
+    ensures match result { Ok(ec) => ec >= 0, Err(_) => true }
+{
+    let unval = decode_module_native(wasm_bytes, features, limits)?
+    let vm = validate_module_native(unval, features)?
+    match run_wasi_native_arm64_impl(vm, wasm_bytes, features.bits, save_cache, tier_mode, proc) {
+        Ok(ec_r) => {
+            let ec Int = ec_r
+            Ok(if ec >= 0 { ec } else { 1 })
+        }
+        Err(e) => Err(e)
+    }
 }
 
 // Run a `wasi-threads` module with real concurrent OS threads and C11 shared memory + futex wait/notify!
@@ -654,7 +764,12 @@ pub fn run_wasi_threads(
     wasm_bytes Bytes,
     wasi_cfg WasiP1Config,
     max_threads Int
-) Result[(Int, Bytes, Bytes), WasmError] {
+) Result[(Int, Bytes, Bytes), WasmError]
+    ensures match result { Ok(_) => wasm_bytes.len() >= 8, Err(_) => true }
+{
+    if wasm_bytes.len() < 8 {
+        return Err(WasmError.decode(0, "wasm module shorter than 8-byte header"))
+    }
     let feats = FeatureSet.core3().with(FEAT_THREADS)
     let unval = decode_module(wasm_bytes, feats, DecodeLimits.standard())?
     let vm = validate_module(unval, feats)?
@@ -664,7 +779,9 @@ pub fn run_wasi_threads(
     var mem_lim = Limits.new(1, 256, true, false, true, 16)?
     var found_mem = false
     var ii = 0
-    while ii < raw.imports.len() {
+    while ii < raw.imports.len()
+        invariant ii >= 0 && ii <= raw.imports.len()
+    {
         let imp = raw.imports[ii]
         if imp.kind.match(.Memory) {
             mem_lim = imp.mem_ty.limits
@@ -678,11 +795,17 @@ pub fn run_wasi_threads(
         found_mem = true
     }
 
-    let page_sz = mem_lim.page_bytes()
-    let init_bytes = mem_lim.min * page_sz
-    let max_pages = if mem_lim.has_max { mem_lim.max } else { if mem_lim.min > 256 { mem_lim.min } else { 256 } }
-    let max_bytes = max_pages * page_sz
-    let mt = if max_threads > 0 { max_threads } else { 256 }
+    let page_sz Int = mem_lim.page_bytes()
+    if page_sz <= 0 || mem_lim.min < 0 || mem_lim.min > 65536 {
+        return Err(WasmError.resource_limit("invalid shared memory initial limits"))
+    }
+    let init_bytes Int = mem_lim.min * page_sz
+    let max_pages_raw Int = if mem_lim.has_max { mem_lim.max } else { if mem_lim.min > 256 { mem_lim.min } else { 256 } }
+    if max_pages_raw < 0 || max_pages_raw > 65536 {
+        return Err(WasmError.resource_limit("shared memory maximum exceeds 4 GiB"))
+    }
+    let max_bytes Int = max_pages_raw * page_sz
+    let mt Int = if max_threads > 0 { max_threads } else { 256 }
 
     let shm_h = SharedMemHandle.create(init_bytes, max_bytes, page_sz, wasm_bytes, mt)
     if shm_h.is_null() {
@@ -725,9 +848,11 @@ pub fn run_wasi_threads(
     }
     shm_h.request_exit(main_code)
     shm_h.wait_all_workers()
-    join_spawned_threads(spawned)
+    discard join_spawned_threads(spawned)
     let final_code = shm_h.exit_code()
-    inst.memories[0].close()
+    if inst.memories.len() > 0 {
+        inst.memories[0].close()
+    }
     match res {
         Ok(_) => Ok((final_code, proc.stdout_captured, proc.stderr_captured))
         Err(e) => Err(e)

@@ -7,7 +7,8 @@ import std.collections
 import std.ffi
 import std.os.fs
 import std.text
-import wasmvm.wasm.{WasmError, HostFd}
+import wasmvm.wasm.{WasmError, HostFd, INVALID_FD}
+import wasmvm.platform.native.{host_futimens_fd}
 import wasmvm.engine.memory.{LinearMemory}
 
 // Exact WASI Preview 1 errno constants (`wasi_snapshot_preview1.witx`)
@@ -179,7 +180,9 @@ impl FdEntry {
     }
 }
 
-pure fn posix_err_to_wasi(err fs.PosixError) UInt16 {
+pure fn posix_err_to_wasi(err fs.PosixError) UInt16
+    ensures result <= 76u16
+{
     let k = err.kind
     if k == fs.ERR_OK { return ERRNO_SUCCESS }
     if k == fs.ERR_ENOENT { return ERRNO_NOENT }
@@ -207,31 +210,37 @@ pure fn stat_to_wasi_ft(st fs.PosixStat) UInt8 {
     FILETYPE_UNKNOWN
 }
 
-fn write_posix_filestat(inout mem LinearMemory, ptr UInt32, st fs.PosixStat) Result[Int, WasmError] {
+fn write_posix_filestat(inout mem LinearMemory, ptr UInt32, st fs.PosixStat) Result[Int, WasmError]
+    ensures match result { Ok(v) => v == 0, Err(_) => true }
+{
     let base = ptr.as(UInt64)
     discard mem.fill(base, 0u8, 64u64, -1)?
-    discard mem.store_u64(base + 0u64, 0u64, st.dev.wrapping_as(UInt64), -1)?
-    discard mem.store_u64(base + 8u64, 0u64, st.ino.wrapping_as(UInt64), -1)?
-    discard mem.store_u8(base + 16u64, 0u64, stat_to_wasi_ft(st), -1)?
-    discard mem.store_u64(base + 24u64, 0u64, st.nlink.wrapping_as(UInt64), -1)?
+    discard mem.store_u64(base, 0u64, st.dev.wrapping_as(UInt64), -1)?
+    discard mem.store_u64(base, 8u64, st.ino.wrapping_as(UInt64), -1)?
+    discard mem.store_u8(base, 16u64, stat_to_wasi_ft(st), -1)?
+    discard mem.store_u64(base, 24u64, st.nlink.wrapping_as(UInt64), -1)?
     let sz = if st.is_dir { 0u64 } else { st.size.wrapping_as(UInt64) }
-    discard mem.store_u64(base + 32u64, 0u64, sz, -1)?
-    discard mem.store_u64(base + 40u64, 0u64, st.atime_ns.wrapping_as(UInt64), -1)?
-    discard mem.store_u64(base + 48u64, 0u64, st.mtime_ns.wrapping_as(UInt64), -1)?
-    discard mem.store_u64(base + 56u64, 0u64, st.ctime_ns.wrapping_as(UInt64), -1)?
+    discard mem.store_u64(base, 32u64, sz, -1)?
+    discard mem.store_u64(base, 40u64, st.atime_ns.wrapping_as(UInt64), -1)?
+    discard mem.store_u64(base, 48u64, st.mtime_ns.wrapping_as(UInt64), -1)?
+    discard mem.store_u64(base, 56u64, st.ctime_ns.wrapping_as(UInt64), -1)?
     Ok(0)
 }
 
 pure fn has_nul_byte(b Bytes) Bool {
     var i = 0
-    while i < b.len() {
+    while i < b.len()
+        invariant i >= 0 && i <= b.len()
+    {
         if b[i] == 0u8 { return true }
         i += 1
     }
     false
 }
 
-pure fn decode_fstflags(atim UInt64, mtim UInt64, fst_flags Int) Result[(Int, Int), UInt16] {
+pure fn decode_fstflags(atim UInt64, mtim UInt64, fst_flags Int) Result[(Int, Int), UInt16]
+    ensures match result { Ok(_) => true, Err(e) => e <= 76u16 }
+{
     if (fst_flags & (~(FSTFLAGS_ATIM | FSTFLAGS_ATIM_NOW | FSTFLAGS_MTIM | FSTFLAGS_MTIM_NOW))) != 0 {
         return Err(ERRNO_INVAL)
     }
@@ -257,40 +266,71 @@ record ResolvedAt {
     trailing_slash Bool
 }
 
-fn close_dir_stack(stack List[HostFd], keep_top Bool) {
-    let limit = if keep_top { stack.len() - 1 } else { stack.len() }
+fn close_dir_stack(stack List[HostFd], keep_top Bool) Int
+    ensures result >= 0
+{
+    let limit Int = if keep_top && stack.len() > 0 { stack.len() - 1 } else { stack.len() }
+    var closed Int = 0
     var k = 1
-    while k < limit {
+    while k < limit
+        invariant k >= 1 && closed >= 0
+    {
+        if k >= stack.len() { break }
         discard fs.close_fd(stack[k].raw())
+        if closed < 1000000000 { closed += 1 }
         k += 1
     }
+    closed
 }
 
 // Pure-Taut sandboxed POSIX `*at` component walker (blocks `..` & absolute symlink escapes!).
-fn resolve_at_sandboxed(base_dirfd HostFd, rel_bytes Bytes, follow_final Bool) Result[ResolvedAt, UInt16] {
-    let n = rel_bytes.len()
+fn resolve_at_sandboxed(base_dirfd HostFd, rel_bytes Bytes, follow_final Bool) Result[ResolvedAt, UInt16]
+    ensures match result {
+    Ok(_) => rel_bytes.len() > 0 && rel_bytes.len() < 8192
+    Err(e) => e <= 76u16
+}
+{
+    let n Int = rel_bytes.len()
     if n <= 0 { return Err(ERRNO_NOENT) }
     if has_nul_byte(rel_bytes) { return Err(ERRNO_INVAL) }
     if rel_bytes[0] == 47u8 { return Err(ERRNO_NOTCAPABLE) }
     if n >= 8192 { return Err(ERRNO_NAMETOOLONG) }
 
     var work = rel_bytes.to_text()
-    var pos = 0
+    var pos Int = 0
     var dir_stack List[HostFd] = [base_dirfd]
-    var sym_hops = 0
-    var trailing_slash = rel_bytes[n - 1] == 47u8
+    var sym_hops Int = 0
+    var trailing_slash Bool = rel_bytes[n - 1] == 47u8
     var leaf = "."
     var has_leaf = false
 
-    while true {
-        let wlen = work.len()
-        while pos < wlen && work.byte_at(pos) == 47 { pos += 1 }
-        if pos >= wlen { break }
-        let start = pos
-        while pos < wlen && work.byte_at(pos) != 47 { pos += 1 }
+    while true
+        invariant pos >= 0 && sym_hops >= 0 && dir_stack.len() >= 1
+    {
+        let wlen Int = work.len()
+        while pos < wlen
+            invariant pos >= 0
+        {
+            if pos >= work.len() || work.byte_at(pos) != 47 { break }
+            pos += 1
+        }
+        if pos >= wlen || pos >= work.len() { break }
+        let start Int = pos
+        while pos < wlen
+            invariant pos >= start
+        {
+            if pos >= work.len() || work.byte_at(pos) == 47 { break }
+            pos += 1
+        }
+        if start < 0 || pos < start || pos > work.len() { break }
         let comp = work[start..pos]
-        var rest_p = pos
-        while rest_p < wlen && work.byte_at(rest_p) == 47 { rest_p += 1 }
+        var rest_p Int = pos
+        while rest_p < wlen
+            invariant rest_p >= pos
+        {
+            if rest_p >= work.len() || work.byte_at(rest_p) != 47 { break }
+            rest_p += 1
+        }
         let is_last = rest_p >= wlen
 
         if comp == "." {
@@ -303,10 +343,11 @@ fn resolve_at_sandboxed(base_dirfd HostFd, rel_bytes Bytes, follow_final Bool) R
         }
         if comp == ".." {
             if dir_stack.len() <= 1 {
-                close_dir_stack(dir_stack, false)
+                discard close_dir_stack(dir_stack, false)
                 return Err(ERRNO_NOTCAPABLE)
             }
-            let popped = dir_stack[dir_stack.len() - 1]
+            let top_i Int = dir_stack.len() - 1
+            let popped = dir_stack[top_i]
             discard dir_stack.pop()
             discard fs.close_fd(popped.raw())
             if is_last {
@@ -317,27 +358,29 @@ fn resolve_at_sandboxed(base_dirfd HostFd, rel_bytes Bytes, follow_final Bool) R
             continue
         }
 
-        let cur_fd = dir_stack[dir_stack.len() - 1]
+        let top_i Int = dir_stack.len() - 1
+        let cur_fd = dir_stack[top_i]
         let st_r = fs.fstatat(cur_fd.raw(), comp, fs.AT_SYMLINK_NOFOLLOW)
 
         if is_last {
             match st_r {
                 Ok(st) => {
                     if st.is_symlink && (follow_final || trailing_slash) {
-                        sym_hops += 1
-                        if sym_hops > 40 {
-                            close_dir_stack(dir_stack, false)
+                        if sym_hops >= 40 {
+                            discard close_dir_stack(dir_stack, false)
                             return Err(ERRNO_LOOP)
                         }
+                        sym_hops += 1
                         let target = match fs.readlinkat(cur_fd.raw(), comp) {
                             Ok(t) => t
                             Err(e) => {
-                                close_dir_stack(dir_stack, false)
-                                return Err(posix_err_to_wasi(e))
+                                discard close_dir_stack(dir_stack, false)
+                                let ec = posix_err_to_wasi(e)
+                                return Err(if ec <= 76u16 { ec } else { ERRNO_IO })
                             }
                         }
                         if target.len() > 0 && target.byte_at(0) == 47 {
-                            close_dir_stack(dir_stack, false)
+                            discard close_dir_stack(dir_stack, false)
                             return Err(ERRNO_NOTCAPABLE)
                         }
                         let nb = text.TextBuilder.new()
@@ -347,7 +390,7 @@ fn resolve_at_sandboxed(base_dirfd HostFd, rel_bytes Bytes, follow_final Bool) R
                         }
                         let next_w = nb.finish()
                         if next_w.len() >= 8192 {
-                            close_dir_stack(dir_stack, false)
+                            discard close_dir_stack(dir_stack, false)
                             return Err(ERRNO_NAMETOOLONG)
                         }
                         work = next_w
@@ -369,35 +412,37 @@ fn resolve_at_sandboxed(base_dirfd HostFd, rel_bytes Bytes, follow_final Bool) R
         let st = match st_r {
             Ok(s) => s
             Err(e) => {
-                close_dir_stack(dir_stack, false)
-                return Err(posix_err_to_wasi(e))
+                discard close_dir_stack(dir_stack, false)
+                let ec = posix_err_to_wasi(e)
+                return Err(if ec <= 76u16 { ec } else { ERRNO_IO })
             }
         }
         if st.is_symlink {
-            sym_hops += 1
-            if sym_hops > 40 {
-                close_dir_stack(dir_stack, false)
+            if sym_hops >= 40 {
+                discard close_dir_stack(dir_stack, false)
                 return Err(ERRNO_LOOP)
             }
+            sym_hops += 1
             let target = match fs.readlinkat(cur_fd.raw(), comp) {
                 Ok(t) => t
                 Err(e) => {
-                    close_dir_stack(dir_stack, false)
-                    return Err(posix_err_to_wasi(e))
+                    discard close_dir_stack(dir_stack, false)
+                    let ec = posix_err_to_wasi(e)
+                    return Err(if ec <= 76u16 { ec } else { ERRNO_IO })
                 }
             }
             if target.len() > 0 && target.byte_at(0) == 47 {
-                close_dir_stack(dir_stack, false)
+                discard close_dir_stack(dir_stack, false)
                 return Err(ERRNO_NOTCAPABLE)
             }
-            let rem = work[rest_p..wlen]
+            let rem = if rest_p >= 0 && rest_p <= work.len() { work[rest_p..] } else { "" }
             let nb = text.TextBuilder.new()
             nb.push(target)
             nb.push("/")
             nb.push(rem)
             let next_w = nb.finish()
             if next_w.len() >= 8192 {
-                close_dir_stack(dir_stack, false)
+                discard close_dir_stack(dir_stack, false)
                 return Err(ERRNO_NAMETOOLONG)
             }
             work = next_w
@@ -405,31 +450,574 @@ fn resolve_at_sandboxed(base_dirfd HostFd, rel_bytes Bytes, follow_final Bool) R
             continue
         }
         if !st.is_dir {
-            close_dir_stack(dir_stack, false)
+            discard close_dir_stack(dir_stack, false)
             return Err(ERRNO_NOTDIR)
         }
         let next_fd = match fs.openat(cur_fd.raw(), comp, fs.O_RDONLY | fs.O_DIRECTORY | fs.O_NOFOLLOW, 0) {
-            Ok(fd) => HostFd.from(fd)
+            Ok(fd_v) => {
+                let fdi Int = fd_v
+                if fdi < 0 {
+                    discard close_dir_stack(dir_stack, false)
+                    return Err(ERRNO_IO)
+                }
+                HostFd.from(fdi)
+            }
             Err(e) => {
-                close_dir_stack(dir_stack, false)
-                return Err(posix_err_to_wasi(e))
+                discard close_dir_stack(dir_stack, false)
+                let ec = posix_err_to_wasi(e)
+                return Err(if ec <= 76u16 { ec } else { ERRNO_IO })
             }
         }
         if dir_stack.len() >= 128 {
             discard fs.close_fd(next_fd.raw())
-            close_dir_stack(dir_stack, false)
+            discard close_dir_stack(dir_stack, false)
             return Err(ERRNO_LOOP)
         }
         dir_stack.push(next_fd)
     }
 
-    let final_parent = dir_stack[dir_stack.len() - 1]
+    let final_idx Int = dir_stack.len() - 1
+    let final_parent = dir_stack[final_idx]
     let owned = dir_stack.len() > 1
-    close_dir_stack(dir_stack, true)
+    discard close_dir_stack(dir_stack, true)
     Ok(ResolvedAt {
             parent_fd = final_parent,
             parent_owned = owned,
             leaf = if has_leaf { leaf } else { "." },
             trailing_slash = trailing_slash,
     })
+}
+
+impl WasiP1Process {
+    fn dispatch_path_ops(inout self, name Text, args List[UInt64], inout mem LinearMemory) Result[UInt32, WasmError]
+        ensures match result { Ok(e) => e <= 76u32, Err(_) => true }
+    {
+        // --- Path Operations (100% Pure Taut POSIX `*at` Sandboxed Capability Engine!) ---
+        if name == "path_filestat_set_times" {
+            if args.len() < 7 { return Ok(ERRNO_INVAL.as(UInt32)) }
+            let dirfd Int = (args[0].wrapping_as(Int)) & 0xFFFFFFFF
+            let dirflags Int = (args[1].wrapping_as(Int)) & 0xFFFFFFFF
+            let path_ptr = args[2].wrapping_as(UInt32)
+            let path_len Int = (args[3].wrapping_as(Int)) & 0xFFFFFFFF
+            let atim = args[4]
+            let mtim = args[5]
+            let fst_flags Int = (args[6].wrapping_as(Int)) & 0xFFFFFFFF
+            if dirfd < 0 || dirfd >= self.fds.len() || !self.fds[dirfd].open { return Ok(ERRNO_BADF.as(UInt32)) }
+            if !self.fds[dirfd].is_dir { return Ok(ERRNO_NOTDIR.as(UInt32)) }
+            if !self.fds[dirfd].check_right(RIGHT_PATH_FILESTAT_SET_TIMES) { return Ok(ERRNO_NOTCAPABLE.as(UInt32)) }
+            let (a_ns, m_ns) = match decode_fstflags(atim, mtim, fst_flags) {
+                Ok(p) => p, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let hfd = match self.ensure_host_fd(dirfd) {
+                Ok(h) => h, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let rel_b = mem.read_slice(path_ptr.as(UInt64), path_len, -1)?
+            let r = match resolve_at_sandboxed(hfd, rel_b, (dirflags & 1) != 0) {
+                Ok(x) => x, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            if r.trailing_slash {
+                match fs.fstatat(r.parent_fd.raw(), r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
+                    Ok(st) => {
+                        if !st.is_dir {
+                            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                            return Ok(ERRNO_NOTDIR.as(UInt32))
+                        }
+                    }
+                    Err(e) => {
+                        if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                        let e32 UInt32 = posix_err_to_wasi(e).wrapping_as(UInt32)
+                        return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                    }
+                }
+            }
+            let res = fs.utimensat(r.parent_fd.raw(), r.leaf, a_ns, m_ns, fs.AT_SYMLINK_NOFOLLOW)
+            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+            match res { Ok(_) => return Ok(ERRNO_SUCCESS.as(UInt32)), Err(e) => { let e32 UInt32 = posix_err_to_wasi(e).wrapping_as(UInt32); return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) }) } }
+        }
+        if name == "path_open" {
+            if args.len() < 9 { return Ok(ERRNO_INVAL.as(UInt32)) }
+            let dirfd Int = (args[0].wrapping_as(Int)) & 0xFFFFFFFF
+            let dirflags Int = (args[1].wrapping_as(Int)) & 0xFFFFFFFF
+            let path_ptr = args[2].wrapping_as(UInt32)
+            let path_len Int = (args[3].wrapping_as(Int)) & 0xFFFFFFFF
+            let oflags = (args[4].wrapping_as(UInt32)).wrapping_as(UInt16)
+            let fs_rights_base = args[5]
+            let fs_rights_inh = args[6]
+            let fdflags = (args[7].wrapping_as(UInt32)).wrapping_as(UInt16)
+            let out_fd_ptr = args[8].wrapping_as(UInt32)
+            if dirfd < 0 || dirfd >= self.fds.len() || !self.fds[dirfd].open { return Ok(ERRNO_BADF.as(UInt32)) }
+            if !self.fds[dirfd].is_dir { return Ok(ERRNO_NOTDIR.as(UInt32)) }
+            if !self.fds[dirfd].check_right(RIGHT_PATH_OPEN) { return Ok(ERRNO_NOTCAPABLE.as(UInt32)) }
+            if (oflags & OFLAGS_CREAT) != 0u16 && !self.fds[dirfd].check_right(RIGHT_PATH_CREATE_FILE) {
+                return Ok(ERRNO_NOTCAPABLE.as(UInt32))
+            }
+            if (oflags & OFLAGS_TRUNC) != 0u16 && !self.fds[dirfd].check_right(RIGHT_PATH_FILESTAT_SET_SIZE) {
+                return Ok(ERRNO_NOTCAPABLE.as(UInt32))
+            }
+            let dir_ro = self.fds[dirfd].read_only
+            let dir_inh = self.fds[dirfd].rights_inheriting
+            let hfd = match self.ensure_host_fd(dirfd) {
+                Ok(h) => h, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let rel_b = mem.read_slice(path_ptr.as(UInt64), path_len, -1)?
+            let eff_base = fs_rights_base & dir_inh
+            let eff_inh = fs_rights_inh & dir_inh
+            let want_read = (eff_base & RIGHT_FD_READ) != 0u64
+            let want_write = (eff_base & (RIGHT_FD_WRITE | RIGHT_FD_DATASYNC | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE)) != 0u64
+            if want_write && dir_ro { return Ok(ERRNO_ACCES.as(UInt32)) }
+
+            let r = match resolve_at_sandboxed(hfd, rel_b, (dirflags & 1) != 0) {
+                Ok(x) => x, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let want_dir = (oflags & OFLAGS_DIRECTORY) != 0u16
+            let want_creat = (oflags & OFLAGS_CREAT) != 0u16
+            let want_excl = (oflags & OFLAGS_EXCL) != 0u16
+            let want_trunc = (oflags & OFLAGS_TRUNC) != 0u16
+
+            var exists = false
+            var is_dir = false
+            var is_sym = false
+            match fs.fstatat(r.parent_fd.raw(), r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
+                Ok(st) => {
+                    exists = true
+                    is_dir = st.is_dir
+                    is_sym = st.is_symlink
+                }
+                Err(_) => {}
+            }
+            if exists && is_sym {
+                if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                return Ok(if want_dir { ERRNO_NOTDIR.as(UInt32) } else { ERRNO_LOOP.as(UInt32) })
+            }
+            if r.trailing_slash {
+                if exists && !is_dir {
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                    return Ok(ERRNO_NOTDIR.as(UInt32))
+                }
+                if !exists {
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                    return Ok(ERRNO_NOENT.as(UInt32))
+                }
+            }
+            if want_dir || is_dir {
+                if !exists {
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                    return Ok(ERRNO_NOENT.as(UInt32))
+                }
+                if !is_dir {
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                    return Ok(ERRNO_NOTDIR.as(UInt32))
+                }
+                if want_write || want_creat || want_trunc {
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                    return Ok(ERRNO_ISDIR.as(UInt32))
+                }
+                let nfd_r = fs.openat(r.parent_fd.raw(), r.leaf, fs.O_RDONLY | fs.O_DIRECTORY | fs.O_NOFOLLOW, 0)
+                if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                let new_hfd = match nfd_r {
+                    Ok(h) => {
+                        let hi Int = h
+                        if hi < 0 { return Ok(ERRNO_IO.as(UInt32)) }
+                        HostFd.from(hi)
+                    }
+                    Err(e) => {
+                        let e32 UInt32 = posix_err_to_wasi(e).wrapping_as(UInt32)
+                        return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                    }
+                }
+                let new_fd = self.alloc_fd_slot(FdEntry {
+                        kind = FdBackingKind.HostFile,
+                        open = true, is_preopen = false, is_dir = true,
+                        read_only = dir_ro, append = false,
+                        fdflags = fdflags, rights_base = eff_base & RIGHTS_DIR_BASE, rights_inheriting = eff_inh,
+                        guest_path = rel_b.to_text(), host_path = "", host_fd = new_hfd,
+                        parent_host_fd = INVALID_FD, leaf_name = ".", offset = 0, data = Bytes.new(0),
+                })
+                discard mem.store_u32(out_fd_ptr.as(UInt64), 0u64, new_fd.wrapping_as(UInt32), -1)?
+                return Ok(ERRNO_SUCCESS.as(UInt32))
+            }
+
+            // Regular file open
+            var flags = if want_read && (want_write || want_trunc) { fs.O_RDWR }
+            else if want_write || want_trunc { fs.O_WRONLY }
+            else { fs.O_RDONLY }
+            flags = flags | fs.O_NOFOLLOW
+            if want_creat { flags = flags | fs.O_CREAT }
+            if want_excl { flags = flags | fs.O_EXCL }
+            if want_trunc { flags = flags | fs.O_TRUNC }
+            // NOTE: Append mode is enforced dynamically in `fd_write` via `self.fds[fd].append`
+            // so `fd_fdstat_set_flags` can toggle FDFLAGS_APPEND on/off without kernel fcntl.
+            if (fdflags & FDFLAGS_NONBLOCK) != 0u16 { flags = flags | fs.O_NONBLOCK }
+
+            let nfd_r = fs.openat(r.parent_fd.raw(), r.leaf, flags, 438)
+            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+            match nfd_r {
+                Ok(new_hfd_raw) => {
+                    let hi Int = new_hfd_raw
+                    if hi < 0 { return Ok(ERRNO_IO.as(UInt32)) }
+                    let new_hfd = HostFd.from(hi)
+                    let new_fd = self.alloc_fd_slot(FdEntry {
+                            kind = FdBackingKind.HostFile,
+                            open = true, is_preopen = false, is_dir = false,
+                            read_only = dir_ro || !want_write,
+                            append = (fdflags & FDFLAGS_APPEND) != 0u16,
+                            fdflags = fdflags, rights_base = eff_base & RIGHTS_FILE_BASE, rights_inheriting = 0u64,
+                            guest_path = rel_b.to_text(), host_path = "", host_fd = new_hfd,
+                            parent_host_fd = INVALID_FD, leaf_name = r.leaf, offset = 0, data = Bytes.new(0),
+                    })
+                    discard mem.store_u32(out_fd_ptr.as(UInt64), 0u64, new_fd.wrapping_as(UInt32), -1)?
+                    return Ok(ERRNO_SUCCESS.as(UInt32))
+                }
+                Err(e) => {
+                    let e32 UInt32 = posix_err_to_wasi(e).wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+        }
+        if name == "path_filestat_get" {
+            if args.len() < 5 { return Ok(ERRNO_INVAL.as(UInt32)) }
+            let dirfd Int = (args[0].wrapping_as(Int)) & 0xFFFFFFFF
+            let dirflags Int = (args[1].wrapping_as(Int)) & 0xFFFFFFFF
+            let path_ptr = args[2].wrapping_as(UInt32)
+            let path_len Int = (args[3].wrapping_as(Int)) & 0xFFFFFFFF
+            let buf_ptr = args[4].wrapping_as(UInt32)
+            if dirfd < 0 || dirfd >= self.fds.len() || !self.fds[dirfd].open { return Ok(ERRNO_BADF.as(UInt32)) }
+            if !self.fds[dirfd].is_dir { return Ok(ERRNO_NOTDIR.as(UInt32)) }
+            if !self.fds[dirfd].check_right(RIGHT_PATH_FILESTAT_GET) { return Ok(ERRNO_NOTCAPABLE.as(UInt32)) }
+            let hfd = match self.ensure_host_fd(dirfd) {
+                Ok(h) => h, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let rel_b = mem.read_slice(path_ptr.as(UInt64), path_len, -1)?
+            let r = match resolve_at_sandboxed(hfd, rel_b, (dirflags & 1) != 0) {
+                Ok(x) => x, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let st_r = fs.fstatat(r.parent_fd.raw(), r.leaf, fs.AT_SYMLINK_NOFOLLOW)
+            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+            let st = match st_r { Ok(s) => s, Err(e) => { let e32 UInt32 = posix_err_to_wasi(e).wrapping_as(UInt32); return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) }) } }
+            if r.trailing_slash && !st.is_dir { return Ok(ERRNO_NOTDIR.as(UInt32)) }
+            discard write_posix_filestat(mem, buf_ptr, st)?
+            return Ok(ERRNO_SUCCESS.as(UInt32))
+        }
+        if name == "path_create_directory" {
+            if args.len() < 3 { return Ok(ERRNO_INVAL.as(UInt32)) }
+            let dirfd Int = (args[0].wrapping_as(Int)) & 0xFFFFFFFF
+            let path_ptr = args[1].wrapping_as(UInt32)
+            let path_len Int = (args[2].wrapping_as(Int)) & 0xFFFFFFFF
+            if dirfd < 0 || dirfd >= self.fds.len() || !self.fds[dirfd].open { return Ok(ERRNO_BADF.as(UInt32)) }
+            if !self.fds[dirfd].is_dir { return Ok(ERRNO_NOTDIR.as(UInt32)) }
+            if !self.fds[dirfd].check_right(RIGHT_PATH_CREATE_DIRECTORY) { return Ok(ERRNO_NOTCAPABLE.as(UInt32)) }
+            let hfd = match self.ensure_host_fd(dirfd) {
+                Ok(h) => h, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let rel_b = mem.read_slice(path_ptr.as(UInt64), path_len, -1)?
+            let r = match resolve_at_sandboxed(hfd, rel_b, false) {
+                Ok(x) => x, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let res = fs.mkdirat(r.parent_fd.raw(), r.leaf, 511)
+            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+            match res { Ok(_) => return Ok(ERRNO_SUCCESS.as(UInt32)), Err(e) => { let e32 UInt32 = posix_err_to_wasi(e).wrapping_as(UInt32); return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) }) } }
+        }
+        if name == "path_remove_directory" {
+            if args.len() < 3 { return Ok(ERRNO_INVAL.as(UInt32)) }
+            let dirfd Int = (args[0].wrapping_as(Int)) & 0xFFFFFFFF
+            let path_ptr = args[1].wrapping_as(UInt32)
+            let path_len Int = (args[2].wrapping_as(Int)) & 0xFFFFFFFF
+            if dirfd < 0 || dirfd >= self.fds.len() || !self.fds[dirfd].open { return Ok(ERRNO_BADF.as(UInt32)) }
+            if !self.fds[dirfd].is_dir { return Ok(ERRNO_NOTDIR.as(UInt32)) }
+            if !self.fds[dirfd].check_right(RIGHT_PATH_REMOVE_DIRECTORY) { return Ok(ERRNO_NOTCAPABLE.as(UInt32)) }
+            let hfd = match self.ensure_host_fd(dirfd) {
+                Ok(h) => h, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let rel_b = mem.read_slice(path_ptr.as(UInt64), path_len, -1)?
+            let r = match resolve_at_sandboxed(hfd, rel_b, false) {
+                Ok(x) => x, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            match fs.fstatat(r.parent_fd.raw(), r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
+                Ok(st) => {
+                    if !st.is_dir {
+                        if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                        return Ok(ERRNO_NOTDIR.as(UInt32))
+                    }
+                }
+                Err(e) => {
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                    let e32 UInt32 = posix_err_to_wasi(e).wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let res = fs.unlinkat(r.parent_fd.raw(), r.leaf, fs.AT_REMOVEDIR)
+            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+            match res { Ok(_) => return Ok(ERRNO_SUCCESS.as(UInt32)), Err(e) => { let e32 UInt32 = posix_err_to_wasi(e).wrapping_as(UInt32); return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) }) } }
+        }
+        if name == "path_unlink_file" {
+            if args.len() < 3 { return Ok(ERRNO_INVAL.as(UInt32)) }
+            let dirfd Int = (args[0].wrapping_as(Int)) & 0xFFFFFFFF
+            let path_ptr = args[1].wrapping_as(UInt32)
+            let path_len Int = (args[2].wrapping_as(Int)) & 0xFFFFFFFF
+            if dirfd < 0 || dirfd >= self.fds.len() || !self.fds[dirfd].open { return Ok(ERRNO_BADF.as(UInt32)) }
+            if !self.fds[dirfd].is_dir { return Ok(ERRNO_NOTDIR.as(UInt32)) }
+            if !self.fds[dirfd].check_right(RIGHT_PATH_UNLINK_FILE) { return Ok(ERRNO_NOTCAPABLE.as(UInt32)) }
+            let hfd = match self.ensure_host_fd(dirfd) {
+                Ok(h) => h, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let rel_b = mem.read_slice(path_ptr.as(UInt64), path_len, -1)?
+            let r = match resolve_at_sandboxed(hfd, rel_b, false) {
+                Ok(x) => x, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            match fs.fstatat(r.parent_fd.raw(), r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
+                Ok(st) => {
+                    if st.is_dir {
+                        if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                        return Ok(ERRNO_ISDIR.as(UInt32))
+                    }
+                }
+                Err(e) => {
+                    if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                    let e32 UInt32 = posix_err_to_wasi(e).wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            if r.trailing_slash {
+                if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                return Ok(ERRNO_NOTDIR.as(UInt32))
+            }
+            let res = fs.unlinkat(r.parent_fd.raw(), r.leaf, 0)
+            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+            match res { Ok(_) => return Ok(ERRNO_SUCCESS.as(UInt32)), Err(e) => { let e32 UInt32 = posix_err_to_wasi(e).wrapping_as(UInt32); return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) }) } }
+        }
+        if name == "path_rename" {
+            if args.len() < 6 { return Ok(ERRNO_INVAL.as(UInt32)) }
+            let old_fd Int = (args[0].wrapping_as(Int)) & 0xFFFFFFFF
+            let old_ptr = args[1].wrapping_as(UInt32)
+            let old_len Int = (args[2].wrapping_as(Int)) & 0xFFFFFFFF
+            let new_fd Int = (args[3].wrapping_as(Int)) & 0xFFFFFFFF
+            let new_ptr = args[4].wrapping_as(UInt32)
+            let new_len Int = (args[5].wrapping_as(Int)) & 0xFFFFFFFF
+            if old_fd < 0 || old_fd >= self.fds.len() || !self.fds[old_fd].open { return Ok(ERRNO_BADF.as(UInt32)) }
+            if new_fd < 0 || new_fd >= self.fds.len() || !self.fds[new_fd].open { return Ok(ERRNO_BADF.as(UInt32)) }
+            if !self.fds[old_fd].is_dir || !self.fds[new_fd].is_dir { return Ok(ERRNO_NOTDIR.as(UInt32)) }
+            if !self.fds[old_fd].check_right(RIGHT_PATH_RENAME_SOURCE)
+                || !self.fds[new_fd].check_right(RIGHT_PATH_RENAME_TARGET) {
+                return Ok(ERRNO_NOTCAPABLE.as(UInt32))
+            }
+            let ohfd = match self.ensure_host_fd(old_fd) {
+                Ok(h) => h, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let nhfd = match self.ensure_host_fd(new_fd) {
+                Ok(h) => h, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let old_b = mem.read_slice(old_ptr.as(UInt64), old_len, -1)?
+            let new_b = mem.read_slice(new_ptr.as(UInt64), new_len, -1)?
+            let ro = match resolve_at_sandboxed(ohfd, old_b, false) {
+                Ok(x) => x, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let rn = match resolve_at_sandboxed(nhfd, new_b, false) {
+                Ok(x) => x
+                Err(ec) => {
+                    if ro.parent_owned { discard fs.close_fd(ro.parent_fd.raw()) }
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            match fs.fstatat(ro.parent_fd.raw(), ro.leaf, fs.AT_SYMLINK_NOFOLLOW) {
+                Ok(ost) => {
+                    if (ro.trailing_slash || rn.trailing_slash) && !ost.is_dir {
+                        if ro.parent_owned { discard fs.close_fd(ro.parent_fd.raw()) }
+                        if rn.parent_owned { discard fs.close_fd(rn.parent_fd.raw()) }
+                        return Ok(ERRNO_NOTDIR.as(UInt32))
+                    }
+                }
+                Err(e) => {
+                    if ro.parent_owned { discard fs.close_fd(ro.parent_fd.raw()) }
+                    if rn.parent_owned { discard fs.close_fd(rn.parent_fd.raw()) }
+                    let e32 UInt32 = posix_err_to_wasi(e).wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let res = fs.renameat(ro.parent_fd.raw(), ro.leaf, rn.parent_fd.raw(), rn.leaf)
+            if ro.parent_owned { discard fs.close_fd(ro.parent_fd.raw()) }
+            if rn.parent_owned { discard fs.close_fd(rn.parent_fd.raw()) }
+            match res { Ok(_) => return Ok(ERRNO_SUCCESS.as(UInt32)), Err(e) => { let e32 UInt32 = posix_err_to_wasi(e).wrapping_as(UInt32); return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) }) } }
+        }
+        if name == "path_symlink" {
+            if args.len() < 5 { return Ok(ERRNO_INVAL.as(UInt32)) }
+            let old_ptr = args[0].wrapping_as(UInt32)
+            let old_len Int = (args[1].wrapping_as(Int)) & 0xFFFFFFFF
+            let dirfd Int = (args[2].wrapping_as(Int)) & 0xFFFFFFFF
+            let new_ptr = args[3].wrapping_as(UInt32)
+            let new_len Int = (args[4].wrapping_as(Int)) & 0xFFFFFFFF
+            if dirfd < 0 || dirfd >= self.fds.len() || !self.fds[dirfd].open { return Ok(ERRNO_BADF.as(UInt32)) }
+            if !self.fds[dirfd].is_dir { return Ok(ERRNO_NOTDIR.as(UInt32)) }
+            if !self.fds[dirfd].check_right(RIGHT_PATH_SYMLINK) { return Ok(ERRNO_NOTCAPABLE.as(UInt32)) }
+            let hfd = match self.ensure_host_fd(dirfd) {
+                Ok(h) => h, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let old_b = mem.read_slice(old_ptr.as(UInt64), old_len, -1)?
+            let new_b = mem.read_slice(new_ptr.as(UInt64), new_len, -1)?
+            if old_b.len() <= 0 || has_nul_byte(old_b) { return Ok(ERRNO_INVAL.as(UInt32)) }
+            if old_b[0] == 47u8 { return Ok(ERRNO_NOTCAPABLE.as(UInt32)) }
+            let r = match resolve_at_sandboxed(hfd, new_b, false) {
+                Ok(x) => x, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            if r.trailing_slash {
+                let ec = match fs.fstatat(r.parent_fd.raw(), r.leaf, fs.AT_SYMLINK_NOFOLLOW) {
+                    Ok(st) => if st.is_dir { ERRNO_EXIST } else { ERRNO_NOTDIR }
+                    Err(_) => ERRNO_NOENT
+                }
+                if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                let e32 UInt32 = ec.wrapping_as(UInt32)
+                return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+            }
+            let res = fs.symlinkat(old_b.to_text(), r.parent_fd.raw(), r.leaf)
+            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+            match res { Ok(_) => return Ok(ERRNO_SUCCESS.as(UInt32)), Err(e) => { let e32 UInt32 = posix_err_to_wasi(e).wrapping_as(UInt32); return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) }) } }
+        }
+        if name == "path_readlink" {
+            if args.len() < 6 { return Ok(ERRNO_INVAL.as(UInt32)) }
+            let dirfd Int = (args[0].wrapping_as(Int)) & 0xFFFFFFFF
+            let path_ptr = args[1].wrapping_as(UInt32)
+            let path_len Int = (args[2].wrapping_as(Int)) & 0xFFFFFFFF
+            let buf_ptr = args[3].wrapping_as(UInt32)
+            let buf_len Int = (args[4].wrapping_as(Int)) & 0xFFFFFFFF
+            let used_ptr = args[5].wrapping_as(UInt32)
+            if dirfd < 0 || dirfd >= self.fds.len() || !self.fds[dirfd].open { return Ok(ERRNO_BADF.as(UInt32)) }
+            if !self.fds[dirfd].is_dir { return Ok(ERRNO_NOTDIR.as(UInt32)) }
+            if !self.fds[dirfd].check_right(RIGHT_PATH_READLINK) { return Ok(ERRNO_NOTCAPABLE.as(UInt32)) }
+            let hfd = match self.ensure_host_fd(dirfd) {
+                Ok(h) => h, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let rel_b = mem.read_slice(path_ptr.as(UInt64), path_len, -1)?
+            let r = match resolve_at_sandboxed(hfd, rel_b, false) {
+                Ok(x) => x, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            if r.trailing_slash {
+                if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+                return Ok(ERRNO_NOTDIR.as(UInt32))
+            }
+            let target_r = fs.readlinkat(r.parent_fd.raw(), r.leaf)
+            if r.parent_owned { discard fs.close_fd(r.parent_fd.raw()) }
+            let target = match target_r { Ok(t) => t, Err(e) => { let e32 UInt32 = posix_err_to_wasi(e).wrapping_as(UInt32); return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) }) } }
+            let tb = Bytes.from_text(target)
+            let take Int = if tb.len() < buf_len { tb.len() } else { buf_len }
+            if take > 0 { discard mem.write_bytes_at(buf_ptr.as(UInt64), tb, 0, take, -1)? }
+            discard mem.store_u32(used_ptr.as(UInt64), 0u64, take.wrapping_as(UInt32), -1)?
+            return Ok(ERRNO_SUCCESS.as(UInt32))
+        }
+        if name == "path_link" {
+            if args.len() < 7 { return Ok(ERRNO_INVAL.as(UInt32)) }
+            let old_fd Int = (args[0].wrapping_as(Int)) & 0xFFFFFFFF
+            let old_flags Int = (args[1].wrapping_as(Int)) & 0xFFFFFFFF
+            let old_ptr = args[2].wrapping_as(UInt32)
+            let old_len Int = (args[3].wrapping_as(Int)) & 0xFFFFFFFF
+            let new_fd Int = (args[4].wrapping_as(Int)) & 0xFFFFFFFF
+            let new_ptr = args[5].wrapping_as(UInt32)
+            let new_len Int = (args[6].wrapping_as(Int)) & 0xFFFFFFFF
+            if old_fd < 0 || old_fd >= self.fds.len() || !self.fds[old_fd].open { return Ok(ERRNO_BADF.as(UInt32)) }
+            if new_fd < 0 || new_fd >= self.fds.len() || !self.fds[new_fd].open { return Ok(ERRNO_BADF.as(UInt32)) }
+            if !self.fds[old_fd].is_dir || !self.fds[new_fd].is_dir { return Ok(ERRNO_NOTDIR.as(UInt32)) }
+            if !self.fds[old_fd].check_right(RIGHT_PATH_LINK_SOURCE)
+                || !self.fds[new_fd].check_right(RIGHT_PATH_LINK_TARGET) {
+                return Ok(ERRNO_NOTCAPABLE.as(UInt32))
+            }
+            let ohfd = match self.ensure_host_fd(old_fd) {
+                Ok(h) => h, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let nhfd = match self.ensure_host_fd(new_fd) {
+                Ok(h) => h, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let old_b = mem.read_slice(old_ptr.as(UInt64), old_len, -1)?
+            let new_b = mem.read_slice(new_ptr.as(UInt64), new_len, -1)?
+            let ro = match resolve_at_sandboxed(ohfd, old_b, (old_flags & 1) != 0) {
+                Ok(x) => x, Err(ec) => {
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            let rn = match resolve_at_sandboxed(nhfd, new_b, false) {
+                Ok(x) => x
+                Err(ec) => {
+                    if ro.parent_owned { discard fs.close_fd(ro.parent_fd.raw()) }
+                    let e32 UInt32 = ec.wrapping_as(UInt32)
+                    return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) })
+                }
+            }
+            if ro.trailing_slash || rn.trailing_slash {
+                if ro.parent_owned { discard fs.close_fd(ro.parent_fd.raw()) }
+                if rn.parent_owned { discard fs.close_fd(rn.parent_fd.raw()) }
+                return Ok(ERRNO_NOENT.as(UInt32))
+            }
+            let res = fs.linkat(ro.parent_fd.raw(), ro.leaf, rn.parent_fd.raw(), rn.leaf, 0)
+            if ro.parent_owned { discard fs.close_fd(ro.parent_fd.raw()) }
+            if rn.parent_owned { discard fs.close_fd(rn.parent_fd.raw()) }
+            match res { Ok(_) => return Ok(ERRNO_SUCCESS.as(UInt32)), Err(e) => { let e32 UInt32 = posix_err_to_wasi(e).wrapping_as(UInt32); return Ok(if e32 <= 76u32 { e32 } else { ERRNO_IO.as(UInt32) }) } }
+        }
+
+        Ok(ERRNO_NOSYS.as(UInt32))
+    }
 }

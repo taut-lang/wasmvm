@@ -17,6 +17,10 @@
 import std.collections
 import taut_kit.kova_sdk as ksdk
 import wasmvm.core.module.{
+    Instr,
+    OP_UNREACHABLE, OP_LOOP, OP_CALL_INDIRECT, OP_RETURN_CALL_INDIRECT, OP_CALL_REF, OP_RETURN_CALL_REF,
+    OP_MEMORY_COPY, OP_MEMORY_FILL,
+    OP_I32_LT_U, OP_I32_GT_U, OP_I32_LE_U, OP_I32_GE_U,
     OP_I32_DIV_S, OP_I64_DIV_S, OP_I32_REM_U,
     OP_REF_I31, OP_I31_GET_S, OP_I31_GET_U,
 }
@@ -423,4 +427,128 @@ pub pure fn k2_decode_and_verify_kbc_v2_facts(kbc Bytes) Result[(ksdk.KbcDecoded
         return Err("KBC_FLAG_HAS_FACTS set but decoded 0 facts")
     }
     Ok((decoded, total_facts))
+}
+
+// Conservative check for whether a Wasm function body may emit a `@_wasm_trap` call.
+pure fn k2_code_may_emit_trap(code List[Instr]) Bool {
+    var pc = 0
+    while pc < code.len() {
+        let op = code[pc].op
+        let op_i = op.as(Int)
+        if op.match(
+            OP_UNREACHABLE | OP_CALL_INDIRECT | OP_RETURN_CALL_INDIRECT | OP_CALL_REF | OP_RETURN_CALL_REF
+            | OP_MEMORY_COPY | OP_MEMORY_FILL
+        ) || (op_i >= 0x6D && op_i <= 0x70) // i32 div/rem
+            || (op_i >= 0x7F && op_i <= 0x82) // i64 div/rem
+            || (op_i >= 0xA8 && op_i <= 0xB1) // trapping float->int trunc
+            || op_i >= 0xD0 { // ref/table/GC/FC ops
+            return true
+        }
+        pc += 1
+    }
+    false
+}
+
+// =========================================================================
+// 2. Sound `u32_max` Range Narrowing & Loop-Invariance-Ordered Address Emit
+// =========================================================================
+
+pure fn k2_clone_local_meta(xs List[K2Range]) List[K2Range]
+    ensures result.len() == xs.len()
+{
+    var out List[K2Range] = []
+    var i = 0
+    while i < xs.len()
+        invariant i >= 0 && i <= xs.len() && out.len() == i
+    {
+        out.push(xs[i])
+        i += 1
+    }
+    out
+}
+
+pure fn k2_loop_depth(blocks List[K2Block]) Int
+    ensures result >= 0
+{
+    var d = 0
+    var i = 0
+    while i < blocks.len()
+        invariant i >= 0 && i <= blocks.len() && d >= 0
+    {
+        if blocks[i].opcode == OP_LOOP { d += 1 }
+        i += 1
+    }
+    d
+}
+
+pure fn k2_narrow_local_u32_max(
+    inout meta List[K2Range],
+    cur_locals List[Int],
+    lidx Int,
+    bnd_vid Int,
+    bound UInt32,
+) {
+    if lidx >= 0 && lidx < meta.len() && lidx < cur_locals.len()
+        && bnd_vid >= 0 && cur_locals[lidx] == bnd_vid && bound < meta[lidx].u32_max {
+        meta[lidx].u32_max = bound
+    }
+}
+
+pure fn k2_reset_modified_local_meta(
+    inout meta List[K2Range],
+    ssa FuncSsaScan,
+    bid Int,
+    loop_depth Int,
+) {
+    var l = 0
+    while l < meta.len() {
+        if ssa.blk_modifies_local(bid, l) {
+            meta[l] = K2Range { inv_rank = loop_depth }
+        }
+        l += 1
+    }
+}
+
+record K2U32CmpBound {
+    bnd_local Int
+    bnd_vid   Int
+    true_max  UInt32
+    false_max UInt32
+}
+
+pure fn k2_compute_u32_cmp_bound(op UInt16, a K2Val, b K2Val) K2U32CmpBound {
+    let max_u = 0xFFFFFFFFu32
+    if a.src_local >= 0 {
+        if op == OP_I32_GT_U {
+            return K2U32CmpBound { bnd_local = a.src_local, bnd_vid = a.vid, true_max = max_u, false_max = b.u32_max }
+        }
+        if op == OP_I32_GE_U {
+            let fm = if b.u32_max > 0u32 { b.u32_max.wrapping_sub(1u32) } else { 0u32 }
+            return K2U32CmpBound { bnd_local = a.src_local, bnd_vid = a.vid, true_max = max_u, false_max = fm }
+        }
+        if op == OP_I32_LT_U {
+            let tm = if b.u32_max > 0u32 { b.u32_max.wrapping_sub(1u32) } else { 0u32 }
+            return K2U32CmpBound { bnd_local = a.src_local, bnd_vid = a.vid, true_max = tm, false_max = max_u }
+        }
+        if op == OP_I32_LE_U {
+            return K2U32CmpBound { bnd_local = a.src_local, bnd_vid = a.vid, true_max = b.u32_max, false_max = max_u }
+        }
+    }
+    if b.src_local >= 0 {
+        if op == OP_I32_LT_U {
+            return K2U32CmpBound { bnd_local = b.src_local, bnd_vid = b.vid, true_max = max_u, false_max = a.u32_max }
+        }
+        if op == OP_I32_LE_U {
+            let fm = if a.u32_max > 0u32 { a.u32_max.wrapping_sub(1u32) } else { 0u32 }
+            return K2U32CmpBound { bnd_local = b.src_local, bnd_vid = b.vid, true_max = max_u, false_max = fm }
+        }
+        if op == OP_I32_GT_U {
+            let tm = if a.u32_max > 0u32 { a.u32_max.wrapping_sub(1u32) } else { 0u32 }
+            return K2U32CmpBound { bnd_local = b.src_local, bnd_vid = b.vid, true_max = tm, false_max = max_u }
+        }
+        if op == OP_I32_GE_U {
+            return K2U32CmpBound { bnd_local = b.src_local, bnd_vid = b.vid, true_max = a.u32_max, false_max = max_u }
+        }
+    }
+    K2U32CmpBound { bnd_local = -1, bnd_vid = -1, true_max = max_u, false_max = max_u }
 }

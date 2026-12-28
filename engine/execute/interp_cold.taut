@@ -3,6 +3,7 @@
 
 import std.collections
 import std.mem
+import std.verify
 import wasmvm.wasm.{WasmError, ErrorKind, TrapCode, Value, ValKind, FuncIdx, TypeIdx, TagIdx, PcIdx, LabelDepth}
 import wasmvm.core.module.{ValidatedFunc, Instr, OP_THROW, OP_BR_TABLE, OP_CALL_INDIRECT, OP_RETURN_CALL, OP_RETURN_CALL_INDIRECT, OP_CALL_REF, OP_RETURN_CALL_REF, OP_TABLE_GET, OP_TABLE_SET, OP_I32_LOAD, OP_I64_LOAD, OP_F64_LOAD, OP_I64_STORE, OP_F64_STORE, OP_MEMORY_GROW, OP_I32_EQZ, OP_I64_EXTEND32_S, OP_I32_CONST, OP_LOCAL_GET, OP_LOCAL_TEE, OP_I32_ADD, OP_I32_SUB, OP_I32_MUL, OP_I32_AND, OP_I32_OR, OP_I32_XOR, OP_I32_SHL, OP_I32_SHR_U, OP_I32_ROTL, OP_I32_ROTR, OP_I32_LT_U, OP_BR_IF, OP_I32_LOAD8_S, OP_I32_LOAD8_U, OP_I32_LOAD16_S, OP_I32_LOAD16_U, OP_I64_LOAD8_S, OP_I64_LOAD8_U, OP_I64_LOAD16_S, OP_I64_LOAD16_U, OP_I64_LOAD32_S, OP_I64_LOAD32_U, OP_I32_STORE8, OP_I32_STORE16, OP_I64_STORE8, OP_I64_STORE16, OP_BR_ON_NULL, OP_BR_ON_NON_NULL, OP_BASE_FC, OP_BASE_FD, OP_BASE_FE, OP_BASE_FB}
 import wasmvm.engine.numeric.{i32_rotl, i32_rotr}
@@ -35,22 +36,25 @@ fn interp_exec_mem0_fallback(
     inout llo List[UInt64],
     inout mem0_data Bytes,
     has_mem0 Bool,
-) Result[(Int, UInt64), WasmError] {
+) Result[InterpMemStep, WasmError]
+    ensures match result { Ok(s) => s.sp >= 0, Err(_) => true }
+{
     inst.stack_lo = mem.take(slo, [])
     inst.locals_lo = mem.take(llo, [])
-    if has_mem0 {
+    if has_mem0 && inst.memories.len() > 0 {
         inst.memories[0].data = mem.take(mem0_data, Bytes.new(0))
     }
     let mres = exec_memory_op(inst, ins, sp, off)
     slo = mem.take(inst.stack_lo, [])
     llo = mem.take(inst.locals_lo, [])
     var mlen = 0u64
-    if has_mem0 {
+    if has_mem0 && inst.memories.len() > 0 {
         mem0_data = mem.take(inst.memories[0].data, Bytes.new(0))
-        mlen = mem0_data.len().as(UInt64)
+        mlen = mem0_data.len().wrapping_as(UInt64)
     }
     let next_sp = mres?
-    Ok((next_sp, mlen))
+    if next_sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
+    Ok(InterpMemStep { sp = next_sp, mem0_len = mlen })
 }
 
 pure fn interp_fused_cmp_br_if(
@@ -64,28 +68,31 @@ pure fn interp_fused_cmp_br_if(
 ) Result[(Int, Int), WasmError] {
     var sp = sp_in - 1
     if cond {
-        let arity = vf.branch_arity[pc].as(Int)
-        let keep = sbase + (vf.branch_keep_height[pc].as(Int))
+        let arity = ex_i32_at(vf.branch_arity, pc).as(Int)
+        let keep = sbase + (ex_i32_at(vf.branch_keep_height, pc).as(Int))
         if arity == 0 {
             sp = keep
         } else {
             let src = sp - arity
             if src != keep {
                 var k = 0
-                while k < arity {
-                    slo[keep + k] = slo[src + k]
+                while k < arity
+                    invariant k >= 0
+                {
+                    ex_set_u64(slo, keep + k, ex_u64_at(slo, src + k))
                     k += 1
                 }
             }
             sp = keep + arity
         }
-        let target = vf.branch_target_pc[pc].as(Int)
+        let target = ex_i32_at(vf.branch_target_pc, pc).as(Int)
         if target < pc && canceled { return Err(WasmError.canceled("execution canceled")) }
         return Ok((sp, target))
     }
     Ok((sp, pc + 1))
 }
 
+@verify.lean("proofs/lean4/WasmInterpJitEquiv.lean#interp_unwind_exception_sound")
 pure fn interp_unwind_exception(
     inout inst Instance,
     mod_funcs List[ValidatedFunc],
@@ -97,23 +104,29 @@ pure fn interp_unwind_exception(
     off Int,
     inout st InterpFrameState,
 ) Result[Bool, WasmError] {
+    if st.cur_func < 0 || st.cur_func >= mod_funcs.len() { return Ok(false) }
     var vf = mod_funcs[st.cur_func]
     var caught = false
     while handlers.len() > 0 && !caught {
-        let h = handlers[handlers.len() - 1]
+        let last_hi = handlers.len() - 1
+        let h = handlers[last_hi]
         discard handlers.pop()
         let h_depth = h.frame_depth.as(Int)
         if h_depth > frames.len() { continue }
         while frames.len() > h_depth {
-            if let Some(caller) = frames.pop() {
-                st.ltop = st.lbase
-                st.cur_func = caller.func_idx.as(Int)
-                st.pc = caller.pc.as(Int)
-                st.lbase = caller.locals_base.as(Int)
-                st.sbase = caller.stack_base.as(Int)
-                st.cur_arity = caller.result_arity.as(Int)
-                vf = mod_funcs[st.cur_func]
-                st.has_v128 = func_uses_v128(inst.module, vf)
+            match frames.pop() {
+                Some(caller) => {
+                    st.ltop = st.lbase
+                    st.cur_func = caller.func_idx.as(Int)
+                    st.pc = caller.pc.as(Int)
+                    st.lbase = caller.locals_base.as(Int)
+                    st.sbase = caller.stack_base.as(Int)
+                    st.cur_arity = caller.result_arity.as(Int)
+                    if st.cur_func < 0 || st.cur_func >= mod_funcs.len() { return Ok(false) }
+                    vf = mod_funcs[st.cur_func]
+                    st.has_v128 = func_uses_v128(inst.module, vf)
+                }
+                None => break
             }
         }
         if st.pc - 1 >= (h.end_pc.as(Int)) || st.pc - 1 < (h.try_pc.as(Int)) {
@@ -121,19 +134,27 @@ pure fn interp_unwind_exception(
         }
         let ps = h.pool_start.as(Int)
         let pn = h.pool_count.as(Int)
+        let cpool = vf.body.catch_pool
         var ci_c = 0
-        while ci_c < pn {
-            let cl = vf.body.catch_pool[ps + ci_c]
+        while ci_c < pn
+            invariant ci_c >= 0
+        {
+            let cp_idx = ps + ci_c
+            if cp_idx < 0 || cp_idx >= cpool.len() { break }
+            let cl = cpool[cp_idx]
             let ck = cl.kind.as(Int)
             let matches = ck == 2 || ck == 3 || inst.resolve_tag_id(cl.tag_idx.as(Int)) == thrown_tag
             if matches {
                 let lbl = cl.label_idx.as(Int)
-                let (tpc, arity, keep_rel) = resolve_dynamic_br(
+                let brt = resolve_dynamic_br(
                     vf,
                     PcIdx.from(h.try_pc.as(Int)),
                     LabelDepth.from(if lbl >= 0 { lbl } else { 0 }),
                     st.cur_arity
                 )
+                let tpc = brt.pc
+                let arity = brt.arity
+                let keep_rel = brt.keep
                 let keep = st.sbase + keep_rel
                 var out_sp = keep
                 if ck == 0 || ck == 1 {
@@ -141,16 +162,18 @@ pure fn interp_unwind_exception(
                     let doff = ehdr.data_off.as(Int)
                     let elen = ehdr.len.as(Int)
                     var ek = 0
-                    while ek < elen {
-                        slo[out_sp] = inst.heap.words[doff + ek * 2]
-                        inst.stack_hi[out_sp] = inst.heap.words[doff + ek * 2 + 1]
+                    while ek < elen
+                        invariant ek >= 0
+                    {
+                        ex_set_u64(slo, out_sp, ex_u64_at(inst.heap.words, doff + ek * 2))
+                        ex_set_u64(inst.stack_hi, out_sp, ex_u64_at(inst.heap.words, doff + ek * 2 + 1))
                         out_sp += 1
                         ek += 1
                     }
                 }
                 if ck == 1 || ck == 3 {
-                    slo[out_sp] = exn_h
-                    inst.stack_hi[out_sp] = 0u64
+                    ex_set_u64(slo, out_sp, exn_h)
+                    ex_set_u64(inst.stack_hi, out_sp, 0u64)
                     out_sp += 1
                 }
                 discard arity
@@ -184,22 +207,27 @@ pure fn interp_exec_throw_op(
         let local_tag = imm_a.as(Int)
         thrown_tag = inst.resolve_tag_id(local_tag)
         let tt_idx = inst.module.tag_type_index(TagIdx.from(if local_tag >= 0 { local_tag } else { 0 })).raw()
+        if tt_idx < 0 || tt_idx >= mod_types.len() {
+            return Err(WasmError.trap_err(TrapCode.Unreachable, off, "invalid tag type"))
+        }
         let tsig = mod_types[tt_idx].func_ty
         let nvals = tsig.params.len()
         var elo List[UInt64] = []
         var ehi List[UInt64] = []
         let base = st.sp - nvals
         var k = 0
-        while k < nvals {
-            elo.push(slo[base + k])
-            ehi.push(if st.has_v128 { inst.stack_hi[base + k] } else { 0u64 })
+        while k < nvals
+            invariant k >= 0
+        {
+            elo.push(ex_u64_at(slo, base + k))
+            ehi.push(if st.has_v128 { ex_u64_at(inst.stack_hi, base + k) } else { 0u64 })
             k += 1
         }
         st.sp = base
         exn_h = inst.heap.alloc_exn(thrown_tag, elo, ehi)?
     } else {
         st.sp -= 1
-        exn_h = slo[st.sp]
+        exn_h = ex_u64_at(slo, st.sp)
         if exn_h == 0u64 {
             return Err(WasmError.trap_err(TrapCode.NullExnRef, off, "null exception reference"))
         }
@@ -210,14 +238,19 @@ pure fn interp_exec_throw_op(
     if !caught {
         inst.last_exn_tag = thrown_tag
         var evs List[Value] = []
-        if let Ok(ehdr) = inst.heap.resolve_header(exn_h, TAG_EXN, off) {
-            let doff = ehdr.data_off.as(Int)
-            let elen = ehdr.len.as(Int)
-            var ek2 = 0
-            while ek2 < elen {
-                evs.push(Value { kind = ValKind.I64, lo = inst.heap.words[doff + ek2 * 2], hi = inst.heap.words[doff + ek2 * 2 + 1] })
-                ek2 += 1
+        match inst.heap.resolve_header(exn_h, TAG_EXN, off) {
+            Ok(ehdr) => {
+                let doff = ehdr.data_off.as(Int)
+                let elen = ehdr.len.as(Int)
+                var ek2 = 0
+                while ek2 < elen
+                    invariant ek2 >= 0
+                {
+                    evs.push(Value { kind = ValKind.I64, lo = ex_u64_at(inst.heap.words, doff + ek2 * 2), hi = ex_u64_at(inst.heap.words, doff + ek2 * 2 + 1) })
+                    ek2 += 1
+                }
             }
+            Err(_) => {}
         }
         inst.last_exn_vals = evs
         return Err(WasmError { kind = ErrorKind.GuestException, trap = TrapCode.None, offset = off, exit_code = 0, message = "uncaught exception" })
@@ -239,6 +272,9 @@ pure fn interp_enter_local_func(
     off Int,
     inout st InterpFrameState,
 ) Result[Unit, WasmError] {
+    if c_local < 0 || c_local >= mod_funcs.len() {
+        return Err(WasmError.link(f"invalid function index {c_local}"))
+    }
     let cvf = mod_funcs[c_local]
     let clocals = pcnt + cvf.body.local_types.len()
     let callee_v128 = func_uses_v128(inst.module, cvf)
@@ -255,14 +291,18 @@ pure fn interp_enter_local_func(
         if copy_hi { ensure_capacity(inst.locals_hi, st.lbase + clocals + 32) }
         let arg_base = st.sp - pcnt
         var k = 0
-        while k < pcnt {
-            llo[st.lbase + k] = slo[arg_base + k]
-            if copy_hi { inst.locals_hi[st.lbase + k] = inst.stack_hi[arg_base + k] }
+        while k < pcnt
+            invariant k >= 0
+        {
+            ex_set_u64(llo, st.lbase + k, ex_u64_at(slo, arg_base + k))
+            if copy_hi { ex_set_u64(inst.locals_hi, st.lbase + k, ex_u64_at(inst.stack_hi, arg_base + k)) }
             k += 1
         }
-        while k < clocals {
-            llo[st.lbase + k] = 0u64
-            if copy_hi { inst.locals_hi[st.lbase + k] = 0u64 }
+        while k < clocals
+            invariant k >= 0
+        {
+            ex_set_u64(llo, st.lbase + k, 0u64)
+            if copy_hi { ex_set_u64(inst.locals_hi, st.lbase + k, 0u64) }
             k += 1
         }
         if handlers.len() > 0 { prune_handlers_on_exit_frame(handlers, frames.len()) }
@@ -293,14 +333,18 @@ pure fn interp_enter_local_func(
     }
     if copy_hi { ensure_capacity(inst.locals_hi, next_ltop + 32) }
     var k = 0
-    while k < pcnt {
-        llo[next_lbase + k] = slo[arg_base + k]
-        if copy_hi { inst.locals_hi[next_lbase + k] = inst.stack_hi[arg_base + k] }
+    while k < pcnt
+        invariant k >= 0
+    {
+        ex_set_u64(llo, next_lbase + k, ex_u64_at(slo, arg_base + k))
+        if copy_hi { ex_set_u64(inst.locals_hi, next_lbase + k, ex_u64_at(inst.stack_hi, arg_base + k)) }
         k += 1
     }
-    while k < clocals {
-        llo[next_lbase + k] = 0u64
-        if copy_hi { inst.locals_hi[next_lbase + k] = 0u64 }
+    while k < clocals
+        invariant k >= 0
+    {
+        ex_set_u64(llo, next_lbase + k, 0u64)
+        if copy_hi { ex_set_u64(inst.locals_hi, next_lbase + k, 0u64) }
         k += 1
     }
     frames.push(CallFrame {
@@ -329,53 +373,54 @@ pure fn interp_exec_i32_const_fused(
     pc Int,
     inout slo List[UInt64],
 ) (Int, Int) {
-    if pc < code_len && sp > 0 {
-        match code[pc].op {
+    if pc >= 0 && pc < code_len && sp > 0 {
+        let top = ex_u64_at(slo, sp - 1).wrapping_as(UInt32)
+        match ex_instr_at(code, pc).op {
             OP_I32_ADD => {
-                slo[sp - 1] = ((slo[sp - 1].wrapping_as(UInt32)).wrapping_add(c32)).as(UInt64)
+                ex_set_u64(slo, sp - 1, (top.wrapping_add(c32)).as(UInt64))
                 return (sp, pc + 1)
             }
             OP_I32_SUB => {
-                slo[sp - 1] = ((slo[sp - 1].wrapping_as(UInt32)).wrapping_sub(c32)).as(UInt64)
+                ex_set_u64(slo, sp - 1, (top.wrapping_sub(c32)).as(UInt64))
                 return (sp, pc + 1)
             }
             OP_I32_MUL => {
-                slo[sp - 1] = ((slo[sp - 1].wrapping_as(UInt32)).wrapping_mul(c32)).as(UInt64)
+                ex_set_u64(slo, sp - 1, (top.wrapping_mul(c32)).as(UInt64))
                 return (sp, pc + 1)
             }
             OP_I32_AND => {
-                slo[sp - 1] = ((slo[sp - 1].wrapping_as(UInt32)) & c32).as(UInt64)
+                ex_set_u64(slo, sp - 1, (top & c32).as(UInt64))
                 return (sp, pc + 1)
             }
             OP_I32_OR => {
-                slo[sp - 1] = ((slo[sp - 1].wrapping_as(UInt32)) | c32).as(UInt64)
+                ex_set_u64(slo, sp - 1, (top | c32).as(UInt64))
                 return (sp, pc + 1)
             }
             OP_I32_XOR => {
-                slo[sp - 1] = ((slo[sp - 1].wrapping_as(UInt32)) ^ c32).as(UInt64)
+                ex_set_u64(slo, sp - 1, (top ^ c32).as(UInt64))
                 return (sp, pc + 1)
             }
             OP_I32_SHL => {
-                slo[sp - 1] = ((slo[sp - 1].wrapping_as(UInt32)) << (c32 & 31u32)).as(UInt64)
+                ex_set_u64(slo, sp - 1, (top << (c32 & 31u32)).as(UInt64))
                 return (sp, pc + 1)
             }
             OP_I32_SHR_U => {
-                slo[sp - 1] = ((slo[sp - 1].wrapping_as(UInt32)) >> (c32 & 31u32)).as(UInt64)
+                ex_set_u64(slo, sp - 1, (top >> (c32 & 31u32)).as(UInt64))
                 return (sp, pc + 1)
             }
             OP_I32_ROTR => {
-                slo[sp - 1] = i32_rotr(slo[sp - 1].wrapping_as(UInt32), c32).as(UInt64)
+                ex_set_u64(slo, sp - 1, i32_rotr(top, c32).as(UInt64))
                 return (sp, pc + 1)
             }
             OP_I32_ROTL => {
-                slo[sp - 1] = i32_rotl(slo[sp - 1].wrapping_as(UInt32), c32).as(UInt64)
+                ex_set_u64(slo, sp - 1, i32_rotl(top, c32).as(UInt64))
                 return (sp, pc + 1)
             }
             // @allow(wildcard_match: open UInt16 Wasm opcode falls back to plain i32.const push)
             _ => {}
         }
     }
-    slo[sp] = c32.as(UInt64)
+    ex_set_u64(slo, sp, c32.as(UInt64))
     (sp + 1, pc)
 }
 
@@ -392,20 +437,20 @@ pure fn interp_try_local_inc_br(
     idx Int,
     inout llo List[UInt64],
 ) Result[(Bool, Int), WasmError] {
-    if pc + 5 < code_len
-        && code[pc].op == OP_I32_CONST && code[pc].imm_a == 1i64
-        && code[pc + 1].op == OP_I32_ADD && code[pc + 2].op == OP_LOCAL_TEE
-        && code[pc + 2].imm_a == imm_a && code[pc + 3].op == OP_LOCAL_GET
-        && code[pc + 4].op == OP_I32_LT_U && code[pc + 5].op == OP_BR_IF
-        && (vf.branch_target_pc[pc + 5].as(Int)) < pc + 5
-        && (vf.branch_arity[pc + 5].as(Int)) == 0
-        && sbase + (vf.branch_keep_height[pc + 5].as(Int)) == sp {
-        let nv = ((llo[idx].wrapping_as(UInt32)).wrapping_add(1u32)).as(UInt64)
-        llo[idx] = nv
-        let limit_v = llo[lbase + (code[pc + 3].imm_a.as(Int))].wrapping_as(UInt32)
+    if pc >= 0 && pc + 5 < code_len
+        && ex_instr_at(code, pc).op == OP_I32_CONST && ex_instr_at(code, pc).imm_a == 1i64
+        && ex_instr_at(code, pc + 1).op == OP_I32_ADD && ex_instr_at(code, pc + 2).op == OP_LOCAL_TEE
+        && ex_instr_at(code, pc + 2).imm_a == imm_a && ex_instr_at(code, pc + 3).op == OP_LOCAL_GET
+        && ex_instr_at(code, pc + 4).op == OP_I32_LT_U && ex_instr_at(code, pc + 5).op == OP_BR_IF
+        && (ex_i32_at(vf.branch_target_pc, pc + 5).as(Int)) < pc + 5
+        && (ex_i32_at(vf.branch_arity, pc + 5).as(Int)) == 0
+        && sbase + (ex_i32_at(vf.branch_keep_height, pc + 5).as(Int)) == sp {
+        let nv = ((ex_u64_at(llo, idx).wrapping_as(UInt32)).wrapping_add(1u32)).as(UInt64)
+        ex_set_u64(llo, idx, nv)
+        let limit_v = ex_u64_at(llo, lbase + (ex_instr_at(code, pc + 3).imm_a.as(Int))).wrapping_as(UInt32)
         if (nv.wrapping_as(UInt32)) < limit_v {
             if canceled { return Err(WasmError.canceled("execution canceled")) }
-            return Ok((true, vf.branch_target_pc[pc + 5].as(Int)))
+            return Ok((true, ex_i32_at(vf.branch_target_pc, pc + 5).as(Int)))
         }
         return Ok((true, pc + 6))
     }
@@ -421,97 +466,127 @@ fn interp_exec_mem0_subword(
     inout llo List[UInt64],
     inout mem0_data Bytes,
     has_mem0 Bool,
-) Result[(Int, UInt64), WasmError] {
+) Result[InterpMemStep, WasmError]
+    ensures match result { Ok(s) => s.sp >= 0, Err(_) => true }
+{
     let midx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64).as(Int)
     if midx != 0 || !has_mem0 {
-        return interp_exec_mem0_fallback(inst, ins, sp_in, off, slo, llo, mem0_data, has_mem0)
+        let fb = interp_exec_mem0_fallback(inst, ins, sp_in, off, slo, llo, mem0_data, has_mem0)?
+        if fb.sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
+        return Ok(fb)
     }
-    let mem0_len = mem0_data.len().as(UInt64)
+    let mem0_len = mem0_data.len().wrapping_as(UInt64)
     let op = ins.op
     var sp = sp_in
     match op {
         OP_I64_LOAD | OP_F64_LOAD => {
-            let addr = slo[sp - 1] & 0xFFFFFFFFu64
+            let addr = ex_u64_at(slo, sp - 1) & 0xFFFFFFFFu64
             let eff = addr.wrapping_add(ins.imm_a.wrapping_as(UInt64))
-            if eff < addr || eff + 8u64 < eff || eff + 8u64 > mem0_len {
+            let eff8 = eff.wrapping_add(8u64)
+            if eff < addr || eff8 < eff || eff8 > mem0_len {
                 return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "out of bounds memory access"))
             }
-            slo[sp - 1] = mem0_data.read_u64_le(eff.wrapping_as(Int))
+            ex_set_u64(slo, sp - 1, ex_bytes_r64(mem0_data, eff.wrapping_as(Int)))
         }
         OP_I64_STORE | OP_F64_STORE => {
             sp -= 2
-            let addr = slo[sp] & 0xFFFFFFFFu64
+            let addr = ex_u64_at(slo, sp) & 0xFFFFFFFFu64
             let eff = addr.wrapping_add(ins.imm_a.wrapping_as(UInt64))
-            if eff < addr || eff + 8u64 < eff || eff + 8u64 > mem0_len {
+            let eff8 = eff.wrapping_add(8u64)
+            if eff < addr || eff8 < eff || eff8 > mem0_len {
                 return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "out of bounds memory access"))
             }
-            mem0_data.write_u64_le(eff.wrapping_as(Int), slo[sp + 1])
+            ex_bytes_w64(mem0_data, eff.wrapping_as(Int), ex_u64_at(slo, sp + 1))
         }
         OP_I32_LOAD8_U | OP_I64_LOAD8_U => {
-            let addr = slo[sp - 1] & 0xFFFFFFFFu64
+            let addr = ex_u64_at(slo, sp - 1) & 0xFFFFFFFFu64
             let eff = addr.wrapping_add(ins.imm_a.wrapping_as(UInt64))
-            if eff < addr || eff + 1u64 > mem0_len {
+            let eff1 = eff.wrapping_add(1u64)
+            if eff < addr || eff1 < eff || eff1 > mem0_len {
                 return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "out of bounds memory access"))
             }
-            slo[sp - 1] = (mem0_data[eff.wrapping_as(Int)]).as(UInt64)
+            ex_set_u64(slo, sp - 1, ex_byte_at(mem0_data, eff.wrapping_as(Int)).as(UInt64))
         }
         OP_I32_LOAD8_S | OP_I64_LOAD8_S => {
-            let addr = slo[sp - 1] & 0xFFFFFFFFu64
+            let addr = ex_u64_at(slo, sp - 1) & 0xFFFFFFFFu64
             let eff = addr.wrapping_add(ins.imm_a.wrapping_as(UInt64))
-            if eff < addr || eff + 1u64 > mem0_len {
+            let eff1 = eff.wrapping_add(1u64)
+            if eff < addr || eff1 < eff || eff1 > mem0_len {
                 return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "out of bounds memory access"))
             }
-            let b = mem0_data[eff.wrapping_as(Int)]
-            slo[sp - 1] = if op == OP_I32_LOAD8_S { (((b.wrapping_as(Int8)).as(Int32)).wrapping_as(UInt32)).as(UInt64) } else { ((b.wrapping_as(Int8)).as(Int64)).wrapping_as(UInt64) }
+            let b = ex_byte_at(mem0_data, eff.wrapping_as(Int))
+            ex_set_u64(
+                slo,
+                sp - 1,
+                if op == OP_I32_LOAD8_S { (((b.wrapping_as(Int8)).as(Int32)).wrapping_as(UInt32)).as(UInt64) } else { ((b.wrapping_as(Int8)).as(Int64)).wrapping_as(UInt64) }
+            )
         }
         OP_I32_LOAD16_U | OP_I64_LOAD16_U => {
-            let addr = slo[sp - 1] & 0xFFFFFFFFu64
+            let addr = ex_u64_at(slo, sp - 1) & 0xFFFFFFFFu64
             let eff = addr.wrapping_add(ins.imm_a.wrapping_as(UInt64))
-            if eff < addr || eff + 2u64 < eff || eff + 2u64 > mem0_len {
+            let eff2 = eff.wrapping_add(2u64)
+            if eff < addr || eff2 < eff || eff2 > mem0_len {
                 return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "out of bounds memory access"))
             }
-            slo[sp - 1] = (mem0_data.read_u16_le(eff.wrapping_as(Int))).as(UInt64)
+            ex_set_u64(slo, sp - 1, ex_bytes_r16(mem0_data, eff.wrapping_as(Int)).as(UInt64))
         }
         OP_I32_LOAD16_S | OP_I64_LOAD16_S => {
-            let addr = slo[sp - 1] & 0xFFFFFFFFu64
+            let addr = ex_u64_at(slo, sp - 1) & 0xFFFFFFFFu64
             let eff = addr.wrapping_add(ins.imm_a.wrapping_as(UInt64))
-            if eff < addr || eff + 2u64 < eff || eff + 2u64 > mem0_len {
+            let eff2 = eff.wrapping_add(2u64)
+            if eff < addr || eff2 < eff || eff2 > mem0_len {
                 return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "out of bounds memory access"))
             }
-            let u16v = mem0_data.read_u16_le(eff.wrapping_as(Int))
-            slo[sp - 1] = if op == OP_I32_LOAD16_S { (((u16v.wrapping_as(Int16)).as(Int32)).wrapping_as(UInt32)).as(UInt64) } else { ((u16v.wrapping_as(Int16)).as(Int64)).wrapping_as(UInt64) }
+            let u16v = ex_bytes_r16(mem0_data, eff.wrapping_as(Int))
+            ex_set_u64(
+                slo,
+                sp - 1,
+                if op == OP_I32_LOAD16_S { (((u16v.wrapping_as(Int16)).as(Int32)).wrapping_as(UInt32)).as(UInt64) } else { ((u16v.wrapping_as(Int16)).as(Int64)).wrapping_as(UInt64) }
+            )
         }
         OP_I64_LOAD32_S | OP_I64_LOAD32_U => {
-            let addr = slo[sp - 1] & 0xFFFFFFFFu64
+            let addr = ex_u64_at(slo, sp - 1) & 0xFFFFFFFFu64
             let eff = addr.wrapping_add(ins.imm_a.wrapping_as(UInt64))
-            if eff < addr || eff + 4u64 < eff || eff + 4u64 > mem0_len {
+            let eff4 = eff.wrapping_add(4u64)
+            if eff < addr || eff4 < eff || eff4 > mem0_len {
                 return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "out of bounds memory access"))
             }
-            let u32v = mem0_data.read_u32_le(eff.wrapping_as(Int))
-            slo[sp - 1] = if op == OP_I64_LOAD32_S { ((u32v.wrapping_as(Int32)).as(Int64)).wrapping_as(UInt64) } else { u32v.as(UInt64) }
+            let u32v = ex_bytes_r32(mem0_data, eff.wrapping_as(Int))
+            ex_set_u64(
+                slo,
+                sp - 1,
+                if op == OP_I64_LOAD32_S { ((u32v.wrapping_as(Int32)).as(Int64)).wrapping_as(UInt64) } else { u32v.as(UInt64) }
+            )
         }
         OP_I32_STORE8 | OP_I64_STORE8 => {
             sp -= 2
-            let addr = slo[sp] & 0xFFFFFFFFu64
+            let addr = ex_u64_at(slo, sp) & 0xFFFFFFFFu64
             let eff = addr.wrapping_add(ins.imm_a.wrapping_as(UInt64))
-            if eff < addr || eff + 1u64 > mem0_len {
+            let eff1 = eff.wrapping_add(1u64)
+            if eff < addr || eff1 < eff || eff1 > mem0_len {
                 return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "out of bounds memory access"))
             }
-            mem0_data[eff.wrapping_as(Int)] = slo[sp + 1].wrapping_as(UInt8)
+            ex_set_byte(mem0_data, eff.wrapping_as(Int), ex_u64_at(slo, sp + 1).wrapping_as(UInt8))
         }
         OP_I32_STORE16 | OP_I64_STORE16 => {
             sp -= 2
-            let addr = slo[sp] & 0xFFFFFFFFu64
+            let addr = ex_u64_at(slo, sp) & 0xFFFFFFFFu64
             let eff = addr.wrapping_add(ins.imm_a.wrapping_as(UInt64))
-            if eff < addr || eff + 2u64 < eff || eff + 2u64 > mem0_len {
+            let eff2 = eff.wrapping_add(2u64)
+            if eff < addr || eff2 < eff || eff2 > mem0_len {
                 return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "out of bounds memory access"))
             }
-            mem0_data.write_u16_le(eff.wrapping_as(Int), slo[sp + 1].wrapping_as(UInt16))
+            ex_bytes_w16(mem0_data, eff.wrapping_as(Int), ex_u64_at(slo, sp + 1).wrapping_as(UInt16))
         }
         // @allow(wildcard_match: open UInt16 Wasm opcode subword helper falls back to full memory handler)
-        _ => return interp_exec_mem0_fallback(inst, ins, sp_in, off, slo, llo, mem0_data, has_mem0)
+        _ => {
+            let fb = interp_exec_mem0_fallback(inst, ins, sp_in, off, slo, llo, mem0_data, has_mem0)?
+            if fb.sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
+            return Ok(fb)
+        }
     }
-    Ok((sp, mem0_len))
+    if sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
+    Ok(InterpMemStep { sp = sp, mem0_len = mem0_len })
 }
 
 pure fn interp_take_branch(
@@ -526,24 +601,26 @@ pure fn interp_take_branch(
     inout slo List[UInt64],
 ) Result[(Int, Int), WasmError] {
     if inst.canceled { return Err(WasmError.canceled("execution canceled")) }
-    let arity = vf.branch_arity[bpc].as(Int)
-    let keep = sbase + (vf.branch_keep_height[bpc].as(Int))
+    let arity = ex_i32_at(vf.branch_arity, bpc).as(Int)
+    let keep = sbase + (ex_i32_at(vf.branch_keep_height, bpc).as(Int))
     let src = sp - arity
     if src != keep {
         var k = 0
-        while k < arity {
-            slo[keep + k] = slo[src + k]
-            if has_v128 { inst.stack_hi[keep + k] = inst.stack_hi[src + k] }
+        while k < arity
+            invariant k >= 0
+        {
+            ex_set_u64(slo, keep + k, ex_u64_at(slo, src + k))
+            if has_v128 { ex_set_u64(inst.stack_hi, keep + k, ex_u64_at(inst.stack_hi, src + k)) }
             k += 1
         }
     }
     let next_sp = keep + arity
-    let next_pc = vf.branch_target_pc[bpc].as(Int)
+    let next_pc = ex_i32_at(vf.branch_target_pc, bpc).as(Int)
     if handlers.len() > 0 { prune_handlers_for_pc(handlers, frame_depth, next_pc) }
     Ok((next_sp, next_pc))
 }
 
-fn interp_exec_direct_call(
+pure fn interp_exec_direct_call(
     inout inst Instance,
     inout session ExecSession,
     mod_funcs List[ValidatedFunc],
@@ -558,9 +635,13 @@ fn interp_exec_direct_call(
     inout st InterpFrameState,
 ) Result[InterpStepAction, WasmError] {
     let mod_types = inst.module.types()
-    let fidx_id = FuncIdx.from(fidx)
+    let fidx_id = FuncIdx.from(if fidx >= 0 { fidx } else { 0 })
     let c_local = fidx - num_imp_funcs
-    let cft = mod_types[inst.module.func_type_index(fidx_id).raw()].func_ty
+    let ft_idx = inst.module.func_type_index(fidx_id).raw()
+    if ft_idx < 0 || ft_idx >= mod_types.len() {
+        return Err(WasmError.link(f"invalid function type index for {fidx}"))
+    }
+    let cft = mod_types[ft_idx].func_ty
     let pcnt = cft.params.len()
     let rcnt = cft.results.len()
     let is_tail = op == OP_RETURN_CALL
@@ -568,17 +649,21 @@ fn interp_exec_direct_call(
         let arg_base = st.sp - pcnt
         var call_args List[Value] = []
         var ak = 0
-        while ak < pcnt {
-            call_args.push(Value { kind = cft.params[ak].kind, lo = slo[arg_base + ak], hi = inst.stack_hi[arg_base + ak] })
+        while ak < pcnt
+            invariant ak >= 0
+        {
+            call_args.push(Value { kind = cft.params[ak].kind, lo = ex_u64_at(slo, arg_base + ak), hi = ex_u64_at(inst.stack_hi, arg_base + ak) })
             ak += 1
         }
         st.sp = arg_base
         if is_tail && handlers.len() > 0 { prune_handlers_on_exit_frame(handlers, frames.len()) }
         let (mname, fname) = inst.module.imported_func_name(fidx_id)
-        session.frames = mem.take(frames, [])
-        session.handlers = mem.take(handlers, [])
+        session.frames = frames
+        frames = []
+        session.handlers = handlers
+        handlers = []
         session.cur_func = st.cur_func
-        session.pc = PcIdx.from(st.pc)
+        session.pc = PcIdx.from(if st.pc >= 0 { st.pc } else { 0 })
         session.lbase = st.lbase
         session.ltop = st.ltop
         session.sbase = st.sbase
@@ -595,7 +680,7 @@ fn interp_exec_direct_call(
     Ok(InterpStepAction.ReloadFunc)
 }
 
-fn interp_exec_indirect_call(
+pure fn interp_exec_indirect_call(
     inout inst Instance,
     inout session ExecSession,
     mod_funcs List[ValidatedFunc],
@@ -612,11 +697,18 @@ fn interp_exec_indirect_call(
     let op = ins.op
     var fref UInt64 = 0u64
     let expected_tidx = ins.imm_a.as(Int)
+    if expected_tidx < 0 || expected_tidx >= mod_types.len() {
+        return Err(WasmError.trap_err(TrapCode.IndirectCallTypeMismatch, off, "invalid call type index"))
+    }
     if op == OP_CALL_INDIRECT || op == OP_RETURN_CALL_INDIRECT {
         st.sp -= 1
         let tbl_idx = inst.resolve_table(ins.imm_b.as(Int))
-        let idx = if inst.tables[tbl_idx].limits.is_memory64 { slo[st.sp] } else { slo[st.sp] & 0xFFFFFFFFu64 }
-        if idx >= (inst.tables[tbl_idx].len().as(UInt64)) {
+        if tbl_idx < 0 || tbl_idx >= inst.tables.len() {
+            return Err(WasmError.trap_err(TrapCode.UndefinedElement, off, "undefined table"))
+        }
+        let raw_idx = ex_u64_at(slo, st.sp)
+        let idx = if inst.tables[tbl_idx].limits.is_memory64 { raw_idx } else { raw_idx & 0xFFFFFFFFu64 }
+        if idx >= (inst.tables[tbl_idx].len().wrapping_as(UInt64)) {
             return Err(WasmError.trap_err(TrapCode.UndefinedElement, off, "undefined element"))
         }
         fref = inst.tables[tbl_idx].get(idx, off)?
@@ -625,7 +717,7 @@ fn interp_exec_indirect_call(
         }
     } else {
         st.sp -= 1
-        fref = slo[st.sp]
+        fref = ex_u64_at(slo, st.sp)
         if fref == 0u64 {
             return Err(WasmError.trap_err(TrapCode.NullFuncRef, off, "null function reference"))
         }
@@ -641,16 +733,20 @@ fn interp_exec_indirect_call(
         let arg_base = st.sp - pcnt
         var call_args List[Value] = []
         var ak = 0
-        while ak < pcnt {
-            call_args.push(Value { kind = cft.params[ak].kind, lo = slo[arg_base + ak], hi = inst.stack_hi[arg_base + ak] })
+        while ak < pcnt
+            invariant ak >= 0
+        {
+            call_args.push(Value { kind = cft.params[ak].kind, lo = ex_u64_at(slo, arg_base + ak), hi = ex_u64_at(inst.stack_hi, arg_base + ak) })
             ak += 1
         }
         st.sp = arg_base
         if is_tail && handlers.len() > 0 { prune_handlers_on_exit_frame(handlers, frames.len()) }
-        session.frames = mem.take(frames, [])
-        session.handlers = mem.take(handlers, [])
+        session.frames = frames
+        frames = []
+        session.handlers = handlers
+        handlers = []
         session.cur_func = st.cur_func
-        session.pc = PcIdx.from(st.pc)
+        session.pc = PcIdx.from(if st.pc >= 0 { st.pc } else { 0 })
         session.lbase = st.lbase
         session.ltop = st.ltop
         session.sbase = st.sbase
@@ -658,9 +754,9 @@ fn interp_exec_indirect_call(
         session.cur_arity = st.cur_arity
         session.pending_host_tail = is_tail
         session.pending_host_rcnt = rcnt
-        return Ok(InterpStepAction.Yield(StepOutcome.HostCall(FuncIdx.from(fidx), "__cross_inst__", f"{f_owner}:{expected_tidx}", call_args)))
+        return Ok(InterpStepAction.Yield(StepOutcome.HostCall(FuncIdx.from(if fidx >= 0 { fidx } else { 0 }), "__cross_inst__", f"{f_owner}:{expected_tidx}", call_args)))
     }
-    let fidx_id = FuncIdx.from(fidx)
+    let fidx_id = FuncIdx.from(if fidx >= 0 { fidx } else { 0 })
     let actual_canon = handle_gen(fref)
     let expect_canon = inst.module.canonical_type_id(expected_tidx)
     if actual_canon != expect_canon
@@ -676,17 +772,21 @@ fn interp_exec_indirect_call(
         let arg_base = st.sp - pcnt
         var call_args List[Value] = []
         var ak = 0
-        while ak < pcnt {
-            call_args.push(Value { kind = cft.params[ak].kind, lo = slo[arg_base + ak], hi = inst.stack_hi[arg_base + ak] })
+        while ak < pcnt
+            invariant ak >= 0
+        {
+            call_args.push(Value { kind = cft.params[ak].kind, lo = ex_u64_at(slo, arg_base + ak), hi = ex_u64_at(inst.stack_hi, arg_base + ak) })
             ak += 1
         }
         st.sp = arg_base
         if is_tail && handlers.len() > 0 { prune_handlers_on_exit_frame(handlers, frames.len()) }
         let (mname, fname) = inst.module.imported_func_name(fidx_id)
-        session.frames = mem.take(frames, [])
-        session.handlers = mem.take(handlers, [])
+        session.frames = frames
+        frames = []
+        session.handlers = handlers
+        handlers = []
         session.cur_func = st.cur_func
-        session.pc = PcIdx.from(st.pc)
+        session.pc = PcIdx.from(if st.pc >= 0 { st.pc } else { 0 })
         session.lbase = st.lbase
         session.ltop = st.ltop
         session.sbase = st.sbase
@@ -716,87 +816,100 @@ fn interp_exec_cold_op(
     inout mem0_len UInt64,
     has_mem0 Bool,
     inout st InterpFrameState,
-) Result[InterpStepAction, WasmError] {
+) Result[InterpStepAction, WasmError]
+    ensures match result { Ok(_) => st.sp >= 0, Err(_) => true }
+{
     let op = ins.op
     if op.match(OP_CALL_INDIRECT | OP_RETURN_CALL_INDIRECT | OP_CALL_REF | OP_RETURN_CALL_REF) {
-        return interp_exec_indirect_call(
-            inst,
-            session,
-            mod_funcs,
-            num_imp_funcs,
-            frames,
-            handlers,
-            slo,
-            llo,
-            ins,
-            off,
-            st
-        )
+        let r = interp_exec_indirect_call(
+            inst, session, mod_funcs, num_imp_funcs, frames, handlers, slo, llo, ins, off, st
+        )?
+        if st.sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
+        return Ok(r)
     }
     if op == OP_BR_TABLE {
         st.sp -= 1
-        let sel = slo[st.sp].wrapping_as(UInt32)
+        let sel = ex_u64_at(slo, st.sp).wrapping_as(UInt32)
         let pstart = ins.imm_a.as(Int)
         let cnt = ins.imm_b.as(Int)
         let target_slot = if (sel.as(Int)) < cnt { pstart + (sel.as(Int)) } else { pstart + cnt }
-        let depth = vf.body.br_table_pool[target_slot].as(Int)
-        let (tpc, arity, keep_rel) = resolve_dynamic_br(
+        let depth = ex_i32_at(vf.body.br_table_pool, target_slot).as(Int)
+        let brt = resolve_dynamic_br(
             vf,
-            PcIdx.from(st.pc - 1),
+            PcIdx.from(if st.pc > 0 { st.pc - 1 } else { 0 }),
             LabelDepth.from(if depth >= 0 { depth } else { 0 }),
             st.cur_arity
         )
+        let tpc = brt.pc
+        let arity = brt.arity
+        let keep_rel = brt.keep
         let keep = st.sbase + keep_rel
         let src = st.sp - arity
         if src != keep {
             var k = 0
-            while k < arity {
-                slo[keep + k] = slo[src + k]
-                if st.has_v128 { inst.stack_hi[keep + k] = inst.stack_hi[src + k] }
+            while k < arity
+                invariant k >= 0
+            {
+                ex_set_u64(slo, keep + k, ex_u64_at(slo, src + k))
+                if st.has_v128 { ex_set_u64(inst.stack_hi, keep + k, ex_u64_at(inst.stack_hi, src + k)) }
                 k += 1
             }
         }
         st.sp = keep + arity
         st.pc = tpc
         if handlers.len() > 0 { prune_handlers_for_pc(handlers, frames.len(), st.pc) }
+        if st.sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
         return Ok(InterpStepAction.Continue)
     }
     if op == OP_TABLE_GET {
         let tidx = inst.resolve_table(ins.imm_a.as(Int))
-        let idx = if inst.tables[tidx].limits.is_memory64 { slo[st.sp - 1] } else { slo[st.sp - 1] & 0xFFFFFFFFu64 }
-        slo[st.sp - 1] = inst.tables[tidx].get(idx, off)?
+        if tidx < 0 || tidx >= inst.tables.len() {
+            return Err(WasmError.trap_err(TrapCode.OutOfBoundsTableAccess, off, "invalid table"))
+        }
+        let raw_i = ex_u64_at(slo, st.sp - 1)
+        let idx = if inst.tables[tidx].limits.is_memory64 { raw_i } else { raw_i & 0xFFFFFFFFu64 }
+        ex_set_u64(slo, st.sp - 1, inst.tables[tidx].get(idx, off)?)
+        if st.sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
         return Ok(InterpStepAction.Continue)
     }
     if op == OP_TABLE_SET {
         st.sp -= 2
         let tidx = inst.resolve_table(ins.imm_a.as(Int))
-        let idx = if inst.tables[tidx].limits.is_memory64 { slo[st.sp] } else { slo[st.sp] & 0xFFFFFFFFu64 }
-        let val = slo[st.sp + 1]
+        if tidx < 0 || tidx >= inst.tables.len() {
+            return Err(WasmError.trap_err(TrapCode.OutOfBoundsTableAccess, off, "invalid table"))
+        }
+        let raw_i = ex_u64_at(slo, st.sp)
+        let idx = if inst.tables[tidx].limits.is_memory64 { raw_i } else { raw_i & 0xFFFFFFFFu64 }
+        let val = ex_u64_at(slo, st.sp + 1)
         let ow = if val != 0u64 { inst.instance_id } else { 0 }
         discard inst.tables[tidx].set_with_owner(idx, val, ow, off)?
+        if st.sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
         return Ok(InterpStepAction.Continue)
     }
     if op == OP_BR_ON_NULL || op == OP_BR_ON_NON_NULL {
         let bpc = st.pc - 1
-        let is_null = slo[st.sp - 1] == 0u64
+        let is_null = ex_u64_at(slo, st.sp - 1) == 0u64
         let take = if op == OP_BR_ON_NULL { is_null } else { !is_null }
         if is_null { st.sp -= 1 }
         if take {
-            let arity = vf.branch_arity[bpc].as(Int)
-            let keep = st.sbase + (vf.branch_keep_height[bpc].as(Int))
+            let arity = ex_i32_at(vf.branch_arity, bpc).as(Int)
+            let keep = st.sbase + (ex_i32_at(vf.branch_keep_height, bpc).as(Int))
             let src = st.sp - arity
             if src != keep {
                 var k = 0
-                while k < arity {
-                    slo[keep + k] = slo[src + k]
-                    if st.has_v128 { inst.stack_hi[keep + k] = inst.stack_hi[src + k] }
+                while k < arity
+                    invariant k >= 0
+                {
+                    ex_set_u64(slo, keep + k, ex_u64_at(slo, src + k))
+                    if st.has_v128 { ex_set_u64(inst.stack_hi, keep + k, ex_u64_at(inst.stack_hi, src + k)) }
                     k += 1
                 }
             }
             st.sp = keep + arity
-            st.pc = vf.branch_target_pc[bpc].as(Int)
+            st.pc = ex_i32_at(vf.branch_target_pc, bpc).as(Int)
             if handlers.len() > 0 { prune_handlers_for_pc(handlers, frames.len(), st.pc) }
         }
+        if st.sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
         return Ok(InterpStepAction.Continue)
     }
     let oi = op.as(Int)
@@ -805,39 +918,49 @@ fn interp_exec_cold_op(
     if oi == fb_base + 0x18 || oi == fb_base + 0x19 {
         let bpc = st.pc - 1
         let is_fail = oi == fb_base + 0x19
-        let ridx = ins.imm_b.as(Int)
-        let rt2 = vf.body.ref_types[ridx + 1]
-        let h = slo[st.sp - 1]
+        let ridx = (ins.imm_b.as(Int)) + 1
+        let rts = vf.body.ref_types
+        if ridx < 0 || ridx >= rts.len() {
+            return Err(WasmError.trap_err(TrapCode.Unreachable, off, "invalid ref_types index"))
+        }
+        let rt2 = rts[ridx]
+        let h = ex_u64_at(slo, st.sp - 1)
         let ok_cast = ref_matches_reftype(inst, h, rt2)
         let take = if is_fail { !ok_cast } else { ok_cast }
         if take {
-            let arity = vf.branch_arity[bpc].as(Int)
-            let keep = st.sbase + (vf.branch_keep_height[bpc].as(Int))
+            let arity = ex_i32_at(vf.branch_arity, bpc).as(Int)
+            let keep = st.sbase + (ex_i32_at(vf.branch_keep_height, bpc).as(Int))
             let src = st.sp - arity
             if src != keep {
                 var k = 0
-                while k < arity {
-                    slo[keep + k] = slo[src + k]
-                    if st.has_v128 { inst.stack_hi[keep + k] = inst.stack_hi[src + k] }
+                while k < arity
+                    invariant k >= 0
+                {
+                    ex_set_u64(slo, keep + k, ex_u64_at(slo, src + k))
+                    if st.has_v128 { ex_set_u64(inst.stack_hi, keep + k, ex_u64_at(inst.stack_hi, src + k)) }
                     k += 1
                 }
             }
             st.sp = keep + arity
-            st.pc = vf.branch_target_pc[bpc].as(Int)
+            st.pc = ex_i32_at(vf.branch_target_pc, bpc).as(Int)
             if handlers.len() > 0 { prune_handlers_for_pc(handlers, frames.len(), st.pc) }
         }
+        if st.sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
         return Ok(InterpStepAction.Continue)
     }
     if oi == fb_base + 0x1C {
-        slo[st.sp - 1] = make_i31(slo[st.sp - 1].wrapping_as(UInt32))
+        ex_set_u64(slo, st.sp - 1, make_i31(ex_u64_at(slo, st.sp - 1).wrapping_as(UInt32)))
+        if st.sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
         return Ok(InterpStepAction.Continue)
     }
     if oi == fb_base + 0x1D {
-        slo[st.sp - 1] = (i31_get_s(slo[st.sp - 1], off)?).as(UInt64)
+        ex_set_u64(slo, st.sp - 1, (i31_get_s(ex_u64_at(slo, st.sp - 1), off)?).as(UInt64))
+        if st.sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
         return Ok(InterpStepAction.Continue)
     }
     if oi == fb_base + 0x1E {
-        slo[st.sp - 1] = (i31_get_u(slo[st.sp - 1], off)?).as(UInt64)
+        ex_set_u64(slo, st.sp - 1, (i31_get_u(ex_u64_at(slo, st.sp - 1), off)?).as(UInt64))
+        if st.sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
         return Ok(InterpStepAction.Continue)
     }
     if oi == fc_base + 10 && has_mem0 && ins.imm_a == 0i64 && ins.imm_b == 0i64 {
@@ -845,11 +968,12 @@ fn interp_exec_cold_op(
         exec_mem0_copy_fast(
             mem0_data,
             mem0_len,
-            slo[st.sp].wrapping_as(UInt32),
-            slo[st.sp + 1].wrapping_as(UInt32),
-            slo[st.sp + 2].wrapping_as(UInt32),
+            ex_u64_at(slo, st.sp).wrapping_as(UInt32),
+            ex_u64_at(slo, st.sp + 1).wrapping_as(UInt32),
+            ex_u64_at(slo, st.sp + 2).wrapping_as(UInt32),
             off
         )?
+        if st.sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
         return Ok(InterpStepAction.Continue)
     }
     if oi == fc_base + 11 && has_mem0 && ins.imm_a == 0i64 {
@@ -857,20 +981,22 @@ fn interp_exec_cold_op(
         exec_mem0_fill_fast(
             mem0_data,
             mem0_len,
-            slo[st.sp].wrapping_as(UInt32),
-            slo[st.sp + 1].wrapping_as(UInt8),
-            slo[st.sp + 2].wrapping_as(UInt32),
+            ex_u64_at(slo, st.sp).wrapping_as(UInt32),
+            ex_u64_at(slo, st.sp + 1).wrapping_as(UInt8),
+            ex_u64_at(slo, st.sp + 2).wrapping_as(UInt32),
             off
         )?
+        if st.sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
         return Ok(InterpStepAction.Continue)
     }
     if op >= OP_I32_EQZ && op <= OP_I64_EXTEND32_S {
         st.sp = exec_numeric_op(slo, op, st.sp, off)?
+        if st.sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
         return Ok(InterpStepAction.Continue)
     }
     inst.stack_lo = mem.take(slo, [])
     inst.locals_lo = mem.take(llo, [])
-    if has_mem0 {
+    if has_mem0 && inst.memories.len() > 0 {
         inst.memories[0].data = mem.take(mem0_data, Bytes.new(0))
     }
     let hres = if op >= OP_I32_LOAD && op <= OP_MEMORY_GROW {
@@ -889,10 +1015,185 @@ fn interp_exec_cold_op(
     }
     slo = mem.take(inst.stack_lo, [])
     llo = mem.take(inst.locals_lo, [])
-    if has_mem0 {
+    if has_mem0 && inst.memories.len() > 0 {
         mem0_data = mem.take(inst.memories[0].data, Bytes.new(0))
-        mem0_len = mem0_data.len().as(UInt64)
+        mem0_len = mem0_data.len().wrapping_as(UInt64)
     }
     st.sp = hres?
+    if st.sp < 0 { return Err(WasmError.trap_err(TrapCode.CallStackExhausted, off, "stack underflow")) }
     Ok(InterpStepAction.Continue)
+}
+
+pure fn exec_gc_array_bulk_op(inout inst Instance, sub Int, ins Instr, sp_in Int, off Int) Result[Int, WasmError] {
+    var sp = sp_in
+    let mod_types = inst.module.types()
+    match sub {
+        0x09 | 0x0A => {
+            sp -= 2
+            let tidx = ins.imm_a.as(Int)
+            let sidx = ins.imm_b.as(Int)
+            if tidx < 0 || tidx >= mod_types.len() {
+                return Err(WasmError.trap_err(TrapCode.Unreachable, off, "invalid array type index"))
+            }
+            let n = (ex_u64_at(inst.stack_lo, sp + 1).wrapping_as(UInt32)).as(Int)
+            let src_off = (ex_u64_at(inst.stack_lo, sp).wrapping_as(UInt32)).as(Int)
+            let canon = inst.module.canonical_type_id(tidx)
+            var elo List[UInt64] = []
+            var ehi List[UInt64] = []
+            if sub == 0x09 {
+                let ef = mod_types[tidx].elem_field
+                let esz = field_byte_width(ef)
+                if ex_bool_at(inst.data_dropped, sidx, true) {
+                    if n > 0 || src_off > 0 {
+                        return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "dropped data segment"))
+                    }
+                } else {
+                    if sidx < 0 || sidx >= inst.data_segs.len() {
+                        return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "invalid data segment"))
+                    }
+                    let seg = inst.data_segs[sidx]
+                    if src_off < 0 || n < 0 || src_off > seg.len() || n > (seg.len() - src_off) / esz {
+                        return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "out of bounds array.new_data"))
+                    }
+                    var k = 0
+                    while k < n {
+                        let pair = read_field_from_bytes(seg, src_off + k * esz, ef)
+                        elo.push(pair.lo); ehi.push(pair.hi)
+                        k += 1
+                    }
+                }
+            } else {
+                if ex_bool_at(inst.elem_dropped, sidx, true) {
+                    if n > 0 || src_off > 0 {
+                        return Err(WasmError.trap_err(TrapCode.OutOfBoundsTableAccess, off, "dropped elem segment"))
+                    }
+                } else {
+                    if sidx < 0 || sidx >= inst.elem_segs.len() {
+                        return Err(WasmError.trap_err(TrapCode.OutOfBoundsTableAccess, off, "invalid elem segment"))
+                    }
+                    let seg = inst.elem_segs[sidx]
+                    if src_off < 0 || n < 0 || src_off > seg.len() || n > seg.len() - src_off {
+                        return Err(WasmError.trap_err(TrapCode.OutOfBoundsTableAccess, off, "out of bounds array.new_elem"))
+                    }
+                    var k = 0
+                    while k < n {
+                        elo.push(ex_u64_at(seg, src_off + k)); ehi.push(0u64)
+                        k += 1
+                    }
+                }
+            }
+            let h = inst.heap.alloc_array_from(TypeIdx.from(tidx), canon, elo, ehi)?
+            ex_set_u64(inst.stack_lo, sp, h); ex_set_u64(inst.stack_hi, sp, 0u64)
+            Ok(sp + 1)
+        }
+        0x10 => {
+            sp -= 4
+            let arr_h = ex_u64_at(inst.stack_lo, sp)
+            let dst_i = (ex_u64_at(inst.stack_lo, sp + 1).wrapping_as(UInt32)).as(Int)
+            let vlo = ex_u64_at(inst.stack_lo, sp + 2); let vhi = ex_u64_at(inst.stack_hi, sp + 2)
+            let n = (ex_u64_at(inst.stack_lo, sp + 3).wrapping_as(UInt32)).as(Int)
+            let alen = inst.heap.array_len(arr_h, off)?.as(Int)
+            if dst_i < 0 || n < 0 || dst_i > alen || n > alen - dst_i {
+                return Err(WasmError.trap_err(TrapCode.OutOfBoundsArrayAccess, off, "out of bounds array.fill"))
+            }
+            var k = 0
+            while k < n {
+                discard inst.heap.array_set(arr_h, (dst_i + k).wrapping_as(UInt32), vlo, vhi, off)?
+                k += 1
+            }
+            Ok(sp)
+        }
+        0x11 => {
+            sp -= 5
+            let dst_h = ex_u64_at(inst.stack_lo, sp); let d_off = (ex_u64_at(inst.stack_lo, sp + 1).wrapping_as(UInt32)).as(Int)
+            let src_h = ex_u64_at(inst.stack_lo, sp + 2); let s_off = (ex_u64_at(inst.stack_lo, sp + 3).wrapping_as(UInt32)).as(Int)
+            let n = (ex_u64_at(inst.stack_lo, sp + 4).wrapping_as(UInt32)).as(Int)
+            let dlen = inst.heap.array_len(dst_h, off)?.as(Int)
+            let slen = inst.heap.array_len(src_h, off)?.as(Int)
+            if d_off < 0 || s_off < 0 || n < 0 || d_off > dlen || n > dlen - d_off || s_off > slen || n > slen - s_off {
+                return Err(WasmError.trap_err(TrapCode.OutOfBoundsArrayAccess, off, "out of bounds array.copy"))
+            }
+            if dst_h == src_h && d_off > s_off {
+                var k = n - 1
+                while k >= 0 {
+                    let (vlo, vhi) = inst.heap.array_get(src_h, (s_off + k).wrapping_as(UInt32), off)?
+                    discard inst.heap.array_set(dst_h, (d_off + k).wrapping_as(UInt32), vlo, vhi, off)?
+                    k -= 1
+                }
+            } else {
+                var k = 0
+                while k < n {
+                    let (vlo, vhi) = inst.heap.array_get(src_h, (s_off + k).wrapping_as(UInt32), off)?
+                    discard inst.heap.array_set(dst_h, (d_off + k).wrapping_as(UInt32), vlo, vhi, off)?
+                    k += 1
+                }
+            }
+            Ok(sp)
+        }
+        0x12 | 0x13 => {
+            sp -= 4
+            let tidx = ins.imm_a.as(Int); let sidx = ins.imm_b.as(Int)
+            let arr_h = ex_u64_at(inst.stack_lo, sp)
+            let d_off = (ex_u64_at(inst.stack_lo, sp + 1).wrapping_as(UInt32)).as(Int)
+            let s_off = (ex_u64_at(inst.stack_lo, sp + 2).wrapping_as(UInt32)).as(Int)
+            let n = (ex_u64_at(inst.stack_lo, sp + 3).wrapping_as(UInt32)).as(Int)
+            let alen = inst.heap.array_len(arr_h, off)?.as(Int)
+            if d_off < 0 || s_off < 0 || n < 0 || d_off > alen || n > alen - d_off {
+                return Err(WasmError.trap_err(TrapCode.OutOfBoundsArrayAccess, off, "out of bounds array.init"))
+            }
+            if sub == 0x12 {
+                if tidx < 0 || tidx >= mod_types.len() {
+                    return Err(WasmError.trap_err(TrapCode.Unreachable, off, "invalid array type index"))
+                }
+                let ef = mod_types[tidx].elem_field
+                let esz = field_byte_width(ef)
+                if ex_bool_at(inst.data_dropped, sidx, true) {
+                    if n > 0 || s_off > 0 {
+                        return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "dropped data segment"))
+                    }
+                } else {
+                    if sidx < 0 || sidx >= inst.data_segs.len() {
+                        return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "invalid data segment"))
+                    }
+                    let seg = inst.data_segs[sidx]
+                    if s_off > seg.len() || n > (seg.len() - s_off) / esz {
+                        return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "out of bounds array.init_data"))
+                    }
+                    var k = 0
+                    while k < n {
+                        let pair = read_field_from_bytes(seg, s_off + k * esz, ef)
+                        discard inst.heap.array_set(arr_h, (d_off + k).wrapping_as(UInt32), pair.lo, pair.hi, off)?
+                        k += 1
+                    }
+                }
+            } else {
+                if ex_bool_at(inst.elem_dropped, sidx, true) {
+                    if n > 0 || s_off > 0 {
+                        return Err(WasmError.trap_err(TrapCode.OutOfBoundsTableAccess, off, "dropped elem segment"))
+                    }
+                } else {
+                    if sidx < 0 || sidx >= inst.elem_segs.len() {
+                        return Err(WasmError.trap_err(TrapCode.OutOfBoundsTableAccess, off, "invalid elem segment"))
+                    }
+                    let seg = inst.elem_segs[sidx]
+                    if s_off > seg.len() || n > seg.len() - s_off {
+                        return Err(WasmError.trap_err(TrapCode.OutOfBoundsTableAccess, off, "out of bounds array.init_elem"))
+                    }
+                    var k = 0
+                    while k < n {
+                        discard inst.heap.array_set(
+                            arr_h,
+                            (d_off + k).wrapping_as(UInt32),
+                            ex_u64_at(seg, s_off + k),
+                            0u64,
+                            off
+                        )?
+                        k += 1
+                    }
+                }
+            }
+            Ok(sp)
+        }
+        _ => Ok(sp)
+    }
 }

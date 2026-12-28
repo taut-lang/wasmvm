@@ -36,136 +36,6 @@ record K2ModSigs {
     table_is_const Bool
 }
 
-pure fn k2_init_body_state(
-    inout fb ksdk.KbcBuilder,
-    vm ValidatedModule,
-    vf ValidatedFunc,
-    fidx Int,
-    ptys List[Int],
-    glob_tys List[Int],
-    glob_muts List[Bool],
-    leaf K2LeafInlineInfo,
-    may_write_global List[Bool],
-    fn_may_grow_mem Bool,
-    allow_v128 Bool,
-    init_args List[Int],
-    inline_depth Int,
-    parent_entry_ctx Int,
-    parent_entry_m0 Int,
-    trap_fn_idx Int,
-    emit_v2_facts Bool,
-) Result[K2BodyInit, WasmError] {
-    let extra_ltys = match wasm_tys_to_kir(vf.body.local_types, allow_v128, true) {
-        Some(v) => v
-        None => return Err(WasmError.native_unavailable("unsupported local type in Kova Tier-2"))
-    }
-    let nparams = ptys.len()
-    let nlocals = nparams + extra_ltys.len()
-    if nlocals > 256 {
-        return Err(WasmError.native_unavailable("Kova Tier-2 direct SSA supports <= 256 locals"))
-    }
-    let ft_cur = vm.types()[vf.body.type_idx.raw()].func_ty
-    var local_tys List[Int] = []
-    var local_nonnull List[Bool] = []
-    var li = 0
-    while li < nparams {
-        local_tys.push(ptys[li])
-        let is_nn = li < ft_cur.params.len() && ft_cur.params[li].kind.match(.Ref) && !ft_cur.params[li].ref_ty.nullable
-        local_nonnull.push(is_nn)
-        li += 1
-    }
-    li = 0
-    while li < extra_ltys.len() {
-        local_tys.push(extra_ltys[li])
-        let is_nn = li < vf.body.local_types.len()
-            && vf.body.local_types[li].kind.match(.Ref) && !vf.body.local_types[li].ref_ty.nullable
-        local_nonnull.push(is_nn)
-        li += 1
-    }
-
-    var ssa = scan_func_ssa_info_vf(vf, nlocals, glob_muts, may_write_global)
-    ssa.trap_fn_idx = trap_fn_idx
-    ssa.emit_v2_facts = emit_v2_facts
-    let ng = ssa.gslots.len()
-    if emit_v2_facts && inline_depth == 0 && fb.cur_block().index() == 0 {
-        k2_attach_entry_disjoint_region_facts(fb, true, ssa.has_mem_op, ssa.has_ctx_op)
-    }
-
-    let entry_ctx = if parent_entry_ctx >= 0 {
-        parent_entry_ctx
-    } else if inline_depth == 0 && !ssa.has_call && ng > 0 {
-        fb.emit_pinned_get(0, ksdk.K_TY_PTR)
-    } else {
-        -1
-    }
-    let entry_m0 = if parent_entry_m0 >= 0 {
-        parent_entry_m0
-    } else if ssa.has_mem_op
-        && (!ssa.has_call || (!fn_may_grow_mem && k2_all_calls_inlined(vf.body.code, fidx, leaf))) {
-        fb.emit_pinned_get(1, ksdk.K_TY_PTR)
-    } else {
-        -1
-    }
-    let simd_ctx = k2_build_v128_ctx(fb, vf, allow_v128)
-
-    var cur_locals List[Int] = []
-    var local_meta List[K2Range] = []
-    li = 0
-    while li < nlocals {
-        if li < nparams {
-            cur_locals.push(init_args[li])
-            local_meta.push(K2Range {})
-        } else {
-            cur_locals.push(k2_emit_zero_for_ty(fb, local_tys[li]))
-            local_meta.push(
-                if local_tys[li] == ksdk.K_TY_I32 {
-                    K2Range { u32_max = 0u32, is_const = true, const_val = 0u64 }
-                } else if local_tys[li] == ksdk.K_TY_I64 {
-                    K2Range { is_const = true, const_val = 0u64 }
-                } else {
-                    K2Range {}
-                }
-            )
-        }
-        li += 1
-    }
-
-    var cur_globals List[Int] = []
-    if ng > 0 {
-        var need_any_gload = false
-        var gsi0 = 0
-        while gsi0 < ng {
-            if gsi0 >= 64 || (ssa.g_entry_write_first & (1u64 << (gsi0.as(UInt64)))) == 0u64 {
-                need_any_gload = true
-                break
-            }
-            gsi0 += 1
-        }
-        let gp = if need_any_gload { k2_load_globals_ptr(fb, entry_ctx) } else { -1 }
-        var gsi = 0
-        while gsi < ng {
-            let gidx = ssa.gslots[gsi]
-            if gsi < 64 && (ssa.g_entry_write_first & (1u64 << (gsi.as(UInt64)))) != 0u64 {
-                cur_globals.push(k2_emit_zero_for_ty(fb, glob_tys[gidx]))
-            } else {
-                cur_globals.push(k2_emit_global_load_raw(fb, gp, gidx, glob_tys[gidx], glob_muts[gidx]))
-            }
-            gsi += 1
-        }
-    }
-    Ok(K2BodyInit {
-            local_tys = local_tys,
-            local_nonnull = local_nonnull,
-            ssa = ssa,
-            entry_ctx = entry_ctx,
-            entry_m0 = entry_m0,
-            simd_ctx = simd_ctx,
-            cur_locals = cur_locals,
-            local_meta = local_meta,
-            cur_globals = cur_globals,
-    })
-}
-
 @inline
 pure fn k2_lower_body_misc_op(
     inout fb ksdk.KbcBuilder,
@@ -193,16 +63,15 @@ pure fn k2_lower_body_misc_op(
     inout stk List[K2Val],
 ) Result[Unit, WasmError] {
     let code = vf.body.code
+    let next_op = if pc >= 0 && pc + 1 < clen { cg_instr_at(code, pc + 1).op } else { OP_NOP }
     if (op >= OP_I32_LOAD && op <= OP_MEMORY_GROW) || op == OP_MEMORY_FILL || op == OP_MEMORY_COPY {
         k2_lower_mem_op(
             fb, op, imm_a, imm_b, code, pc, clen, clen <= 2048, is_aarch64,
             entry_ctx, cur_m0, ssa, glob_tys, cur_globals, dirty_gmask, pair_cache, stk
         )?
     } else if (op >= OP_I32_EQZ && op <= OP_I64_GE_U) || (op >= OP_I32_CLZ && op <= OP_I64_ROTR) {
-        let next_op = if pc + 1 < clen { code[pc + 1].op } else { OP_NOP }
         k2_lower_int_op(fb, op, next_op, entry_ctx, ssa, glob_tys, cur_globals, dirty_gmask, stk)?
     } else if (op >= OP_F32_EQ && op <= OP_F64_GE) || (op >= OP_F32_ABS && op <= OP_F64_COPYSIGN) {
-        let next_op = if pc + 1 < clen { code[pc + 1].op } else { OP_NOP }
         k2_lower_float_op(fb, op, next_op, stk)?
     } else if (op >= OP_I32_WRAP_I64 && op <= OP_I64_EXTEND32_S)
         || ((op.as(Int)) >= (OP_BASE_FC.as(Int)) && (op.as(Int)) <= (OP_BASE_FC.as(Int)) + 7) {
@@ -210,12 +79,11 @@ pure fn k2_lower_body_misc_op(
     } else if allow_v128 && (op.as(Int)) >= (OP_BASE_FD.as(Int)) && (op.as(Int)) < (OP_BASE_FE.as(Int)) {
         pair_cache = K2PairLoadCache {}
         discard k2_emit_simd_op(
-            fb, vf, entry_ctx, cur_m0, op, imm_a, imm_b, code[pc].aux.as(Int),
+            fb, vf, entry_ctx, cur_m0, op, imm_a, imm_b, cg_instr_at(code, pc).aux.as(Int),
             simd_ctx, is_aarch64, ssa.gslots, glob_tys, cur_globals, dirty_gmask, stk
         )?
     } else {
         pair_cache = K2PairLoadCache {}
-        let next_op = if pc + 1 < clen { code[pc + 1].op } else { OP_NOP }
         discard k2_emit_core3_ext_op(
             fb, vm, vf, op, imm_a, imm_b, next_op, canon_ids, table_is_const, entry_ctx,
             ssa, blocks, cur_locals, glob_tys, cur_globals, dirty_gmask, stk
@@ -281,9 +149,10 @@ pure fn k2_lower_body_val_op(
         }
         OP_LOCAL_GET => {
             let lidx = imm_a.as(Int)
+            if lidx < 0 || lidx >= local_meta.len() { return Err(WasmError.native_unavailable("bad local")) }
             let lm = local_meta[lidx]
             stk.push(K2Val {
-                    vid = cur_locals[lidx], ty = local_tys[lidx],
+                    vid = cg_int_at(cur_locals, lidx, 0), ty = cg_int_at(local_tys, lidx, ksdk.K_TY_I32),
                     cond_i1 = lm.cond_i1, cond_inv = lm.cond_inv,
                     is_const = lm.is_const, const_val = lm.const_val,
                     u32_max = lm.u32_max, inv_rank = lm.inv_rank,
@@ -291,34 +160,46 @@ pure fn k2_lower_body_val_op(
                     addr_idx = lm.addr_idx, addr_idx_rank = lm.addr_idx_rank,
                     addr_off_vid = lm.addr_off_vid, addr_off_rank = lm.addr_off_rank,
                     addr_shift = lm.addr_shift, addr_off = lm.addr_off,
-                    nonnull = local_nonnull[lidx] || lm.nonnull, static_arr_len = lm.static_arr_len,
+                    nonnull = cg_bool_at(local_nonnull, lidx, false) || lm.nonnull, static_arr_len = lm.static_arr_len,
             })
         }
         OP_LOCAL_SET | OP_LOCAL_TEE => {
             let lidx = imm_a.as(Int)
             if lidx == pair_cache.local_idx { pair_cache = K2PairLoadCache {} }
-            let v = if op == OP_LOCAL_SET { pop_k2(stk) } else { stk[stk.len() - 1] }
-            cur_locals[lidx] = v.vid
-            local_meta[lidx] = k2_make_range(v, k2_loop_depth(blocks))
+            let v = if op == OP_LOCAL_SET {
+                pop_k2(stk)
+            } else if stk.len() > 0 {
+                let vtop = stk.len() - 1
+                stk[vtop]
+            } else {
+                K2Val { vid = 0, ty = ksdk.K_TY_I32 }
+            }
+            if lidx >= 0 && lidx < cur_locals.len() { cur_locals[lidx] = v.vid }
+            if lidx >= 0 && lidx < local_meta.len() { local_meta[lidx] = k2_make_range(v, k2_loop_depth(blocks)) }
         }
         OP_GLOBAL_GET => {
             let gidx = imm_a.as(Int)
             if gidx < 0 || gidx >= glob_tys.len() { return Err(WasmError.native_unavailable("bad global")) }
+            let gty = glob_tys[gidx]
             let gslot = ssa.find_gslot(gidx)
-            let gv = if gslot >= 0 {
+            let gv = if gslot >= 0 && gslot < cur_globals.len() {
                 cur_globals[gslot]
             } else {
                 let gp = k2_load_globals_ptr(fb, entry_ctx)
-                k2_emit_global_load_raw(fb, gp, gidx, glob_tys[gidx], glob_muts[gidx])
+                k2_emit_global_load_raw(fb, gp, gidx, gty, cg_bool_at(glob_muts, gidx, true))
             }
-            stk.push(K2Val { vid = gv, ty = glob_tys[gidx], nonnull = glob_nonnull[gidx], static_arr_len = glob_arr_lens[gidx] })
+            stk.push(K2Val {
+                    vid = gv, ty = gty,
+                    nonnull = cg_bool_at(glob_nonnull, gidx, false),
+                    static_arr_len = cg_int_at(glob_arr_lens, gidx, -1),
+            })
         }
         OP_GLOBAL_SET => {
             let gidx = imm_a.as(Int)
             if gidx < 0 || gidx >= glob_tys.len() { return Err(WasmError.native_unavailable("bad global")) }
             let v = pop_k2(stk)
             let gslot = ssa.find_gslot(gidx)
-            if gslot >= 0 {
+            if gslot >= 0 && gslot < cur_globals.len() && gslot < 64 {
                 cur_globals[gslot] = v.vid
                 dirty_gmask = dirty_gmask | (1u64 << (gslot.as(UInt64)))
             } else {
@@ -356,6 +237,11 @@ pure fn k2_lower_body_val_op(
         }
     }
     Ok(())
+}
+
+record K2BodyLowerResult {
+    stk     List[K2Val]
+    unreach Bool
 }
 
 @inline
@@ -400,13 +286,17 @@ pure fn k2_lower_body_step(
     inout unroll_state K2LoopUnrollState,
     inout unreach Bool,
     inout pc Int,
-) Result[Bool, WasmError] {
+) Result[Bool, WasmError]
+    ensures match result { Ok(_) => fidx >= 0, Err(_) => true }
+{
+    if fidx < 0 { return Err(WasmError.native_unavailable("invalid func index")) }
     let code = vf.body.code
     let clen = code.len()
-    let op = code[pc].op
-    let imm_a = code[pc].imm_a
-    let imm_b = code[pc].imm_b
-    let rtys = all_ret_tys[fidx]
+    let ins = cg_instr_at(code, pc)
+    let op = ins.op
+    let imm_a = ins.imm_a
+    let imm_b = ins.imm_b
+    let rtys = if fidx >= 0 && fidx < all_ret_tys.len() { all_ret_tys[fidx] } else { [] }
 
     match op {
         OP_NOP => {}
@@ -545,9 +435,21 @@ pure fn k2_lower_body_into(
     tre_base_guard Bool,
     inline_base_only Bool,
     emit_v2_facts Bool,
-) Result[(List[K2Val], Bool), WasmError] {
-    let vf = vm.funcs()[local_fi]
+) Result[K2BodyLowerResult, WasmError]
+    ensures match result { Ok(_) => local_fi >= 0, Err(_) => true }
+{
+    let funcs = vm.funcs()
+    if local_fi < 0 || local_fi >= funcs.len() {
+        return Err(WasmError.native_unavailable("invalid local func index"))
+    }
+    let vf = funcs[local_fi]
     let fidx = vm.num_imported_funcs() + local_fi
+    if fidx < 0 || fidx >= all_param_tys.len() {
+        return Err(WasmError.native_unavailable("invalid func param index"))
+    }
+    if fidx >= all_ret_tys.len() {
+        return Err(WasmError.native_unavailable("invalid func ret index"))
+    }
     let ptys = all_param_tys[fidx]
     let rtys = all_ret_tys[fidx]
     let bi = k2_init_body_state(
@@ -589,12 +491,15 @@ pure fn k2_lower_body_into(
     let code = vf.body.code
     let clen = code.len()
     var pc = 0
-    while pc < clen {
+    while pc >= 0 && pc < clen
+        invariant local_fi >= 0
+    {
         if unreach {
             pair_cache = K2PairLoadCache {}
             unroll_state = K2LoopUnrollState {}
+            let uins = cg_instr_at(code, pc)
             if k2_lower_unreach_op(
-                fb, vm, code[pc].op, code[pc].imm_a, allow_v128, bi.ssa,
+                fb, vm, uins.op, uins.imm_a, allow_v128, bi.ssa,
                 blocks, stk, cur_locals, local_meta, cur_globals, dirty_gmask, unreach
             )? {
                 break
@@ -614,7 +519,7 @@ pure fn k2_lower_body_into(
         }
         pc += 1
     }
-    Ok((stk, unreach))
+    Ok(K2BodyLowerResult { stk = stk, unreach = unreach })
 }
 
 pure fn k2_inline_leaf_func_body(
@@ -636,16 +541,27 @@ pure fn k2_inline_leaf_func_body(
     parent_entry_ctx Int,
     parent_entry_m0 Int,
     trap_fn_idx Int,
-) Result[(List[K2Val], Bool), WasmError] {
+) Result[K2BodyLowerResult, WasmError]
+    ensures match result { Ok(_) => local_fi >= 0, Err(_) => true }
+{
+    if local_fi < 0 {
+        return Err(WasmError.native_unavailable("invalid inline leaf local index"))
+    }
     let fidx = vm.num_imported_funcs() + local_fi
+    if fidx < 0 || fidx >= all_ret_tys.len() {
+        return Err(WasmError.native_unavailable("invalid inline leaf index"))
+    }
     let rtys = all_ret_tys[fidx]
     let ret_bb = fb.new_block_with_params(rtys)
-    k2_lower_body_into(
+    match k2_lower_body_into(
         fb, vm, local_fi, target_id, canon_ids, all_param_tys, all_ret_tys,
         glob_tys, glob_muts, glob_nonnull, glob_arr_lens, table_is_const,
         K2LeafInlineInfo {}, [], false, is_aarch64, allow_v128, cargs, ret_bb, 1,
         parent_entry_ctx, parent_entry_m0, trap_fn_idx, -1, -1, 0u16, false, false, false
-    )
+    ) {
+        Ok(v) => Ok(v)
+        Err(e) => Err(e)
+    }
 }
 
 pure fn k2_inline_self_base_guard(
@@ -667,16 +583,27 @@ pure fn k2_inline_self_base_guard(
     parent_entry_ctx Int,
     parent_entry_m0 Int,
     trap_fn_idx Int,
-) Result[(List[K2Val], Bool), WasmError] {
+) Result[K2BodyLowerResult, WasmError]
+    ensures match result { Ok(_) => local_fi >= 0, Err(_) => true }
+{
+    if local_fi < 0 {
+        return Err(WasmError.native_unavailable("invalid inline self-base local index"))
+    }
     let fidx = vm.num_imported_funcs() + local_fi
+    if fidx < 0 || fidx >= all_ret_tys.len() {
+        return Err(WasmError.native_unavailable("invalid inline self-base index"))
+    }
     let rtys = all_ret_tys[fidx]
     let ret_bb = fb.new_block_with_params(rtys)
-    k2_lower_body_into(
+    match k2_lower_body_into(
         fb, vm, local_fi, target_id, canon_ids, all_param_tys, all_ret_tys,
         glob_tys, glob_muts, glob_nonnull, glob_arr_lens, table_is_const,
         K2LeafInlineInfo {}, [], false, is_aarch64, allow_v128, cargs, ret_bb, 1,
         parent_entry_ctx, parent_entry_m0, trap_fn_idx, -1, -1, 0u16, false, true, false
-    )
+    ) {
+        Ok(v) => Ok(v)
+        Err(e) => Err(e)
+    }
 }
 
 pure fn lower_wasm_func_to_kbc(
@@ -703,7 +630,17 @@ pure fn lower_wasm_func_to_kbc(
     mark_no_inline Bool,
     ssa_pre FuncSsaScan,
 ) Result[ksdk.KbcBuilder, WasmError] {
+    let funcs = vm.funcs()
+    if local_fi < 0 || local_fi >= funcs.len() {
+        return Err(WasmError.native_unavailable("invalid local func index"))
+    }
     let fidx = vm.num_imported_funcs() + local_fi
+    if fidx < 0 || fidx >= all_param_tys.len() {
+        return Err(WasmError.native_unavailable("invalid func param index"))
+    }
+    if fidx >= all_ret_tys.len() {
+        return Err(WasmError.native_unavailable("invalid func ret index"))
+    }
     let ptys = all_param_tys[fidx]
     let rtys = all_ret_tys[fidx]
     if !k2_rets_fit_target_abi(rtys, target_id) {
@@ -726,14 +663,16 @@ pure fn lower_wasm_func_to_kbc(
     }
     var init_args List[Int] = []
     var pi = 0
-    while pi < ptys.len() {
+    while pi < ptys.len()
+        invariant pi >= 0
+    {
         init_args.push(fb.param_vid(pi))
         pi += 1
     }
     let parent_m0 = if m0_pidx >= 0 { fb.param_vid(m0_pidx) } else { -1 }
     let parent_ctx = if ctx_pidx >= 0 { fb.param_vid(ctx_pidx) } else { -1 }
 
-    let vf = vm.funcs()[local_fi]
+    let vf = funcs[local_fi]
     let nlocals = ptys.len() + vf.body.local_types.len()
     let tre_acc_op = if !split_need_m0 && !split_need_ctx {
         k2_detect_acc_tre(
@@ -743,7 +682,7 @@ pure fn lower_wasm_func_to_kbc(
     } else {
         0u16
     }
-    if tre_acc_op != 0u16 {
+    if tre_acc_op != 0u16 && rtys.len() > 0 {
         var hdr_tys = clone_int_list(ptys)
         hdr_tys.push(rtys[0])
         let tre_hdr_bb = fb.new_block_with_params(hdr_tys)
@@ -917,13 +856,19 @@ pure fn build_wasm_module_kbc_ex(
 
     var modb = ksdk.KbcModuleBuilder.new("wasm_t2").with_pinned_regs(2)
     if emit_v2_facts { modb = modb.with_kbc_v2(true) }
+    let s_ptys = sigs.all_param_tys
+    let s_rtys = sigs.all_ret_tys
     var ii = 0
-    while ii < n_imps {
-        discard modb.add_func(build_wasi_import_bridge_fb(ii, sigs.all_param_tys[ii], sigs.all_ret_tys[ii]))
+    while ii < n_imps
+        invariant ii >= 0
+    {
+        if ii >= s_ptys.len() { break }
+        if ii >= s_rtys.len() { break }
+        discard modb.add_func(build_wasi_import_bridge_fb(ii, s_ptys[ii], s_rtys[ii]))
         ii += 1
     }
     let cg = k2_analyze_call_graph(vm)
-    let leaf = k2_compute_leaf_inline_flags(vm, sigs.all_param_tys, sigs.all_ret_tys)
+    let leaf = k2_compute_leaf_inline_flags(vm, s_ptys, s_rtys)
 
     var split_flags List[Bool] = []
     var split_m0 List[Bool] = []
@@ -931,14 +876,17 @@ pure fn build_wasm_module_kbc_ex(
     var ssa_scans List[FuncSsaScan] = []
     var split_needs_trap = false
     var pi_s = 0
-    while pi_s < n_defs {
+    while pi_s < n_defs
+        invariant pi_s >= 0
+    {
         let fidx_s = n_imps + pi_s
         let vf_s = funcs[pi_s]
-        let nloc_s = sigs.all_param_tys[fidx_s].len() + vf_s.body.local_types.len()
+        let pt_s = if fidx_s >= 0 && fidx_s < s_ptys.len() { s_ptys[fidx_s] } else { [] }
+        let nloc_s = pt_s.len() + vf_s.body.local_types.len()
         var ssa_s = scan_func_ssa_info_vf(vf_s, nloc_s, sigs.glob_muts, cg.may_write_global)
         ssa_s.emit_v2_facts = emit_v2_facts
         let (do_split, need_m0, need_ctx, cal_may_trap) = k2_scan_split_elig(
-            vf_s.body.code, fidx_s, sigs.all_param_tys[fidx_s], ssa_s.gslots.len(),
+            vf_s.body.code, fidx_s, pt_s, ssa_s.gslots.len(),
             ssa_s.has_loop, ssa_s.has_mem_grow, ssa_s.has_ctx_op,
             ssa_s.has_mem_op, ssa_s.has_wasm_call, leaf
         )
@@ -951,25 +899,32 @@ pure fn build_wasm_module_kbc_ex(
     let split_base_idx = if split_needs_trap { total_fns + 1 } else { total_fns }
     var split_bodies List[ksdk.KbcBuilder] = []
     var di = 0
-    while di < n_defs {
+    while di < n_defs
+        invariant di >= 0
+    {
+        if di >= ssa_scans.len() { break }
         let fidx_d = n_imps + di
-        let fn_grow = fidx_d < cg.may_grow_mem.len() && cg.may_grow_mem[fidx_d]
-        if split_flags[di] {
-            let body_idx = split_base_idx + split_bodies.len()
-            let wrap_fb = build_pinned_tailcall_wrapper_fb(
-                f"f{fidx_d}", sigs.all_param_tys[fidx_d], sigs.all_ret_tys[fidx_d], body_idx, split_m0[di], split_ctx[di]
-            )
-            discard modb.add_func(wrap_fb)
-            let body_fb = lower_wasm_func_to_kbc(
-                vm, di, target_id, canon_ids, sigs.all_param_tys, sigs.all_ret_tys,
-                sigs.glob_tys, sigs.glob_muts, sigs.glob_nonnull, sigs.glob_arr_lens, sigs.table_is_const,
-                leaf, cg.may_write_global, fn_grow, is_aarch64, allow_v128,
-                f"f{fidx_d}_body", trap_fn_idx, split_m0[di], split_ctx[di], true, ssa_scans[di]
-            )?
-            split_bodies.push(body_fb)
+        let fn_grow = cg_bool_at(cg.may_grow_mem, fidx_d, false)
+        if cg_bool_at(split_flags, di, false) && fidx_d >= 0 && fidx_d < s_ptys.len() {
+            if fidx_d < s_rtys.len() {
+                let body_idx = split_base_idx + split_bodies.len()
+                let sm0 = cg_bool_at(split_m0, di, false)
+                let sctx = cg_bool_at(split_ctx, di, false)
+                let wrap_fb = build_pinned_tailcall_wrapper_fb(
+                    f"f{fidx_d}", s_ptys[fidx_d], s_rtys[fidx_d], body_idx, sm0, sctx
+                )
+                discard modb.add_func(wrap_fb)
+                let body_fb = lower_wasm_func_to_kbc(
+                    vm, di, target_id, canon_ids, s_ptys, s_rtys,
+                    sigs.glob_tys, sigs.glob_muts, sigs.glob_nonnull, sigs.glob_arr_lens, sigs.table_is_const,
+                    leaf, cg.may_write_global, fn_grow, is_aarch64, allow_v128,
+                    f"f{fidx_d}_body", trap_fn_idx, sm0, sctx, true, ssa_scans[di]
+                )?
+                split_bodies.push(body_fb)
+            }
         } else {
             let fb = lower_wasm_func_to_kbc(
-                vm, di, target_id, canon_ids, sigs.all_param_tys, sigs.all_ret_tys,
+                vm, di, target_id, canon_ids, s_ptys, s_rtys,
                 sigs.glob_tys, sigs.glob_muts, sigs.glob_nonnull, sigs.glob_arr_lens, sigs.table_is_const,
                 leaf, cg.may_write_global, fn_grow, is_aarch64, allow_v128,
                 f"f{fidx_d}", -1, false, false, false, ssa_scans[di]
@@ -981,7 +936,9 @@ pure fn build_wasm_module_kbc_ex(
 
     if split_needs_trap { discard modb.add_func(build_wasm_trap_helper_fb()) }
     var sbi = 0
-    while sbi < split_bodies.len() {
+    while sbi < split_bodies.len()
+        invariant sbi >= 0
+    {
         discard modb.add_func(split_bodies[sbi])
         sbi += 1
     }
@@ -996,13 +953,28 @@ pure fn build_wasm_module_kbc_ex(
 pub pure fn build_wasm_module_kbc_for_target(
     vm ValidatedModule,
     target_id Int,
-) Result[(Bytes, List[Int]), WasmError] {
-    let (kbc, canon_ids, _) = build_wasm_module_kbc_ex(vm, target_id, false)?
-    Ok((kbc, canon_ids))
+) Result[(Bytes, List[Int]), WasmError]
+    ensures match result { Ok(_) => true, Err(e) => e.exit_code == 0 && e.offset == -1 }
+{
+    match build_wasm_module_kbc_ex(vm, target_id, false) {
+        Ok((kbc, canon_ids, _)) => Ok((kbc, canon_ids))
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            Err(err)
+        }
+    }
 }
 
-pub pure fn build_wasm_module_kbc(vm ValidatedModule) Result[(Bytes, List[Int]), WasmError] {
-    build_wasm_module_kbc_for_target(vm, ksdk.KovaTargetId.DarwinArm64.tag().as(Int))
+pub pure fn build_wasm_module_kbc(vm ValidatedModule) Result[(Bytes, List[Int]), WasmError]
+    ensures match result { Ok(_) => true, Err(e) => e.exit_code == 0 && e.offset == -1 }
+{
+    match build_wasm_module_kbc_for_target(vm, ksdk.KovaTargetId.DarwinArm64.tag().as(Int)) {
+        Ok(res) => Ok(res)
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            Err(err)
+        }
+    }
 }
 
 /// Opt-in `A-11 v2` (`OPT-10`) `.kbc` v2 proof-carrying `FACT` module builder for `target_id`.
@@ -1010,14 +982,29 @@ pub pure fn build_wasm_module_kbc(vm ValidatedModule) Result[(Bytes, List[Int]),
 pub pure fn build_wasm_module_kbc_v2_facts_for_target(
     vm ValidatedModule,
     target_id Int,
-) Result[(Bytes, List[Int]), WasmError] {
-    let (kbc, canon_ids, _) = build_wasm_module_kbc_ex(vm, target_id, true)?
-    Ok((kbc, canon_ids))
+) Result[(Bytes, List[Int]), WasmError]
+    ensures match result { Ok(_) => true, Err(e) => e.exit_code == 0 && e.offset == -1 }
+{
+    match build_wasm_module_kbc_ex(vm, target_id, true) {
+        Ok((kbc, canon_ids, _)) => Ok((kbc, canon_ids))
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            Err(err)
+        }
+    }
 }
 
 /// Opt-in `A-11 v2` (`OPT-10`) `.kbc` v2 proof-carrying `FACT` module builder (default ARM64 target).
-pub pure fn build_wasm_module_kbc_v2_facts(vm ValidatedModule) Result[(Bytes, List[Int]), WasmError] {
-    build_wasm_module_kbc_v2_facts_for_target(vm, ksdk.KovaTargetId.DarwinArm64.tag().as(Int))
+pub pure fn build_wasm_module_kbc_v2_facts(vm ValidatedModule) Result[(Bytes, List[Int]), WasmError]
+    ensures match result { Ok(_) => true, Err(e) => e.exit_code == 0 && e.offset == -1 }
+{
+    match build_wasm_module_kbc_v2_facts_for_target(vm, ksdk.KovaTargetId.DarwinArm64.tag().as(Int)) {
+        Ok(res) => Ok(res)
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            Err(err)
+        }
+    }
 }
 
 pure fn extract_kjit_func_offsets(
@@ -1025,13 +1012,17 @@ pure fn extract_kjit_func_offsets(
     expected_kbc_funcs Int,
     expected_wasm_funcs Int,
 ) Result[List[Int], WasmError] {
-    if compiled.funcs.len() != expected_kbc_funcs || expected_wasm_funcs > expected_kbc_funcs {
+    let cfuncs = compiled.funcs
+    if cfuncs.len() != expected_kbc_funcs || expected_wasm_funcs > expected_kbc_funcs {
         return Err(WasmError.native_unavailable("KJIT function count mismatch"))
     }
     var offs List[Int] = []
     var i = 0
-    while i < expected_wasm_funcs {
-        offs.push(compiled.funcs[i].code_off)
+    while i < expected_wasm_funcs
+        invariant i >= 0
+    {
+        if i >= cfuncs.len() { break }
+        offs.push(cfuncs[i].code_off)
         i += 1
     }
     Ok(offs)
@@ -1041,14 +1032,18 @@ pure fn extract_kjit_func_offsets(
 // - On ARM64 (`arch == 1`), our specialized handcrafted `arm64_jit.taut` is currently faster at both
 //   compile latency (10-100x) and steady-state execution; users can opt into Kova Tier-2 via `--tier=2`.
 // - On x86-64 (`arch == 2`) & RISC-V 64 (`arch == 3`), `--tier=auto` automatically engages Kova Tier-2 -O3!
-pub pure fn should_auto_tier2(vm ValidatedModule, arch Int) Bool {
+pub pure fn should_auto_tier2(vm ValidatedModule, arch Int) Bool
+    ensures arch != 1 || !result
+{
     if arch == 1 { return false }
     let funcs = vm.funcs()
     let nf = funcs.len()
     if nf <= 0 || nf > 256 { return false }
     var total_ops = 0
     var i = 0
-    while i < nf {
+    while i < nf
+        invariant i >= 0
+    {
         let fops = funcs[i].body.code.len()
         if fops > 4000 { return false }
         total_ops += fops
@@ -1067,7 +1062,9 @@ pure fn effective_tier2_opt_level(vm ValidatedModule, opt_level Int) Int {
     if nf > 512 { return 5 }
     var total_ops = 0
     var i = 0
-    while i < nf {
+    while i < nf
+        invariant i >= 0
+    {
         let fops = funcs[i].body.code.len()
         if fops > 32000 { return 5 }
         total_ops += fops
@@ -1082,32 +1079,54 @@ pub fn compile_module_kova_tier2_wasi(
     vm ValidatedModule,
     want_bytes Bool,
     opt_level Int,
-) Result[(CompiledWasiModule, PublishedCode, Bytes), WasmError] {
+) Result[(CompiledWasiModule, PublishedCode, Bytes), WasmError]
+    ensures match result { Ok(_) => true, Err(e) => e.exit_code == 0 && e.offset == -1 }
+{
     if !kova_tier2_available() {
-        return Err(WasmError.native_unavailable("libkova Tier-2 JIT unavailable"))
+        let e = WasmError.native_unavailable("libkova Tier-2 JIT unavailable")
+        return Err(e)
     }
     let tid = kova_host_target_id()
     if tid <= 0 {
-        return Err(WasmError.native_unavailable("unsupported host target for Kova Tier-2"))
+        let e = WasmError.native_unavailable("unsupported host target for Kova Tier-2")
+        return Err(e)
     }
     let eff_opt = effective_tier2_opt_level(vm, opt_level)
-    let (kbc, canon_ids, total_kbc_fns) = build_wasm_module_kbc_ex(vm, tid, false)?
-    let compiled = kova_tier2_compile_kbc(kbc, tid, eff_opt)?
+    let (kbc, canon_ids, total_kbc_fns) = match build_wasm_module_kbc_ex(vm, tid, false) {
+        Ok(r) => r
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            return Err(err)
+        }
+    }
+    let compiled = match kova_tier2_compile_kbc(kbc, tid, eff_opt) {
+        Ok(c) => c
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            return Err(err)
+        }
+    }
     let total_fns = vm.num_imported_funcs() + vm.func_count()
-    let func_offs = extract_kjit_func_offsets(compiled, total_kbc_fns, total_fns)?
+    let func_offs = match extract_kjit_func_offsets(compiled, total_kbc_fns, total_fns) {
+        Ok(o) => o
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            return Err(err)
+        }
+    }
     let code_sz = compiled.code.len()
-    let buf = WritableCodeBuf.from_bytes(compiled.code)
     let meta = CompiledWasiModule {
         func_code_offs = func_offs,
         canon_type_ids = canon_ids,
         code_bytes = code_sz,
     }
-    if want_bytes {
-        let (pub_code, code_raw) = buf.seal_publish_and_bytes()?
-        Ok((meta, pub_code, code_raw))
-    } else {
-        let pub_code = buf.seal_and_publish()?
-        Ok((meta, pub_code, Bytes.new(0)))
+    let code_raw = if want_bytes { compiled.code } else { Bytes.new(0) }
+    match WritableCodeBuf.from_bytes(compiled.code).seal_and_publish() {
+        Ok(pub_code) => Ok((meta, pub_code, code_raw))
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            Err(err)
+        }
     }
 }
 
@@ -1115,42 +1134,72 @@ pub fn compile_module_kova_tier2_wasi(
 pub fn compile_module_kova_tier2_native(
     vm ValidatedModule,
     opt_level Int,
-) Result[(CompiledNativeModule, PublishedCode), WasmError] {
+) Result[(CompiledNativeModule, PublishedCode), WasmError]
+    ensures match result { Ok(_) => true, Err(e) => e.exit_code == 0 && e.offset == -1 }
+{
     if !kova_tier2_available() {
-        return Err(WasmError.native_unavailable("libkova Tier-2 JIT unavailable"))
+        let e = WasmError.native_unavailable("libkova Tier-2 JIT unavailable")
+        return Err(e)
     }
     let tid = kova_host_target_id()
     if tid <= 0 {
-        return Err(WasmError.native_unavailable("unsupported host target for Kova Tier-2"))
+        let e = WasmError.native_unavailable("unsupported host target for Kova Tier-2")
+        return Err(e)
     }
     if vm.num_imported_funcs() > 0 {
-        return Err(WasmError.native_unavailable("standalone Tier-2 requires 0 imported funcs"))
+        let e = WasmError.native_unavailable("standalone Tier-2 requires 0 imported funcs")
+        return Err(e)
     }
     let eff_opt = effective_tier2_opt_level(vm, opt_level)
-    let (kbc, _, total_kbc_fns) = build_wasm_module_kbc_ex(vm, tid, false)?
-    let compiled = kova_tier2_compile_kbc(kbc, tid, eff_opt)?
+    let (kbc, _, total_kbc_fns) = match build_wasm_module_kbc_ex(vm, tid, false) {
+        Ok(r) => r
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            return Err(err)
+        }
+    }
+    let compiled = match kova_tier2_compile_kbc(kbc, tid, eff_opt) {
+        Ok(c) => c
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            return Err(err)
+        }
+    }
     let funcs = vm.funcs()
     let mod_types = vm.types()
     let n_defs = funcs.len()
-    let func_offs = extract_kjit_func_offsets(compiled, total_kbc_fns, n_defs)?
+    let func_offs = match extract_kjit_func_offsets(compiled, total_kbc_fns, n_defs) {
+        Ok(o) => o
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            return Err(err)
+        }
+    }
     let code_sz = compiled.code.len()
-    let pub_code = WritableCodeBuf.from_bytes(compiled.code).seal_and_publish()?
 
     var supported List[Bool] = []
     var fi = 0
-    while fi < n_defs {
-        let ft = mod_types[funcs[fi].body.type_idx.raw()].func_ty
-        // Standalone `call2_pinned` passes integer regs `x0/x1` (`rdi/rsi`) and returns `x0` (`rax`).
-        var int_sig = ft.params.len() <= 2 && ft.results.len() <= 1
-        var pi = 0
-        while pi < ft.params.len() && int_sig {
-            let k = ft.params[pi].kind.as(Int)
-            if k != (ValKind.I32.as(Int)) && k != (ValKind.I64.as(Int)) { int_sig = false }
-            pi += 1
-        }
-        if int_sig && ft.results.len() == 1 {
-            let rk = ft.results[0].kind.as(Int)
-            if rk != (ValKind.I32.as(Int)) && rk != (ValKind.I64.as(Int)) { int_sig = false }
+    while fi < n_defs
+        invariant fi >= 0
+    {
+        let tidx = funcs[fi].body.type_idx.raw()
+        var int_sig = false
+        if tidx >= 0 && tidx < mod_types.len() {
+            let ft = mod_types[tidx].func_ty
+            // Standalone `call2_pinned` passes integer regs `x0/x1` (`rdi/rsi`) and returns `x0` (`rax`).
+            int_sig = ft.params.len() <= 2 && ft.results.len() <= 1
+            var pi = 0
+            while pi < ft.params.len() && int_sig
+                invariant pi >= 0
+            {
+                let k = ft.params[pi].kind.as(Int)
+                if k != (ValKind.I32.as(Int)) && k != (ValKind.I64.as(Int)) { int_sig = false }
+                pi += 1
+            }
+            if int_sig && ft.results.len() == 1 {
+                let rk = ft.results[0].kind.as(Int)
+                if rk != (ValKind.I32.as(Int)) && rk != (ValKind.I64.as(Int)) { int_sig = false }
+            }
         }
         supported.push(int_sig)
         fi += 1
@@ -1162,5 +1211,11 @@ pub fn compile_module_kova_tier2_native(
         supported = supported,
         code_bytes = code_sz,
     }
-    Ok((meta, pub_code))
+    match WritableCodeBuf.from_bytes(compiled.code).seal_and_publish() {
+        Ok(pub_code) => Ok((meta, pub_code))
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            Err(err)
+        }
+    }
 }

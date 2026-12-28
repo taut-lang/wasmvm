@@ -35,11 +35,19 @@ fn run_interp_loop(
     inout llo List[UInt64],
     inout mem0_data Bytes,
     has_mem0 Bool,
-) Result[StepOutcome, WasmError] {
+) Result[StepOutcome, WasmError]
+    ensures match result { Ok(_) => host_results.len() <= 1000000, Err(_) => true }
+{
+    if host_results.len() > 1000000 {
+        return Err(WasmError.resource_limit("host result arity exceeds limit"))
+    }
     let mod_types = inst.module.types()
     let mod_funcs = inst.module.funcs()
     let num_imp_funcs = inst.module.num_imported_funcs()
     let ft_idx = inst.module.func_type_index(session.entry_func).raw()
+    if ft_idx < 0 || ft_idx >= mod_types.len() {
+        return Err(WasmError.link("invalid entry function type index"))
+    }
     let entry_sig = mod_types[ft_idx].func_ty
 
     if session.pending_entry_host {
@@ -52,6 +60,9 @@ fn run_interp_loop(
     if session.cur_func < 0 {
         session.finished = true
         return Ok(StepOutcome.Done(host_results))
+    }
+    if session.cur_func >= mod_funcs.len() {
+        return Err(WasmError.link("invalid current function index"))
     }
 
     var frames = mem.take(session.frames, [])
@@ -67,7 +78,7 @@ fn run_interp_loop(
     var code = vf.body.code
     var code_len = code.len()
     var has_v128 = func_uses_v128(inst.module, vf)
-    var mem0_len = mem0_data.len().as(UInt64)
+    var mem0_len = mem0_data.len().wrapping_as(UInt64)
     let fuel_on = inst.fuel_enabled
 
     // Inject cross-module exception thrown by an imported call if resuming after GuestException!
@@ -81,7 +92,9 @@ fn run_interp_loop(
         var elo List[UInt64] = []
         var ehi List[UInt64] = []
         var ek0 = 0
-        while ek0 < pvals.len() {
+        while ek0 < pvals.len()
+            invariant ek0 >= 0
+        {
             elo.push(pvals[ek0].lo)
             ehi.push(pvals[ek0].hi)
             ek0 += 1
@@ -99,6 +112,9 @@ fn run_interp_loop(
         }
         cur_func = ust.cur_func; pc = ust.pc; lbase = ust.lbase; ltop = ust.ltop
         sbase = ust.sbase; sp = ust.sp; cur_arity = ust.cur_arity; has_v128 = ust.has_v128
+        if cur_func < 0 || cur_func >= mod_funcs.len() {
+            return Err(WasmError.trap_err(TrapCode.Unreachable, -1, "invalid unwind frame"))
+        }
         vf = mod_funcs[cur_func]; code = vf.body.code; code_len = code.len()
     }
 
@@ -107,9 +123,11 @@ fn run_interp_loop(
         ensure_capacity(slo, sp + host_results.len() + 16)
         ensure_capacity(inst.stack_hi, sp + host_results.len() + 16)
         var hi = 0
-        while hi < host_results.len() {
-            slo[sp] = host_results[hi].lo
-            inst.stack_hi[sp] = host_results[hi].hi
+        while hi < host_results.len()
+            invariant hi >= 0
+        {
+            ex_set_u64(slo, sp, host_results[hi].lo)
+            ex_set_u64(inst.stack_hi, sp, host_results[hi].hi)
             sp += 1
             hi += 1
         }
@@ -119,9 +137,11 @@ fn run_interp_loop(
             let src = sp - cur_arity
             if src != sbase {
                 var k = 0
-                while k < cur_arity {
-                    slo[sbase + k] = slo[src + k]
-                    if has_v128 { inst.stack_hi[sbase + k] = inst.stack_hi[src + k] }
+                while k < cur_arity
+                    invariant k >= 0
+                {
+                    ex_set_u64(slo, sbase + k, ex_u64_at(slo, src + k))
+                    if has_v128 { ex_set_u64(inst.stack_hi, sbase + k, ex_u64_at(inst.stack_hi, src + k)) }
                     k += 1
                 }
             }
@@ -134,7 +154,9 @@ fn run_interp_loop(
     let shm_h = if inst.memories.len() > 0 { inst.memories[0].shared_handle } else { NULL_SHARED_MEM_HANDLE }
     var shm_ticks = 0
 
-    while true {
+    while true
+        invariant host_results.len() <= 1000000
+    {
         if shm_h.is_valid() {
             shm_ticks += 1
             if (shm_ticks & 1023) == 0 && shm_h.is_cancelled() {
@@ -144,39 +166,48 @@ fn run_interp_loop(
         if pc >= code_len {
             if frames.len() == 0 {
                 var out List[Value] = []
+                let erets = entry_sig.results
                 var ri = 0
-                while ri < cur_arity {
-                    let rt = entry_sig.results[ri]
-                    out.push(Value { kind = rt.kind, lo = slo[sbase + ri], hi = inst.stack_hi[sbase + ri] })
+                while ri < cur_arity && ri < erets.len()
+                    invariant ri >= 0
+                {
+                    let rt = erets[ri]
+                    out.push(Value { kind = rt.kind, lo = ex_u64_at(slo, sbase + ri), hi = ex_u64_at(inst.stack_hi, sbase + ri) })
                     ri += 1
                 }
                 session.finished = true
                 return Ok(StepOutcome.Done(out))
             }
             if handlers.len() > 0 { prune_handlers_on_exit_frame(handlers, frames.len()) }
-            if let Some(caller) = frames.pop() {
-                ltop = lbase
-                cur_func = caller.func_idx.as(Int)
-                pc = caller.pc.as(Int)
-                lbase = caller.locals_base.as(Int)
-                sbase = caller.stack_base.as(Int)
-                cur_arity = caller.result_arity.as(Int)
-                vf = mod_funcs[cur_func]
-                code = vf.body.code
-                code_len = code.len()
-                has_v128 = func_uses_v128(inst.module, vf)
-                continue
+            match frames.pop() {
+                Some(caller) => {
+                    ltop = lbase
+                    cur_func = caller.func_idx.as(Int)
+                    pc = caller.pc.as(Int)
+                    lbase = caller.locals_base.as(Int)
+                    sbase = caller.stack_base.as(Int)
+                    cur_arity = caller.result_arity.as(Int)
+                    if cur_func < 0 || cur_func >= mod_funcs.len() {
+                        return Err(WasmError.trap_err(TrapCode.Unreachable, -1, "invalid caller frame"))
+                    }
+                    vf = mod_funcs[cur_func]
+                    code = vf.body.code
+                    code_len = code.len()
+                    has_v128 = func_uses_v128(inst.module, vf)
+                    continue
+                }
+                None => {}
             }
         }
 
+        let ins = ex_instr_at(code, pc)
         if fuel_on {
             if inst.fuel_remaining <= 0 {
-                return Err(WasmError.trap_err(TrapCode.FuelExhausted, code[pc].offset.as(Int), "fuel exhausted"))
+                return Err(WasmError.trap_err(TrapCode.FuelExhausted, ins.offset.as(Int), "fuel exhausted"))
             }
             inst.fuel_remaining -= 1
         }
 
-        let ins = code[pc]
         let op = ins.op
         let off = ins.offset.as(Int)
         pc += 1
@@ -190,25 +221,25 @@ fn run_interp_loop(
                     if fused {
                         pc = npc
                     } else {
-                        slo[sp] = llo[idx]
+                        ex_set_u64(slo, sp, ex_u64_at(llo, idx))
                         sp += 1
                     }
                 } else {
-                    slo[sp] = llo[idx]
-                    if has_v128 { inst.stack_hi[sp] = inst.locals_hi[idx] }
+                    ex_set_u64(slo, sp, ex_u64_at(llo, idx))
+                    if has_v128 { ex_set_u64(inst.stack_hi, sp, ex_u64_at(inst.locals_hi, idx)) }
                     sp += 1
                 }
             }
             OP_LOCAL_SET => {
                 sp -= 1
                 let idx = lbase + (ins.imm_a.as(Int))
-                llo[idx] = slo[sp]
-                if has_v128 { inst.locals_hi[idx] = inst.stack_hi[sp] }
+                ex_set_u64(llo, idx, ex_u64_at(slo, sp))
+                if has_v128 { ex_set_u64(inst.locals_hi, idx, ex_u64_at(inst.stack_hi, sp)) }
             }
             OP_LOCAL_TEE => {
                 let idx = lbase + (ins.imm_a.as(Int))
-                llo[idx] = slo[sp - 1]
-                if has_v128 { inst.locals_hi[idx] = inst.stack_hi[sp - 1] }
+                ex_set_u64(llo, idx, ex_u64_at(slo, sp - 1))
+                if has_v128 { ex_set_u64(inst.locals_hi, idx, ex_u64_at(inst.stack_hi, sp - 1)) }
             }
             OP_I32_CONST => {
                 let c32 = (ins.imm_a.wrapping_as(UInt64)).wrapping_as(UInt32)
@@ -216,150 +247,238 @@ fn run_interp_loop(
                     let (nsp, npc) = interp_exec_i32_const_fused(code, code_len, c32, sp, pc, slo)
                     sp = nsp; pc = npc
                 } else {
-                    slo[sp] = c32.as(UInt64)
+                    ex_set_u64(slo, sp, c32.as(UInt64))
                     sp += 1
                 }
             }
             OP_I64_CONST => {
-                slo[sp] = ins.imm_a.wrapping_as(UInt64)
+                ex_set_u64(slo, sp, ins.imm_a.wrapping_as(UInt64))
                 sp += 1
             }
             OP_F32_CONST => {
-                slo[sp] = (ins.imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64
+                ex_set_u64(slo, sp, (ins.imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64)
                 sp += 1
             }
             OP_F64_CONST => {
-                slo[sp] = ins.imm_a.wrapping_as(UInt64)
+                ex_set_u64(slo, sp, ins.imm_a.wrapping_as(UInt64))
                 sp += 1
             }
             OP_I32_ADD => {
                 sp -= 1
-                slo[sp - 1] = ((slo[sp - 1].wrapping_as(UInt32)).wrapping_add(slo[sp].wrapping_as(UInt32))).as(UInt64)
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    ((ex_u64_at(slo, sp - 1).wrapping_as(UInt32)).wrapping_add(ex_u64_at(slo, sp).wrapping_as(UInt32))).as(UInt64)
+                )
             }
             OP_I32_SUB => {
                 sp -= 1
-                slo[sp - 1] = ((slo[sp - 1].wrapping_as(UInt32)).wrapping_sub(slo[sp].wrapping_as(UInt32))).as(UInt64)
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    ((ex_u64_at(slo, sp - 1).wrapping_as(UInt32)).wrapping_sub(ex_u64_at(slo, sp).wrapping_as(UInt32))).as(UInt64)
+                )
             }
             OP_I32_MUL => {
                 sp -= 1
-                slo[sp - 1] = ((slo[sp - 1].wrapping_as(UInt32)).wrapping_mul(slo[sp].wrapping_as(UInt32))).as(UInt64)
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    ((ex_u64_at(slo, sp - 1).wrapping_as(UInt32)).wrapping_mul(ex_u64_at(slo, sp).wrapping_as(UInt32))).as(UInt64)
+                )
             }
             OP_I32_XOR => {
                 sp -= 1
-                slo[sp - 1] = ((slo[sp - 1].wrapping_as(UInt32)) ^ (slo[sp].wrapping_as(UInt32))).as(UInt64)
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    ((ex_u64_at(slo, sp - 1).wrapping_as(UInt32)) ^ (ex_u64_at(slo, sp).wrapping_as(UInt32))).as(UInt64)
+                )
             }
             OP_I32_AND => {
                 sp -= 1
-                slo[sp - 1] = ((slo[sp - 1].wrapping_as(UInt32)) & (slo[sp].wrapping_as(UInt32))).as(UInt64)
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    ((ex_u64_at(slo, sp - 1).wrapping_as(UInt32)) & (ex_u64_at(slo, sp).wrapping_as(UInt32))).as(UInt64)
+                )
             }
             OP_I32_OR => {
                 sp -= 1
-                slo[sp - 1] = ((slo[sp - 1].wrapping_as(UInt32)) | (slo[sp].wrapping_as(UInt32))).as(UInt64)
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    ((ex_u64_at(slo, sp - 1).wrapping_as(UInt32)) | (ex_u64_at(slo, sp).wrapping_as(UInt32))).as(UInt64)
+                )
             }
             OP_I32_ROTL => {
                 sp -= 1
-                slo[sp - 1] = i32_rotl(slo[sp - 1].wrapping_as(UInt32), slo[sp].wrapping_as(UInt32)).as(UInt64)
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    i32_rotl(ex_u64_at(slo, sp - 1).wrapping_as(UInt32), ex_u64_at(slo, sp).wrapping_as(UInt32)).as(UInt64)
+                )
             }
             OP_I32_ROTR => {
                 sp -= 1
-                slo[sp - 1] = i32_rotr(slo[sp - 1].wrapping_as(UInt32), slo[sp].wrapping_as(UInt32)).as(UInt64)
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    i32_rotr(ex_u64_at(slo, sp - 1).wrapping_as(UInt32), ex_u64_at(slo, sp).wrapping_as(UInt32)).as(UInt64)
+                )
             }
             OP_I32_SHL => {
                 sp -= 1
-                slo[sp - 1] = ((slo[sp - 1].wrapping_as(UInt32)) << ((slo[sp].wrapping_as(UInt32)) & 31u32)).as(UInt64)
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    ((ex_u64_at(slo, sp - 1).wrapping_as(UInt32)) << ((ex_u64_at(slo, sp).wrapping_as(UInt32)) & 31u32)).as(UInt64)
+                )
             }
             OP_I32_SHR_U => {
                 sp -= 1
-                slo[sp - 1] = ((slo[sp - 1].wrapping_as(UInt32)) >> ((slo[sp].wrapping_as(UInt32)) & 31u32)).as(UInt64)
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    ((ex_u64_at(slo, sp - 1).wrapping_as(UInt32)) >> ((ex_u64_at(slo, sp).wrapping_as(UInt32)) & 31u32)).as(UInt64)
+                )
             }
             OP_I32_SHR_S => {
                 sp -= 1
-                slo[sp - 1] = i32_shr_s(slo[sp - 1].wrapping_as(UInt32), slo[sp].wrapping_as(UInt32)).as(UInt64)
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    i32_shr_s(ex_u64_at(slo, sp - 1).wrapping_as(UInt32), ex_u64_at(slo, sp).wrapping_as(UInt32)).as(UInt64)
+                )
             }
             OP_I32_EQ => {
                 sp -= 1
-                slo[sp - 1] = if (slo[sp - 1].wrapping_as(UInt32)) == (slo[sp].wrapping_as(UInt32)) { 1u64 } else { 0u64 }
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    if (ex_u64_at(slo, sp - 1).wrapping_as(UInt32)) == (ex_u64_at(slo, sp).wrapping_as(UInt32)) { 1u64 } else { 0u64 }
+                )
             }
             OP_I32_NE => {
                 sp -= 1
-                let cond = (slo[sp - 1].wrapping_as(UInt32)) != (slo[sp].wrapping_as(UInt32))
-                if !fuel_on && !has_v128 && handlers.len() == 0 && pc < code_len && code[pc].op == OP_BR_IF {
+                let cond = (ex_u64_at(slo, sp - 1).wrapping_as(UInt32)) != (ex_u64_at(slo, sp).wrapping_as(UInt32))
+                if !fuel_on && !has_v128 && handlers.len() == 0 && pc < code_len
+                    && ex_instr_at(code, pc).op == OP_BR_IF {
                     let (nsp, npc) = interp_fused_cmp_br_if(inst.canceled, vf, sbase, sp, pc, cond, slo)?
                     sp = nsp; pc = npc
-                } else { slo[sp - 1] = if cond { 1u64 } else { 0u64 } }
+                } else { ex_set_u64(slo, sp - 1, if cond { 1u64 } else { 0u64 }) }
             }
             OP_I32_LT_U => {
                 sp -= 1
-                let cond = (slo[sp - 1].wrapping_as(UInt32)) < (slo[sp].wrapping_as(UInt32))
-                if !fuel_on && !has_v128 && handlers.len() == 0 && pc < code_len && code[pc].op == OP_BR_IF {
+                let cond = (ex_u64_at(slo, sp - 1).wrapping_as(UInt32)) < (ex_u64_at(slo, sp).wrapping_as(UInt32))
+                if !fuel_on && !has_v128 && handlers.len() == 0 && pc < code_len
+                    && ex_instr_at(code, pc).op == OP_BR_IF {
                     let (nsp, npc) = interp_fused_cmp_br_if(inst.canceled, vf, sbase, sp, pc, cond, slo)?
                     sp = nsp; pc = npc
-                } else { slo[sp - 1] = if cond { 1u64 } else { 0u64 } }
+                } else { ex_set_u64(slo, sp - 1, if cond { 1u64 } else { 0u64 }) }
             }
             OP_I32_LE_U => {
                 sp -= 1
-                slo[sp - 1] = if (slo[sp - 1].wrapping_as(UInt32)) <= (slo[sp].wrapping_as(UInt32)) { 1u64 } else { 0u64 }
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    if (ex_u64_at(slo, sp - 1).wrapping_as(UInt32)) <= (ex_u64_at(slo, sp).wrapping_as(UInt32)) { 1u64 } else { 0u64 }
+                )
             }
             OP_I32_LT_S => {
                 sp -= 1
-                slo[sp - 1] = if ((slo[sp - 1].wrapping_as(UInt32)).wrapping_as(Int32)) < ((slo[sp].wrapping_as(UInt32)).wrapping_as(Int32)) { 1u64 } else { 0u64 }
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    if ((ex_u64_at(slo, sp - 1).wrapping_as(UInt32)).wrapping_as(Int32)) < ((ex_u64_at(slo, sp).wrapping_as(UInt32)).wrapping_as(Int32)) { 1u64 } else { 0u64 }
+                )
             }
             OP_I32_LE_S => {
                 sp -= 1
-                slo[sp - 1] = if ((slo[sp - 1].wrapping_as(UInt32)).wrapping_as(Int32)) <= ((slo[sp].wrapping_as(UInt32)).wrapping_as(Int32)) { 1u64 } else { 0u64 }
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    if ((ex_u64_at(slo, sp - 1).wrapping_as(UInt32)).wrapping_as(Int32)) <= ((ex_u64_at(slo, sp).wrapping_as(UInt32)).wrapping_as(Int32)) { 1u64 } else { 0u64 }
+                )
             }
             OP_I32_GT_U => {
                 sp -= 1
-                slo[sp - 1] = if (slo[sp - 1].wrapping_as(UInt32)) > (slo[sp].wrapping_as(UInt32)) { 1u64 } else { 0u64 }
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    if (ex_u64_at(slo, sp - 1).wrapping_as(UInt32)) > (ex_u64_at(slo, sp).wrapping_as(UInt32)) { 1u64 } else { 0u64 }
+                )
             }
             OP_I32_GE_U => {
                 sp -= 1
-                slo[sp - 1] = if (slo[sp - 1].wrapping_as(UInt32)) >= (slo[sp].wrapping_as(UInt32)) { 1u64 } else { 0u64 }
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    if (ex_u64_at(slo, sp - 1).wrapping_as(UInt32)) >= (ex_u64_at(slo, sp).wrapping_as(UInt32)) { 1u64 } else { 0u64 }
+                )
             }
-            OP_I32_EQZ => { slo[sp - 1] = if (slo[sp - 1].wrapping_as(UInt32)) == 0u32 { 1u64 } else { 0u64 } }
+            OP_I32_EQZ => { ex_set_u64(slo, sp - 1, if (ex_u64_at(slo, sp - 1).wrapping_as(UInt32)) == 0u32 { 1u64 } else { 0u64 }) }
             OP_F64_ADD => {
                 sp -= 1
-                slo[sp - 1] = f64_to_u64(f64_from_u64(slo[sp - 1]) + f64_from_u64(slo[sp]))
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    f64_to_u64(f64_from_u64(ex_u64_at(slo, sp - 1)) + f64_from_u64(ex_u64_at(slo, sp)))
+                )
             }
             OP_F64_SUB => {
                 sp -= 1
-                slo[sp - 1] = f64_to_u64(f64_from_u64(slo[sp - 1]) - f64_from_u64(slo[sp]))
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    f64_to_u64(f64_from_u64(ex_u64_at(slo, sp - 1)) - f64_from_u64(ex_u64_at(slo, sp)))
+                )
             }
             OP_F64_MUL => {
                 sp -= 1
-                slo[sp - 1] = f64_to_u64(f64_from_u64(slo[sp - 1]) * f64_from_u64(slo[sp]))
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    f64_to_u64(f64_from_u64(ex_u64_at(slo, sp - 1)) * f64_from_u64(ex_u64_at(slo, sp)))
+                )
             }
             OP_F64_DIV => {
                 sp -= 1
-                slo[sp - 1] = f64_to_u64(f64_from_u64(slo[sp - 1]) / f64_from_u64(slo[sp]))
+                ex_set_u64(
+                    slo,
+                    sp - 1,
+                    f64_to_u64(f64_from_u64(ex_u64_at(slo, sp - 1)) / f64_from_u64(ex_u64_at(slo, sp)))
+                )
             }
             OP_I32_LOAD | OP_F32_LOAD => {
                 let midx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64).as(Int)
                 if midx == 0 && has_mem0 {
-                    let addr = slo[sp - 1] & 0xFFFFFFFFu64
+                    let addr = ex_u64_at(slo, sp - 1) & 0xFFFFFFFFu64
                     let eff = addr.wrapping_add(ins.imm_a.wrapping_as(UInt64))
-                    if eff < addr || eff + 4u64 < eff || eff + 4u64 > mem0_len {
+                    let eff4 = eff.wrapping_add(4u64)
+                    if eff < addr || eff4 < eff || eff4 > mem0_len {
                         return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "out of bounds memory access"))
                     }
-                    slo[sp - 1] = (mem0_data.read_u32_le(eff.wrapping_as(Int))).as(UInt64)
+                    ex_set_u64(slo, sp - 1, ex_bytes_r32(mem0_data, eff.wrapping_as(Int)).as(UInt64))
                 } else {
-                    let (nsp, nml) = interp_exec_mem0_fallback(inst, ins, sp, off, slo, llo, mem0_data, has_mem0)?
-                    sp = nsp; if has_mem0 { mem0_len = nml }
+                    let ms = interp_exec_mem0_fallback(inst, ins, sp, off, slo, llo, mem0_data, has_mem0)?
+                    sp = ms.sp; if has_mem0 { mem0_len = ms.mem0_len }
                 }
             }
             OP_I32_STORE | OP_F32_STORE | OP_I64_STORE32 => {
                 let midx = ((ins.imm_b >> 8) & 0xFFFFFFFFi64).as(Int)
                 if midx == 0 && has_mem0 {
                     sp -= 2
-                    let addr = slo[sp] & 0xFFFFFFFFu64
+                    let addr = ex_u64_at(slo, sp) & 0xFFFFFFFFu64
                     let eff = addr.wrapping_add(ins.imm_a.wrapping_as(UInt64))
-                    if eff < addr || eff + 4u64 < eff || eff + 4u64 > mem0_len {
+                    let eff4 = eff.wrapping_add(4u64)
+                    if eff < addr || eff4 < eff || eff4 > mem0_len {
                         return Err(WasmError.trap_err(TrapCode.OutOfBoundsMemoryAccess, off, "out of bounds memory access"))
                     }
-                    mem0_data.write_u32_le(eff.wrapping_as(Int), slo[sp + 1].wrapping_as(UInt32))
+                    ex_bytes_w32(mem0_data, eff.wrapping_as(Int), ex_u64_at(slo, sp + 1).wrapping_as(UInt32))
                 } else {
-                    let (nsp, nml) = interp_exec_mem0_fallback(inst, ins, sp, off, slo, llo, mem0_data, has_mem0)?
-                    sp = nsp; if has_mem0 { mem0_len = nml }
+                    let ms = interp_exec_mem0_fallback(inst, ins, sp, off, slo, llo, mem0_data, has_mem0)?
+                    sp = ms.sp; if has_mem0 { mem0_len = ms.mem0_len }
                 }
             }
             OP_I64_LOAD | OP_F64_LOAD | OP_I64_STORE | OP_F64_STORE
@@ -367,12 +486,12 @@ fn run_interp_loop(
                 | OP_I32_LOAD16_U | OP_I64_LOAD16_U | OP_I32_LOAD16_S | OP_I64_LOAD16_S
                 | OP_I64_LOAD32_S | OP_I64_LOAD32_U | OP_I32_STORE8 | OP_I64_STORE8
                 | OP_I32_STORE16 | OP_I64_STORE16 => {
-                let (nsp, nml) = interp_exec_mem0_subword(inst, ins, sp, off, slo, llo, mem0_data, has_mem0)?
-                sp = nsp; if has_mem0 { mem0_len = nml }
+                let ms = interp_exec_mem0_subword(inst, ins, sp, off, slo, llo, mem0_data, has_mem0)?
+                sp = ms.sp; if has_mem0 { mem0_len = ms.mem0_len }
             }
             OP_BR_IF => {
                 sp -= 1
-                if (slo[sp].wrapping_as(UInt32)) != 0u32 {
+                if (ex_u64_at(slo, sp).wrapping_as(UInt32)) != 0u32 {
                     let (nsp, npc) = interp_take_branch(inst, vf, pc - 1, sbase, sp, has_v128, frames.len(), handlers, slo)?
                     sp = nsp; pc = npc
                 }
@@ -388,13 +507,13 @@ fn run_interp_loop(
             OP_TRY_TABLE => {
                 let tpc = pc - 1
                 let packed = ins.imm_b.wrapping_as(UInt64)
-                let pstart = (packed & 0xFFFFFFFFu64).as(Int)
-                let pcnt = (packed >> 32).as(Int)
-                let epc = vf.branch_target_pc[tpc].as(Int)
+                let pstart = (packed & 0xFFFFFFFFu64).wrapping_as(Int)
+                let pcnt = (packed >> 32).wrapping_as(Int)
+                let epc = ex_i32_at(vf.branch_target_pc, tpc)
                 handlers.push(TryHandler {
                         frame_depth = frames.len().wrapping_as(Int32),
                         try_pc = tpc.wrapping_as(Int32),
-                        end_pc = epc.as(Int32),
+                        end_pc = epc,
                         pool_start = pstart.wrapping_as(Int32),
                         pool_count = pcnt.wrapping_as(Int32),
                 })
@@ -407,43 +526,48 @@ fn run_interp_loop(
                 interp_exec_throw_op(inst, mod_funcs, frames, handlers, slo, op, ins.imm_a, off, tst)?
                 cur_func = tst.cur_func; pc = tst.pc; lbase = tst.lbase; ltop = tst.ltop
                 sbase = tst.sbase; sp = tst.sp; cur_arity = tst.cur_arity; has_v128 = tst.has_v128
+                if cur_func < 0 || cur_func >= mod_funcs.len() {
+                    return Err(WasmError.trap_err(TrapCode.Unreachable, off, "invalid throw frame"))
+                }
                 vf = mod_funcs[cur_func]; code = vf.body.code; code_len = code.len()
             }
             OP_IF => {
                 sp -= 1
-                if (slo[sp].wrapping_as(UInt32)) == 0u32 {
-                    pc = vf.branch_target_pc[pc - 1].as(Int)
+                if (ex_u64_at(slo, sp).wrapping_as(UInt32)) == 0u32 {
+                    pc = ex_i32_at(vf.branch_target_pc, pc - 1).as(Int)
                 }
             }
-            OP_ELSE => { pc = vf.branch_target_pc[pc - 1].as(Int) }
+            OP_ELSE => { pc = ex_i32_at(vf.branch_target_pc, pc - 1).as(Int) }
             OP_DROP => { sp -= 1 }
             OP_SELECT | OP_SELECT_T => {
                 sp -= 2
-                if (slo[sp + 1].wrapping_as(UInt32)) == 0u32 {
-                    slo[sp - 1] = slo[sp]
-                    if has_v128 { inst.stack_hi[sp - 1] = inst.stack_hi[sp] }
+                if (ex_u64_at(slo, sp + 1).wrapping_as(UInt32)) == 0u32 {
+                    ex_set_u64(slo, sp - 1, ex_u64_at(slo, sp))
+                    if has_v128 { ex_set_u64(inst.stack_hi, sp - 1, ex_u64_at(inst.stack_hi, sp)) }
                 }
             }
             OP_GLOBAL_GET => {
-                let g = inst.globals[inst.resolve_global(ins.imm_a.as(Int))]
-                slo[sp] = g.lo
-                if has_v128 { inst.stack_hi[sp] = g.hi }
+                let gi = inst.resolve_global(ins.imm_a.as(Int))
+                ex_set_u64(slo, sp, ex_glob_lo(inst.globals, gi))
+                if has_v128 { ex_set_u64(inst.stack_hi, sp, ex_glob_hi(inst.globals, gi)) }
                 sp += 1
             }
             OP_GLOBAL_SET => {
                 sp -= 1
                 let gi = inst.resolve_global(ins.imm_a.as(Int))
-                inst.globals[gi].lo = slo[sp]
-                inst.globals[gi].hi = if has_v128 { inst.stack_hi[sp] } else { 0u64 }
+                let hi_v = if has_v128 { ex_u64_at(inst.stack_hi, sp) } else { 0u64 }
+                ex_set_glob(inst.globals, gi, ex_u64_at(slo, sp), hi_v)
             }
             OP_UNREACHABLE => { return Err(WasmError.trap_err(TrapCode.Unreachable, off, "unreachable")) }
             OP_RETURN => {
                 let src = sp - cur_arity
                 if src != sbase {
                     var k = 0
-                    while k < cur_arity {
-                        slo[sbase + k] = slo[src + k]
-                        if has_v128 { inst.stack_hi[sbase + k] = inst.stack_hi[src + k] }
+                    while k < cur_arity
+                        invariant k >= 0
+                    {
+                        ex_set_u64(slo, sbase + k, ex_u64_at(slo, src + k))
+                        if has_v128 { ex_set_u64(inst.stack_hi, sbase + k, ex_u64_at(inst.stack_hi, src + k)) }
                         k += 1
                     }
                 }
@@ -464,26 +588,32 @@ fn run_interp_loop(
                     InterpStepAction.ReloadFunc => {
                         cur_func = cst.cur_func; pc = cst.pc; lbase = cst.lbase; ltop = cst.ltop
                         sbase = cst.sbase; sp = cst.sp; cur_arity = cst.cur_arity; has_v128 = cst.has_v128
+                        if cur_func < 0 || cur_func >= mod_funcs.len() {
+                            return Err(WasmError.trap_err(TrapCode.Unreachable, off, "invalid call frame"))
+                        }
                         vf = mod_funcs[cur_func]; code = vf.body.code; code_len = code.len()
                     }
                     InterpStepAction.Continue => {}
                 }
             }
             OP_REF_NULL => {
-                slo[sp] = 0u64
+                ex_set_u64(slo, sp, 0u64)
                 sp += 1
             }
-            OP_REF_IS_NULL => { slo[sp - 1] = if slo[sp - 1] == 0u64 { 1u64 } else { 0u64 } }
+            OP_REF_IS_NULL => { ex_set_u64(slo, sp - 1, if ex_u64_at(slo, sp - 1) == 0u64 { 1u64 } else { 0u64 }) }
             OP_REF_FUNC => {
-                slo[sp] = inst.make_func_ref(FuncIdx.from(ins.imm_a.as(Int)))
+                let raw_fi = ins.imm_a.as(Int)
+                ex_set_u64(slo, sp, inst.make_func_ref(FuncIdx.from(if raw_fi >= 0 { raw_fi } else { 0 })))
                 sp += 1
             }
             OP_REF_EQ => {
                 sp -= 1
-                slo[sp - 1] = if slo[sp - 1] == slo[sp] { 1u64 } else { 0u64 }
+                ex_set_u64(slo, sp - 1, if ex_u64_at(slo, sp - 1) == ex_u64_at(slo, sp) { 1u64 } else { 0u64 })
             }
             OP_REF_AS_NON_NULL => {
-                if slo[sp - 1] == 0u64 { return Err(WasmError.trap_err(TrapCode.NullReference, off, "null reference")) }
+                if ex_u64_at(slo, sp - 1) == 0u64 {
+                    return Err(WasmError.trap_err(TrapCode.NullReference, off, "null reference"))
+                }
             }
             // @allow(wildcard_match: open UInt16 Wasm opcode hot-path switch delegates cold-path opcodes to fail-closed handlers)
             _ => {
@@ -500,6 +630,9 @@ fn run_interp_loop(
                 match act {
                     InterpStepAction.Yield(outcome) => return Ok(outcome)
                     InterpStepAction.ReloadFunc => {
+                        if cur_func < 0 || cur_func >= mod_funcs.len() {
+                            return Err(WasmError.trap_err(TrapCode.Unreachable, off, "invalid cold frame"))
+                        }
                         vf = mod_funcs[cur_func]; code = vf.body.code; code_len = code.len()
                     }
                     InterpStepAction.Continue => {}
