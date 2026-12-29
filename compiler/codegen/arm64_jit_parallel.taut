@@ -1,0 +1,659 @@
+// Deterministic Multi-Core Parallel ARM64 JIT Compilation (`j1 == jN` Bit-Exact).
+//
+// Soundness Invariants (proved in `proofs/lean4/WasmVmTier3VelocitySoundness.lean`):
+//   1. Contiguous non-overlapping fork-join partition: `[start, mid)` ++ `[mid, end)` covers `[0, nfuncs)`.
+//   2. 16-byte entry alignment invariance: every leaf shard starts at offset 0 (`0 % 16 == 0`), and the
+//      master buffer aligns to 16 bytes before merging each shard (`base % 16 == 0`), so every internal
+//      alignment loop `(base + off) % 16 == off % 16` emits identical NOP counts.
+//   3. PC-relative intra-function branch invariance: `(base + target) - (base + patch) == target - patch`.
+//   4. Linear `@linear` `OneShotTx`/`OneShotRx` join + canonical ascending merge order + lowest-index
+//      fail-closed error latching guarantees 100% bit-for-bit identical machine code for all `jobs >= 1`.
+
+import std.sync
+import wasmvm.wasm.{WasmError, FuncIdx}
+import wasmvm.core.module.{ValidatedModule}
+import wasmvm.platform.native.{WritableCodeBuf, PublishedCode}
+
+/// Minimum defined function count before spawning parallel JIT worker threads.
+pub const PARALLEL_FUNC_THRESHOLD Int = 32
+
+record Arm64NativeShard {
+    bytes Bytes
+    entry_offs List[Int]
+    internal_offs List[Int]
+    supported List[Bool]
+    call_patches List[CallPatch]
+}
+
+record Arm64WasiShard {
+    bytes Bytes
+    func_offs List[Int]
+    call_patches List[CallPatch]
+    err_msg Text
+}
+
+/// Computes the deterministic worker count in `[1, 16]` for a module of `nfuncs` functions.
+pub pure fn compute_parallel_workers(nfuncs Int, jobs Int) Int
+    ensures result >= 1 && result <= 16
+{
+    if jobs <= 1 || nfuncs < PARALLEL_FUNC_THRESHOLD {
+        return 1
+    }
+    let by_funcs = nfuncs / 8
+    let cap_j = if jobs > 16 { 16 } else { jobs }
+    let w = if by_funcs < cap_j { by_funcs } else { cap_j }
+    if w < 1 { 1 } else if w > 16 { 16 } else { w }
+}
+
+@inline
+pure fn pad_buf_align16(inout buf WritableCodeBuf) {
+    var pad = 0
+    while (buf.len() & 15) != 0 && pad < 4
+        invariant pad >= 0 && pad <= 4
+    {
+        buf.emit_u32_le(a64_nop())
+        pad += 1
+    }
+}
+
+pure fn compile_arm64_native_shard(
+    vm ValidatedModule,
+    start_fi Int,
+    end_fi Int,
+    mem0_min_bytes Int,
+    mem0_guarded Bool,
+    mem0_is_shared Bool,
+    metered Bool,
+    canon_ids List[Int],
+) Arm64NativeShard {
+    var vm_m = vm
+    var cids = canon_ids
+    let cnt = if end_fi > start_fi { end_fi - start_fi } else { 0 }
+    var sbuf = WritableCodeBuf.with_capacity(4096 + cnt * 256)
+    var entry_offs List[Int] = []
+    var internal_offs List[Int] = []
+    var supported List[Bool] = []
+    var call_patches List[CallPatch] = []
+
+    var fi = start_fi
+    while fi < end_fi
+        invariant fi >= start_fi
+    {
+        if fi > start_fi {
+            pad_buf_align16(sbuf)
+        }
+        let entry_off = sbuf.len()
+        entry_offs.push(entry_off)
+        let patch_start = call_patches.len()
+        let ok = compile_func_arm64(
+            vm_m,
+            fi,
+            mem0_min_bytes,
+            mem0_guarded,
+            mem0_is_shared,
+            metered,
+            false,
+            false,
+            true,
+            cids,
+            sbuf,
+            internal_offs,
+            call_patches
+        )
+        var pi_c = patch_start
+        while pi_c < call_patches.len()
+            invariant pi_c >= 0
+        {
+            call_patches[pi_c].caller_local_idx = fi
+            pi_c += 1
+        }
+        let local_idx = fi - start_fi
+        match ok {
+            Ok(is_ok) => {
+                supported.push(is_ok)
+                if !is_ok {
+                    while internal_offs.len() <= local_idx
+                        invariant local_idx >= 0
+                    {
+                        internal_offs.push(entry_off)
+                    }
+                }
+            }
+            Err(_) => {
+                supported.push(false)
+                while internal_offs.len() <= local_idx
+                    invariant local_idx >= 0
+                {
+                    internal_offs.push(entry_off)
+                }
+            }
+        }
+        fi += 1
+    }
+    let shard_bytes = sbuf.bytes
+    sbuf.discard_buf()
+    Arm64NativeShard {
+        bytes = shard_bytes,
+        entry_offs = entry_offs,
+        internal_offs = internal_offs,
+        supported = supported,
+        call_patches = call_patches,
+    }
+}
+
+pure fn compile_arm64_wasi_shard(
+    vm ValidatedModule,
+    start_fi Int,
+    end_fi Int,
+    mem0_min_bytes Int,
+    canon_ids List[Int],
+) Arm64WasiShard {
+    var vm_m = vm
+    var cids = canon_ids
+    let cnt = if end_fi > start_fi { end_fi - start_fi } else { 0 }
+    var sbuf = WritableCodeBuf.with_capacity(4096 + cnt * 512)
+    var func_offs List[Int] = []
+    var call_patches List[CallPatch] = []
+    var err_msg Text = ""
+
+    var fi = start_fi
+    while fi < end_fi
+        invariant fi >= start_fi
+    {
+        if fi > start_fi {
+            pad_buf_align16(sbuf)
+        }
+        match compile_func_arm64(
+            vm_m,
+            fi,
+            mem0_min_bytes,
+            true,
+            false,
+            false,
+            true,
+            true,
+            false,
+            cids,
+            sbuf,
+            func_offs,
+            call_patches
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                err_msg = f"unsupported opcode in func {fi}"
+                break
+            }
+            Err(e) => {
+                err_msg = e.message
+                break
+            }
+        }
+        fi += 1
+    }
+    let shard_bytes = sbuf.bytes
+    sbuf.discard_buf()
+    Arm64WasiShard {
+        bytes = shard_bytes,
+        func_offs = func_offs,
+        call_patches = call_patches,
+        err_msg = err_msg,
+    }
+}
+
+fn compile_native_range_parallel(
+    vm ValidatedModule,
+    start_fi Int,
+    end_fi Int,
+    workers Int,
+    mem0_min_bytes Int,
+    mem0_guarded Bool,
+    mem0_is_shared Bool,
+    metered Bool,
+    canon_ids List[Int],
+) List[Arm64NativeShard]
+    ensures result.len() >= 0
+{
+    let span = end_fi - start_fi
+    if workers <= 1 || span < 16 {
+        let single = compile_arm64_native_shard(
+            vm, start_fi, end_fi, mem0_min_bytes, mem0_guarded, mem0_is_shared, metered, canon_ids
+        )
+        return [single]
+    }
+    let left_w = workers / 2
+    let right_w = workers - left_w
+    let mid = start_fi + (span * left_w) / workers
+    let ch Channel[List[Arm64NativeShard]] = Channel.new()
+    let vm_r = vm
+    let cids_r = canon_ids
+    let th = sync.thread_start(|| {
+            let rs = compile_native_range_parallel(
+                vm_r, mid, end_fi, right_w, mem0_min_bytes, mem0_guarded, mem0_is_shared, metered, cids_r
+            )
+            discard ch.send(rs)
+            0
+    })
+    var out = compile_native_range_parallel(
+        vm, start_fi, mid, left_w, mem0_min_bytes, mem0_guarded, mem0_is_shared, metered, canon_ids
+    )
+    match ch.recv() {
+        Some(rs) => {
+            var ri = 0
+            while ri < rs.len()
+                invariant ri >= 0 && ri <= rs.len()
+            {
+                out.push(rs[ri])
+                ri += 1
+            }
+        }
+        None => {}
+    }
+    ch.close()
+    discard th.join()
+    out
+}
+
+fn compile_wasi_range_parallel(
+    vm ValidatedModule,
+    start_fi Int,
+    end_fi Int,
+    workers Int,
+    mem0_min_bytes Int,
+    canon_ids List[Int],
+) List[Arm64WasiShard]
+    ensures result.len() >= 0
+{
+    let span = end_fi - start_fi
+    if workers <= 1 || span < 16 {
+        let single = compile_arm64_wasi_shard(vm, start_fi, end_fi, mem0_min_bytes, canon_ids)
+        return [single]
+    }
+    let left_w = workers / 2
+    let right_w = workers - left_w
+    let mid = start_fi + (span * left_w) / workers
+    let ch Channel[List[Arm64WasiShard]] = Channel.new()
+    let vm_r = vm
+    let cids_r = canon_ids
+    let th = sync.thread_start(|| {
+            let rs = compile_wasi_range_parallel(vm_r, mid, end_fi, right_w, mem0_min_bytes, cids_r)
+            discard ch.send(rs)
+            0
+    })
+    var out = compile_wasi_range_parallel(vm, start_fi, mid, left_w, mem0_min_bytes, canon_ids)
+    match ch.recv() {
+        Some(rs) => {
+            var ri = 0
+            while ri < rs.len()
+                invariant ri >= 0 && ri <= rs.len()
+            {
+                out.push(rs[ri])
+                ri += 1
+            }
+        }
+        None => {
+            out.push(Arm64WasiShard {
+                    bytes = Bytes.new(0),
+                    func_offs = [],
+                    call_patches = [],
+                    err_msg = "parallel WASI JIT worker terminated unexpectedly",
+            })
+        }
+    }
+    ch.close()
+    discard th.join()
+    out
+}
+
+pure fn merge_native_shard(
+    inout buf WritableCodeBuf,
+    shard Arm64NativeShard,
+    inout entry_offs List[Int],
+    inout internal_offs List[Int],
+    inout supported List[Bool],
+    inout call_patches List[CallPatch],
+) {
+    pad_buf_align16(buf)
+    let base = buf.len()
+    buf.bytes.append(shard.bytes)
+    var ei = 0
+    while ei < shard.entry_offs.len()
+        invariant ei >= 0 && ei <= shard.entry_offs.len()
+    {
+        entry_offs.push(base + shard.entry_offs[ei])
+        ei += 1
+    }
+    var ii = 0
+    while ii < shard.internal_offs.len()
+        invariant ii >= 0 && ii <= shard.internal_offs.len()
+    {
+        internal_offs.push(base + shard.internal_offs[ii])
+        ii += 1
+    }
+    var si = 0
+    while si < shard.supported.len()
+        invariant si >= 0 && si <= shard.supported.len()
+    {
+        supported.push(shard.supported[si])
+        si += 1
+    }
+    var pi = 0
+    while pi < shard.call_patches.len()
+        invariant pi >= 0 && pi <= shard.call_patches.len()
+    {
+        let p = shard.call_patches[pi]
+        call_patches.push(CallPatch {
+                patch_byte = base + p.patch_byte,
+                callee_fidx = p.callee_fidx,
+                is_tail = p.is_tail,
+                caller_local_idx = p.caller_local_idx,
+        })
+        pi += 1
+    }
+}
+
+pure fn merge_wasi_shard(
+    inout buf WritableCodeBuf,
+    shard Arm64WasiShard,
+    inout func_offs List[Int],
+    inout call_patches List[CallPatch],
+) {
+    pad_buf_align16(buf)
+    let base = buf.len()
+    buf.bytes.append(shard.bytes)
+    var fi = 0
+    while fi < shard.func_offs.len()
+        invariant fi >= 0 && fi <= shard.func_offs.len()
+    {
+        func_offs.push(base + shard.func_offs[fi])
+        fi += 1
+    }
+    var pi = 0
+    while pi < shard.call_patches.len()
+        invariant pi >= 0 && pi <= shard.call_patches.len()
+    {
+        let p = shard.call_patches[pi]
+        call_patches.push(CallPatch {
+                patch_byte = base + p.patch_byte,
+                callee_fidx = p.callee_fidx,
+                is_tail = p.is_tail,
+                caller_local_idx = p.caller_local_idx,
+        })
+        pi += 1
+    }
+}
+
+/// Deterministic parallel ARM64 native module compiler (`j1 == jN` bit-exact).
+pub fn compile_module_arm64_ex_jobs(
+    vm ValidatedModule,
+    metered Bool,
+    jobs Int,
+) Result[(CompiledNativeModule, PublishedCode), WasmError]
+    ensures match result { Ok(_) => true, Err(e) => e.exit_code == 0 && e.offset == -1 }
+{
+    let nfuncs = vm.func_count()
+    let w = compute_parallel_workers(nfuncs, jobs)
+    if w <= 1 {
+        match compile_module_arm64_ex(vm, metered) {
+            Ok(res) => return Ok(res)
+            Err(e) => {
+                let err = WasmError.native_unavailable(e.message)
+                return Err(err)
+            }
+        }
+    }
+
+    let raw = vm.raw()
+    if raw.memories.len() + raw.num_imported_mems > 1 {
+        let e = WasmError.native_unavailable("ARM64 JIT requires <= 1 linear memory")
+        return Err(e)
+    }
+    let canon_ids = compute_canon_type_ids(vm)
+    let mem0_min_bytes = if raw.memories.len() > 0 {
+        raw.memories[0].limits.min * raw.memories[0].limits.page_bytes()
+    } else {
+        0
+    }
+    let mem0_guarded = raw.memories.len() == 0
+        || (!raw.memories[0].limits.is_memory64 && raw.memories[0].limits.page_size_log2 == 16)
+    let mem0_is_shared = raw.memories.len() > 0 && raw.memories[0].limits.is_shared
+
+    let shards = compile_native_range_parallel(
+        vm, 0, nfuncs, w, mem0_min_bytes, mem0_guarded, mem0_is_shared, metered, canon_ids
+    )
+
+    var buf = WritableCodeBuf.with_capacity(8192 + nfuncs * 256)
+    var entry_offs List[Int] = []
+    var internal_offs List[Int] = []
+    var supported List[Bool] = []
+    var call_patches List[CallPatch] = []
+
+    var si = 0
+    while si < shards.len()
+        invariant si >= 0 && si <= shards.len()
+    {
+        match shards.get(si) {
+            Some(sh) => merge_native_shard(buf, sh, entry_offs, internal_offs, supported, call_patches)
+            None => {}
+        }
+        si += 1
+    }
+
+    var changed = true
+    var fix_iter = 0
+    while changed && fix_iter <= nfuncs + 1
+        invariant fix_iter >= 0
+    {
+        changed = false
+        var cp_v = 0
+        while cp_v < call_patches.len()
+            invariant cp_v >= 0 && cp_v <= call_patches.len()
+        {
+            let p = call_patches[cp_v]
+            let caller_l = p.caller_local_idx
+            if caller_l >= 0 && caller_l < supported.len() && supported[caller_l] {
+                let c_local = p.callee_fidx.local_offset(raw.num_imported_funcs)
+                var target_ok = false
+                if c_local >= 0 && c_local < internal_offs.len() && cg_bool_at(supported, c_local, false) {
+                    let rel = (internal_offs[c_local] - p.patch_byte) / 4
+                    if rel >= -33554432 && rel <= 33554431 {
+                        target_ok = true
+                    }
+                }
+                if !target_ok {
+                    supported[caller_l] = false
+                    changed = true
+                }
+            }
+            cp_v += 1
+        }
+        fix_iter += 1
+    }
+
+    var cp = 0
+    while cp < call_patches.len()
+        invariant cp >= 0 && cp <= call_patches.len()
+    {
+        let p = call_patches[cp]
+        let caller_l = p.caller_local_idx
+        let c_local = p.callee_fidx.local_offset(raw.num_imported_funcs)
+        if caller_l >= 0 && caller_l < supported.len() && supported[caller_l] {
+            if c_local >= 0 && c_local < internal_offs.len() && cg_bool_at(supported, c_local, false) {
+                let rel = (internal_offs[c_local] - p.patch_byte) / 4
+                if rel >= -33554432 && rel <= 33554431 {
+                    buf.patch_u32_le(p.patch_byte, a64_b(!p.is_tail, rel))
+                }
+            }
+        }
+        cp += 1
+    }
+
+    let total_bytes = buf.len()
+    if total_bytes == 0 {
+        buf.emit_u32_le(a64_ret())
+    }
+    let meta = CompiledNativeModule {
+        func_entry_offsets = entry_offs,
+        func_internal_offsets = internal_offs,
+        supported = supported,
+        code_bytes = total_bytes,
+    }
+    match buf.seal_and_publish() {
+        Ok(pub_code) => Ok((meta, pub_code))
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            Err(err)
+        }
+    }
+}
+
+/// Deterministic parallel ARM64 WASI module compiler (`j1 == jN` bit-exact + fail-closed lowest-index error).
+pub fn compile_module_arm64_wasi_ex_jobs(
+    vm ValidatedModule,
+    want_bytes Bool,
+    jobs Int,
+) Result[(CompiledWasiModule, PublishedCode, Bytes), WasmError]
+    ensures match result { Ok(_) => true, Err(e) => e.exit_code == 0 && e.offset == -1 }
+{
+    let nfuncs = vm.func_count()
+    let w = compute_parallel_workers(nfuncs, jobs)
+    if w <= 1 {
+        match compile_module_arm64_wasi_ex(vm, want_bytes) {
+            Ok(res) => return Ok(res)
+            Err(e) => {
+                let err = WasmError.native_unavailable(e.message)
+                return Err(err)
+            }
+        }
+    }
+
+    let raw = vm.raw()
+    if raw.memories.len() + raw.num_imported_mems > 1 {
+        let e = WasmError.native_unavailable("WASI JIT requires <= 1 linear memory")
+        return Err(e)
+    }
+    if raw.memories.len() == 1 {
+        let mlim = raw.memories[0].limits
+        if mlim.is_memory64 || mlim.is_shared || mlim.page_size_log2 != 16 {
+            let e = WasmError.native_unavailable("WASI JIT requires standard 64KiB Wasm32 memory")
+            return Err(e)
+        }
+    }
+    if raw.tables.len() > 1 {
+        let e = WasmError.native_unavailable("WASI JIT supports <= 1 table")
+        return Err(e)
+    }
+
+    let canon_ids = compute_canon_type_ids(vm)
+    let mem0_min_bytes = if raw.memories.len() > 0 {
+        raw.memories[0].limits.min * raw.memories[0].limits.page_bytes()
+    } else {
+        0
+    }
+
+    var buf = WritableCodeBuf.with_capacity(16384 + nfuncs * 512)
+    var func_offs List[Int] = []
+    var call_patches List[CallPatch] = []
+
+    // 1. Emit host-import thunks `0..num_imported_funcs-1` before launching parallel workers.
+    var compile_err Text = ""
+    var imp_i = 0
+    while imp_i < raw.num_imported_funcs
+        invariant imp_i >= 0
+    {
+        pad_buf_align16(buf)
+        func_offs.push(buf.len())
+        let tidx = vm.func_type_index(FuncIdx.from(imp_i)).raw()
+        if tidx < 0 || tidx >= raw.types.len() {
+            compile_err = "WASI import type index out of range"
+            break
+        }
+        let ft = raw.types[tidx].func_ty
+        let np = ft.params.len()
+        let nr = ft.results.len()
+        if np > 264 || nr > 257 {
+            compile_err = "WASI import signature unsupported"
+            break
+        }
+        emit_wasi_import_thunk(buf, imp_i, np, nr)
+        imp_i += 1
+    }
+    if compile_err.len() > 0 {
+        buf.discard_buf()
+        let e = WasmError.native_unavailable(compile_err)
+        return Err(e)
+    }
+
+    // 2. Compile defined functions in parallel across `w` balanced fork-join shards.
+    let shards = compile_wasi_range_parallel(vm, 0, nfuncs, w, mem0_min_bytes, canon_ids)
+    var si = 0
+    while si < shards.len()
+        invariant si >= 0 && si <= shards.len()
+    {
+        match shards.get(si) {
+            Some(sh) => {
+                if sh.err_msg.len() > 0 {
+                    compile_err = sh.err_msg
+                    break
+                }
+                merge_wasi_shard(buf, sh, func_offs, call_patches)
+            }
+            None => {}
+        }
+        si += 1
+    }
+    if compile_err.len() > 0 {
+        buf.discard_buf()
+        let e = WasmError.native_unavailable(compile_err)
+        return Err(e)
+    }
+
+    // 3. Patch direct `BL` / tail `B` calls across both import thunks and defined functions!
+    var cpi = 0
+    while cpi < call_patches.len()
+        invariant cpi >= 0 && cpi <= call_patches.len()
+    {
+        let cp = call_patches[cpi]
+        let cf = cp.callee_fidx.raw()
+        if cf < 0 || cf >= func_offs.len() {
+            compile_err = "invalid call target in WASI JIT"
+            break
+        }
+        let rel = (func_offs[cf] - cp.patch_byte) / 4
+        if rel < -33554432 || rel > 33554431 {
+            compile_err = "WASI JIT direct call offset out of 128MB range"
+            break
+        }
+        buf.patch_u32_le(cp.patch_byte, a64_b(!cp.is_tail, rel))
+        cpi += 1
+    }
+    if compile_err.len() > 0 {
+        buf.discard_buf()
+        let e = WasmError.native_unavailable(compile_err)
+        return Err(e)
+    }
+
+    let total_bytes = buf.len()
+    if total_bytes == 0 { buf.emit_u32_le(a64_ret()) }
+    let meta = CompiledWasiModule {
+        func_code_offs = func_offs,
+        canon_type_ids = canon_ids,
+        code_bytes = total_bytes,
+    }
+    if want_bytes {
+        match buf.seal_publish_and_bytes() {
+            Ok((pub_code, code_raw)) => Ok((meta, pub_code, code_raw))
+            Err(e) => {
+                let err = WasmError.native_unavailable(e.message)
+                Err(err)
+            }
+        }
+    } else {
+        match buf.seal_and_publish() {
+            Ok(pub_code) => Ok((meta, pub_code, Bytes.new(0)))
+            Err(e) => {
+                let err = WasmError.native_unavailable(e.message)
+                Err(err)
+            }
+        }
+    }
+}

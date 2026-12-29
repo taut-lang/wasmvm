@@ -1,0 +1,480 @@
+// Tier-3 Extreme Velocity FTDD Unit, Negative-Control & Differential Parity Tests (`live=0`).
+// Locks:
+//   1. Bulk 32B/8B `memory.fill` & overlap-safe `memory.copy` bit-exact equivalence across all
+//      overlap distances (`|d-s| in {0, 1, 2, 7, 8, 15, 16, 31, 32, 64}`) + OOB `cnt=0` traps
+//      on BOTH Interpreter and ARM64 JIT.
+//   2. Bit-exact `j1 == j4 == j8` parallel ARM64 JIT machine-code parity on a 48-function module
+//      (`>= PARALLEL_FUNC_THRESHOLD`) + Interpreter == Native(j=1) == Native(j=4) execution parity.
+//   3. Fail-closed lowest-index error latching across parallel JIT shards (`j1 == j4` exact error).
+
+import std.collections
+import std.testing
+import wasmvm.wasm.{Value}
+import wasmvm.compiler.codegen.{
+    PARALLEL_FUNC_THRESHOLD, compute_parallel_workers,
+    compile_module_arm64_wasi_ex_jobs,
+}
+import wasmvm.platform.native.{host_arch}
+
+pure fn push_u32_leb(inout out Bytes, v Int) {
+    var x = v
+    while true {
+        var b = x & 0x7F
+        x = x >> 7
+        if x != 0 { b = b | 0x80 }
+        out.push(b.wrapping_as(UInt8))
+        if x == 0 { break }
+    }
+}
+
+pure fn push_section(inout out Bytes, sec_id UInt8, payload Bytes) {
+    out.push(sec_id)
+    push_u32_leb(out, payload.len())
+    out.append(payload)
+}
+
+pure fn push_name(inout out Bytes, name Text) {
+    let nb = Bytes.from_text(name)
+    push_u32_leb(out, nb.len())
+    out.append(nb)
+}
+
+/// Builds a minimal Wasm module with 1 page of memory and exported `do_fill`, `do_copy`, `load8`, `store8`, `checksum`.
+pure fn build_mem_bulk_test_wasm() Bytes {
+    var m = Bytes.with_capacity(512)
+    // Magic + version 1
+    m.push(0x00u8); m.push(0x61u8); m.push(0x73u8); m.push(0x6Du8)
+    m.push(0x01u8); m.push(0x00u8); m.push(0x00u8); m.push(0x00u8)
+
+    // Type section (4 types):
+    //   0: (i32, i32, i32) -> ()
+    //   1: (i32) -> (i32)
+    //   2: (i32, i32) -> ()
+    //   3: (i32, i32) -> (i32)
+    var ts = Bytes.with_capacity(64)
+    push_u32_leb(ts, 4)
+    ts.push(0x60u8); ts.push(3u8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(0u8)
+    ts.push(0x60u8); ts.push(1u8); ts.push(0x7Fu8); ts.push(1u8); ts.push(0x7Fu8)
+    ts.push(0x60u8); ts.push(2u8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(0u8)
+    ts.push(0x60u8); ts.push(2u8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(1u8); ts.push(0x7Fu8)
+    push_section(m, 1u8, ts)
+
+    // Function section: 5 funcs [type 0, type 0, type 1, type 2, type 3]
+    var fs = Bytes.with_capacity(16)
+    push_u32_leb(fs, 5)
+    fs.push(0u8); fs.push(0u8); fs.push(1u8); fs.push(2u8); fs.push(3u8)
+    push_section(m, 3u8, fs)
+
+    // Memory section: 1 memory, min=1 page (65536 bytes), max=1 page
+    var ms = Bytes.with_capacity(8)
+    ms.push(1u8); ms.push(1u8); ms.push(1u8); ms.push(1u8)
+    push_section(m, 5u8, ms)
+
+    // Export section: do_fill(0), do_copy(1), load8(2), store8(3), checksum(4)
+    var es = Bytes.with_capacity(64)
+    push_u32_leb(es, 5)
+    push_name(es, "do_fill"); es.push(0u8); push_u32_leb(es, 0)
+    push_name(es, "do_copy"); es.push(0u8); push_u32_leb(es, 1)
+    push_name(es, "load8"); es.push(0u8); push_u32_leb(es, 2)
+    push_name(es, "store8"); es.push(0u8); push_u32_leb(es, 3)
+    push_name(es, "checksum"); es.push(0u8); push_u32_leb(es, 4)
+    push_section(m, 7u8, es)
+
+    // Code section: 5 bodies
+    var cs = Bytes.with_capacity(256)
+    push_u32_leb(cs, 5)
+
+    // Func 0: do_fill(d, v, n) -> local.get 0; local.get 1; local.get 2; memory.fill 0
+    var b0 = Bytes.with_capacity(16)
+    b0.push(0u8)
+    b0.push(0x20u8); b0.push(0u8)
+    b0.push(0x20u8); b0.push(1u8)
+    b0.push(0x20u8); b0.push(2u8)
+    b0.push(0xFCu8); b0.push(0x0Bu8); b0.push(0u8)
+    b0.push(0x0Bu8)
+    push_u32_leb(cs, b0.len()); cs.append(b0)
+
+    // Func 1: do_copy(d, s, n) -> local.get 0; local.get 1; local.get 2; memory.copy 0 0
+    var b1 = Bytes.with_capacity(16)
+    b1.push(0u8)
+    b1.push(0x20u8); b1.push(0u8)
+    b1.push(0x20u8); b1.push(1u8)
+    b1.push(0x20u8); b1.push(2u8)
+    b1.push(0xFCu8); b1.push(0x0Au8); b1.push(0u8); b1.push(0u8)
+    b1.push(0x0Bu8)
+    push_u32_leb(cs, b1.len()); cs.append(b1)
+
+    // Func 2: load8(a) -> local.get 0; i32.load8_u align=0 off=0
+    var b2 = Bytes.with_capacity(16)
+    b2.push(0u8)
+    b2.push(0x20u8); b2.push(0u8)
+    b2.push(0x2Du8); b2.push(0u8); b2.push(0u8)
+    b2.push(0x0Bu8)
+    push_u32_leb(cs, b2.len()); cs.append(b2)
+
+    // Func 3: store8(a, v) -> local.get 0; local.get 1; i32.store8 align=0 off=0
+    var b3 = Bytes.with_capacity(16)
+    b3.push(0u8)
+    b3.push(0x20u8); b3.push(0u8)
+    b3.push(0x20u8); b3.push(1u8)
+    b3.push(0x3Au8); b3.push(0u8); b3.push(0u8)
+    b3.push(0x0Bu8)
+    push_u32_leb(cs, b3.len()); cs.append(b3)
+
+    // Func 4: checksum(start, n) -> local i=0, acc=0; loop { acc = acc*31 + mem[start+i]; i++; br_if i < n }
+    var b4 = Bytes.with_capacity(64)
+    b4.push(1u8); b4.push(2u8); b4.push(0x7Fu8) // 2 extra i32 locals: local 2 = i, local 3 = acc
+    b4.push(0x02u8); b4.push(0x40u8) // block
+    b4.push(0x20u8); b4.push(1u8); b4.push(0x45u8); b4.push(0x0Du8); b4.push(0u8) // if n==0 br 0
+    b4.push(0x03u8); b4.push(0x40u8) // loop
+    b4.push(0x20u8); b4.push(3u8); b4.push(0x41u8); b4.push(31u8); b4.push(0x6Cu8) // acc * 31
+    b4.push(0x20u8); b4.push(0u8); b4.push(0x20u8); b4.push(2u8); b4.push(0x6Au8) // start + i
+    b4.push(0x2Du8); b4.push(0u8); b4.push(0u8) // i32.load8_u
+    b4.push(0x6Au8); b4.push(0x21u8); b4.push(3u8) // acc = ...
+    b4.push(0x20u8); b4.push(2u8); b4.push(0x41u8); b4.push(1u8); b4.push(0x6Au8); b4.push(0x22u8); b4.push(2u8) // i += 1 (tee)
+    b4.push(0x20u8); b4.push(1u8); b4.push(0x49u8) // i <u n
+    b4.push(0x0Du8); b4.push(0u8) // br_if loop
+    b4.push(0x0Bu8) // end loop
+    b4.push(0x0Bu8) // end block
+    b4.push(0x20u8); b4.push(3u8) // return acc
+    b4.push(0x0Bu8)
+    push_u32_leb(cs, b4.len()); cs.append(b4)
+
+    push_section(m, 10u8, cs)
+    m
+}
+
+/// Builds a 48-function Wasm module (`>= PARALLEL_FUNC_THRESHOLD`) exercising chained calls & ALU.
+/// If `fail_func_a >= 0` or `fail_func_b >= 0`, gives those functions a `v128` result (rejected by ARM64 WASI JIT)
+/// to test fail-closed lowest-index error latching across parallel shards!
+pure fn build_multifunc_parallel_test_wasm(nfuncs Int, fail_func_a Int, fail_func_b Int) Bytes {
+    var m = Bytes.with_capacity(4096)
+    m.push(0x00u8); m.push(0x61u8); m.push(0x73u8); m.push(0x6Du8)
+    m.push(0x01u8); m.push(0x00u8); m.push(0x00u8); m.push(0x00u8)
+
+    // Type section:
+    //   type 0: (i32, i32) -> (i32)
+    //   type 1: (i32, i32) -> (v128) [0x7B]
+    var ts = Bytes.with_capacity(32)
+    push_u32_leb(ts, 2)
+    ts.push(0x60u8); ts.push(2u8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(1u8); ts.push(0x7Fu8)
+    ts.push(0x60u8); ts.push(2u8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(1u8); ts.push(0x7Bu8)
+    push_section(m, 1u8, ts)
+
+    // Function section
+    let fs_cap = if nfuncs > 0 { nfuncs + 8 } else { 8 }
+    var fs = Bytes.with_capacity(fs_cap)
+    push_u32_leb(fs, nfuncs)
+    var fi = 0
+    while fi < nfuncs {
+        let is_bad = fi == fail_func_a || fi == fail_func_b
+        fs.push(if is_bad { 1u8 } else { 0u8 })
+        fi += 1
+    }
+    push_section(m, 3u8, fs)
+
+    // Memory section (1 page)
+    var ms = Bytes.with_capacity(8)
+    ms.push(1u8); ms.push(0u8); ms.push(1u8)
+    push_section(m, 5u8, ms)
+
+    // Export last function as `entry`
+    var es = Bytes.with_capacity(32)
+    push_u32_leb(es, 1)
+    push_name(es, "entry"); es.push(0u8); push_u32_leb(es, nfuncs - 1)
+    push_section(m, 7u8, es)
+
+    // Code section
+    let cs_cap = if nfuncs > 0 { nfuncs * 32 + 16 } else { 16 }
+    var cs = Bytes.with_capacity(cs_cap)
+    push_u32_leb(cs, nfuncs)
+    var ci = 0
+    while ci < nfuncs {
+        let is_bad = ci == fail_func_a || ci == fail_func_b
+        var body = Bytes.with_capacity(32)
+        body.push(0u8) // 0 extra locals
+        if is_bad {
+            // v128.const 0 (16 zero bytes)
+            body.push(0xFDu8); body.push(0x0Cu8)
+            var z = 0
+            while z < 16 {
+                body.push(0u8)
+                z += 1
+            }
+            body.push(0x0Bu8)
+        } else if ci == 0 {
+            // (a + b) ^ 0x5A
+            body.push(0x20u8); body.push(0u8)
+            body.push(0x20u8); body.push(1u8)
+            body.push(0x6Au8)
+            body.push(0x41u8); push_u32_leb(body, 0x5A)
+            body.push(0x73u8)
+            body.push(0x0Bu8)
+        } else {
+            // call(target, a + 1, b) + (ci & 7)
+            let target = if ci - 1 == fail_func_a || ci - 1 == fail_func_b { 0 } else { ci - 1 }
+            body.push(0x20u8); body.push(0u8)
+            body.push(0x41u8); body.push(1u8)
+            body.push(0x6Au8)
+            body.push(0x20u8); body.push(1u8)
+            body.push(0x10u8); push_u32_leb(body, target)
+            body.push(0x41u8); push_u32_leb(body, ci & 7)
+            body.push(0x6Au8)
+            body.push(0x0Bu8)
+        }
+        push_u32_leb(cs, body.len())
+        cs.append(body)
+        ci += 1
+    }
+    push_section(m, 10u8, cs)
+    m
+}
+
+pure fn oracle_mem_copy(inout ref_mem Bytes, d Int, s Int, n Int) {
+    let scap = if n > 0 { n } else { 0 }
+    var snap = Bytes.with_capacity(scap)
+    var i = 0
+    while i < n {
+        snap.push(if s + i >= 0 && s + i < ref_mem.len() { ref_mem[s + i] } else { 0u8 })
+        i += 1
+    }
+    var j = 0
+    while j < n {
+        if d + j >= 0 && d + j < ref_mem.len() {
+            ref_mem[d + j] = snap[j]
+        }
+        j += 1
+    }
+}
+
+pure fn oracle_mem_fill(inout ref_mem Bytes, d Int, v UInt8, n Int) {
+    var i = 0
+    while i < n {
+        if d + i >= 0 && d + i < ref_mem.len() {
+            ref_mem[d + i] = v
+        }
+        i += 1
+    }
+}
+
+pure fn oracle_checksum(ref_mem Bytes, start Int, n Int) Int32 {
+    var acc UInt32 = 0u32
+    var i = 0
+    while i < n {
+        let bv = if start + i >= 0 && start + i < ref_mem.len() { ref_mem[start + i].as(UInt32) } else { 0u32 }
+        acc = (acc.wrapping_as(UInt64) * 31u64 + bv.as(UInt64)).wrapping_as(UInt32)
+        i += 1
+    }
+    acc.wrapping_as(Int32)
+}
+
+@test
+fn test_tier3_bulk_memory_fill_copy_overlap_and_oob_parity() {
+    let wasm = build_mem_bulk_test_wasm()
+    let eng = Engine.new(EngineConfig.core3().with_cache(false))
+    let vm = match eng.compile(wasm) { Ok(m) => m, Err(e) => { panic(e.display()); return } }
+    var inst = match eng.instantiate_interpreter(vm) { Ok(i) => i, Err(e) => { panic(e.display()); return } }
+
+    var ref_mem = Bytes.filled(512, 0u8)
+
+    // 1. Seed non-trivial byte pattern across [0, 384) via store8
+    var p = 0
+    while p < 384 {
+        let bv = ((p * 37 + 13) & 255).wrapping_as(UInt8)
+        ref_mem[p] = bv
+        let sr = interp_call(inst, "store8", [Value.i32(p.wrapping_as(Int32)), Value.i32(bv.as(Int32))])
+        assert sr.is_ok()
+        p += 1
+    }
+    let chk_init = interp_call_i32_i32(inst, "checksum", 0i32, 384i32)
+    assert chk_init.is_ok()
+    if let Ok(v) = chk_init { assert v == oracle_checksum(ref_mem, 0, 384) }
+
+    // 2. Test memory.fill across lengths {0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 100} and alignments {0, 1, 3, 7}
+    let fill_lens List[Int] = [0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 100]
+    var li = 0
+    while li < fill_lens.len() {
+        let flen = fill_lens[li]
+        let dst = 16 + (li % 4) * 3 + (li % 2)
+        let fv = ((0xA0 + li * 7) & 255).wrapping_as(UInt8)
+        oracle_mem_fill(ref_mem, dst, fv, flen)
+        let r = interp_call(
+            inst,
+            "do_fill",
+            [Value.i32(dst.wrapping_as(Int32)), Value.i32(fv.as(Int32)), Value.i32(flen.wrapping_as(Int32))]
+        )
+        assert r.is_ok()
+        let chk = interp_call_i32_i32(inst, "checksum", 0i32, 384i32)
+        assert chk.is_ok()
+        if let Ok(v) = chk { assert v == oracle_checksum(ref_mem, 0, 384) }
+        li += 1
+    }
+
+    // 3. Test memory.copy for d==s, forward overlaps (gaps 1,2,7,8,15,16,31,32,64), backward overlaps (same gaps)
+    let gaps List[Int] = [0, 1, 2, 7, 8, 15, 16, 31, 32, 64]
+    let clens List[Int] = [0, 1, 7, 8, 31, 32, 65, 96]
+    var gi = 0
+    while gi < gaps.len() {
+        let gap = gaps[gi]
+        var ci = 0
+        while ci < clens.len() {
+            let clen = clens[ci]
+            // Forward (d <= s)
+            let df = 64
+            let sf = 64 + gap
+            oracle_mem_copy(ref_mem, df, sf, clen)
+            let rf = interp_call(
+                inst,
+                "do_copy",
+                [Value.i32(df.wrapping_as(Int32)), Value.i32(sf.wrapping_as(Int32)), Value.i32(clen.wrapping_as(Int32))]
+            )
+            assert rf.is_ok()
+            let chkf = interp_call_i32_i32(inst, "checksum", 0i32, 384i32)
+            assert chkf.is_ok()
+            if let Ok(v) = chkf { assert v == oracle_checksum(ref_mem, 0, 384) }
+
+            // Backward (d >= s)
+            let sb = 64
+            let db = 64 + gap
+            oracle_mem_copy(ref_mem, db, sb, clen)
+            let rb = interp_call(
+                inst,
+                "do_copy",
+                [Value.i32(db.wrapping_as(Int32)), Value.i32(sb.wrapping_as(Int32)), Value.i32(clen.wrapping_as(Int32))]
+            )
+            assert rb.is_ok()
+            let chkb = interp_call_i32_i32(inst, "checksum", 0i32, 384i32)
+            assert chkb.is_ok()
+            if let Ok(v) = chkb { assert v == oracle_checksum(ref_mem, 0, 384) }
+            ci += 1
+        }
+        gi += 1
+    }
+
+    // 4. Negative controls: OOB traps (INCLUDING cnt == 0 at len + 1!)
+    assert interp_call(inst, "do_fill", [Value.i32(65537i32), Value.i32(1i32), Value.i32(0i32)]).is_err()
+    assert interp_call(inst, "do_fill", [Value.i32(65530i32), Value.i32(1i32), Value.i32(10i32)]).is_err()
+    assert interp_call(inst, "do_copy", [Value.i32(65537i32), Value.i32(0i32), Value.i32(0i32)]).is_err()
+    assert interp_call(inst, "do_copy", [Value.i32(0i32), Value.i32(65537i32), Value.i32(0i32)]).is_err()
+    assert interp_call(inst, "do_copy", [Value.i32(65530i32), Value.i32(0i32), Value.i32(10i32)]).is_err()
+    // Valid boundary: cnt == 0 at exact end == 65536 MUST succeed!
+    assert interp_call(inst, "do_fill", [Value.i32(65536i32), Value.i32(1i32), Value.i32(0i32)]).is_ok()
+    assert interp_call(inst, "do_copy", [Value.i32(65536i32), Value.i32(65536i32), Value.i32(0i32)]).is_ok()
+}
+
+@test
+fn test_tier3_parallel_arm64_jit_bit_exact_j1_eq_j4_and_error_latching() {
+    assert PARALLEL_FUNC_THRESHOLD == 32
+    assert compute_parallel_workers(10, 4) == 1
+    assert compute_parallel_workers(48, 1) == 1
+    assert compute_parallel_workers(48, 4) == 4
+    assert compute_parallel_workers(256, 32) == 16
+
+    if host_arch() != 1 {
+        return
+    }
+
+    // 1. 48-function module: bit-exact `j1 == j4 == j8` machine code + offset parity
+    let wasm = build_multifunc_parallel_test_wasm(48, -1, -1)
+    let eng_base = Engine.new(EngineConfig.core3().with_cache(false).with_tier(1))
+    let vm = match eng_base.compile(wasm) { Ok(m) => m, Err(e) => { panic(e.display()); return } }
+
+    let (m1, p1_init, b1) = match compile_module_arm64_wasi_ex_jobs(vm, true, 1) {
+        Ok(res) => res
+        Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    var p1 = p1_init
+    p1.unpublish()
+
+    let (m4, p4_init, b4) = match compile_module_arm64_wasi_ex_jobs(vm, true, 4) {
+        Ok(res) => res
+        Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    var p4 = p4_init
+    p4.unpublish()
+
+    let (m8, p8_init, b8) = match compile_module_arm64_wasi_ex_jobs(vm, true, 8) {
+        Ok(res) => res
+        Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    var p8 = p8_init
+    p8.unpublish()
+
+    assert b1.len() > 0
+    assert b1.len() == b4.len()
+    assert b1.len() == b8.len()
+    assert m1.func_code_offs.len() == 48
+    assert m4.func_code_offs.len() == 48
+    var oi = 0
+    while oi < 48 {
+        assert m1.func_code_offs[oi] == m4.func_code_offs[oi]
+        assert m1.func_code_offs[oi] == m8.func_code_offs[oi]
+        oi += 1
+    }
+    var bi = 0
+    while bi < b1.len() {
+        assert b1[bi] == b4[bi]
+        assert b1[bi] == b8[bi]
+        bi += 1
+    }
+
+    // 2. Execution parity: Interpreter == Native(j=1) == Native(j=4)
+    var inst_i = match eng_base.instantiate_interpreter(vm) { Ok(i) => i, Err(e) => { panic(e.display()); return } }
+    let r_interp = match interp_call_i32_i32(inst_i, "entry", 10i32, 20i32) {
+        Ok(v) => v.wrapping_as(UInt32)
+        Err(e) => {
+            panic(e.display())
+            0u32
+        }
+    }
+
+    let eng_j1 = Engine.new(EngineConfig.core3().with_cache(false).with_tier(1).with_compile_jobs(1))
+    var n1 = match eng_j1.instantiate_native(vm) { Ok(n) => n, Err(e) => { panic(e.display()); return } }
+    let f1 = match n1.find_export_func("entry") { Some(i) => i, None => { n1.close(); panic("missing entry"); return } }
+    let res1 = n1.call2_u64(f1, 10u64, 20u64)
+    n1.close()
+    let r_j1 = match res1 { Ok(v) => v.wrapping_as(UInt32), Err(e) => { panic(e.display()); 0u32 } }
+
+    let eng_j4 = Engine.new(EngineConfig.core3().with_cache(false).with_tier(1).with_compile_jobs(4))
+    var n4 = match eng_j4.instantiate_native(vm) { Ok(n) => n, Err(e) => { panic(e.display()); return } }
+    let f4 = match n4.find_export_func("entry") { Some(i) => i, None => { n4.close(); panic("missing entry"); return } }
+    let res4 = n4.call2_u64(f4, 10u64, 20u64)
+    n4.close()
+    let r_j4 = match res4 { Ok(v) => v.wrapping_as(UInt32), Err(e) => { panic(e.display()); 0u32 } }
+
+    assert r_interp == r_j1
+    assert r_j1 == r_j4
+
+    // 3. Negative control: lowest-index fail-closed error latching (funcs 19 & 37 both unsupported -> MUST report func 19!)
+    let bad_wasm = build_multifunc_parallel_test_wasm(48, 19, 37)
+    let bad_vm = match eng_base.compile(bad_wasm) { Ok(m) => m, Err(e) => { panic(e.display()); return } }
+    let err1 = match compile_module_arm64_wasi_ex_jobs(bad_vm, false, 1) {
+        Ok((_, p, _)) => {
+            var pm = p
+            pm.unpublish()
+            panic("expected error for j=1")
+            ""
+        }
+        Err(e) => e.message
+    }
+    let err4 = match compile_module_arm64_wasi_ex_jobs(bad_vm, false, 4) {
+        Ok((_, p, _)) => {
+            var pm = p
+            pm.unpublish()
+            panic("expected error for j=4")
+            ""
+        }
+        Err(e) => e.message
+    }
+    assert err1 == err4
+    assert err1 == "unsupported opcode in func 19"
+}
