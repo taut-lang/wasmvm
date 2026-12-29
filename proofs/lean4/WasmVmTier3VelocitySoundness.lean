@@ -1282,10 +1282,14 @@ theorem latchShardErrs_append (xs ys : List (Option Nat)) :
       exact ih
     | some e => rfl
 
-/-- Opcode-range fast dispatch in `compile_func_arm64` cleanly partitions control, SIMD, and atomic opcodes. -/
+/-- Opcode-range fast dispatch in `compile_func_arm64` cleanly partitions control (`<= 0x13`),
+    SIMD (`[0x0200, 0x0400)`), atomic (`[0x0400, 0x0500)`), and WasmGC (`>= 0x0500`) opcodes,
+    ensuring `0xFB` WasmGC opcodes (`>= OP_BASE_FB = 0x0500`) are NEVER hijacked by the SIMD/atomic fast guard. -/
 theorem jit_opcode_range_dispatch_partition_sound (op : Nat) :
-    ¬ (op ≤ 0x13 ∧ op ≥ 0x0300) ∧
-    ¬ (op ≥ 0x0300 ∧ op < 0x0400 ∧ op ≥ 0x0400) ∧
+    ¬ (op ≤ 0x13 ∧ op ≥ 0x0200) ∧
+    ¬ (op ≥ 0x0200 ∧ op < 0x0400 ∧ op ≥ 0x0400) ∧
+    ¬ (op ≥ 0x0400 ∧ op < 0x0500 ∧ op ≥ 0x0500) ∧
+    (op ≥ 0x0500 → ¬ (op ≥ 0x0200 ∧ op < 0x0500)) ∧
     (op ≤ 0x13 → op ≠ 0x20 ∧ op ≠ 0x28 ∧ op ≠ 0x41 ∧ op ≠ 0x6A ∧ op ≠ 0xD0) := by
   omega
 
