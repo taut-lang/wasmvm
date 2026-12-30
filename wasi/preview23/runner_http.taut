@@ -29,7 +29,7 @@ pub record ServedHttpResponse {
     pub cancelled Bool
 }
 
-fn prepare_p3_http_handler(comp_bytes Bytes) Result[(ValidatedModule, FuncIdx, FuncIdx, FuncIdx, List[Text], List[Text]), WasmError]
+fn prepare_p3_http_handler(comp_bytes Bytes) Result[(ValidatedModule, FuncIdx, FuncIdx, FuncIdx, List[Text], List[Text], Bool), WasmError]
     ensures match result { Ok(_) => comp_bytes.len() > 0, Err(_) => true }
 {
     if comp_bytes.len() == 0 || !is_component_binary(comp_bytes) {
@@ -42,6 +42,7 @@ fn prepare_p3_http_handler(comp_bytes Bytes) Result[(ValidatedModule, FuncIdx, F
     }
     let feats = FeatureSet.core3()
     var chosen_idx = -1
+    var is_p2_handler = false
     var mi = 0
     while mi < core_mods.len() {
         match decode_module(core_mods[mi], feats, DecodeLimits.standard()) {
@@ -51,10 +52,17 @@ fn prepare_p3_http_handler(comp_bytes Bytes) Result[(ValidatedModule, FuncIdx, F
                     var ei = 0
                     while ei < cand_exports.len() {
                         let ex = cand_exports[ei]
-                        if ex.kind.match(.Func)
-                            && str_contains(ex.name, "wasi:http/handler@0.3") {
-                            chosen_idx = mi
-                            break
+                        if ex.kind.match(.Func) {
+                            if str_contains(ex.name, "wasi:http/handler@0.3") {
+                                chosen_idx = mi
+                                is_p2_handler = false
+                                break
+                            }
+                            if str_contains(ex.name, "wasi:http/incoming-handler@0.2") {
+                                chosen_idx = mi
+                                is_p2_handler = true
+                                break
+                            }
                         }
                         ei += 1
                     }
@@ -67,7 +75,7 @@ fn prepare_p3_http_handler(comp_bytes Bytes) Result[(ValidatedModule, FuncIdx, F
         mi += 1
     }
     if chosen_idx < 0 || chosen_idx >= core_mods.len() {
-        return Err(WasmError.link("component does not export `wasi:http/handler@0.3.*`"))
+        return Err(WasmError.link("component does not export `wasi:http/handler@0.3.*` or `wasi:http/incoming-handler@0.2.*`"))
     }
     let unval = decode_module(core_mods[chosen_idx], feats, DecodeLimits.standard())?
     let vm = validate_module(unval, feats)?
@@ -80,15 +88,20 @@ fn prepare_p3_http_handler(comp_bytes Bytes) Result[(ValidatedModule, FuncIdx, F
         let ex = raw.exports[ei]
         if ex.kind.match(.Func) {
             if ex.name == "cabi_realloc" { realloc_idx = FuncIdx.from(ex.index) }
-            else if str_contains(ex.name, "[callback][async-lift]wasi:http/handler@0.3") {
+            else if !is_p2_handler && str_contains(ex.name, "[callback][async-lift]wasi:http/handler@0.3") {
                 cb_idx = FuncIdx.from(ex.index)
             }
-            else if str_contains(ex.name, "[async-lift]wasi:http/handler@0.3") { handle_idx = FuncIdx.from(ex.index) }
+            else if !is_p2_handler && str_contains(ex.name, "[async-lift]wasi:http/handler@0.3") {
+                handle_idx = FuncIdx.from(ex.index)
+            }
+            else if is_p2_handler && str_contains(ex.name, "wasi:http/incoming-handler@0.2") {
+                handle_idx = FuncIdx.from(ex.index)
+            }
         }
         ei += 1
     }
     if !handle_idx.is_valid() {
-        return Err(WasmError.link("component missing `[async-lift]wasi:http/handler@0.3.*#handle` export"))
+        return Err(WasmError.link("component missing HTTP handler `#handle` export"))
     }
     var imp_mods List[Text] = []
     var imp_names List[Text] = []
@@ -101,10 +114,72 @@ fn prepare_p3_http_handler(comp_bytes Bytes) Result[(ValidatedModule, FuncIdx, F
         }
         ii += 1
     }
-    Ok((vm, realloc_idx, handle_idx, cb_idx, imp_mods, imp_names))
+    Ok((vm, realloc_idx, handle_idx, cb_idx, imp_mods, imp_names, is_p2_handler))
 }
 
 impl ComponentRuntime {
+    fn setup_p2_incoming_http_request(inout self,
+        method Text,
+        path_query Text,
+        req_headers List[(Text, Text)],
+        req_body Bytes,
+    ) Result[(Int, Int), WasmError]
+        ensures match result { Ok(_) => method.len() > 0, Err(_) => true }
+    {
+        if method.len() == 0 {
+            return Err(WasmError.component_err("empty P2 HTTP request method"))
+        }
+        var fnames List[Text] = []
+        var fvals List[Bytes] = []
+        for hi in 0..req_headers.len() {
+            let (hn, hv) = req_headers[hi]
+            fnames.push(hn)
+            fvals.push(Bytes.from_text(hv))
+        }
+        let fidx = self.http_fields.len()
+        self.http_fields.push(CmHttpFields { names = fnames, vals = fvals, immutable = true })
+        let fh = self.alloc_handle(HandleKind.HttpFields, fidx)?
+        let bidx = self.http_bodies.len()
+        self.http_bodies.push(CmHttpBody {
+                buf = req_body,
+                read_pos = 0,
+                has_content_len = true,
+                expected_len = req_body.len().as(Int64),
+                written = req_body.len().as(Int64),
+                stream_taken = false,
+                finished = true,
+        })
+        let bh = self.alloc_handle(HandleKind.HttpBody, bidx)?
+        let ridx = self.http_reqs.len()
+        self.http_reqs.push(CmHttpReq {
+                fields_h = fh,
+                method = method,
+                has_scheme = true,
+                scheme = "http",
+                has_authority = true,
+                authority = "127.0.0.1",
+                has_path = true,
+                path_query = path_query,
+                body_taken = false,
+                body_h = bh,
+                p3_body_stream_h = -1,
+                p3_trailers_fut_h = -1,
+        })
+        let rh = self.alloc_handle(HandleKind.HttpReq, ridx)?
+        let oidx = self.http_resp_outparams.len()
+        self.http_resp_outparams.push(CmHttpRespOutparam {
+                delivered = false,
+                is_err = false,
+                resp_h = -1,
+                err_tag = 0u8,
+        })
+        let oh = self.alloc_handle(HandleKind.HttpRespOutparam, oidx)?
+        if rh < 0 || oh < 0 {
+            return Err(WasmError.component_err("invalid P2 HTTP incoming request handle"))
+        }
+        Ok((rh, oh))
+    }
+
     fn setup_p3_incoming_http_request(inout self,
         inout inst Instance,
         method Text,
@@ -117,12 +192,10 @@ impl ComponentRuntime {
         if inst.instance_id < 0 { return Err(WasmError.resource_limit("invalid instance id")) }
         var fnames List[Text] = []
         var fvals List[Bytes] = []
-        var hi = 0
-        while hi < req_headers.len() {
+        for hi in 0..req_headers.len() {
             let (hn, hv) = req_headers[hi]
             fnames.push(hn)
             fvals.push(Bytes.from_text(hv))
-            hi += 1
         }
         let fidx = self.http_fields.len()
         self.http_fields.push(CmHttpFields { names = fnames, vals = fvals, immutable = true })
@@ -185,7 +258,16 @@ impl ComponentRuntime {
                                     resp_body = self.streams[st_idx].unread()
                                 }
                             }
-                            None => {}
+                            None => {
+                                match self.handle_idx_of(resp.body_h, HandleKind.HttpBody) {
+                                    Some(bidx) => {
+                                        if bidx >= 0 && bidx < self.http_bodies.len() {
+                                            resp_body = self.http_bodies[bidx].buf
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
                         }
                     }
                 }
@@ -208,6 +290,7 @@ fn handle_p3_http_prepared_interp(
     realloc_idx FuncIdx,
     handle_idx FuncIdx,
     cb_idx FuncIdx,
+    is_p2_handler Bool,
     cfg ComponentRunConfig,
     method Text,
     path_query Text,
@@ -229,6 +312,7 @@ fn handle_p3_http_prepared_interp(
         inst,
         handle_idx,
         cb_idx,
+        is_p2_handler,
         method,
         path_query,
         req_headers,
@@ -246,6 +330,7 @@ fn run_p3_http_interp_body(
     inout inst Instance,
     handle_idx FuncIdx,
     cb_idx FuncIdx,
+    is_p2_handler Bool,
     method Text,
     path_query Text,
     req_headers List[(Text, Text)],
@@ -261,6 +346,14 @@ fn run_p3_http_interp_body(
     if raw.has_start && !inst.start_executed {
         inst.start_executed = true
         discard rt.call_component_export(inst, raw.start_func, [])?
+    }
+    if is_p2_handler {
+        let (req_h, outparam_h) = rt.setup_p2_incoming_http_request(method, path_query, req_headers, req_body)?
+        discard rt.call_component_export(inst, handle_idx, [
+                Value.i32(req_h.wrapping_as(Int32)),
+                Value.i32(outparam_h.wrapping_as(Int32)),
+        ])?
+        return Ok(rt.build_served_http_response(false))
     }
     let req_h = rt.setup_p3_incoming_http_request(inst, method, path_query, req_headers, req_body)?
     let has_to = timeout_ms > 0
@@ -348,6 +441,7 @@ fn run_p3_http_native_body(
     inout inst Instance,
     handle_idx FuncIdx,
     cb_idx FuncIdx,
+    is_p2_handler Bool,
     method Text,
     path_query Text,
     req_headers List[(Text, Text)],
@@ -378,6 +472,22 @@ fn run_p3_http_native_body(
             raw.start_func,
             []
         )?
+    }
+    if is_p2_handler {
+        let (req_h, outparam_h) = rt.setup_p2_incoming_http_request(method, path_query, req_headers, req_body)?
+        discard call_component_export_native(
+            ctx,
+            code_base,
+            meta,
+            vm,
+            imp_mods,
+            imp_names,
+            rt,
+            inst,
+            handle_idx,
+            [Value.i32(req_h.wrapping_as(Int32)), Value.i32(outparam_h.wrapping_as(Int32))]
+        )?
+        return Ok(rt.build_served_http_response(false))
     }
     let req_h = rt.setup_p3_incoming_http_request(inst, method, path_query, req_headers, req_body)?
     let has_to = timeout_ms > 0
@@ -472,6 +582,7 @@ fn handle_p3_http_prepared_native(
     realloc_idx FuncIdx,
     handle_idx FuncIdx,
     cb_idx FuncIdx,
+    is_p2_handler Bool,
     imp_mods List[Text],
     imp_names List[Text],
     cfg ComponentRunConfig,
@@ -538,6 +649,7 @@ fn handle_p3_http_prepared_native(
         inst,
         handle_idx,
         cb_idx,
+        is_p2_handler,
         method,
         path_query,
         req_headers,
@@ -568,7 +680,7 @@ pub fn handle_wasi_p3_http_request_ex(
     if comp_bytes.len() == 0 {
         return Err(WasmError.decode(0, "empty HTTP handler component binary"))
     }
-    let (vm, realloc_idx, handle_idx, cb_idx, imp_mods, imp_names) = prepare_p3_http_handler(comp_bytes)?
+    let (vm, realloc_idx, handle_idx, cb_idx, imp_mods, imp_names, is_p2_handler) = prepare_p3_http_handler(comp_bytes)?
     let eligible = match check_native_module_eligibility(vm) {
         Ok(_) => true
         // @allow(silent_err_swallow: native eligibility probe falls back to interpreter or fails closed when backend_mode==2)
@@ -588,6 +700,7 @@ pub fn handle_wasi_p3_http_request_ex(
                     realloc_idx,
                     handle_idx,
                     cb_idx,
+                    is_p2_handler,
                     imp_mods,
                     imp_names,
                     cfg,
@@ -619,12 +732,34 @@ pub fn handle_wasi_p3_http_request_ex(
         realloc_idx,
         handle_idx,
         cb_idx,
+        is_p2_handler,
         cfg,
         method,
         path_query,
         req_headers,
         req_body,
         timeout_ms
+    )?
+    Ok(r)
+}
+
+pub fn handle_wasi_p2_http_request_ex(
+    comp_bytes Bytes,
+    cfg ComponentRunConfig,
+    method Text,
+    path_query Text,
+    req_headers List[(Text, Text)],
+    req_body Bytes,
+    timeout_ms Int,
+    backend_mode Int,
+) Result[ServedHttpResponse, WasmError]
+    ensures match result { Ok(_) => comp_bytes.len() > 0, Err(_) => true }
+{
+    if comp_bytes.len() == 0 {
+        return Err(WasmError.decode(0, "empty HTTP handler component binary"))
+    }
+    let r = handle_wasi_p3_http_request_ex(
+        comp_bytes, cfg, method, path_query, req_headers, req_body, timeout_ms, backend_mode
     )?
     Ok(r)
 }
@@ -647,7 +782,7 @@ pub fn handle_wasi_p3_http_request(
     Ok(r)
 }
 
-// Serve a WASI Preview 3 HTTP handler component over a real TCP HTTP/1.1 listener!
+// Serve a WASI Preview 2 (`incoming-handler@0.2`) or Preview 3 (`handler@0.3`) HTTP component over TCP HTTP/1.1!
 // Compiles once to ARM64 Native JIT (when available) and reuses `PublishedCode` across all requests with strict per-request isolation.
 pub fn serve_wasi_p3_http_tcp_ex(
     comp_bytes Bytes,
@@ -660,7 +795,7 @@ pub fn serve_wasi_p3_http_tcp_ex(
     ensures match result { Ok(rc) => rc == 0 || rc == 1, Err(_) => true }
 {
     host_ignore_sigpipe()
-    let (vm, realloc_idx, handle_idx, cb_idx, imp_mods, imp_names) = prepare_p3_http_handler(comp_bytes)?
+    let (vm, realloc_idx, handle_idx, cb_idx, imp_mods, imp_names, is_p2_handler) = prepare_p3_http_handler(comp_bytes)?
     let lfd = net.raw_tcp_listen(bind_addr)
     if lfd < 0 {
         return Err(WasmError.resource_limit(f"failed to bind HTTP listener on `{bind_addr}`"))
@@ -709,6 +844,7 @@ pub fn serve_wasi_p3_http_tcp_ex(
                                 realloc_idx,
                                 handle_idx,
                                 cb_idx,
+                                is_p2_handler,
                                 imp_mods,
                                 imp_names,
                                 cfg,
@@ -768,6 +904,7 @@ pub fn serve_wasi_p3_http_tcp_ex(
                     realloc_idx,
                     handle_idx,
                     cb_idx,
+                    is_p2_handler,
                     cfg,
                     req.method,
                     req.path_query,

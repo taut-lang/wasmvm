@@ -1,0 +1,381 @@
+// Content-Addressed Persistent Standalone Native Tier-2 Code Cache (`.twc`, Pure Taut).
+// Mechanically verified in `proofs/lean4/WasmTier2SimdWasiSoundness.lean` (Section 3):
+//   - Sealed by 256-bit content fingerprint of raw `.wasm` bytes + `host_arch` + `tier_mode` + `features_bits`
+//   - Fail-closed header & offset validation: rejects wrong magic/version/arch/tier/digest/func-count,
+//     empty code, truncated payloads, and ANY function entry/internal offset `>= code_len`!
+//   - Opt-out via `--no-cache` or `TAUT_WASMVM_NO_CACHE=1`.
+
+import std.collections
+import std.crypto
+import std.os.env
+import std.os.fs
+import wasmvm.compiler.codegen.{CompiledNativeModule}
+import wasmvm.platform.native.{host_arch}
+
+pub const TWC_NAT_MAGIC UInt64 = 0x313154414E435754u64 // "TWCNAT11" LE
+pub const TWC_NAT_VERSION UInt32 = 11u32
+
+pub record CachedNativeArtifact {
+    pub uses_pinned Bool
+    pub func_count Int
+    pub code_len Int
+    pub meta CompiledNativeModule
+    pub code_bytes Bytes
+    where self.func_count >= 0 && self.code_len > 0
+}
+
+pure fn nat_mix64(v UInt64) UInt64 {
+    let x1 Int = (v ^ (v >> 30u64)).wrapping_as(Int).wrapping_mul(0xBF58476D1CE4E5B9u64.wrapping_as(Int))
+    let u1 = x1.wrapping_as(UInt64)
+    let x2 Int = (u1 ^ (u1 >> 27u64)).wrapping_as(Int).wrapping_mul(0x94D049BB133111EBu64.wrapping_as(Int))
+    let u2 = x2.wrapping_as(UInt64)
+    u2 ^ (u2 >> 31u64)
+}
+
+/// Fast 4-lane 256-bit content fingerprint (`32` bytes).
+pub pure fn native_fast_hash256(msg Bytes) Bytes
+    ensures result.len() >= 0
+{
+    let n = msg.len()
+    let p1 Int = 0x9E3779B185EBCA87u64.wrapping_as(Int)
+    let p2 Int = 0xC2B2AE3D27D4EB4Fu64.wrapping_as(Int)
+    let p3 Int = 0x165667B19E3779F9u64.wrapping_as(Int)
+    let p4 Int = 0x85EBCA77C2B2AE63u64.wrapping_as(Int)
+    var h0 Int = n.wrapping_mul(p1).wrapping_add(0x6A09E667F3BCC908u64.wrapping_as(Int))
+    var h1 Int = n.wrapping_mul(p2).wrapping_add(0xBB67AE8584CAA73Bu64.wrapping_as(Int))
+    var h2 Int = n.wrapping_mul(p3).wrapping_add(0x3C6EF372FE94F82Bu64.wrapping_as(Int))
+    var h3 Int = n.wrapping_mul(p4).wrapping_add(0xA54FF53A5F1D36F1u64.wrapping_as(Int))
+
+    var i = 0
+    while i <= n - 32
+        invariant i >= 0 && i <= n
+    {
+        if i > msg.len() - 32 { break }
+        let w0 Int = msg.read_u64_le(i).wrapping_as(Int)
+        let w1 Int = msg.read_u64_le(i + 8).wrapping_as(Int)
+        let w2 Int = msg.read_u64_le(i + 16).wrapping_as(Int)
+        let w3 Int = msg.read_u64_le(i + 24).wrapping_as(Int)
+        let a0 = (h0 ^ w0.wrapping_mul(p2)).wrapping_mul(p1).wrapping_as(UInt64)
+        h0 = ((a0 << 31u64) | (a0 >> 33u64)).wrapping_as(Int)
+        let a1 = (h1 ^ w1.wrapping_mul(p3)).wrapping_mul(p2).wrapping_as(UInt64)
+        h1 = ((a1 << 29u64) | (a1 >> 35u64)).wrapping_as(Int)
+        let a2 = (h2 ^ w2.wrapping_mul(p4)).wrapping_mul(p3).wrapping_as(UInt64)
+        h2 = ((a2 << 27u64) | (a2 >> 37u64)).wrapping_as(Int)
+        let a3 = (h3 ^ w3.wrapping_mul(p1)).wrapping_mul(p4).wrapping_as(UInt64)
+        h3 = ((a3 << 33u64) | (a3 >> 31u64)).wrapping_as(Int)
+        i += 32
+    }
+    while i <= n - 8
+        invariant i >= 0 && i <= n
+    {
+        if i > msg.len() - 8 { break }
+        let w Int = msg.read_u64_le(i).wrapping_as(Int)
+        let a0 = (h0 ^ w.wrapping_mul(p2)).wrapping_mul(p1).wrapping_as(UInt64)
+        h0 = ((a0 << 31u64) | (a0 >> 33u64)).wrapping_as(Int)
+        h2 = h2 ^ h0
+        i += 8
+    }
+    while i < n
+        invariant i >= 0 && i <= n
+    {
+        if i < 0 || i >= msg.len() { break }
+        let b Int = (msg[i].wrapping_as(Int)) & 0xFF
+        let a1 = (h1 ^ b.wrapping_mul(p3)).wrapping_mul(p4).wrapping_as(UInt64)
+        h1 = ((a1 << 11u64) | (a1 >> 53u64)).wrapping_as(Int)
+        i += 1
+    }
+
+    let m0 = nat_mix64((h0 ^ h1.wrapping_mul(p3) ^ n).wrapping_as(UInt64))
+    let m1 = nat_mix64((h1 ^ h2.wrapping_mul(p4) ^ m0.wrapping_as(Int)).wrapping_as(UInt64))
+    let m2 = nat_mix64((h2 ^ h3.wrapping_mul(p1) ^ m1.wrapping_as(Int)).wrapping_as(UInt64))
+    let m3 = nat_mix64((h3 ^ m0.wrapping_as(Int).wrapping_mul(p2) ^ m2.wrapping_as(Int)).wrapping_as(UInt64))
+
+    var out = Bytes.zeroed(32)
+    out.write_u32_le(0, (m0 & 0xFFFFFFFFu64).wrapping_as(UInt32))
+    out.write_u32_le(4, ((m0 >> 32u64) & 0xFFFFFFFFu64).wrapping_as(UInt32))
+    out.write_u32_le(8, (m1 & 0xFFFFFFFFu64).wrapping_as(UInt32))
+    out.write_u32_le(12, ((m1 >> 32u64) & 0xFFFFFFFFu64).wrapping_as(UInt32))
+    out.write_u32_le(16, (m2 & 0xFFFFFFFFu64).wrapping_as(UInt32))
+    out.write_u32_le(20, ((m2 >> 32u64) & 0xFFFFFFFFu64).wrapping_as(UInt32))
+    out.write_u32_le(24, (m3 & 0xFFFFFFFFu64).wrapping_as(UInt32))
+    out.write_u32_le(28, ((m3 >> 32u64) & 0xFFFFFFFFu64).wrapping_as(UInt32))
+    out
+}
+
+pure fn nat_push_u64_le(inout out Bytes, v UInt64) {
+    out.push_u32_le((v & 0xFFFFFFFFu64).wrapping_as(Int))
+    out.push_u32_le(((v >> 32u64) & 0xFFFFFFFFu64).wrapping_as(Int))
+}
+
+pure fn nat_read_u32_checked(buf Bytes, inout pos Int) Option[UInt32] {
+    let n = buf.len()
+    if pos < 0 || pos > n - 4 { return None }
+    let v = buf.read_u32_le(pos)
+    pos += 4
+    Some(v)
+}
+
+pure fn nat_read_u64_checked(buf Bytes, inout pos Int) Option[UInt64] {
+    let n = buf.len()
+    if pos < 0 || pos > n - 8 { return None }
+    let v = buf.read_u64_le(pos)
+    pos += 8
+    Some(v)
+}
+
+fn resolve_nat_twc_dir(inout out_dir Text) Int
+    ensures result >= 0 && result <= 1
+{
+    match env.Env.get("TAUT_WASMVM_NO_CACHE") {
+        Some(nc) => {
+            if nc.match("1" | "true" | "TRUE") {
+                return 0
+            }
+        }
+        None => {}
+    }
+    match env.Env.get("TAUT_WASMVM_CACHE_DIR") {
+        Some(custom) => {
+            if !custom.is_empty() {
+                out_dir = custom
+                return 1
+            }
+        }
+        None => {}
+    }
+    match env.Env.get("HOME") {
+        Some(home) => {
+            if !home.is_empty() {
+                out_dir = home ++ "/.cache/taut-wasmvm"
+                return 1
+            }
+        }
+        None => {}
+    }
+    0
+}
+
+pure fn nat_twc_path(dir Text, digest Bytes, arch Int, features_bits Int, tier_mode Int) Text {
+    let hex = crypto.crypto_bytes_to_hex(digest)
+    f"{dir}/{hex}_nat_v{TWC_NAT_VERSION}_a{arch}_{features_bits}_t{tier_mode}.twc"
+}
+
+impl CachedNativeArtifact {
+    /// Serializes a standalone native JIT artifact with a 76-byte integrity-sealed header.
+    pub pure fn encode(
+        wasm_len Int,
+        arch Int,
+        tier_mode Int,
+        features_bits Int,
+        uses_pinned Bool,
+        digest Bytes,
+        meta CompiledNativeModule,
+        code_bytes Bytes,
+    ) Bytes
+        ensures result.len() >= 0
+    {
+        let nf = meta.func_entry_offsets.len()
+        var out = Bytes.with_capacity(80 + nf * 12 + code_bytes.len())
+        nat_push_u64_le(out, TWC_NAT_MAGIC)
+        out.push_u32_le((TWC_NAT_VERSION.wrapping_as(Int)) & 0xFFFFFFFF)
+        out.push_u32_le(arch)
+        out.push_u32_le(tier_mode)
+        out.push_u32_le(if uses_pinned { 1 } else { 0 })
+        nat_push_u64_le(out, wasm_len.wrapping_as(UInt64))
+        nat_push_u64_le(out, features_bits.wrapping_as(UInt64))
+        if digest.len() == 32 {
+            out.append_range(digest, 0, 32)
+        } else {
+            let z = Bytes.zeroed(32)
+            out.append_range(z, 0, 32)
+        }
+        out.push_u32_le(nf)
+        out.push_u32_le(code_bytes.len())
+
+        var i = 0
+        while i < nf
+            invariant i >= 0 && i <= nf
+        {
+            let e_off = if i < meta.func_entry_offsets.len() { meta.func_entry_offsets[i] } else { 0 }
+            let i_off = if i < meta.func_internal_offsets.len() { meta.func_internal_offsets[i] } else { e_off }
+            let sup = if i < meta.supported.len() && meta.supported[i] { 1 } else { 0 }
+            out.push_u32_le(e_off)
+            out.push_u32_le(i_off)
+            out.push_u32_le(sup)
+            i += 1
+        }
+        out.append_range(code_bytes, 0, code_bytes.len())
+        out
+    }
+
+    /// Fail-closed decoder verifying magic, version, arch, tier, wasm length, features, 32-byte digest,
+    /// non-empty code, exact payload length, and `0 <= entry_off/internal_off < code_len` for EVERY func!
+    pub pure fn decode(
+        raw Bytes,
+        expected_wasm_len Int,
+        expected_arch Int,
+        expected_tier Int,
+        expected_features Int,
+        expected_digest Bytes,
+        expected_funcs Int,
+    ) Option[CachedNativeArtifact]
+        ensures match result {
+        Some(art) => art.code_len > 0 && art.func_count == expected_funcs
+        None => true
+    }
+    {
+        if expected_digest.len() != 32 || expected_funcs < 0 || expected_funcs > 65536 {
+            return None
+        }
+        let n = raw.len()
+        if n < 80 { return None }
+        var pos = 0
+        let magic = nat_read_u64_checked(raw, pos)?
+        if magic != TWC_NAT_MAGIC { return None }
+        let ver = nat_read_u32_checked(raw, pos)?
+        if ver != TWC_NAT_VERSION { return None }
+        let arch Int = ((nat_read_u32_checked(raw, pos)?).wrapping_as(Int)) & 0xFFFFFFFF
+        if arch != expected_arch { return None }
+        let tier Int = ((nat_read_u32_checked(raw, pos)?).wrapping_as(Int)) & 0xFFFFFFFF
+        if tier != expected_tier { return None }
+        let pinned_u Int = ((nat_read_u32_checked(raw, pos)?).wrapping_as(Int)) & 0xFFFFFFFF
+        if pinned_u != 0 && pinned_u != 1 { return None }
+        let wlen = nat_read_u64_checked(raw, pos)?
+        if wlen != (expected_wasm_len.wrapping_as(UInt64)) { return None }
+        let fbits = nat_read_u64_checked(raw, pos)?
+        if fbits != (expected_features.wrapping_as(UInt64)) { return None }
+
+        if pos < 0 || pos > n - 32 { return None }
+        var di = 0
+        while di < 32
+            invariant di >= 0 && di <= 32
+        {
+            let ri = pos + di
+            if ri < 0 || ri >= raw.len() || di >= expected_digest.len() { return None }
+            if raw[ri] != expected_digest[di] { return None }
+            di += 1
+        }
+        pos += 32
+
+        let nf Int = ((nat_read_u32_checked(raw, pos)?).wrapping_as(Int)) & 0xFFFFFFFF
+        let code_len Int = ((nat_read_u32_checked(raw, pos)?).wrapping_as(Int)) & 0xFFFFFFFF
+        if nf != expected_funcs || code_len <= 0 || code_len > 268435456 {
+            return None
+        }
+        let table_bytes = nf * 12
+        if pos > n || table_bytes > n - pos || code_len > n - pos - table_bytes {
+            return None
+        }
+        if pos + table_bytes + code_len != n {
+            return None
+        }
+
+        var entry_offs List[Int] = []
+        var internal_offs List[Int] = []
+        var supported List[Bool] = []
+        var i = 0
+        while i < nf
+            invariant i >= 0 && i <= nf && entry_offs.len() == i
+        {
+            let eo Int = ((nat_read_u32_checked(raw, pos)?).wrapping_as(Int)) & 0xFFFFFFFF
+            let io_off Int = ((nat_read_u32_checked(raw, pos)?).wrapping_as(Int)) & 0xFFFFFFFF
+            let sup_u Int = ((nat_read_u32_checked(raw, pos)?).wrapping_as(Int)) & 0xFFFFFFFF
+            if eo < 0 || eo >= code_len || io_off < 0 || io_off >= code_len {
+                return None
+            }
+            if sup_u != 0 && sup_u != 1 { return None }
+            entry_offs.push(eo)
+            internal_offs.push(io_off)
+            supported.push(sup_u == 1)
+            i += 1
+        }
+
+        if pos < 0 || pos > n || code_len > n - pos { return None }
+        var code = Bytes.with_capacity(code_len)
+        code.append_range(raw, pos, code_len)
+        if code.len() != code_len || code.len() <= 0 || entry_offs.len() != expected_funcs {
+            return None
+        }
+        let meta = CompiledNativeModule {
+            func_entry_offsets = entry_offs,
+            func_internal_offsets = internal_offs,
+            supported = supported,
+            code_bytes = code_len,
+        }
+        Some(CachedNativeArtifact {
+                uses_pinned = pinned_u == 1,
+                func_count = expected_funcs,
+                code_len = code_len,
+                meta = meta,
+                code_bytes = code,
+        })
+    }
+
+    pub fn try_load(
+        wasm_bytes Bytes,
+        features_bits Int,
+        tier_mode Int,
+        expected_funcs Int,
+    ) Option[CachedNativeArtifact]
+        ensures match result {
+        Some(art) => art.code_len > 0 && art.func_count == expected_funcs
+        None => true
+    }
+    {
+        if wasm_bytes.len() < 8 || expected_funcs < 0 { return None }
+        let arch = host_arch()
+        if arch != 1 && arch != 2 { return None }
+        var dir = ""
+        if resolve_nat_twc_dir(dir) == 0 { return None }
+        let digest = native_fast_hash256(wasm_bytes)
+        let path = nat_twc_path(dir, digest, arch, features_bits, tier_mode)
+        let raw = match fs.read_bytes(path) {
+            Ok(b) => b
+            Err(_) => return None
+        }
+        match CachedNativeArtifact.decode(
+            raw, wasm_bytes.len(), arch, tier_mode, features_bits, digest, expected_funcs
+        ) {
+            Some(art) => {
+                if art.code_len > 0 && art.func_count == expected_funcs {
+                    Some(art)
+                } else {
+                    None
+                }
+            }
+            None => None
+        }
+    }
+
+    pub fn save(
+        wasm_bytes Bytes,
+        features_bits Int,
+        tier_mode Int,
+        uses_pinned Bool,
+        meta CompiledNativeModule,
+        code_bytes Bytes,
+    ) Bool
+        ensures !result || (wasm_bytes.len() >= 8 && code_bytes.len() > 0)
+    {
+        if wasm_bytes.len() < 8 || code_bytes.len() <= 0 { return false }
+        let arch = host_arch()
+        if arch != 1 && arch != 2 { return false }
+        var dir = ""
+        if resolve_nat_twc_dir(dir) == 0 { return false }
+        let digest = native_fast_hash256(wasm_bytes)
+        let path = nat_twc_path(dir, digest, arch, features_bits, tier_mode)
+        let payload = CachedNativeArtifact.encode(
+            wasm_bytes.len(), arch, tier_mode, features_bits, uses_pinned, digest, meta, code_bytes
+        )
+        discard fs.mkdir_all(dir)
+        let tmp_path = path ++ ".tmp"
+        match fs.write_bytes(tmp_path, payload) {
+            Ok(_) => {
+                discard fs.rename(tmp_path, path)
+                true
+            }
+            // @allow(silent_err_swallow: best-effort .twc cache write failure is non-fatal)
+            Err(_) => false
+        }
+    }
+}

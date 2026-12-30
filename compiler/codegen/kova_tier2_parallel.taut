@@ -1,0 +1,654 @@
+// Pure-Taut Deterministic Multi-Core Parallel Tier-2 KBC Lowering (`j=1 == j=N` Bit-Exact).
+// Mechanically verified in `proofs/lean4/WasmTier2SimdWasiSoundness.lean` (Section 3):
+//   - Phase 1: Parallel fork-join SSA & split-eligibility scan across `[0, n_defs)`
+//   - Phase 1.5: Associative prefix-sum assignment of `split_body_idx[di]` + `split_needs_trap`
+//   - Phase 2: Parallel fork-join `lower_wasm_func_to_kbc` across `[0, n_defs)` with pre-assigned IDs
+//   - Canonical ascending merge + lowest-index fail-closed error latching (`j1 == j4 == j8` bit-exact!)
+
+import std.collections
+import std.sync
+import taut_kit.kova_sdk as ksdk
+import wasmvm.wasm.{WasmError, ValKind}
+import wasmvm.core.module.{ValidatedModule}
+import wasmvm.platform.native.{
+    WritableCodeBuf, PublishedCode, kova_tier2_available, kova_host_target_id, kova_tier2_compile_kbc,
+}
+
+pub record K2SplitAssign {
+    pub ids List[Int]
+    pub total_fns Int
+    where self.total_fns >= 0
+}
+
+record K2ScanShard {
+    split_flags List[Bool]
+    split_m0 List[Bool]
+    split_ctx List[Bool]
+    ssa_scans List[FuncSsaScan]
+    needs_trap Bool
+}
+
+record K2LowerShard {
+    main_fbs List[ksdk.KbcBuilder]
+    split_fbs List[ksdk.KbcBuilder]
+    err_msg Text
+}
+
+/// Prefix-sum assignment of split-body KBC indices (`-1` when not split).
+/// Proved associative in `WasmTier2SimdWasiSoundness.lean#parallel_t2_split_body_idx_assoc`.
+pub pure fn k2_assign_split_body_indices(
+    split_flags List[Bool],
+    n_imps Int,
+    ptys_len Int,
+    rtys_len Int,
+    split_base_idx Int,
+) K2SplitAssign
+    ensures result.total_fns >= 0
+{
+    let base = if split_base_idx >= 0 { split_base_idx } else { 0 }
+    var out List[Int] = []
+    var next_idx = base
+    var di = 0
+    while di < split_flags.len()
+        invariant di >= 0 && di <= split_flags.len() && out.len() == di && next_idx >= 0
+    {
+        let fidx = n_imps.wrapping_add(di)
+        if split_flags[di] && fidx >= 0 && fidx < ptys_len && fidx < rtys_len {
+            out.push(next_idx)
+            if next_idx < 2147483647 {
+                next_idx += 1
+            }
+        } else {
+            out.push(-1)
+        }
+        di += 1
+    }
+    K2SplitAssign { ids = out, total_fns = next_idx }
+}
+
+pure fn k2_scan_shard_seq(
+    vm ValidatedModule,
+    start_di Int,
+    end_di Int,
+    n_imps Int,
+    s_ptys List[List[Int]],
+    glob_muts List[Bool],
+    may_write_global List[Bool],
+    leaf K2LeafInlineInfo,
+    emit_v2_facts Bool,
+) K2ScanShard {
+    let funcs = vm.funcs()
+    var split_flags List[Bool] = []
+    var split_m0 List[Bool] = []
+    var split_ctx List[Bool] = []
+    var ssa_scans List[FuncSsaScan] = []
+    var needs_trap = false
+    var di = start_di
+    while di < end_di
+        invariant di >= start_di
+    {
+        if di < 0 || di >= funcs.len() { break }
+        let fidx_s = n_imps + di
+        let vf_s = funcs[di]
+        let pt_s = if fidx_s >= 0 && fidx_s < s_ptys.len() { s_ptys[fidx_s] } else { [] }
+        let nloc_s = pt_s.len() + vf_s.body.local_types.len()
+        var ssa_s = scan_func_ssa_info_vf(vf_s, nloc_s, glob_muts, may_write_global)
+        ssa_s.emit_v2_facts = emit_v2_facts
+        let (do_split, need_m0, need_ctx, cal_may_trap) = k2_scan_split_elig(
+            vf_s.body.code, fidx_s, pt_s, ssa_s.gslots.len(),
+            ssa_s.has_loop, ssa_s.has_mem_grow, ssa_s.has_ctx_op,
+            ssa_s.has_mem_op, ssa_s.has_wasm_call, leaf
+        )
+        split_flags.push(do_split)
+        split_m0.push(need_m0)
+        split_ctx.push(need_ctx)
+        ssa_scans.push(ssa_s)
+        if do_split && (k2_code_may_emit_trap(vf_s.body.code) || cal_may_trap) {
+            needs_trap = true
+        }
+        di += 1
+    }
+    K2ScanShard {
+        split_flags = split_flags,
+        split_m0 = split_m0,
+        split_ctx = split_ctx,
+        ssa_scans = ssa_scans,
+        needs_trap = needs_trap,
+    }
+}
+
+fn k2_scan_range_parallel(
+    vm ValidatedModule,
+    start_di Int,
+    end_di Int,
+    workers Int,
+    n_imps Int,
+    s_ptys List[List[Int]],
+    glob_muts List[Bool],
+    may_write_global List[Bool],
+    leaf K2LeafInlineInfo,
+    emit_v2_facts Bool,
+) List[K2ScanShard]
+    ensures result.len() >= 0
+{
+    let span = end_di.wrapping_sub(start_di)
+    if workers <= 1 || span < 16 || span > 1000000 || workers > 64 {
+        let single = k2_scan_shard_seq(
+            vm, start_di, end_di, n_imps, s_ptys, glob_muts, may_write_global, leaf, emit_v2_facts
+        )
+        return [single]
+    }
+    let left_w = workers / 2
+    let right_w = workers - left_w
+    let mid = start_di + (span * left_w) / workers
+    let ch Channel[List[K2ScanShard]] = Channel.new()
+    let vm_r = vm
+    let pt_r = s_ptys
+    let gm_r = glob_muts
+    let mw_r = may_write_global
+    let lf_r = leaf
+    let th = sync.thread_start(|| {
+            let rs = k2_scan_range_parallel(
+                vm_r, mid, end_di, right_w, n_imps, pt_r, gm_r, mw_r, lf_r, emit_v2_facts
+            )
+            discard ch.send(rs)
+            0
+    })
+    var out = k2_scan_range_parallel(
+        vm, start_di, mid, left_w, n_imps, s_ptys, glob_muts, may_write_global, leaf, emit_v2_facts
+    )
+    match ch.recv() {
+        Some(rs) => {
+            var ri = 0
+            while ri < rs.len()
+                invariant ri >= 0 && ri <= rs.len()
+            {
+                out.push(rs[ri])
+                ri += 1
+            }
+        }
+        None => {}
+    }
+    discard th.join()
+    out
+}
+
+pure fn k2_lower_shard_seq(
+    vm ValidatedModule,
+    start_di Int,
+    end_di Int,
+    target_id Int,
+    n_imps Int,
+    canon_ids List[Int],
+    sigs K2ModSigs,
+    cg K2CallGraphSummary,
+    leaf K2LeafInlineInfo,
+    is_aarch64 Bool,
+    allow_v128 Bool,
+    trap_fn_idx Int,
+    split_flags List[Bool],
+    split_m0 List[Bool],
+    split_ctx List[Bool],
+    split_body_ids List[Int],
+    ssa_scans List[FuncSsaScan],
+) K2LowerShard {
+    let s_ptys = sigs.all_param_tys
+    let s_rtys = sigs.all_ret_tys
+    var main_fbs List[ksdk.KbcBuilder] = []
+    var split_fbs List[ksdk.KbcBuilder] = []
+    var err_msg Text = ""
+    var di = start_di
+    while di < end_di
+        invariant di >= start_di
+    {
+        if di < 0 || di >= ssa_scans.len() { break }
+        let fidx_d = n_imps + di
+        let fn_grow = cg_bool_at(cg.may_grow_mem, fidx_d, false)
+        let body_idx = cg_int_at(split_body_ids, di, -1)
+        if cg_bool_at(split_flags, di, false) {
+            if body_idx >= 0 && fidx_d >= 0 && fidx_d < s_ptys.len() && fidx_d < s_rtys.len() {
+                let sm0 = cg_bool_at(split_m0, di, false)
+                let sctx = cg_bool_at(split_ctx, di, false)
+                let wrap_fb = build_pinned_tailcall_wrapper_fb(
+                    f"f{fidx_d}", s_ptys[fidx_d], s_rtys[fidx_d], body_idx, sm0, sctx
+                )
+                main_fbs.push(wrap_fb)
+                match lower_wasm_func_to_kbc(
+                    vm, di, target_id, canon_ids, s_ptys, s_rtys,
+                    sigs.glob_tys, sigs.glob_muts, sigs.glob_nonnull, sigs.glob_arr_lens, sigs.table_is_const,
+                    leaf, cg.may_write_global, fn_grow, is_aarch64, allow_v128,
+                    f"f{fidx_d}_body", trap_fn_idx, sm0, sctx, true, ssa_scans[di]
+                ) {
+                    Ok(body_fb) => split_fbs.push(body_fb)
+                    Err(e) => {
+                        err_msg = e.message
+                        break
+                    }
+                }
+            }
+        } else {
+            match lower_wasm_func_to_kbc(
+                vm, di, target_id, canon_ids, s_ptys, s_rtys,
+                sigs.glob_tys, sigs.glob_muts, sigs.glob_nonnull, sigs.glob_arr_lens, sigs.table_is_const,
+                leaf, cg.may_write_global, fn_grow, is_aarch64, allow_v128,
+                f"f{fidx_d}", -1, false, false, false, ssa_scans[di]
+            ) {
+                Ok(fb) => main_fbs.push(fb)
+                Err(e) => {
+                    err_msg = e.message
+                    break
+                }
+            }
+        }
+        di += 1
+    }
+    K2LowerShard { main_fbs = main_fbs, split_fbs = split_fbs, err_msg = err_msg }
+}
+
+fn k2_lower_range_parallel(
+    vm ValidatedModule,
+    start_di Int,
+    end_di Int,
+    workers Int,
+    target_id Int,
+    n_imps Int,
+    canon_ids List[Int],
+    sigs K2ModSigs,
+    cg K2CallGraphSummary,
+    leaf K2LeafInlineInfo,
+    is_aarch64 Bool,
+    allow_v128 Bool,
+    trap_fn_idx Int,
+    split_flags List[Bool],
+    split_m0 List[Bool],
+    split_ctx List[Bool],
+    split_body_ids List[Int],
+    ssa_scans List[FuncSsaScan],
+) List[K2LowerShard]
+    ensures result.len() >= 0
+{
+    let span = end_di.wrapping_sub(start_di)
+    if workers <= 1 || span < 16 || span > 1000000 || workers > 64 {
+        let single = k2_lower_shard_seq(
+            vm, start_di, end_di, target_id, n_imps, canon_ids, sigs, cg, leaf,
+            is_aarch64, allow_v128, trap_fn_idx, split_flags, split_m0, split_ctx,
+            split_body_ids, ssa_scans
+        )
+        return [single]
+    }
+    let left_w = workers / 2
+    let right_w = workers - left_w
+    let mid = start_di + (span * left_w) / workers
+    let ch Channel[List[K2LowerShard]] = Channel.new()
+    let vm_r = vm
+    let cids_r = canon_ids
+    let sigs_r = sigs
+    let cg_r = cg
+    let lf_r = leaf
+    let sf_r = split_flags
+    let sm0_r = split_m0
+    let sctx_r = split_ctx
+    let sb_r = split_body_ids
+    let ssa_r = ssa_scans
+    let th = sync.thread_start(|| {
+            let rs = k2_lower_range_parallel(
+                vm_r, mid, end_di, right_w, target_id, n_imps, cids_r, sigs_r, cg_r, lf_r,
+                is_aarch64, allow_v128, trap_fn_idx, sf_r, sm0_r, sctx_r, sb_r, ssa_r
+            )
+            discard ch.send(rs)
+            0
+    })
+    var out = k2_lower_range_parallel(
+        vm, start_di, mid, left_w, target_id, n_imps, canon_ids, sigs, cg, leaf,
+        is_aarch64, allow_v128, trap_fn_idx, split_flags, split_m0, split_ctx, split_body_ids, ssa_scans
+    )
+    match ch.recv() {
+        Some(rs) => {
+            var ri = 0
+            while ri < rs.len()
+                invariant ri >= 0 && ri <= rs.len()
+            {
+                out.push(rs[ri])
+                ri += 1
+            }
+        }
+        None => {}
+    }
+    discard th.join()
+    out
+}
+
+pure fn k2_merge_and_encode_parallel_kbc(
+    vm ValidatedModule,
+    target_id Int,
+    emit_v2_facts Bool,
+    n_imps Int,
+    s_ptys List[List[Int]],
+    s_rtys List[List[Int]],
+    canon_ids List[Int],
+    total_kbc_fns Int,
+    split_needs_trap Bool,
+    lower_shards List[K2LowerShard],
+) Result[(Bytes, List[Int], Int), WasmError] {
+    var modb = ksdk.KbcModuleBuilder.new("wasm_t2").with_pinned_regs(2)
+    if emit_v2_facts { modb = modb.with_kbc_v2(true) }
+    var ii = 0
+    while ii < n_imps
+        invariant ii >= 0
+    {
+        if ii >= s_ptys.len() || ii >= s_rtys.len() { break }
+        discard modb.add_func(build_wasi_import_bridge_fb(ii, s_ptys[ii], s_rtys[ii]))
+        ii += 1
+    }
+    var lsi = 0
+    while lsi < lower_shards.len()
+        invariant lsi >= 0 && lsi <= lower_shards.len()
+    {
+        if !lower_shards[lsi].err_msg.is_empty() {
+            return Err(WasmError.native_unavailable(lower_shards[lsi].err_msg))
+        }
+        lsi += 1
+    }
+    lsi = 0
+    while lsi < lower_shards.len()
+        invariant lsi >= 0 && lsi <= lower_shards.len()
+    {
+        let mfbs = lower_shards[lsi].main_fbs
+        var mi = 0
+        while mi < mfbs.len()
+            invariant mi >= 0 && mi <= mfbs.len()
+        {
+            discard modb.add_func(mfbs[mi])
+            mi += 1
+        }
+        lsi += 1
+    }
+    if split_needs_trap { discard modb.add_func(build_wasm_trap_helper_fb()) }
+    lsi = 0
+    while lsi < lower_shards.len()
+        invariant lsi >= 0 && lsi <= lower_shards.len()
+    {
+        let sfbs = lower_shards[lsi].split_fbs
+        var sfi = 0
+        while sfi < sfbs.len()
+            invariant sfi >= 0 && sfi <= sfbs.len()
+        {
+            discard modb.add_func(sfbs[sfi])
+            sfi += 1
+        }
+        lsi += 1
+    }
+    match modb.encode() {
+        Ok(kbc) => Ok((kbc, canon_ids, total_kbc_fns))
+        Err(msg) => Err(WasmError.native_unavailable(msg))
+    }
+}
+
+pure fn k2_flatten_scan_shards(
+    scan_shards List[K2ScanShard],
+    inout split_flags List[Bool],
+    inout split_m0 List[Bool],
+    inout split_ctx List[Bool],
+    inout ssa_scans List[FuncSsaScan],
+) Bool {
+    var split_needs_trap = false
+    var si = 0
+    while si < scan_shards.len()
+        invariant si >= 0 && si <= scan_shards.len()
+    {
+        let sh = scan_shards[si]
+        if sh.needs_trap { split_needs_trap = true }
+        var j = 0
+        while j < sh.split_flags.len()
+            invariant j >= 0 && j <= sh.split_flags.len()
+        {
+            split_flags.push(sh.split_flags[j])
+            if j < sh.split_m0.len() { split_m0.push(sh.split_m0[j]) }
+            if j < sh.split_ctx.len() { split_ctx.push(sh.split_ctx[j]) }
+            if j < sh.ssa_scans.len() { ssa_scans.push(sh.ssa_scans[j]) }
+            j += 1
+        }
+        si += 1
+    }
+    split_needs_trap
+}
+
+/// Builds a deterministic `.kbc` module using `jobs` parallel threads (`j=1 == j=N` bit-exact!).
+pub fn build_wasm_module_kbc_ex_jobs(
+    vm ValidatedModule,
+    target_id Int,
+    emit_v2_facts Bool,
+    jobs Int,
+) Result[(Bytes, List[Int], Int), WasmError]
+    ensures match result { Ok(_) => true, Err(e) => e.exit_code == 0 && e.offset == -1 }
+{
+    let n_defs = vm.funcs().len()
+    let workers = compute_parallel_workers(n_defs, jobs)
+    if workers <= 1 {
+        match build_wasm_module_kbc_ex(vm, target_id, emit_v2_facts) {
+            Ok(r) => return Ok(r)
+            Err(e) => {
+                let err = WasmError.native_unavailable(e.message)
+                return Err(err)
+            }
+        }
+    }
+    let raw = vm.raw()
+    if raw.memories.len() > 1 || raw.num_imported_mems > 0 || raw.num_imported_tables > 0
+        || raw.num_imported_globals > 0 {
+        let e = WasmError.native_unavailable("Kova Tier-2 requires <= 1 defined memory and only function imports")
+        return Err(e)
+    }
+    if raw.memories.len() == 1 {
+        let ml = raw.memories[0].limits
+        if ml.is_memory64 || ml.is_shared || ml.page_size_log2 != 16 {
+            let e = WasmError.native_unavailable("Kova Tier-2 requires standard 64KiB Wasm32 memory")
+            return Err(e)
+        }
+    }
+    if raw.tables.len() > 1 {
+        let e = WasmError.native_unavailable("Kova Tier-2 supports <= 1 table")
+        return Err(e)
+    }
+
+    let is_aarch64 = k2_target_is_aarch64(target_id)
+    let allow_v128 = k2_target_supports_v128(target_id)
+    let canon_ids = compute_canon_type_ids(vm)
+    let n_imps = raw.num_imported_funcs
+    let total_fns = n_imps.wrapping_add(n_defs)
+    let sigs = match k2_resolve_module_sigs(vm, target_id, allow_v128) {
+        Ok(s) => s
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            return Err(err)
+        }
+    }
+
+    let s_ptys = sigs.all_param_tys
+    let s_rtys = sigs.all_ret_tys
+    let cg = k2_analyze_call_graph(vm)
+    let leaf = k2_compute_leaf_inline_flags(vm, s_ptys, s_rtys)
+
+    // Phase 1: Parallel SSA & split-eligibility scan + deterministic ascending merge.
+    let scan_shards = k2_scan_range_parallel(
+        vm, 0, n_defs, workers, n_imps, s_ptys, sigs.glob_muts, cg.may_write_global, leaf, emit_v2_facts
+    )
+    var split_flags List[Bool] = []
+    var split_m0 List[Bool] = []
+    var split_ctx List[Bool] = []
+    var ssa_scans List[FuncSsaScan] = []
+    let split_needs_trap = k2_flatten_scan_shards(scan_shards, split_flags, split_m0, split_ctx, ssa_scans)
+
+    let trap_fn_idx = if split_needs_trap { total_fns } else { -1 }
+    let split_base_idx = if split_needs_trap { total_fns.wrapping_add(1) } else { total_fns }
+    let split_assign = k2_assign_split_body_indices(
+        split_flags, n_imps, s_ptys.len(), s_rtys.len(), split_base_idx
+    )
+    let split_body_ids = split_assign.ids
+    let total_kbc_fns = split_assign.total_fns
+
+    // Phase 2: Parallel function lowering with pre-assigned body IDs + lowest-index error latch.
+    let lower_shards = k2_lower_range_parallel(
+        vm, 0, n_defs, workers, target_id, n_imps, canon_ids, sigs, cg, leaf,
+        is_aarch64, allow_v128, trap_fn_idx, split_flags, split_m0, split_ctx, split_body_ids, ssa_scans
+    )
+    match k2_merge_and_encode_parallel_kbc(
+        vm, target_id, emit_v2_facts, n_imps, s_ptys, s_rtys, canon_ids, total_kbc_fns, split_needs_trap, lower_shards
+    ) {
+        Ok(r) => Ok(r)
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            Err(err)
+        }
+    }
+}
+
+/// Parallel-capable WASI Tier-2 JIT compilation (`j=1 == j=N` bit-exact).
+pub fn compile_module_kova_tier2_wasi_jobs(
+    vm ValidatedModule,
+    want_bytes Bool,
+    opt_level Int,
+    jobs Int,
+) Result[(CompiledWasiModule, PublishedCode, Bytes), WasmError]
+    ensures match result { Ok(_) => true, Err(e) => e.exit_code == 0 && e.offset == -1 }
+{
+    if !kova_tier2_available() {
+        let e = WasmError.native_unavailable("libkova Tier-2 JIT unavailable")
+        return Err(e)
+    }
+    let tid = kova_host_target_id()
+    if tid <= 0 {
+        let e = WasmError.native_unavailable("unsupported host target for Kova Tier-2")
+        return Err(e)
+    }
+    let eff_opt = effective_tier2_opt_level(vm, opt_level)
+    let (kbc, canon_ids, total_kbc_fns) = match build_wasm_module_kbc_ex_jobs(vm, tid, false, jobs) {
+        Ok(r) => r
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            return Err(err)
+        }
+    }
+    let compiled = match kova_tier2_compile_kbc(kbc, tid, eff_opt) {
+        Ok(c) => c
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            return Err(err)
+        }
+    }
+    let total_fns = vm.num_imported_funcs() + vm.func_count()
+    let func_offs = match extract_kjit_func_offsets(compiled, total_kbc_fns, total_fns) {
+        Ok(o) => o
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            return Err(err)
+        }
+    }
+    let code_sz = compiled.code.len()
+    let meta = CompiledWasiModule {
+        func_code_offs = func_offs,
+        canon_type_ids = canon_ids,
+        code_bytes = code_sz,
+    }
+    let code_raw = if want_bytes { compiled.code } else { Bytes.new(0) }
+    match WritableCodeBuf.from_bytes(compiled.code).seal_and_publish() {
+        Ok(pub_code) => Ok((meta, pub_code, code_raw))
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            Err(err)
+        }
+    }
+}
+
+/// Parallel-capable standalone native Tier-2 JIT compilation returning optional raw code bytes
+/// for persistent `.twc` caching (`j=1 == j=N` bit-exact).
+pub fn compile_module_kova_tier2_native_jobs(
+    vm ValidatedModule,
+    want_bytes Bool,
+    opt_level Int,
+    jobs Int,
+) Result[(CompiledNativeModule, PublishedCode, Bytes), WasmError]
+    ensures match result { Ok(_) => true, Err(e) => e.exit_code == 0 && e.offset == -1 }
+{
+    if !kova_tier2_available() {
+        let e = WasmError.native_unavailable("libkova Tier-2 JIT unavailable")
+        return Err(e)
+    }
+    let tid = kova_host_target_id()
+    if tid <= 0 {
+        let e = WasmError.native_unavailable("unsupported host target for Kova Tier-2")
+        return Err(e)
+    }
+    if vm.num_imported_funcs() > 0 {
+        let e = WasmError.native_unavailable("standalone Tier-2 requires 0 imported funcs")
+        return Err(e)
+    }
+    let eff_opt = effective_tier2_opt_level(vm, opt_level)
+    let (kbc, _, total_kbc_fns) = match build_wasm_module_kbc_ex_jobs(vm, tid, false, jobs) {
+        Ok(r) => r
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            return Err(err)
+        }
+    }
+    let compiled = match kova_tier2_compile_kbc(kbc, tid, eff_opt) {
+        Ok(c) => c
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            return Err(err)
+        }
+    }
+    let funcs = vm.funcs()
+    let mod_types = vm.types()
+    let n_defs = funcs.len()
+    let func_offs = match extract_kjit_func_offsets(compiled, total_kbc_fns, n_defs) {
+        Ok(o) => o
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            return Err(err)
+        }
+    }
+    let code_sz = compiled.code.len()
+
+    var supported List[Bool] = []
+    var fi = 0
+    while fi < n_defs
+        invariant fi >= 0
+    {
+        let tidx = funcs[fi].body.type_idx.raw()
+        var int_sig = false
+        if tidx >= 0 && tidx < mod_types.len() {
+            let ft = mod_types[tidx].func_ty
+            int_sig = ft.params.len() <= 2 && ft.results.len() <= 1
+            var pi = 0
+            while pi < ft.params.len() && int_sig
+                invariant pi >= 0
+            {
+                let k = ft.params[pi].kind.as(Int)
+                if k != (ValKind.I32.as(Int)) && k != (ValKind.I64.as(Int)) { int_sig = false }
+                pi += 1
+            }
+            if int_sig && ft.results.len() == 1 {
+                let rk = ft.results[0].kind.as(Int)
+                if rk != (ValKind.I32.as(Int)) && rk != (ValKind.I64.as(Int)) { int_sig = false }
+            }
+        }
+        supported.push(int_sig)
+        fi += 1
+    }
+
+    let meta = CompiledNativeModule {
+        func_entry_offsets = func_offs,
+        func_internal_offsets = func_offs,
+        supported = supported,
+        code_bytes = code_sz,
+    }
+    let code_raw = if want_bytes { compiled.code } else { Bytes.new(0) }
+    match WritableCodeBuf.from_bytes(compiled.code).seal_and_publish() {
+        Ok(pub_code) => Ok((meta, pub_code, code_raw))
+        Err(e) => {
+            let err = WasmError.native_unavailable(e.message)
+            Err(err)
+        }
+    }
+}
