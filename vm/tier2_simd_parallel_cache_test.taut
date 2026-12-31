@@ -1,0 +1,465 @@
+// Tier-2 SIMD128 Zero-Scratch SWAR64, Deterministic Parallel KBC (`j1 == j4 == j8`),
+// and `.twc` Native Cache FTDD Regression & Differential Parity Tests (`live=0`).
+
+import std.collections
+import std.testing
+import taut_kit.kova_sdk as ksdk
+import wasmvm.wasm.{Value}
+import wasmvm.compiler.codegen.{
+    CompiledNativeModule, build_wasm_module_kbc_ex_jobs,
+}
+import wasmvm.platform.native.{kova_tier2_available, kova_host_target_id}
+import wasmvm.engine.nativeexec.{
+    CachedNativeArtifact, native_fast_hash256,
+}
+
+pure fn t2t_push_uleb(inout out Bytes, v Int) {
+    var x = v
+    while true {
+        var b = x & 0x7F
+        x = x >> 7
+        if x != 0 { b = b | 0x80 }
+        out.push(b.wrapping_as(UInt8))
+        if x == 0 { break }
+    }
+}
+
+pure fn t2t_push_fd(inout body Bytes, sub Int) {
+    body.push(0xFDu8)
+    t2t_push_uleb(body, sub)
+}
+
+pure fn t2t_push_section(inout out Bytes, sec_id UInt8, payload Bytes) {
+    out.push(sec_id)
+    t2t_push_uleb(out, payload.len())
+    out.append(payload)
+}
+
+pure fn t2t_push_name(inout out Bytes, name Text) {
+    let nb = Bytes.from_text(name)
+    t2t_push_uleb(out, nb.len())
+    out.append(nb)
+}
+
+pure fn t2t_push_v128_const(inout body Bytes, lo UInt64, hi UInt64) {
+    t2t_push_fd(body, 12)
+    var i = 0
+    while i < 8 {
+        body.push(((lo >> ((i * 8).as(UInt64))) & 0xFFu64).wrapping_as(UInt8))
+        i += 1
+    }
+    i = 0
+    while i < 8 {
+        body.push(((hi >> ((i * 8).as(UInt64))) & 0xFFu64).wrapping_as(UInt8))
+        i += 1
+    }
+}
+
+// Helper: folds a `v128` on top of stack to a deterministic `i32` hash combining all 4 32-bit lanes!
+pure fn t2t_fold_v128_to_i32(inout body Bytes, tmp_local Int) {
+    body.push(0x22u8); body.push(tmp_local.wrapping_as(UInt8)) // local.tee tmp
+    t2t_push_fd(body, 27); body.push(0u8) // lane 0
+    body.push(0x20u8); body.push(tmp_local.wrapping_as(UInt8))
+    t2t_push_fd(body, 27); body.push(1u8) // lane 1
+    body.push(0x41u8); body.push(31u8); body.push(0x6Cu8); body.push(0x73u8) // *31 ^
+    body.push(0x20u8); body.push(tmp_local.wrapping_as(UInt8))
+    t2t_push_fd(body, 27); body.push(2u8) // lane 2
+    body.push(0x41u8); body.push(17u8); body.push(0x6Cu8); body.push(0x73u8)
+    body.push(0x20u8); body.push(tmp_local.wrapping_as(UInt8))
+    t2t_push_fd(body, 27); body.push(3u8) // lane 3
+    body.push(0x41u8); body.push(13u8); body.push(0x6Cu8); body.push(0x73u8)
+}
+
+/// Builds a Wasm SIMD128 torture module exercising all zero-scratch SWAR64 & `V128_BITSELECT` ops!
+pure fn build_tier2_simd_swar_torture_wasm() Bytes {
+    var m = Bytes.with_capacity(2048)
+    m.push(0x00u8); m.push(0x61u8); m.push(0x73u8); m.push(0x6Du8)
+    m.push(0x01u8); m.push(0x00u8); m.push(0x00u8); m.push(0x00u8)
+
+    // Type 0: (i32, i32) -> (i32)
+    var ts = Bytes.with_capacity(16)
+    ts.push(1u8); ts.push(0x60u8); ts.push(2u8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(1u8); ts.push(0x7Fu8)
+    t2t_push_section(m, 1u8, ts)
+
+    // 7 exported functions (all type 0):
+    //   0: test_swar_i8_cmp_borrow   (tests NC-1 `0x0100` borrow leak + all i8x16 compares!)
+    //   1: test_swar_i16_cmp         (all i16x8 eq/ne/lt_s/lt_u/gt_s/le_u/ge_s)
+    //   2: test_swar_shifts_and_abs  (i8x16/i16x8 shl/shr_s/shr_u across sh=0,1,7,15 + INT_MIN abs)
+    //   3: test_swar_sat_and_minmax  (i8x16/i16x8 add_sat_s/u, sub_sat_s/u, min_s/u, max_s/u)
+    //   4: test_zero_scratch_widen   (load8x8_s/u, load16x4_s/u, load32x2_s/u, extend_low/high)
+    //   5: test_zero_scratch_lanes   (load32_zero, load64_zero, load8/16/32/64_lane, replace_lane all 6)
+    //   6: test_fp_pmin_pmax_trunc   (f32x4/f64x2 pmin, pmax, min, max, trunc_sat_s/u w/ NaN & -0.0)
+    var fs = Bytes.with_capacity(16)
+    fs.push(7u8); fs.push(0u8); fs.push(0u8); fs.push(0u8); fs.push(0u8); fs.push(0u8); fs.push(0u8); fs.push(0u8)
+    t2t_push_section(m, 3u8, fs)
+
+    // Memory: 1 page
+    var ms = Bytes.with_capacity(8)
+    ms.push(1u8); ms.push(0u8); ms.push(1u8)
+    t2t_push_section(m, 5u8, ms)
+
+    var es = Bytes.with_capacity(256)
+    es.push(7u8)
+    t2t_push_name(es, "test_swar_i8_cmp_borrow"); es.push(0u8); es.push(0u8)
+    t2t_push_name(es, "test_swar_i16_cmp"); es.push(0u8); es.push(1u8)
+    t2t_push_name(es, "test_swar_shifts_and_abs"); es.push(0u8); es.push(2u8)
+    t2t_push_name(es, "test_swar_sat_and_minmax"); es.push(0u8); es.push(3u8)
+    t2t_push_name(es, "test_zero_scratch_widen"); es.push(0u8); es.push(4u8)
+    t2t_push_name(es, "test_zero_scratch_lanes"); es.push(0u8); es.push(5u8)
+    t2t_push_name(es, "test_fp_pmin_pmax_trunc"); es.push(0u8); es.push(6u8)
+    t2t_push_section(m, 7u8, es)
+
+    // Data segment at offset 0: 32 bytes with negative & positive edge values (`0x00, 0x01, 0x7F, 0x80, 0xFF, ...`)
+    var ds = Bytes.with_capacity(64)
+    ds.push(1u8); ds.push(0u8); ds.push(0x41u8); ds.push(0u8); ds.push(0x0Bu8)
+    t2t_push_uleb(ds, 16)
+    ds.push(0x00u8); ds.push(0x01u8); ds.push(0x7Fu8); ds.push(0x80u8)
+    ds.push(0xFEu8); ds.push(0xFFu8); ds.push(0x42u8); ds.push(0xC3u8)
+    ds.push(0x11u8); ds.push(0x99u8); ds.push(0x00u8); ds.push(0x80u8)
+    ds.push(0x7Fu8); ds.push(0x01u8); ds.push(0xAAu8); ds.push(0x55u8)
+
+    var cs = Bytes.with_capacity(1024)
+    cs.push(7u8)
+
+    // Func 0: i8x16 compares with NC-1 `0x0100` borrow-leak vector!
+    var b0 = Bytes.with_capacity(160)
+    b0.push(1u8); b0.push(3u8); b0.push(0x7Bu8) // locals 2,3,4 = v128
+    t2t_push_v128_const(b0, 0x807F0100FF000100u64, 0x00017F800100FF00u64)
+    b0.push(0x21u8); b0.push(2u8) // a
+    t2t_push_v128_const(b0, 0x7F800000FE000000u64, 0x0100807F0000FF00u64)
+    b0.push(0x21u8); b0.push(3u8) // b
+    // acc = (a eq b) ^ (a ne b) ^ (a lt_s b) ^ (a lt_u b) ^ (a gt_s b) ^ (a gt_u b) ^ (a le_s b) ^ (a ge_u b)
+    b0.push(0x20u8); b0.push(2u8); b0.push(0x20u8); b0.push(3u8); t2t_push_fd(b0, 35) // eq
+    b0.push(0x20u8); b0.push(2u8); b0.push(0x20u8); b0.push(3u8); t2t_push_fd(b0, 37); t2t_push_fd(b0, 81) // lt_s ^
+    b0.push(0x20u8); b0.push(2u8); b0.push(0x20u8); b0.push(3u8); t2t_push_fd(b0, 38); t2t_push_fd(b0, 80) // lt_u |
+    b0.push(0x20u8); b0.push(2u8); b0.push(0x20u8); b0.push(3u8); t2t_push_fd(b0, 39); t2t_push_fd(b0, 81) // gt_s ^
+    b0.push(0x20u8); b0.push(2u8); b0.push(0x20u8); b0.push(3u8); t2t_push_fd(b0, 42); t2t_push_fd(b0, 81) // le_u ^
+    b0.push(0x20u8); b0.push(2u8); b0.push(0x20u8); b0.push(3u8); t2t_push_fd(b0, 43); t2t_push_fd(b0, 81) // ge_s ^
+    t2t_fold_v128_to_i32(b0, 4)
+    b0.push(0x0Bu8)
+    t2t_push_uleb(cs, b0.len()); cs.append(b0)
+
+    // Func 1: i16x8 compares
+    var b1 = Bytes.with_capacity(160)
+    b1.push(1u8); b1.push(3u8); b1.push(0x7Bu8)
+    t2t_push_v128_const(b1, 0x80007FFF00010000u64, 0xFFFF000000018000u64)
+    b1.push(0x21u8); b1.push(2u8)
+    t2t_push_v128_const(b1, 0x7FFF800000000000u64, 0xFFFE000000027FFFu64)
+    b1.push(0x21u8); b1.push(3u8)
+    b1.push(0x20u8); b1.push(2u8); b1.push(0x20u8); b1.push(3u8); t2t_push_fd(b1, 45) // eq
+    b1.push(0x20u8); b1.push(2u8); b1.push(0x20u8); b1.push(3u8); t2t_push_fd(b1, 47); t2t_push_fd(b1, 81) // lt_s
+    b1.push(0x20u8); b1.push(2u8); b1.push(0x20u8); b1.push(3u8); t2t_push_fd(b1, 48); t2t_push_fd(b1, 81) // lt_u
+    b1.push(0x20u8); b1.push(2u8); b1.push(0x20u8); b1.push(3u8); t2t_push_fd(b1, 50); t2t_push_fd(b1, 81) // gt_u
+    b1.push(0x20u8); b1.push(2u8); b1.push(0x20u8); b1.push(3u8); t2t_push_fd(b1, 51); t2t_push_fd(b1, 81) // le_s
+    b1.push(0x20u8); b1.push(2u8); b1.push(0x20u8); b1.push(3u8); t2t_push_fd(b1, 54); t2t_push_fd(b1, 81) // ge_u
+    t2t_fold_v128_to_i32(b1, 4)
+    b1.push(0x0Bu8)
+    t2t_push_uleb(cs, b1.len()); cs.append(b1)
+
+    // Func 2: i8x16 & i16x8 runtime shifts (a0 = sh) + abs (incl. INT8_MIN & INT16_MIN!)
+    var b2 = Bytes.with_capacity(192)
+    b2.push(1u8); b2.push(2u8); b2.push(0x7Bu8) // local 2 = v, local 3 = tmp
+    t2t_push_v128_const(b2, 0x80FF7F018100C040u64, 0x8000FFFF7FFF0001u64)
+    b2.push(0x21u8); b2.push(2u8)
+    b2.push(0x20u8); b2.push(2u8); b2.push(0x20u8); b2.push(0u8); t2t_push_fd(b2, 107) // i8x16.shl
+    b2.push(0x20u8); b2.push(2u8); b2.push(0x20u8); b2.push(0u8); t2t_push_fd(b2, 108); t2t_push_fd(b2, 81) // i8x16.shr_s
+    b2.push(0x20u8); b2.push(2u8); b2.push(0x20u8); b2.push(0u8); t2t_push_fd(b2, 109); t2t_push_fd(b2, 81) // i8x16.shr_u
+    b2.push(0x20u8); b2.push(2u8); b2.push(0x20u8); b2.push(1u8); t2t_push_fd(b2, 139); t2t_push_fd(b2, 81) // i16x8.shl
+    b2.push(0x20u8); b2.push(2u8); b2.push(0x20u8); b2.push(1u8); t2t_push_fd(b2, 140); t2t_push_fd(b2, 81) // i16x8.shr_s
+    b2.push(0x20u8); b2.push(2u8); b2.push(0x20u8); b2.push(1u8); t2t_push_fd(b2, 141); t2t_push_fd(b2, 81) // i16x8.shr_u
+    b2.push(0x20u8); b2.push(2u8); t2t_push_fd(b2, 96); t2t_push_fd(b2, 81) // i8x16.abs
+    b2.push(0x20u8); b2.push(2u8); t2t_push_fd(b2, 128); t2t_push_fd(b2, 81) // i16x8.abs
+    t2t_fold_v128_to_i32(b2, 3)
+    b2.push(0x0Bu8)
+    t2t_push_uleb(cs, b2.len()); cs.append(b2)
+
+    // Func 3: saturating add/sub (s/u) & min/max (s/u) for i8x16 and i16x8
+    var b3 = Bytes.with_capacity(224)
+    b3.push(1u8); b3.push(3u8); b3.push(0x7Bu8)
+    t2t_push_v128_const(b3, 0x7F80FF00709001FEu64, 0x7FFF8000FFFF0000u64)
+    b3.push(0x21u8); b3.push(2u8)
+    t2t_push_v128_const(b3, 0x01800201609005FFu64, 0x0001800000020001u64)
+    b3.push(0x21u8); b3.push(3u8)
+    b3.push(0x20u8); b3.push(2u8); b3.push(0x20u8); b3.push(3u8); t2t_push_fd(b3, 111) // i8x16.add_sat_s
+    b3.push(0x20u8); b3.push(2u8); b3.push(0x20u8); b3.push(3u8); t2t_push_fd(b3, 112); t2t_push_fd(b3, 81) // i8x16.add_sat_u
+    b3.push(0x20u8); b3.push(2u8); b3.push(0x20u8); b3.push(3u8); t2t_push_fd(b3, 114); t2t_push_fd(b3, 81) // i8x16.sub_sat_s
+    b3.push(0x20u8); b3.push(2u8); b3.push(0x20u8); b3.push(3u8); t2t_push_fd(b3, 115); t2t_push_fd(b3, 81) // i8x16.sub_sat_u
+    b3.push(0x20u8); b3.push(2u8); b3.push(0x20u8); b3.push(3u8); t2t_push_fd(b3, 118); t2t_push_fd(b3, 81) // i8x16.min_s
+    b3.push(0x20u8); b3.push(2u8); b3.push(0x20u8); b3.push(3u8); t2t_push_fd(b3, 121); t2t_push_fd(b3, 81) // i8x16.max_u
+    b3.push(0x20u8); b3.push(2u8); b3.push(0x20u8); b3.push(3u8); t2t_push_fd(b3, 143); t2t_push_fd(b3, 81) // i16x8.add_sat_s
+    b3.push(0x20u8); b3.push(2u8); b3.push(0x20u8); b3.push(3u8); t2t_push_fd(b3, 144); t2t_push_fd(b3, 81) // i16x8.add_sat_u
+    b3.push(0x20u8); b3.push(2u8); b3.push(0x20u8); b3.push(3u8); t2t_push_fd(b3, 146); t2t_push_fd(b3, 81) // i16x8.sub_sat_s
+    b3.push(0x20u8); b3.push(2u8); b3.push(0x20u8); b3.push(3u8); t2t_push_fd(b3, 147); t2t_push_fd(b3, 81) // i16x8.sub_sat_u
+    b3.push(0x20u8); b3.push(2u8); b3.push(0x20u8); b3.push(3u8); t2t_push_fd(b3, 150); t2t_push_fd(b3, 81) // i16x8.min_s
+    b3.push(0x20u8); b3.push(2u8); b3.push(0x20u8); b3.push(3u8); t2t_push_fd(b3, 153); t2t_push_fd(b3, 81) // i16x8.max_u
+    t2t_fold_v128_to_i32(b3, 4)
+    b3.push(0x0Bu8)
+    t2t_push_uleb(cs, b3.len()); cs.append(b3)
+
+    // Func 4: zero-scratch widening loads (1..6) + extend_{low,high} (135..138, 167..170)
+    var b4 = Bytes.with_capacity(200)
+    b4.push(1u8); b4.push(1u8); b4.push(0x7Bu8) // local 2 = tmp
+    b4.push(0x20u8); b4.push(0u8); t2t_push_fd(b4, 1); b4.push(0u8); b4.push(0u8) // load8x8_s
+    b4.push(0x20u8); b4.push(0u8); t2t_push_fd(b4, 2); b4.push(0u8); b4.push(0u8); t2t_push_fd(b4, 81) // load8x8_u
+    b4.push(0x20u8); b4.push(0u8); t2t_push_fd(b4, 3); b4.push(0u8); b4.push(0u8); t2t_push_fd(b4, 81) // load16x4_s
+    b4.push(0x20u8); b4.push(0u8); t2t_push_fd(b4, 4); b4.push(0u8); b4.push(0u8); t2t_push_fd(b4, 81) // load16x4_u
+    b4.push(0x20u8); b4.push(0u8); t2t_push_fd(b4, 5); b4.push(0u8); b4.push(0u8); t2t_push_fd(b4, 81) // load32x2_s
+    b4.push(0x20u8); b4.push(0u8); t2t_push_fd(b4, 6); b4.push(0u8); b4.push(0u8); t2t_push_fd(b4, 81) // load32x2_u
+    t2t_push_fd(b4, 135) // i16x8.extend_low_i8x16_s
+    t2t_push_fd(b4, 168) // i32x4.extend_high_i16x8_s
+    t2t_fold_v128_to_i32(b4, 2)
+    b4.push(0x0Bu8)
+    t2t_push_uleb(cs, b4.len()); cs.append(b4)
+
+    // Func 5: zero-scratch load32_zero, load64_zero, load*_lane (84..87), replace_lane (23,26,28,30,32,34)
+    var b5 = Bytes.with_capacity(224)
+    b5.push(1u8); b5.push(1u8); b5.push(0x7Bu8) // local 2 = v
+    b5.push(0x20u8); b5.push(0u8); t2t_push_fd(b5, 92); b5.push(0u8); b5.push(0u8) // load32_zero
+    b5.push(0x20u8); b5.push(0u8); t2t_push_fd(b5, 93); b5.push(0u8); b5.push(4u8); t2t_push_fd(b5, 81) // load64_zero
+    b5.push(0x21u8); b5.push(2u8) // local.set 2
+    // Wasm stack order for load*_lane: [addr: i32, v: v128] -> [v128]
+    b5.push(0x20u8); b5.push(0u8); b5.push(0x20u8); b5.push(2u8); t2t_push_fd(b5, 84); b5.push(0u8); b5.push(2u8); b5.push(11u8); b5.push(0x21u8); b5.push(2u8)
+    b5.push(0x20u8); b5.push(0u8); b5.push(0x20u8); b5.push(2u8); t2t_push_fd(b5, 85); b5.push(0u8); b5.push(4u8); b5.push(5u8); b5.push(0x21u8); b5.push(2u8)
+    b5.push(0x20u8); b5.push(0u8); b5.push(0x20u8); b5.push(2u8); t2t_push_fd(b5, 86); b5.push(0u8); b5.push(8u8); b5.push(2u8); b5.push(0x21u8); b5.push(2u8)
+    b5.push(0x20u8); b5.push(0u8); b5.push(0x20u8); b5.push(2u8); t2t_push_fd(b5, 87); b5.push(0u8); b5.push(0u8); b5.push(1u8)
+    // replace_lane i8(15), i16(3), i32(1), i64(0)
+    b5.push(0x20u8); b5.push(1u8); t2t_push_fd(b5, 23); b5.push(15u8)
+    b5.push(0x20u8); b5.push(1u8); t2t_push_fd(b5, 26); b5.push(3u8)
+    b5.push(0x20u8); b5.push(1u8); t2t_push_fd(b5, 28); b5.push(1u8)
+    b5.push(0x20u8); b5.push(1u8); b5.push(0xACu8); t2t_push_fd(b5, 30); b5.push(0u8)
+    t2t_fold_v128_to_i32(b5, 2)
+    b5.push(0x0Bu8)
+    t2t_push_uleb(cs, b5.len()); cs.append(b5)
+
+    // Func 6: f32x4 pmin/pmax/min/max + trunc_sat_f32x4_s/u with NaN, -0.0, +0.0, +Inf, -Inf!
+    var b6 = Bytes.with_capacity(200)
+    b6.push(1u8); b6.push(3u8); b6.push(0x7Bu8)
+    // a = [0x80000000 (-0.0), 0x7FC00000 (qNaN), 0x3FC00000 (1.5), 0xC2C80000 (-100.0)]
+    t2t_push_v128_const(b6, 0x7FC0000080000000u64, 0xC2C800003FC00000u64)
+    b6.push(0x21u8); b6.push(2u8)
+    // b = [0x00000000 (+0.0), 0x3F800000 (1.0), 0x7FC00000 (qNaN), 0x7F800000 (+Inf)]
+    t2t_push_v128_const(b6, 0x3F80000000000000u64, 0x7F8000007FC00000u64)
+    b6.push(0x21u8); b6.push(3u8)
+    b6.push(0x20u8); b6.push(2u8); b6.push(0x20u8); b6.push(3u8); t2t_push_fd(b6, 234) // pmin
+    b6.push(0x20u8); b6.push(2u8); b6.push(0x20u8); b6.push(3u8); t2t_push_fd(b6, 235); t2t_push_fd(b6, 81) // pmax
+    b6.push(0x20u8); b6.push(2u8); b6.push(0x20u8); b6.push(3u8); t2t_push_fd(b6, 232); t2t_push_fd(b6, 248); t2t_push_fd(b6, 81) // min -> trunc_sat_s
+    b6.push(0x20u8); b6.push(2u8); b6.push(0x20u8); b6.push(3u8); t2t_push_fd(b6, 233); t2t_push_fd(b6, 249); t2t_push_fd(b6, 81) // max -> trunc_sat_u
+    t2t_fold_v128_to_i32(b6, 4)
+    b6.push(0x0Bu8)
+    t2t_push_uleb(cs, b6.len()); cs.append(b6)
+
+    t2t_push_section(m, 10u8, cs)
+    t2t_push_section(m, 11u8, ds)
+    m
+}
+
+/// Builds a 48-function module (`>= 32`) with a mix of leaf, loop, and cross-calling functions
+/// to test deterministic parallel Tier-2 KBC lowering (`j1 == j2 == j4 == j8`).
+pure fn build_tier2_parallel_48fn_wasm(nfuncs Int) Bytes
+    requires nfuncs >= 1 && nfuncs <= 1024
+{
+    var m = Bytes.with_capacity(4096)
+    m.push(0x00u8); m.push(0x61u8); m.push(0x73u8); m.push(0x6Du8)
+    m.push(0x01u8); m.push(0x00u8); m.push(0x00u8); m.push(0x00u8)
+
+    var ts = Bytes.with_capacity(16)
+    ts.push(1u8); ts.push(0x60u8); ts.push(2u8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(1u8); ts.push(0x7Fu8)
+    t2t_push_section(m, 1u8, ts)
+
+    var fs = Bytes.with_capacity(nfuncs + 8)
+    t2t_push_uleb(fs, nfuncs)
+    var fi = 0
+    while fi < nfuncs {
+        fs.push(0u8)
+        fi += 1
+    }
+    t2t_push_section(m, 3u8, fs)
+
+    var ms = Bytes.with_capacity(8)
+    ms.push(1u8); ms.push(0u8); ms.push(1u8)
+    t2t_push_section(m, 5u8, ms)
+
+    var es = Bytes.with_capacity(32)
+    es.push(1u8)
+    t2t_push_name(es, "run_chain"); es.push(0u8); t2t_push_uleb(es, nfuncs - 1)
+    t2t_push_section(m, 7u8, es)
+
+    var cs = Bytes.with_capacity(nfuncs * 32)
+    t2t_push_uleb(cs, nfuncs)
+    fi = 0
+    while fi < nfuncs {
+        var b = Bytes.with_capacity(32)
+        b.push(0u8)
+        if fi == 0 {
+            b.push(0x20u8); b.push(0u8); b.push(0x20u8); b.push(1u8); b.push(0x6Au8) // a + b
+        } else if (fi & 1) == 1 {
+            // Loop-containing body (exercises split-body eligibility!)
+            b.push(0x03u8); b.push(0x40u8)
+            b.push(0x20u8); b.push(0u8); b.push(0x41u8); t2t_push_uleb(b, fi); b.push(0x6Au8); b.push(0x21u8); b.push(0u8)
+            b.push(0x20u8); b.push(1u8); b.push(0x41u8); b.push(1u8); b.push(0x6Bu8); b.push(0x22u8); b.push(1u8)
+            b.push(0x41u8); b.push(0u8); b.push(0x4Au8); b.push(0x0Du8); b.push(0u8)
+            b.push(0x0Bu8)
+            b.push(0x20u8); b.push(0u8); b.push(0x41u8); b.push(1u8); b.push(0x10u8); t2t_push_uleb(b, fi - 1)
+        } else {
+            b.push(0x20u8); b.push(0u8); b.push(0x20u8); b.push(1u8); b.push(0x10u8); t2t_push_uleb(b, fi - 1)
+            b.push(0x41u8); t2t_push_uleb(b, fi); b.push(0x73u8)
+        }
+        b.push(0x0Bu8)
+        t2t_push_uleb(cs, b.len()); cs.append(b)
+        fi += 1
+    }
+    t2t_push_section(m, 10u8, cs)
+    m
+}
+
+@test
+fn test_tier2_swar64_and_zero_scratch_simd_differential_parity() {
+    if !kova_tier2_available() { return }
+    let wasm = build_tier2_simd_swar_torture_wasm()
+    let eng_i = Engine.new(EngineConfig.core3().with_backend(BackendKind.Interpreter))
+    let eng_t2 = Engine.new(EngineConfig.core3().with_backend(BackendKind.Native).with_tier(2).with_cache(false))
+    let vm = match eng_t2.compile(wasm) { Ok(m) => m, Err(e) => { panic(e.display()); return } }
+
+    var interp = match eng_i.instantiate_interpreter(vm) { Ok(i) => i, Err(e) => { panic(e.display()); return } }
+    var nat = match eng_t2.instantiate_native_bytes(vm, wasm) { Ok(n) => n, Err(e) => { panic(e.display()); return } }
+
+    let exports List[Text] = [
+        "test_swar_i8_cmp_borrow",
+        "test_swar_i16_cmp",
+        "test_swar_shifts_and_abs",
+        "test_swar_sat_and_minmax",
+        "test_zero_scratch_widen",
+        "test_zero_scratch_lanes",
+        "test_fp_pmin_pmax_trunc",
+    ]
+    let arg_pairs List[(Int, Int)] = [(0, 0), (1, 1), (3, 7), (7, 15)]
+    var ei = 0
+    while ei < exports.len() {
+        let ex_name = exports[ei]
+        let fidx = match nat.find_export_func(ex_name) {
+            Some(i) => i
+            None => {
+                nat.close()
+                panic(f"missing export `{ex_name}`")
+                return
+            }
+        }
+        var ai = 0
+        while ai < arg_pairs.len() {
+            let (a0, a1) = arg_pairs[ai]
+            // For memory-reading tests (ei == 4 or 5), pass offset 0 and arbitrary value a1
+            let p0 = if ei == 4 || ei == 5 { 0 } else { a0 }
+            let exp_u32 = match interp_call_i32_i32(interp, ex_name, p0.wrapping_as(Int32), a1.wrapping_as(Int32)) {
+                Ok(v) => v.wrapping_as(UInt32)
+                Err(e) => {
+                    nat.close()
+                    panic(e.display())
+                    return
+                }
+            }
+            let got_u32 = match nat.call2_u64(fidx, p0.wrapping_as(UInt64), a1.wrapping_as(UInt64)) {
+                Ok(v) => v.wrapping_as(UInt32)
+                Err(e) => {
+                    nat.close()
+                    panic(e.display())
+                    return
+                }
+            }
+            assert got_u32 == exp_u32, f"Tier-2 SIMD mismatch on `{ex_name}({p0},{a1})`: interp={exp_u32}, tier2={got_u32}"
+            ai += 1
+        }
+        ei += 1
+    }
+    nat.close()
+}
+
+@test
+fn test_tier2_parallel_kbc_determinism_and_parity() {
+    let wasm = build_tier2_parallel_48fn_wasm(48)
+    let eng_i = Engine.new(EngineConfig.core3().with_backend(BackendKind.Interpreter))
+    let vm = match eng_i.compile(wasm) { Ok(m) => m, Err(e) => { panic(e.display()); return } }
+    let tid = ksdk.KovaTargetId.DarwinArm64.tag().as(Int)
+
+    let (k1, c1, n1) = match build_wasm_module_kbc_ex_jobs(vm, tid, false, 1) { Ok(r) => r, Err(e) => { panic(e.display()); return } }
+    let (k2, c2, n2) = match build_wasm_module_kbc_ex_jobs(vm, tid, false, 2) { Ok(r) => r, Err(e) => { panic(e.display()); return } }
+    let (k4, c4, n4) = match build_wasm_module_kbc_ex_jobs(vm, tid, false, 4) { Ok(r) => r, Err(e) => { panic(e.display()); return } }
+    let (k8, c8, n8) = match build_wasm_module_kbc_ex_jobs(vm, tid, false, 8) { Ok(r) => r, Err(e) => { panic(e.display()); return } }
+
+    assert n1 == n2 && n1 == n4 && n1 == n8
+    assert c1.len() == c4.len() && c1.len() == c8.len()
+    assert k1.len() == k2.len() && k1.len() == k4.len() && k1.len() == k8.len()
+    var i = 0
+    while i < k1.len() {
+        assert k1[i] == k2[i] && k1[i] == k4[i] && k1[i] == k8[i]
+        i += 1
+    }
+
+    if kova_tier2_available() && kova_host_target_id() > 0 {
+        let eng_j1 = Engine.new(EngineConfig.core3().with_backend(BackendKind.Native).with_tier(2).with_compile_jobs(1).with_cache(false))
+        let eng_j4 = Engine.new(EngineConfig.core3().with_backend(BackendKind.Native).with_tier(2).with_compile_jobs(4).with_cache(false))
+        var ins_i = match eng_i.instantiate_interpreter(vm) { Ok(i) => i, Err(e) => { panic(e.display()); return } }
+        var n_j1 = match eng_j1.instantiate_native_bytes(vm, wasm) { Ok(n) => n, Err(e) => { panic(e.display()); return } }
+        var n_j4 = match eng_j4.instantiate_native_bytes(vm, wasm) { Ok(n) => n, Err(e) => { n_j1.close(); panic(e.display()); return } }
+        let fi = match n_j1.find_export_func("run_chain") { Some(x) => x, None => { n_j1.close(); n_j4.close(); panic("missing run_chain"); return } }
+        let ri = match interp_call_i32_i32(ins_i, "run_chain", 7i32, 3i32) { Ok(v) => v.wrapping_as(UInt32), Err(e) => { n_j1.close(); n_j4.close(); panic(e.display()); return } }
+        let r1 = match n_j1.call2_u64(fi, 7u64, 3u64) { Ok(v) => v.wrapping_as(UInt32), Err(e) => { n_j1.close(); n_j4.close(); panic(e.display()); return } }
+        let r4 = match n_j4.call2_u64(fi, 7u64, 3u64) { Ok(v) => v.wrapping_as(UInt32), Err(e) => { n_j1.close(); n_j4.close(); panic(e.display()); return } }
+        assert r1 == ri && r4 == ri
+        n_j1.close()
+        n_j4.close()
+    }
+}
+
+@test
+fn test_twc_native_cache_roundtrip_and_tamper_rejection() {
+    let fake_wasm = Bytes.from_text("\x00asm\x01\x00\x00\x00fake-module-bytes-1234567890")
+    let digest = native_fast_hash256(fake_wasm)
+    assert digest.len() == 32
+    let code = Bytes.from_text("0123456789ABCDEF0123456789ABCDEF")
+    let meta = CompiledNativeModule {
+        func_entry_offsets = [0, 16],
+        func_internal_offsets = [0, 16],
+        supported = [true, true],
+        code_bytes = code.len(),
+    }
+    let enc = CachedNativeArtifact.encode(fake_wasm.len(), 1, 2, 0xFF, true, digest, meta, code)
+
+    // 1. Valid roundtrip
+    match CachedNativeArtifact.decode(enc, fake_wasm.len(), 1, 2, 0xFF, digest, 2) {
+        Some(art) => {
+            assert art.uses_pinned
+            assert art.meta.func_entry_offsets.len() == 2
+            assert art.meta.func_entry_offsets[1] == 16
+            assert art.code_bytes.len() == code.len()
+        }
+        None => panic("expected valid .twc native artifact decode")
+    }
+
+    // 2. Negative control 1: corrupted magic byte -> None
+    var bad_magic = Bytes.with_capacity(enc.len())
+    bad_magic.append(enc)
+    bad_magic[0] = bad_magic[0] ^ 0xFFu8
+    assert CachedNativeArtifact.decode(bad_magic, fake_wasm.len(), 1, 2, 0xFF, digest, 2).is_none()
+
+    // 3. Negative control 2: wrong tier_mode -> None
+    assert CachedNativeArtifact.decode(enc, fake_wasm.len(), 1, 1, 0xFF, digest, 2).is_none()
+
+    // 4. Negative control 3: wrong arch -> None
+    assert CachedNativeArtifact.decode(enc, fake_wasm.len(), 2, 2, 0xFF, digest, 2).is_none()
+
+    // 5. Negative control 4: tampered digest byte -> None
+    var bad_dig = Bytes.with_capacity(enc.len())
+    bad_dig.append(enc)
+    bad_dig[45] = bad_dig[45] ^ 0x01u8
+    assert CachedNativeArtifact.decode(bad_dig, fake_wasm.len(), 1, 2, 0xFF, digest, 2).is_none()
+
+    // 6. Negative control 5: OOB entry_off == code_len -> None
+    let oob_meta = CompiledNativeModule {
+        func_entry_offsets = [0, code.len()],
+        func_internal_offsets = [0, 16],
+        supported = [true, true],
+        code_bytes = code.len(),
+    }
+    let bad_oob = CachedNativeArtifact.encode(fake_wasm.len(), 1, 2, 0xFF, true, digest, oob_meta, code)
+    assert CachedNativeArtifact.decode(bad_oob, fake_wasm.len(), 1, 2, 0xFF, digest, 2).is_none()
+}

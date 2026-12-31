@@ -1,0 +1,511 @@
+// WASI Preview 2/3 100% Completeness FTDD Regression & Negative-Control Tests (`live=0`).
+// Locks:
+//   1. `DEF-310` fix: `subscribe-duration` & `subscribe-instant` never prematurely ready for `> 500ms` or `u64::MAX`,
+//      and `poll([short, forever])` wakes exclusively on the short timer!
+//   2. End-to-end WASI Preview 2 `wasi:http/incoming-handler@0.2.*` component execution on BOTH
+//      Interpreter (`backend=1`) AND ARM64 Native JIT (`backend=2`) with bit-exact parity.
+//   3. Single-shot fail-closed `response-outparam.set` (double-set + bad HTTP status rejected) and
+//      single-shot `incoming-request.consume` + `future-trailers.get`.
+//   4. HTTP/1.1 chunked body decoding WITH trailers + WASI P3 `request.get-*` & `request-options.get-*`/clone.
+//   5. WASI P3 Canonical ABI `[subtask-cancel]` state machine (`{2, 3, 4}` + double-cancel fail-closed),
+//      real `[waitable-set-wait]` timer waiting, `[error-context-*]`, `[backpressure-*]`, and
+//      `max_random_bytes` / `wall_clock_base_secs` enforcement.
+
+import std.collections
+import std.testing
+import wasmvm.wasm.{FeatureSet, FuncIdx, Value, WasmError}
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.engine.state.{Instance, StoreConfig}
+import wasmvm.engine.execute.{instantiate_no_start}
+import wasmvm.platform.native.{host_arch}
+
+pure fn p23_t_push_uleb(inout out Bytes, v Int) {
+    var x = v
+    while true {
+        var b = x & 0x7F
+        x = x >> 7
+        if x != 0 { b = b | 0x80 }
+        out.push(b.wrapping_as(UInt8))
+        if x == 0 { break }
+    }
+}
+
+pure fn p23_t_push_section(inout out Bytes, sec_id UInt8, payload Bytes) {
+    out.push(sec_id)
+    p23_t_push_uleb(out, payload.len())
+    out.append(payload)
+}
+
+pure fn p23_t_push_name(inout out Bytes, s Text) {
+    let b = Bytes.from_text(s)
+    p23_t_push_uleb(out, b.len())
+    out.append(b)
+}
+
+fn p23_ok_vals(r Result[List[Value], WasmError]) List[Value] {
+    match r {
+        Ok(v) => v
+        Err(e) => {
+            panic(e.display())
+            []
+        }
+    }
+}
+
+fn p23_ok_u8(r Result[UInt8, WasmError]) UInt8 {
+    match r {
+        Ok(v) => v
+        Err(e) => {
+            panic(e.display())
+            0u8
+        }
+    }
+}
+
+fn p23_ok_u32(r Result[UInt32, WasmError]) UInt32 {
+    match r {
+        Ok(v) => v
+        Err(e) => {
+            panic(e.display())
+            0u32
+        }
+    }
+}
+
+fn p23_ok_u64(r Result[UInt64, WasmError]) UInt64 {
+    match r {
+        Ok(v) => v
+        Err(e) => {
+            panic(e.display())
+            0u64
+        }
+    }
+}
+
+fn p23_ok_bytes(r Result[Bytes, WasmError]) Bytes {
+    match r {
+        Ok(v) => v
+        Err(e) => {
+            panic(e.display())
+            Bytes.new(0)
+        }
+    }
+}
+
+fn p23_ok_int(r Result[Int, WasmError]) Int {
+    match r {
+        Ok(v) => v
+        Err(e) => {
+            panic(e.display())
+            0
+        }
+    }
+}
+
+fn make_mem_test_instance_res() Result[Instance, WasmError] {
+    var m = Bytes.with_capacity(128)
+    m.push(0x00u8); m.push(0x61u8); m.push(0x73u8); m.push(0x6Du8)
+    m.push(0x01u8); m.push(0x00u8); m.push(0x00u8); m.push(0x00u8)
+    var ts = Bytes.with_capacity(16)
+    ts.push(1u8); ts.push(0x60u8); ts.push(4u8)
+    ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(0x7Fu8)
+    ts.push(1u8); ts.push(0x7Fu8)
+    p23_t_push_section(m, 1u8, ts)
+    var fs = Bytes.with_capacity(8)
+    fs.push(1u8); fs.push(0u8)
+    p23_t_push_section(m, 3u8, fs)
+    var ms = Bytes.with_capacity(8)
+    ms.push(1u8); ms.push(0u8); ms.push(2u8)
+    p23_t_push_section(m, 5u8, ms)
+    var gs = Bytes.with_capacity(16)
+    gs.push(1u8); gs.push(0x7Fu8); gs.push(1u8); gs.push(0x41u8); p23_t_push_uleb(gs, 4096); gs.push(0x0Bu8)
+    p23_t_push_section(m, 6u8, gs)
+    var es = Bytes.with_capacity(32)
+    es.push(2u8)
+    p23_t_push_name(es, "memory"); es.push(2u8); es.push(0u8)
+    p23_t_push_name(es, "cabi_realloc"); es.push(0u8); es.push(0u8)
+    p23_t_push_section(m, 7u8, es)
+    var cs = Bytes.with_capacity(64)
+    cs.push(1u8)
+    var body = Bytes.with_capacity(48)
+    body.push(1u8); body.push(1u8); body.push(0x7Fu8)
+    body.push(0x23u8); body.push(0u8)
+    body.push(0x41u8); body.push(7u8); body.push(0x6Au8)
+    body.push(0x41u8); body.push(0x78u8); body.push(0x71u8)
+    body.push(0x22u8); body.push(4u8)
+    body.push(0x20u8); body.push(3u8); body.push(0x6Au8)
+    body.push(0x24u8); body.push(0u8)
+    body.push(0x20u8); body.push(4u8); body.push(0x0Bu8)
+    p23_t_push_uleb(cs, body.len()); cs.append(body)
+    p23_t_push_section(m, 10u8, cs)
+    let u = decode_module(m, FeatureSet.core3(), DecodeLimits.standard())?
+    let vm = validate_module(u, FeatureSet.core3())?
+    instantiate_no_start(vm, StoreConfig.standard())
+}
+
+/// Builds a real WASI Preview 2 HTTP Component (`wasi:http/incoming-handler@0.2.3#handle`)
+/// that inspects `incoming-request.path-with-query`, creates an `outgoing-response`
+/// with status `201`, echoes path into its `outgoing-body`, finishes it, and
+/// delivers via `[static]response-outparam.set`!
+pure fn build_wasi_p2_incoming_http_component() Bytes {
+    var core = Bytes.with_capacity(1024)
+    core.push(0x00u8); core.push(0x61u8); core.push(0x73u8); core.push(0x6Du8)
+    core.push(0x01u8); core.push(0x00u8); core.push(0x00u8); core.push(0x00u8)
+
+    var ts = Bytes.with_capacity(96)
+    p23_t_push_uleb(ts, 7)
+    ts.push(0x60u8); ts.push(2u8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(0u8)
+    ts.push(0x60u8); ts.push(0u8); ts.push(1u8); ts.push(0x7Fu8)
+    ts.push(0x60u8); ts.push(1u8); ts.push(0x7Fu8); ts.push(1u8); ts.push(0x7Fu8)
+    ts.push(0x60u8); ts.push(2u8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(1u8); ts.push(0x7Fu8)
+    ts.push(0x60u8); ts.push(4u8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(0u8)
+    ts.push(0x60u8); ts.push(3u8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(0u8)
+    ts.push(0x60u8); ts.push(4u8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(0x7Fu8); ts.push(1u8); ts.push(0x7Fu8)
+    p23_t_push_section(core, 1u8, ts)
+
+    var imps = Bytes.with_capacity(512)
+    p23_t_push_uleb(imps, 9)
+    let http_mod = "wasi:http/types@0.2.3"
+    let io_mod = "wasi:io/streams@0.2.3"
+    p23_t_push_name(imps, http_mod); p23_t_push_name(imps, "[method]incoming-request.path-with-query"); imps.push(0u8); imps.push(0u8)
+    p23_t_push_name(imps, http_mod); p23_t_push_name(imps, "[constructor]fields"); imps.push(0u8); imps.push(1u8)
+    p23_t_push_name(imps, http_mod); p23_t_push_name(imps, "[constructor]outgoing-response"); imps.push(0u8); imps.push(2u8)
+    p23_t_push_name(imps, http_mod); p23_t_push_name(imps, "[method]outgoing-response.set-status-code"); imps.push(0u8); imps.push(3u8)
+    p23_t_push_name(imps, http_mod); p23_t_push_name(imps, "[method]outgoing-response.body"); imps.push(0u8); imps.push(0u8)
+    p23_t_push_name(imps, http_mod); p23_t_push_name(imps, "[method]outgoing-body.write"); imps.push(0u8); imps.push(0u8)
+    p23_t_push_name(imps, io_mod); p23_t_push_name(imps, "[method]output-stream.blocking-write-and-flush"); imps.push(0u8); imps.push(4u8)
+    p23_t_push_name(imps, http_mod); p23_t_push_name(imps, "[static]outgoing-body.finish"); imps.push(0u8); imps.push(4u8)
+    p23_t_push_name(imps, http_mod); p23_t_push_name(imps, "[static]response-outparam.set"); imps.push(0u8); imps.push(5u8)
+    p23_t_push_section(core, 2u8, imps)
+
+    var fs = Bytes.with_capacity(8)
+    fs.push(2u8); fs.push(6u8); fs.push(0u8)
+    p23_t_push_section(core, 3u8, fs)
+
+    var ms = Bytes.with_capacity(8)
+    ms.push(1u8); ms.push(0u8); ms.push(2u8)
+    p23_t_push_section(core, 5u8, ms)
+
+    var gs = Bytes.with_capacity(16)
+    gs.push(1u8); gs.push(0x7Fu8); gs.push(1u8); gs.push(0x41u8); p23_t_push_uleb(gs, 4096); gs.push(0x0Bu8)
+    p23_t_push_section(core, 6u8, gs)
+
+    var es = Bytes.with_capacity(128)
+    es.push(3u8)
+    p23_t_push_name(es, "memory"); es.push(2u8); es.push(0u8)
+    p23_t_push_name(es, "cabi_realloc"); es.push(0u8); p23_t_push_uleb(es, 9)
+    p23_t_push_name(es, "wasi:http/incoming-handler@0.2.3#handle"); es.push(0u8); p23_t_push_uleb(es, 10)
+    p23_t_push_section(core, 7u8, es)
+
+    var cs = Bytes.with_capacity(256)
+    cs.push(2u8)
+
+    var b0 = Bytes.with_capacity(48)
+    b0.push(1u8); b0.push(1u8); b0.push(0x7Fu8)
+    b0.push(0x23u8); b0.push(0u8); b0.push(0x41u8); b0.push(7u8); b0.push(0x6Au8)
+    b0.push(0x41u8); b0.push(0x78u8); b0.push(0x71u8); b0.push(0x22u8); b0.push(4u8)
+    b0.push(0x20u8); b0.push(3u8); b0.push(0x6Au8); b0.push(0x24u8); b0.push(0u8)
+    b0.push(0x20u8); b0.push(4u8); b0.push(0x0Bu8)
+    p23_t_push_uleb(cs, b0.len()); cs.append(b0)
+
+    var b1 = Bytes.with_capacity(192)
+    b1.push(1u8); b1.push(6u8); b1.push(0x7Fu8)
+    b1.push(0x20u8); b1.push(0u8); b1.push(0x41u8); p23_t_push_uleb(b1, 256); b1.push(0x10u8); b1.push(0u8)
+    b1.push(0x41u8); p23_t_push_uleb(b1, 260); b1.push(0x28u8); b1.push(2u8); b1.push(0u8); b1.push(0x21u8); b1.push(6u8)
+    b1.push(0x41u8); p23_t_push_uleb(b1, 264); b1.push(0x28u8); b1.push(2u8); b1.push(0u8); b1.push(0x21u8); b1.push(7u8)
+    b1.push(0x10u8); b1.push(1u8); b1.push(0x21u8); b1.push(2u8)
+    b1.push(0x20u8); b1.push(2u8); b1.push(0x10u8); b1.push(2u8); b1.push(0x21u8); b1.push(3u8)
+    b1.push(0x20u8); b1.push(3u8); b1.push(0x41u8); p23_t_push_uleb(b1, 201); b1.push(0x10u8); b1.push(3u8); b1.push(0x1Au8)
+    b1.push(0x20u8); b1.push(3u8); b1.push(0x41u8); p23_t_push_uleb(b1, 320); b1.push(0x10u8); b1.push(4u8)
+    b1.push(0x41u8); p23_t_push_uleb(b1, 324); b1.push(0x28u8); b1.push(2u8); b1.push(0u8); b1.push(0x21u8); b1.push(4u8)
+    b1.push(0x20u8); b1.push(4u8); b1.push(0x41u8); p23_t_push_uleb(b1, 384); b1.push(0x10u8); b1.push(5u8)
+    b1.push(0x41u8); p23_t_push_uleb(b1, 388); b1.push(0x28u8); b1.push(2u8); b1.push(0u8); b1.push(0x21u8); b1.push(5u8)
+    b1.push(0x20u8); b1.push(5u8); b1.push(0x20u8); b1.push(6u8); b1.push(0x20u8); b1.push(7u8)
+    b1.push(0x41u8); p23_t_push_uleb(b1, 448); b1.push(0x10u8); b1.push(6u8)
+    b1.push(0x20u8); b1.push(4u8); b1.push(0x41u8); b1.push(0u8); b1.push(0x41u8); b1.push(0u8)
+    b1.push(0x41u8); p23_t_push_uleb(b1, 512); b1.push(0x10u8); b1.push(7u8)
+    b1.push(0x20u8); b1.push(1u8); b1.push(0x41u8); b1.push(0u8); b1.push(0x20u8); b1.push(3u8)
+    b1.push(0x10u8); b1.push(8u8)
+    b1.push(0x0Bu8)
+    p23_t_push_uleb(cs, b1.len()); cs.append(b1)
+    p23_t_push_section(core, 10u8, cs)
+
+    var comp = Bytes.with_capacity(core.len() + 32)
+    comp.push(0x00u8); comp.push(0x61u8); comp.push(0x73u8); comp.push(0x6Du8)
+    comp.push(0x0Du8); comp.push(0x00u8); comp.push(0x01u8); comp.push(0x00u8)
+    p23_t_push_section(comp, 1u8, core)
+    comp
+}
+
+@test
+fn test_def310_subscribe_duration_and_poll_no_premature_ready() {
+    assert p23_safe_subscribe_duration_deadline(1000, 0u64) == 0
+    assert p23_safe_subscribe_duration_deadline(1000, 1000000000u64) == 1000001000
+    assert p23_safe_subscribe_duration_deadline(1000, 0xFFFFFFFFFFFFFFFFu64) == P23_I64_MAX
+    assert p23_safe_subscribe_instant_deadline(1000, 999u64) == 0
+    assert p23_safe_subscribe_instant_deadline(1000, 1000u64) == 0
+    assert p23_safe_subscribe_instant_deadline(1000, 5000000000u64) == 5000000000
+    assert p23_safe_subscribe_instant_deadline(1000, 0xFFFFFFFFFFFFFFFFu64) == P23_I64_MAX
+
+    var inst = match make_mem_test_instance_res() {
+        Ok(i) => i
+        Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    let cfg = ComponentRunConfig.sandboxed(["test"])
+    var rt = ComponentRuntime.new(cfg, FuncIdx.from(0))
+
+    let r0 = p23_ok_vals(rt.dispatch("wasi:clocks/monotonic-clock@0.2.3", "subscribe-duration", [Value.i64(0i64)], inst))
+    let ph0 = r0[0].lo.wrapping_as(Int)
+    let rdy0 = p23_ok_vals(rt.dispatch("wasi:io/poll@0.2.3", "[method]pollable.ready", [Value.i32(ph0.wrapping_as(Int32))], inst))
+    assert rdy0[0].lo == 1u64
+
+    let r1s = p23_ok_vals(rt.dispatch("wasi:clocks/monotonic-clock@0.2.3", "subscribe-duration", [Value.i64(1000000000i64)], inst))
+    let ph1s = r1s[0].lo.wrapping_as(Int)
+    let rdy1s = p23_ok_vals(rt.dispatch("wasi:io/poll@0.2.3", "[method]pollable.ready", [Value.i32(ph1s.wrapping_as(Int32))], inst))
+    assert rdy1s[0].lo == 0u64
+
+    let rmax = p23_ok_vals(rt.dispatch("wasi:clocks/monotonic-clock@0.2.3", "subscribe-duration", [Value.i64(-1i64)], inst))
+    let phmax = rmax[0].lo.wrapping_as(Int)
+    let rdymax = p23_ok_vals(rt.dispatch("wasi:io/poll@0.2.3", "[method]pollable.ready", [Value.i32(phmax.wrapping_as(Int32))], inst))
+    assert rdymax[0].lo == 0u64
+
+    let rshort = p23_ok_vals(rt.dispatch("wasi:clocks/monotonic-clock@0.2.3", "subscribe-duration", [Value.i64(10000000i64)], inst))
+    let phshort = rshort[0].lo.wrapping_as(Int)
+    discard p23_ok_int(p23_mem0_store_u32(inst, 1024u64, phshort.wrapping_as(UInt32)))
+    discard p23_ok_int(p23_mem0_store_u32(inst, 1028u64, phmax.wrapping_as(UInt32)))
+    discard p23_ok_vals(rt.dispatch("wasi:io/poll@0.2.3", "poll", [Value.i32(1024i32), Value.i32(2i32), Value.i32(1088i32)], inst))
+    let arr_p = p23_ok_u32(p23_mem0_load_u32(inst, 1088u64))
+    let arr_n = p23_ok_u32(p23_mem0_load_u32(inst, 1092u64))
+    assert arr_n == 1u32
+    assert p23_ok_u32(p23_mem0_load_u32(inst, arr_p.as(UInt64))) == 0u32
+}
+
+@test
+fn test_p2_incoming_http_handler_interp_and_native_parity() {
+    let comp = build_wasi_p2_incoming_http_component()
+    let cfg = ComponentRunConfig.sandboxed(["p2-http"])
+    let hdrs List[(Text, Text)] = [("x-req-id", "42")]
+
+    let ri = match handle_wasi_p2_http_request_ex(
+        comp,
+        cfg,
+        "POST",
+        "/v2/hello?a=1",
+        hdrs,
+        Bytes.from_text("req"),
+        5000,
+        1
+    ) {
+        Ok(r) => r
+        Err(e) => {
+            panic(f"P2 HTTP interp failed: {e.display()}")
+            return
+        }
+    }
+    assert ri.status == 201
+    assert ri.body.to_text() == "/v2/hello?a=1"
+    assert !ri.cancelled
+
+    if host_arch() == 1 {
+        let rn = match handle_wasi_p2_http_request_ex(
+            comp,
+            cfg,
+            "POST",
+            "/v2/hello?a=1",
+            hdrs,
+            Bytes.from_text("req"),
+            5000,
+            2
+        ) {
+            Ok(r) => r
+            Err(e) => {
+                panic(f"P2 HTTP native JIT failed: {e.display()}")
+                return
+            }
+        }
+        assert rn.status == ri.status
+        assert rn.body.to_text() == ri.body.to_text()
+        assert !rn.cancelled
+    }
+}
+
+@test
+fn test_p2_response_outparam_and_consume_negative_controls() {
+    assert p2_resp_outparam_can_set_ok(false, 200u16)
+    assert !p2_resp_outparam_can_set_ok(true, 200u16)
+    assert !p2_resp_outparam_can_set_ok(false, 99u16)
+    assert !p2_resp_outparam_can_set_ok(false, 600u16)
+
+    var inst = match make_mem_test_instance_res() {
+        Ok(i) => i
+        Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    let cfg = ComponentRunConfig.sandboxed(["test"])
+    var rt = ComponentRuntime.new(cfg, FuncIdx.from(0))
+    let (req_h, out_h) = match rt.setup_p2_incoming_http_request("PUT", "/item/7", [("accept", "application/json")], Bytes.from_text("payload")) {
+        Ok(p) => p
+        Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+
+    discard p23_ok_vals(rt.dispatch("wasi:http/types@0.2.3", "[method]incoming-request.consume", [Value.i32(req_h.wrapping_as(Int32)), Value.i32(512i32)], inst))
+    assert p23_ok_u8(p23_mem0_load_u8(inst, 512u64)) == 0u8
+    let body_h = p23_ok_u32(p23_mem0_load_u32(inst, 516u64)).as(Int)
+    discard p23_ok_vals(rt.dispatch("wasi:http/types@0.2.3", "[method]incoming-request.consume", [Value.i32(req_h.wrapping_as(Int32)), Value.i32(544i32)], inst))
+    assert p23_ok_u8(p23_mem0_load_u8(inst, 544u64)) == 1u8
+
+    let ftr_res = p23_ok_vals(rt.dispatch("wasi:http/types@0.2.3", "[static]incoming-body.finish", [Value.i32(body_h.wrapping_as(Int32))], inst))
+    let ftr_h = ftr_res[0].lo.wrapping_as(Int)
+    discard p23_ok_vals(rt.dispatch("wasi:http/types@0.2.3", "[method]future-trailers.get", [Value.i32(ftr_h.wrapping_as(Int32)), Value.i32(600i32)], inst))
+    assert p23_ok_u8(p23_mem0_load_u8(inst, 600u64)) == 1u8
+    assert p23_ok_u8(p23_mem0_load_u8(inst, 608u64)) == 0u8
+    discard p23_ok_vals(rt.dispatch("wasi:http/types@0.2.3", "[method]future-trailers.get", [Value.i32(ftr_h.wrapping_as(Int32)), Value.i32(664i32)], inst))
+    assert p23_ok_u8(p23_mem0_load_u8(inst, 664u64)) == 1u8
+    assert p23_ok_u8(p23_mem0_load_u8(inst, 672u64)) == 1u8
+
+    let fh = p23_ok_vals(rt.dispatch("wasi:http/types@0.2.3", "[constructor]fields", [], inst))[0].lo.wrapping_as(Int)
+    let bad_resp = p23_ok_vals(rt.dispatch("wasi:http/types@0.2.3", "[constructor]outgoing-response", [Value.i32(fh.wrapping_as(Int32))], inst))[0].lo.wrapping_as(Int)
+    let bad_idx = match rt.handle_idx_of(bad_resp, HandleKind.HttpResp) {
+        Some(i) => i
+        None => {
+            panic("missing HttpResp handle")
+            return
+        }
+    }
+    rt.http_resps[bad_idx].status = 99u16
+    assert rt.dispatch(
+        "wasi:http/types@0.2.3",
+        "[static]response-outparam.set",
+        [Value.i32(out_h.wrapping_as(Int32)), Value.i32(0i32), Value.i32(bad_resp.wrapping_as(Int32))],
+        inst
+    ).is_err()
+
+    rt.http_resps[bad_idx].status = 200u16
+    assert rt.dispatch(
+        "wasi:http/types@0.2.3",
+        "[static]response-outparam.set",
+        [Value.i32(out_h.wrapping_as(Int32)), Value.i32(0i32), Value.i32(bad_resp.wrapping_as(Int32))],
+        inst
+    ).is_ok()
+    assert rt.dispatch(
+        "wasi:http/types@0.2.3",
+        "[static]response-outparam.set",
+        [Value.i32(out_h.wrapping_as(Int32)), Value.i32(0i32), Value.i32(bad_resp.wrapping_as(Int32))],
+        inst
+    ).is_err()
+}
+
+@test
+fn test_p3_http_getters_options_and_chunked_trailers() {
+    let raw = Bytes.from_text("5\r\nhello\r\n6\r\n world\r\n0\r\nX-Check: ok123\r\nX-Tag: v2\r\n\r\n")
+    match cm_decode_chunked_body_with_trailers(raw) {
+        Some((body, trs)) => {
+            assert body.to_text() == "hello world"
+            assert trs.len() == 2
+            let (k0, v0) = trs[0]
+            let (k1, v1) = trs[1]
+            assert k0 == "x-check" && v0.to_text() == "ok123"
+            assert k1 == "x-tag" && v1.to_text() == "v2"
+        }
+        None => panic("expected valid chunked body with trailers")
+    }
+    assert cm_decode_chunked_body_with_trailers(Bytes.from_text("ZZ\r\nbad\r\n")).is_none()
+
+    var inst = match make_mem_test_instance_res() {
+        Ok(i) => i
+        Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    let cfg = ComponentRunConfig.sandboxed(["test"])
+    var rt = ComponentRuntime.new(cfg, FuncIdx.from(0))
+    let oh = p23_ok_vals(rt.dispatch("wasi:http/types@0.3.0", "[constructor]request-options", [], inst))[0].lo.wrapping_as(Int)
+    discard p23_ok_vals(rt.dispatch("wasi:http/types@0.3.0", "[method]request-options.set-connect-timeout", [Value.i32(oh.wrapping_as(Int32)), Value.i32(1i32), Value.i64(250000000i64), Value.i32(700i32)], inst))
+    discard p23_ok_vals(rt.dispatch("wasi:http/types@0.3.0", "[method]request-options.get-connect-timeout", [Value.i32(oh.wrapping_as(Int32)), Value.i32(720i32)], inst))
+    assert p23_ok_u8(p23_mem0_load_u8(inst, 720u64)) == 1u8
+    assert p23_ok_u64(p23_mem0_load_u64(inst, 728u64)) == 250000000u64
+
+    let oh2 = p23_ok_vals(rt.dispatch("wasi:http/types@0.3.0", "[method]request-options.clone", [Value.i32(oh.wrapping_as(Int32))], inst))[0].lo.wrapping_as(Int)
+    assert oh2 != oh
+    discard p23_ok_vals(rt.dispatch("wasi:http/types@0.3.0", "[method]request-options.get-connect-timeout", [Value.i32(oh2.wrapping_as(Int32)), Value.i32(752i32)], inst))
+    assert p23_ok_u8(p23_mem0_load_u8(inst, 752u64)) == 1u8
+    assert p23_ok_u64(p23_mem0_load_u64(inst, 760u64)) == 250000000u64
+}
+
+@test
+fn test_p3_subtask_cancel_waitable_set_error_context_backpressure() {
+    assert p23_subtask_cancel_transition(0) == (4, 4)
+    assert p23_subtask_cancel_transition(1) == (3, 3)
+    assert p23_subtask_cancel_transition(2) == (2, 2)
+    assert p23_subtask_cancel_transition(3) == (-1, -1)
+    assert p23_subtask_cancel_transition(4) == (-1, -1)
+    assert p23_backpressure_apply(0, -1) == 0
+    assert p23_backpressure_apply(2, 1) == 3
+    assert p23_backpressure_apply(2, -1) == 1
+
+    var inst = match make_mem_test_instance_res() {
+        Ok(i) => i
+        Err(e) => {
+            panic(e.display())
+            return
+        }
+    }
+    var cfg = ComponentRunConfig.sandboxed(["test"])
+    cfg.max_random_bytes = 64
+    cfg.wall_clock_base_secs = 1800000000u64
+    var rt = ComponentRuntime.new(cfg, FuncIdx.from(0))
+
+    let ws = p23_ok_vals(rt.dispatch("$root", "[waitable-set-new]", [], inst))[0].lo.wrapping_as(Int)
+    let st_raw = p23_ok_vals(rt.dispatch("wasi:clocks/monotonic-clock@0.3.0", "[async-lower]wait-for", [Value.i64(5000000000i64)], inst))[0].lo
+    let sh = (st_raw >> 4u64).wrapping_as(Int)
+    discard p23_ok_vals(rt.dispatch("$root", "[waitable-join]", [Value.i32(sh.wrapping_as(Int32)), Value.i32(ws.wrapping_as(Int32))], inst))
+    let cancel_rc = p23_ok_vals(rt.dispatch("$root", "[subtask-cancel]", [Value.i32(sh.wrapping_as(Int32))], inst))[0].lo
+    assert cancel_rc == 3u64
+    assert rt.dispatch("$root", "[subtask-cancel]", [Value.i32(sh.wrapping_as(Int32))], inst).is_err()
+
+    let st2_raw = p23_ok_vals(rt.dispatch("wasi:clocks/monotonic-clock@0.3.0", "[async-lower]wait-for", [Value.i64(10000000i64)], inst))[0].lo
+    let sh2 = (st2_raw >> 4u64).wrapping_as(Int)
+    discard p23_ok_vals(rt.dispatch("$root", "[waitable-join]", [Value.i32(sh2.wrapping_as(Int32)), Value.i32(ws.wrapping_as(Int32))], inst))
+    let ev_code = p23_ok_vals(rt.dispatch("$root", "[waitable-set-wait]", [Value.i32(ws.wrapping_as(Int32)), Value.i32(800i32)], inst))[0].lo
+    assert ev_code == CM_EVENT_SUBTASK.wrapping_as(UInt64)
+    assert p23_ok_u32(p23_mem0_load_u32(inst, 800u64)) == sh2.wrapping_as(UInt32)
+    assert p23_ok_u32(p23_mem0_load_u32(inst, 804u64)) == 2u32
+
+    let emsg = Bytes.from_text("async stream reset")
+    discard p23_ok_int(p23_mem0_write_bytes(inst, 900u64, emsg, 0, emsg.len()))
+    let eh = p23_ok_vals(rt.dispatch("$root", "[error-context-new-utf8]", [Value.i32(900i32), Value.i32(emsg.len().wrapping_as(Int32))], inst))[0].lo.wrapping_as(Int)
+    discard p23_ok_vals(rt.dispatch("$root", "[error-context-debug-message-utf8]", [Value.i32(eh.wrapping_as(Int32)), Value.i32(960i32)], inst))
+    let dp = p23_ok_u32(p23_mem0_load_u32(inst, 960u64))
+    let dl = p23_ok_u32(p23_mem0_load_u32(inst, 964u64)).as(Int)
+    assert p23_ok_bytes(p23_mem0_read_slice(inst, dp.as(UInt64), dl)).to_text() == "async stream reset"
+    discard p23_ok_vals(rt.dispatch("$root", "[error-context-drop]", [Value.i32(eh.wrapping_as(Int32))], inst))
+
+    discard p23_ok_vals(rt.dispatch("$root", "[backpressure-inc]", [], inst))
+    discard p23_ok_vals(rt.dispatch("$root", "[backpressure-inc]", [], inst))
+    assert rt.backpressure_count == 2
+    discard p23_ok_vals(rt.dispatch("$root", "[backpressure-dec]", [], inst))
+    assert rt.backpressure_count == 1
+    discard p23_ok_vals(rt.dispatch("$root", "[backpressure-set]", [Value.i32(0i32)], inst))
+    assert rt.backpressure_count == 0
+    discard p23_ok_vals(rt.dispatch("$root", "[backpressure-dec]", [], inst))
+    assert rt.backpressure_count == 0
+
+    assert rt.dispatch(
+        "wasi:random/random@0.2.3",
+        "get-random-bytes",
+        [Value.i64(65i64), Value.i32(1000i32)],
+        inst
+    ).is_err()
+    discard p23_ok_vals(rt.dispatch("wasi:clocks/wall-clock@0.2.3", "now", [Value.i32(1024i32)], inst))
+    assert p23_ok_u64(p23_mem0_load_u64(inst, 1024u64)) >= 1800000000u64
+}

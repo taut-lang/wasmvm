@@ -53,6 +53,20 @@ record CmHttpBody {
     written Int64
     stream_taken Bool
     finished Bool
+    trailers_h Int = -1
+}
+
+record CmHttpRespOutparam {
+    delivered Bool
+    is_err Bool
+    resp_h Int
+    err_tag UInt8
+}
+
+record CmHttpFutureTrailers {
+    consumed Bool
+    has_trailers Bool
+    fields_h Int
 }
 
 record CmHttpFutureResp {
@@ -62,6 +76,7 @@ record CmHttpFutureResp {
     err_msg Text
     resp_h Int
     pending_req_idx Int
+    err_body_size UInt64 = 0u64
 }
 
 pure fn cm_is_tchar(b Int) Bool {
@@ -218,8 +233,9 @@ pure fn cm_parse_hex_int(s Text) Int {
     acc
 }
 
-pure fn cm_decode_chunked_body(raw Bytes) Option[Bytes] {
+pure fn cm_decode_chunked_body_with_trailers(raw Bytes) Option[(Bytes, List[(Text, Bytes)])] {
     var out = Bytes.new(0)
+    var trailers List[(Text, Bytes)] = []
     var pos = 0
     let crlf = Bytes.from_text("\r\n")
     let n = raw.len()
@@ -232,12 +248,47 @@ pure fn cm_decode_chunked_body(raw Bytes) Option[Bytes] {
         let csz = cm_parse_hex_int(cm_bytes_slice(raw, pos, nl).to_text())
         if csz < 0 { return None }
         pos = nl + 2
-        if csz == 0 { return Some(out) }
+        if csz == 0 {
+            var tsteps = 0
+            while pos < n && tsteps < 256 {
+                tsteps += 1
+                let tnl = cm_find_bytes_seq(raw, pos, crlf)
+                if tnl < pos { break }
+                if tnl == pos {
+                    return Some((out, trailers))
+                }
+                var colon = -1
+                var ci = pos
+                while ci < tnl {
+                    if p23_byte_at(raw, ci) == 58u8 {
+                        colon = ci
+                        break
+                    }
+                    ci += 1
+                }
+                if colon > pos && colon < tnl {
+                    let tname = cm_ascii_lower(cm_trim_ascii_ws(cm_bytes_slice(raw, pos, colon)).to_text())
+                    let tval = cm_trim_ascii_ws(cm_bytes_slice(raw, colon + 1, tnl))
+                    if cm_is_valid_header_name(tname) && cm_is_valid_header_value(tval) {
+                        trailers.push((tname, tval))
+                    }
+                }
+                pos = tnl + 2
+            }
+            return Some((out, trailers))
+        }
         if csz > n - pos || n - pos - csz < 2 { return None }
         out.append(cm_bytes_slice(raw, pos, pos + csz))
         pos = pos + csz + 2
     }
     None
+}
+
+pure fn cm_decode_chunked_body(raw Bytes) Option[Bytes] {
+    match cm_decode_chunked_body_with_trailers(raw) {
+        Some((b, _)) => Some(b)
+        None => None
+    }
 }
 
 // Bind P3 `Request.new` / `Response.new` Content-Length validation future onto an optional body stream.
@@ -554,9 +605,31 @@ impl ComponentRuntime {
         let rfields = CmHttpFields { names = rnames, vals = rvals, immutable = true }
         let (resp_has_cl, resp_cl) = rfields.parse_content_length()
         var body_bytes = cm_bytes_slice(raw_resp, hdr_end + 4, raw_resp.len())
+        var trailers_h = -1
         if is_chunked {
-            match cm_decode_chunked_body(body_bytes) {
-                Some(dec) => { body_bytes = dec }
+            match cm_decode_chunked_body_with_trailers(body_bytes) {
+                Some((dec, trs)) => {
+                    body_bytes = dec
+                    if trs.len() > 0 {
+                        var tnames List[Text] = []
+                        var tvals List[Bytes] = []
+                        var ti = 0
+                        while ti < trs.len()
+                            invariant ti >= 0 && ridx >= 0
+                        {
+                            let (tn, tv) = trs[ti]
+                            tnames.push(tn)
+                            tvals.push(tv)
+                            ti += 1
+                        }
+                        let tf_idx = self.http_fields.len()
+                        self.http_fields.push(CmHttpFields { names = tnames, vals = tvals, immutable = true })
+                        match self.alloc_handle(HandleKind.HttpFields, tf_idx) {
+                            Ok(th) => { trailers_h = th }
+                            Err(_) => return Err(38u8)
+                        }
+                    }
+                }
                 None => return Err(25u8)
             }
         } else if resp_has_cl && req.method != "HEAD" && (body_bytes.len().as(Int64)) != resp_cl {
@@ -570,6 +643,7 @@ impl ComponentRuntime {
         self.http_bodies.push(CmHttpBody {
                 buf = body_bytes, read_pos = 0, has_content_len = resp_has_cl, expected_len = resp_cl,
                 written = body_bytes.len().as(Int64), stream_taken = false, finished = true,
+                trailers_h = trailers_h,
         })
         let bh = match self.alloc_handle(HandleKind.HttpBody, bidx) { Ok(h) => h, Err(_) => return Err(38u8) }
         let resp_idx = self.http_resps.len()

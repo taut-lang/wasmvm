@@ -1,0 +1,892 @@
+// Formally Verified Guard-Deopt Zero-Side-Effect Hot-Loop Specialization: Guard & Fast-Loop Lowering
+// (`compiler/codegen/kova_tier2_guard_deopt.taut`):
+//
+// Inspired by Blood Browser JIT PR #826's clean zero-side-effect guard-deopt discipline and
+// formally proved in Pure Taut (`verify/guard_deopt_proofs.taut`, verified by `taut-kernel` and
+// `taut-lean --strict`, plus `@verify.model_check` Protocols 11–12 in `protocols/protocols_tier2.taut`).
+//   - Single-entry zero-side-effect pre-loop guard hoisting -> Fast check-free / native-ptr-IV loop
+//     OR exact zero-side-effect deopt into the standard slow loop body.
+//   - WasmGC check-free array loops (`array.get*` / `array.set`).
+//   - Monomorphic loop-invariant `call_indirect` table speculation.
+//   - 4-way unrolled SIMD128 guarded hot loops (`quad = T >> 2`, `tail = T & 3`).
+
+import taut_kit.kova_sdk as ksdk
+import wasmvm.wasm.{WasmError}
+import wasmvm.core.module.{
+    ValidatedModule, ValidatedFunc, OP_LOOP,
+}
+
+// =========================================================================
+// 1. Zero-Side-Effect Pre-Loop Guard Emission (Counted, Memory, GC & Table)
+// =========================================================================
+
+/// Emits the zero-side-effect counter guard computing `(cnt_ok_i1, trips_u64, trips_m1_u64, iv0_u64)`.
+pure fn k2_gd_emit_counter_guard(
+    inout fb ksdk.KbcBuilder,
+    plan K2GuardLoopPlan,
+    entry_locals List[Int],
+) (Int, Int, Int, Int) {
+    let iv0 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, cg_int_at(entry_locals, plan.iv_local, 0))
+    let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+    let one64 = fb.const_int(ksdk.K_TY_I64, 1u64)
+    if plan.cmp_kind == K2GdCmpKind.Countdown {
+        let ok = fb.emit_icmp(ksdk.K_ICMP_NE, iv0, z64)
+        let tm1 = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, iv0, one64)
+        return (ok, iv0, tm1, iv0)
+    }
+    let lim64 = if plan.lim_is_const {
+        fb.const_int(ksdk.K_TY_I64, plan.lim_const & 0xFFFFFFFFu64)
+    } else {
+        fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, cg_int_at(entry_locals, plan.lim_local, 0))
+    }
+    let st_u64 = (if plan.step >= 1 && plan.step <= 256 { plan.step } else { 1 }).as(UInt64)
+    let st_v = fb.const_int(ksdk.K_TY_I64, st_u64)
+    let diff = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, lim64, iv0)
+
+    if plan.cmp_kind == K2GdCmpKind.Ne {
+        let c1 = fb.emit_icmp(ksdk.K_ICMP_ULT, iv0, lim64)
+        let ok = if st_u64 == 1u64 {
+            c1
+        } else {
+            let mask_v = fb.const_int(ksdk.K_TY_I64, st_u64 - 1u64)
+            let rem = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, diff, mask_v)
+            let c2 = fb.emit_icmp(ksdk.K_ICMP_EQ, rem, z64)
+            fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I1, c1, c2)
+        }
+        let trips = if st_u64 == 1u64 {
+            diff
+        } else {
+            let sh = fb.const_int(ksdk.K_TY_I64, k2_gd_log2_pow2(plan.step).as(UInt64))
+            fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, diff, sh)
+        }
+        let tm1 = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, trips, one64)
+        return (ok, trips, tm1, iv0)
+    }
+
+    if plan.cmp_kind == K2GdCmpKind.LeU {
+        let c1 = fb.emit_icmp(ksdk.K_ICMP_ULE, iv0, lim64)
+        let cap = fb.const_int(ksdk.K_TY_I64, 0xFFFFFFFFu64 - st_u64)
+        let c2 = fb.emit_icmp(ksdk.K_ICMP_ULE, lim64, cap)
+        let ok = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I1, c1, c2)
+        let q = if st_u64 == 1u64 {
+            diff
+        } else if k2_gd_is_pow2(plan.step) {
+            let sh = fb.const_int(ksdk.K_TY_I64, k2_gd_log2_pow2(plan.step).as(UInt64))
+            fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, diff, sh)
+        } else {
+            fb.emit_binop(ksdk.K_OP_UDIV, ksdk.K_TY_I64, diff, st_v)
+        }
+        let trips = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, q, one64)
+        return (ok, trips, q, iv0)
+    }
+
+    let c1 = fb.emit_icmp(ksdk.K_ICMP_ULT, iv0, lim64)
+    let lim_cap = if plan.cmp_kind == K2GdCmpKind.LtSPos {
+        0x7FFFFFFFu64 - st_u64
+    } else {
+        0xFFFFFFFFu64 - st_u64
+    }
+    let cap_v = fb.const_int(ksdk.K_TY_I64, lim_cap)
+    let c2 = fb.emit_icmp(ksdk.K_ICMP_ULE, lim64, cap_v)
+    let ok = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I1, c1, c2)
+    let trips = if st_u64 == 1u64 {
+        diff
+    } else if k2_gd_is_pow2(plan.step) {
+        let stm1 = fb.const_int(ksdk.K_TY_I64, st_u64 - 1u64)
+        let num = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, diff, stm1)
+        let sh = fb.const_int(ksdk.K_TY_I64, k2_gd_log2_pow2(plan.step).as(UInt64))
+        fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, num, sh)
+    } else {
+        let stm1 = fb.const_int(ksdk.K_TY_I64, st_u64 - 1u64)
+        let num = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, diff, stm1)
+        fb.emit_binop(ksdk.K_OP_UDIV, ksdk.K_TY_I64, num, st_v)
+    }
+    let tm1 = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, trips, one64)
+    (ok, trips, tm1, iv0)
+}
+
+/// Emits zero-side-effect pre-loop memory bounds & `u32` wraparound guards for all accesses in `plan`.
+pure fn k2_gd_emit_mem_guards(
+    inout fb ksdk.KbcBuilder,
+    plan K2GuardLoopPlan,
+    entry_ctx Int,
+    fn_may_grow_mem Bool,
+    entry_locals List[Int],
+    trips_m1_u64 Int,
+    iv0_u64 Int,
+    cnt_ok Int,
+) Int {
+    let ctx = k2_get_ctx_vid(fb, entry_ctx)
+    let mlen_p = fb.ptr_add_off(ctx, 8)
+    let mlen_fl = if fn_may_grow_mem { ksdk.K_FLAG_NONE } else { ksdk.K_FLAG_INVARIANT }
+    let mem_size = fb.load_ty_flags(mlen_p, ksdk.K_TY_I64, 8, mlen_fl)
+    let mul_cap = fb.const_int(ksdk.K_TY_I64, 0x0FFFFFFFu64)
+    var ok = cnt_ok
+
+    // By `verify/guard_deopt_proofs.taut#green_mem_bound_entails_u32_no_wrap`:
+    // Wasm32 `mem_size <= 2^32` and `max_end_off >= max_c_off + 1` (since `width >= 1`),
+    // so the single comparison `max_p + max_end_off <= mem_size` proves BOTH `u32` wrap-freedom
+    // and linear-memory bounds safety with zero redundant compare/branch!
+    var pi = 0
+    while pi < plan.ptr_ivs.len()
+        invariant pi >= 0 && pi <= plan.ptr_ivs.len()
+    {
+        let piv = plan.ptr_ivs[pi]
+        let p0 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, cg_int_at(entry_locals, piv.local_idx, 0))
+        var span = fb.const_int(ksdk.K_TY_I64, 0u64)
+        if piv.stride_const > 0 {
+            let st_v = fb.const_int(ksdk.K_TY_I64, piv.stride_const.as(UInt64))
+            span = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, trips_m1_u64, st_v)
+        } else if piv.stride_local >= 0 {
+            let st64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, cg_int_at(entry_locals, piv.stride_local, 0))
+            let t_ok = fb.emit_icmp(ksdk.K_ICMP_ULE, trips_m1_u64, mul_cap)
+            let s_ok = fb.emit_icmp(ksdk.K_ICMP_ULE, st64, mul_cap)
+            let ms_ok = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I1, t_ok, s_ok)
+            ok = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I1, ok, ms_ok)
+            span = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, trips_m1_u64, st64)
+        }
+        var max_p = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, p0, span)
+        if piv.inv_off_loc >= 0 {
+            let io64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, cg_int_at(entry_locals, piv.inv_off_loc, 0))
+            max_p = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, max_p, io64)
+        }
+        let end_c = fb.const_int(ksdk.K_TY_I64, (if piv.max_end_off > 0 { piv.max_end_off } else { 1 }).as(UInt64))
+        let max_end = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, max_p, end_c)
+        let in_mem = fb.emit_icmp(ksdk.K_ICMP_ULE, max_end, mem_size)
+        ok = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I1, ok, in_mem)
+        pi += 1
+    }
+
+    var bi = 0
+    while bi < plan.base_ivs.len()
+        invariant bi >= 0 && bi <= plan.base_ivs.len()
+    {
+        let biv = plan.base_ivs[bi]
+        let iv_init = if biv.iv_loc == plan.iv_local {
+            iv0_u64
+        } else {
+            fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, cg_int_at(entry_locals, biv.iv_loc, 0))
+        }
+        let st_v = fb.const_int(ksdk.K_TY_I64, (if biv.stride_const > 0 { biv.stride_const } else { 1 }).as(UInt64))
+        let span = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, trips_m1_u64, st_v)
+        let iv_max = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, iv_init, span)
+        let scaled = if biv.shift > 0 {
+            let sh_v = fb.const_int(ksdk.K_TY_I64, biv.shift.as(UInt64))
+            fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, iv_max, sh_v)
+        } else {
+            iv_max
+        }
+        let base_sum = if biv.base_loc >= 0 {
+            let b0 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, cg_int_at(entry_locals, biv.base_loc, 0))
+            fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, b0, scaled)
+        } else {
+            scaled
+        }
+        let end_c = fb.const_int(ksdk.K_TY_I64, (if biv.max_end_off > 0 { biv.max_end_off } else { 1 }).as(UInt64))
+        let max_end = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, base_sum, end_c)
+        let in_mem = fb.emit_icmp(ksdk.K_ICMP_ULE, max_end, mem_size)
+        ok = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I1, ok, in_mem)
+        bi += 1
+    }
+
+    var di = 0
+    while di < plan.direct_addrs.len()
+        invariant di >= 0 && di <= plan.direct_addrs.len()
+    {
+        let da = plan.direct_addrs[di]
+        let a64 = if da.is_const {
+            fb.const_int(ksdk.K_TY_I64, da.const_addr & 0xFFFFFFFFu64)
+        } else {
+            fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, cg_int_at(entry_locals, da.inv_loc, 0))
+        }
+        let ec = fb.const_int(ksdk.K_TY_I64, (if da.max_end > 0 { da.max_end } else { 1 }).as(UInt64))
+        let end64 = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, a64, ec)
+        let in_mem = fb.emit_icmp(ksdk.K_ICMP_ULE, end64, mem_size)
+        ok = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I1, ok, in_mem)
+        di += 1
+    }
+    ok
+}
+
+// =========================================================================
+// 3. Main Guard-Deopt Loop Lowering Orchestrator (Fast Loop + Exact Deopt Slow Loop)
+// =========================================================================
+
+pure fn k2_gd_add_unique_int(inout xs List[Int], v Int) {
+    var i = 0
+    while i < xs.len()
+        invariant i >= 0 && i <= xs.len()
+    {
+        if xs[i] == v { return }
+        i += 1
+    }
+    xs.push(v)
+}
+
+pure fn k2_gd_build_fast_hphis(hphis List[Int], plan K2GuardLoopPlan) List[Int] {
+    var out List[Int] = []
+    var i = 0
+    while i < hphis.len()
+        invariant i >= 0 && i <= hphis.len()
+    {
+        let l = hphis[i]
+        let pslot = k2_gd_find_ptr_slot(plan.ptr_ivs, l)
+        if pslot >= 0 && pslot < plan.ptr_ivs.len()
+            && !plan.ptr_ivs[pslot].used_as_scalar && !plan.ptr_ivs[pslot].is_iv_counter
+        {
+            i += 1
+            continue
+        }
+        out.push(l)
+        i += 1
+    }
+    out
+}
+
+pure fn k2_gd_init_fast_meta(
+    inout f_meta List[K2Range],
+    plan K2GuardLoopPlan,
+    ptr_locals List[Int],
+    cur_ptr_vids List[Int],
+    f_locs List[Int],
+) {
+    var pi = 0
+    while pi < ptr_locals.len()
+        invariant pi >= 0 && pi <= ptr_locals.len()
+    {
+        let pl = ptr_locals[pi]
+        if pl >= 0 && pl < f_meta.len() {
+            f_meta[pl].fast_ptr_vid = cg_int_at(cur_ptr_vids, pi, -1)
+            f_meta[pl].fast_ptr_off = 0u64
+        }
+        pi += 1
+    }
+    if plan.iv_local >= 0 && plan.iv_local < f_meta.len() {
+        f_meta[plan.iv_local].fast_iv_loc = plan.iv_local
+        f_meta[plan.iv_local].fast_iv_shift = 0
+        f_meta[plan.iv_local].fast_iv_vid = cg_int_at(f_locs, plan.iv_local, -1)
+    }
+}
+
+/// Emits the complete zero-side-effect Guard-Deopt fast loop + binds `slow_hbb` for exact slow lowering.
+/// Returns `Ok(true)` if the loop was specialized, or `Ok(false)` to use untouched standard lowering.
+pure fn k2_try_emit_guard_deopt_loop(
+    inout fb ksdk.KbcBuilder,
+    vm ValidatedModule,
+    vf ValidatedFunc,
+    fidx Int,
+    target_id Int,
+    canon_ids List[Int],
+    all_param_tys List[List[Int]],
+    all_ret_tys List[List[Int]],
+    glob_tys List[Int],
+    glob_muts List[Bool],
+    glob_nonnull List[Bool],
+    glob_arr_lens List[Int],
+    table_is_const Bool,
+    leaf K2LeafInlineInfo,
+    may_write_global List[Bool],
+    fn_may_grow_mem Bool,
+    is_aarch64 Bool,
+    allow_v128 Bool,
+    init_args List[Int],
+    entry_ctx Int,
+    entry_m0 Int,
+    simd_ctx K2SimdCtx,
+    tre_hdr_bb Int,
+    tre_acc_vid Int,
+    tre_acc_op UInt16,
+    tre_base_guard Bool,
+    inline_base_only Bool,
+    is_split_body Bool,
+    pc Int,
+    clen Int,
+    local_tys List[Int],
+    local_nonnull List[Bool],
+    ssa FuncSsaScan,
+    inout blocks List[K2Block],
+    inout stk List[K2Val],
+    inout cur_locals List[Int],
+    inout local_meta List[K2Range],
+    inout cur_globals List[Int],
+    inout dirty_gmask UInt64,
+) Result[Bool, WasmError]
+    ensures match result { Ok(_) => fidx >= 0, Err(_) => true }
+{
+    if fidx < 0 { return Err(WasmError.native_unavailable("invalid func index")) }
+    let plan = k2_analyze_guard_deopt_loop(
+        vm, vf, pc, clen, ssa, local_tys, table_is_const, is_split_body, entry_ctx
+    )
+    if !plan.eligible { return Ok(false) }
+
+    let nlocals = local_tys.len()
+    let bid = cg_int_at(ssa.blk_id_at, pc, -1)
+    let epc = plan.pc_end
+    let hphis = ssa.collect_loop_head_phi_locals(bid, nlocals, pc)
+    let ephis = ssa.collect_blk_end_phi_locals(bid, nlocals, epc)
+    let hgphis = ssa.collect_phi_globals(bid, pc, glob_muts, dirty_gmask)
+    let egphis = ssa.collect_phi_globals(bid, epc, glob_muts, dirty_gmask)
+
+    let sbase = stk.len()
+    let ebb = fb.new_block_with_params(append_phi_tys_all([], ephis, local_tys, egphis, ssa.gslots, glob_tys))
+    let slow_hbb = fb.new_block_with_params(append_phi_tys_all([], hphis, local_tys, hgphis, ssa.gslots, glob_tys))
+    let fast_pre_bb = fb.new_block()
+
+    let entry_locs = clone_int_list(cur_locals)
+    let entry_meta_saved = k2_clone_local_meta(local_meta)
+    let entry_globs = clone_int_list(cur_globals)
+    let entry_d = dirty_gmask
+    let slow_args = append_phi_vids_all([], hphis, entry_locs, hgphis, entry_globs)
+
+    // --- PHASE A: Zero-Side-Effect Pre-Loop Guard Evaluation (in `pre_header_bb`) ---
+    var trips_u64 = -1
+    var trips_m1_u64 = -1
+    var iv0_u64 = -1
+    var gc_data_ptrs List[Int] = []
+    var ci_fn_ptrs List[Int] = []
+
+    if plan.kind_call_ind {
+        let ctx = k2_get_ctx_vid(fb, entry_ctx)
+        let tlen_p = fb.ptr_add_off(ctx, 176)
+        let tlen = fb.load_ty_flags(tlen_p, ksdk.K_TY_I64, 8, ksdk.K_FLAG_INVARIANT)
+        let tarr_p = fb.ptr_add_off(ctx, 168)
+        let tarr = fb.load_ty_flags(tarr_p, ksdk.K_TY_PTR, 8, ksdk.K_FLAG_INVARIANT)
+        let ptrs_p = fb.ptr_add_off(ctx, 160)
+        let ptrs = fb.load_ty_flags(ptrs_p, ksdk.K_TY_PTR, 8, ksdk.K_FLAG_INVARIANT)
+        let sh2 = fb.const_int(ksdk.K_TY_I64, 2u64)
+        let sh3 = fb.const_int(ksdk.K_TY_I64, 3u64)
+        var ci_i = 0
+        while ci_i < plan.call_inds.len()
+            invariant ci_i >= 0 && ci_i <= plan.call_inds.len()
+        {
+            let ci = plan.call_inds[ci_i]
+            let raw_idx = cg_int_at(entry_locs, ci.idx_local, 0)
+            let idx64 = if cg_int_at(local_tys, ci.idx_local, ksdk.K_TY_I32) == ksdk.K_TY_I64 {
+                raw_idx
+            } else {
+                fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, raw_idx)
+            }
+            let in_b = fb.emit_icmp(ksdk.K_ICMP_ULT, idx64, tlen)
+            let chk_ty_bb = fb.new_block()
+            fb.emit_br_args(in_b, ksdk.K_FLAG_HOT, chk_ty_bb, [], slow_hbb, slow_args)
+            fb.switch_to(chk_ty_bb)
+            let boff4 = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, idx64, sh2)
+            let tp = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, tarr, boff4)
+            let got_cid = fb.load_ty_flags(tp, ksdk.K_TY_I32, 4, ksdk.K_FLAG_INVARIANT)
+            let exp_cid = if ci.type_idx >= 0
+                && ci.type_idx < canon_ids.len() { canon_ids[ci.type_idx] } else { ci.type_idx }
+            let exp_v = fb.const_int(ksdk.K_TY_I32, (exp_cid.wrapping_as(UInt32)).as(UInt64))
+            let cid_ok = fb.emit_icmp(ksdk.K_ICMP_EQ, got_cid, exp_v)
+            let next_bb = fb.new_block()
+            fb.emit_br_args(cid_ok, ksdk.K_FLAG_HOT, next_bb, [], slow_hbb, slow_args)
+            fb.switch_to(next_bb)
+            let boff8 = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, idx64, sh3)
+            let ep = fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, ptrs, boff8)
+            ci_fn_ptrs.push(fb.load_ty_flags(ep, ksdk.K_TY_PTR, 8, ksdk.K_FLAG_INVARIANT))
+            ci_i += 1
+        }
+        fb.emit_jmp_args(fast_pre_bb, [])
+    } else {
+        let (cnt_ok, t_u64, tm1_u64, i0_u64) = k2_gd_emit_counter_guard(fb, plan, entry_locs)
+        trips_u64 = t_u64
+        trips_m1_u64 = tm1_u64
+        iv0_u64 = i0_u64
+        var guard_ok = cnt_ok
+        if plan.unroll4_simd {
+            let c4 = fb.const_int(ksdk.K_TY_I64, 4u64)
+            let ge4 = fb.emit_icmp(ksdk.K_ICMP_UGE, trips_u64, c4)
+            guard_ok = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I1, guard_ok, ge4)
+        }
+        if plan.kind_mem {
+            guard_ok = k2_gd_emit_mem_guards(
+                fb, plan, entry_ctx, fn_may_grow_mem, entry_locs, trips_m1_u64, iv0_u64, guard_ok
+            )
+        }
+        if plan.kind_gc {
+            let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+            let u32_max = fb.const_int(ksdk.K_TY_I64, 0xFFFFFFFFu64)
+            let st_v = fb.const_int(ksdk.K_TY_I64, (if plan.step >= 1 { plan.step } else { 1 }).as(UInt64))
+            let iv_max = if plan.cmp_kind == K2GdCmpKind.Countdown {
+                iv0_u64
+            } else {
+                let sp = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, trips_m1_u64, st_v)
+                fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, iv0_u64, sp)
+            }
+            let pre_gc_bb = fb.new_block()
+            fb.emit_br_args(guard_ok, ksdk.K_FLAG_HOT, pre_gc_bb, [], slow_hbb, slow_args)
+            fb.switch_to(pre_gc_bb)
+            var gi = 0
+            while gi < plan.gc_arrs.len()
+                invariant gi >= 0 && gi <= plan.gc_arrs.len()
+            {
+                let ga = plan.gc_arrs[gi]
+                let arr_v = cg_int_at(entry_locs, ga.arr_local, 0)
+                let not_null = fb.emit_icmp(ksdk.K_ICMP_NE, arr_v, z64)
+                let nn_bb = fb.new_block()
+                fb.emit_br_args(not_null, ksdk.K_FLAG_HOT, nn_bb, [], slow_hbb, slow_args)
+                fb.switch_to(nn_bb)
+                let arr_ptr = fb.emit_int_to_ptr(arr_v)
+                let len_p = fb.ptr_add_off(arr_ptr, 4)
+                let alen32 = fb.load_ty_flags(len_p, ksdk.K_TY_I32, 4, ksdk.K_FLAG_INVARIANT)
+                let alen64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, alen32)
+                let max_idx = if ga.max_c_off > 0 {
+                    let cv = fb.const_int(ksdk.K_TY_I64, ga.max_c_off.as(UInt64))
+                    fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, iv_max, cv)
+                } else {
+                    iv_max
+                }
+                let nw = fb.emit_icmp(ksdk.K_ICMP_ULE, max_idx, u32_max)
+                let inb = fb.emit_icmp(ksdk.K_ICMP_ULT, max_idx, alen64)
+                let g_ok = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I1, nw, inb)
+                let ok_bb = fb.new_block()
+                fb.emit_br_args(g_ok, ksdk.K_FLAG_HOT, ok_bb, [], slow_hbb, slow_args)
+                fb.switch_to(ok_bb)
+                gc_data_ptrs.push(fb.ptr_add_off(arr_ptr, 8))
+                gi += 1
+            }
+            fb.emit_jmp_args(fast_pre_bb, [])
+        } else {
+            fb.emit_br_args(guard_ok, ksdk.K_FLAG_HOT, fast_pre_bb, [], slow_hbb, slow_args)
+        }
+    }
+
+    // --- PHASE B: Fast Check-Free / Native-Pointer-IV Loop Body (in `fast_pre_bb` -> `ebb`) ---
+    fb.switch_to(fast_pre_bb)
+    let loop_m0 = if plan.kind_mem {
+        if entry_m0 >= 0 { entry_m0 } else { fb.emit_pinned_get(1, ksdk.K_TY_PTR) }
+    } else {
+        entry_m0
+    }
+
+    var fast_dirty = entry_d | ssa.blk_gset_mask(bid)
+    // Post-guard flush of pre-existing dirty globals once in `fast_pre_bb` so hot memory loops do 0 flushes!
+    if plan.kind_mem && fast_dirty != 0u64 {
+        k2_flush_dirty_globals(fb, entry_ctx, ssa.gslots, glob_tys, entry_globs, fast_dirty)
+    }
+
+    var inv_u64_locs List[Int] = []
+    var inv_u64_vids List[Int] = []
+    var inv_base_locs List[Int] = []
+    var inv_base_ptrs List[Int] = []
+    var init_ptr_vids List[Int] = []
+    var ptr_locals List[Int] = []
+    var ptr_live_scalar List[Bool] = []
+    var pi = 0
+    while pi < plan.ptr_ivs.len()
+        invariant pi >= 0 && pi <= plan.ptr_ivs.len()
+    {
+        let piv = plan.ptr_ivs[pi]
+        let p0_64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, cg_int_at(entry_locs, piv.local_idx, 0))
+        ptr_locals.push(piv.local_idx)
+        init_ptr_vids.push(fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, loop_m0, p0_64))
+        ptr_live_scalar.push(piv.used_as_scalar || piv.is_iv_counter)
+        if piv.stride_local >= 0 { k2_gd_add_unique_int(inv_u64_locs, piv.stride_local) }
+        if piv.inv_off_loc >= 0 { k2_gd_add_unique_int(inv_u64_locs, piv.inv_off_loc) }
+        pi += 1
+    }
+    var bi = 0
+    while bi < plan.base_ivs.len()
+        invariant bi >= 0 && bi <= plan.base_ivs.len()
+    {
+        let biv = plan.base_ivs[bi]
+        if biv.base_loc >= 0 {
+            // If `biv.iv_loc` is already in `ptr_ivs` (has `m0` baked in), keep `base_loc` as raw u64 offset!
+            if k2_gd_find_ptr_slot(plan.ptr_ivs, biv.iv_loc) >= 0 {
+                k2_gd_add_unique_int(inv_u64_locs, biv.base_loc)
+            } else {
+                k2_gd_add_unique_int(inv_base_locs, biv.base_loc)
+            }
+        }
+        bi += 1
+    }
+    var iu = 0
+    while iu < inv_u64_locs.len()
+        invariant iu >= 0 && iu <= inv_u64_locs.len()
+    {
+        inv_u64_vids.push(fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, cg_int_at(entry_locs, inv_u64_locs[iu], 0)))
+        iu += 1
+    }
+    var ib = 0
+    while ib < inv_base_locs.len()
+        invariant ib >= 0 && ib <= inv_base_locs.len()
+    {
+        let b64 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, cg_int_at(entry_locs, inv_base_locs[ib], 0))
+        inv_base_ptrs.push(fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, loop_m0, b64))
+        ib += 1
+    }
+
+    var gc_arr_locs List[Int] = []
+    var gc_max_c = 0
+    var gi = 0
+    while gi < plan.gc_arrs.len()
+        invariant gi >= 0 && gi <= plan.gc_arrs.len()
+    {
+        gc_arr_locs.push(plan.gc_arrs[gi].arr_local)
+        if plan.gc_arrs[gi].max_c_off > gc_max_c { gc_max_c = plan.gc_arrs[gi].max_c_off }
+        gi += 1
+    }
+    var ci_pcs List[Int] = []
+    var ci_k = 0
+    while ci_k < plan.call_inds.len()
+        invariant ci_k >= 0 && ci_k <= plan.call_inds.len()
+    {
+        ci_pcs.push(plan.call_inds[ci_k].site_pc)
+        ci_k += 1
+    }
+
+    let fast_hphis = if plan.kind_mem { k2_gd_build_fast_hphis(hphis, plan) } else { hphis }
+    let fast_exit_dirty = if plan.unroll4_simd {
+        k2_gd_emit_fast_simd_unroll4(
+            fb, vm, vf, fidx, target_id, canon_ids, all_param_tys, all_ret_tys,
+            glob_tys, glob_muts, glob_nonnull, glob_arr_lens, table_is_const,
+            leaf, may_write_global, fn_may_grow_mem, is_aarch64, allow_v128, init_args,
+            entry_ctx, loop_m0, simd_ctx, tre_hdr_bb, tre_acc_vid, tre_acc_op,
+            tre_base_guard, inline_base_only, is_split_body, local_tys, local_nonnull, ssa,
+            plan, fast_hphis, ephis, hgphis, egphis,
+            entry_locs, entry_meta_saved, entry_globs, fast_dirty,
+            ptr_locals, init_ptr_vids, ptr_live_scalar,
+            inv_u64_locs, inv_u64_vids, inv_base_locs, inv_base_ptrs,
+            trips_u64, ebb
+        )?
+    } else {
+        k2_gd_emit_fast_single_loop(
+            fb, vm, vf, fidx, target_id, canon_ids, all_param_tys, all_ret_tys,
+            glob_tys, glob_muts, glob_nonnull, glob_arr_lens, table_is_const,
+            leaf, may_write_global, fn_may_grow_mem, is_aarch64, allow_v128, init_args,
+            entry_ctx, loop_m0, simd_ctx, tre_hdr_bb, tre_acc_vid, tre_acc_op,
+            tre_base_guard, inline_base_only, is_split_body, local_tys, local_nonnull, ssa,
+            plan, fast_hphis, ephis, hgphis, egphis,
+            entry_locs, entry_meta_saved, entry_globs, fast_dirty,
+            ptr_locals, init_ptr_vids, ptr_live_scalar,
+            inv_u64_locs, inv_u64_vids, inv_base_locs, inv_base_ptrs,
+            gc_arr_locs, gc_data_ptrs, gc_max_c, ci_pcs, ci_fn_ptrs, ebb
+        )?
+    }
+
+    // --- PHASE C: Switch to `slow_hbb` and Push Standard Exact Deopt Slow Loop Block ---
+    fb.switch_to(slow_hbb)
+    cur_locals = clone_int_list(entry_locs)
+    var phi_i = 0
+    while phi_i < hphis.len()
+        invariant phi_i >= 0 && phi_i <= hphis.len()
+    {
+        let p = hphis[phi_i]
+        if p >= 0 && p < cur_locals.len() { cur_locals[p] = fb.block_param_vid(slow_hbb, phi_i) }
+        phi_i += 1
+    }
+    cur_globals = clone_int_list(entry_globs)
+    var gphi_i = 0
+    while gphi_i < hgphis.len()
+        invariant gphi_i >= 0 && gphi_i <= hgphis.len()
+    {
+        let gp = hgphis[gphi_i]
+        if gp >= 0 && gp < cur_globals.len() {
+            cur_globals[gp] = fb.block_param_vid(slow_hbb, hphis.len() + gphi_i)
+        }
+        gphi_i += 1
+    }
+    local_meta = k2_clone_local_meta(entry_meta_saved)
+    dirty_gmask = entry_d | ssa.blk_gset_mask(bid)
+    blocks.push(K2Block {
+            opcode = OP_LOOP, head_bb = slow_hbb, end_bb = ebb, else_bb = -1, has_else = false,
+            stack_base = sbase, param_tys = [], result_tys = [],
+            head_phis = hphis, end_phis = ephis, head_gphis = hgphis, end_gphis = egphis,
+            entry_vals = [], entry_locals = entry_locs, entry_globals = entry_globs,
+            entry_dirty = entry_d, end_dirty = fast_exit_dirty, entry_unreachable = false, end_reachable = true,
+            blk_id = bid, entry_meta = entry_meta_saved, end_u32_state = -1,
+    })
+    k2_reset_modified_local_meta(local_meta, ssa, bid, k2_loop_depth(blocks))
+    Ok(true)
+}
+
+pure fn k2_gd_reconstruct_live_out_ptrs(
+    inout fb ksdk.KbcBuilder,
+    loop_m0 Int,
+    ephis List[Int],
+    ptr_locals List[Int],
+    ptr_vids List[Int],
+    ptr_live_scalar List[Bool],
+    inout fast_locals List[Int],
+) {
+    if loop_m0 < 0 || ptr_locals.len() == 0 { return }
+    var m0_i64 = -1
+    var pi = 0
+    while pi < ptr_locals.len()
+        invariant pi >= 0 && pi <= ptr_locals.len()
+    {
+        if !cg_bool_at(ptr_live_scalar, pi, true) {
+            let pl = ptr_locals[pi]
+            var is_live_out = false
+            var ei = 0
+            while ei < ephis.len()
+                invariant ei >= 0 && ei <= ephis.len()
+            {
+                if ephis[ei] == pl {
+                    is_live_out = true
+                    break
+                }
+                ei += 1
+            }
+            if is_live_out && pl >= 0 && pl < fast_locals.len() {
+                if m0_i64 < 0 { m0_i64 = fb.emit_ptr_to_int(loop_m0) }
+                let pv_i64 = fb.emit_ptr_to_int(cg_int_at(ptr_vids, pi, loop_m0))
+                let diff64 = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, pv_i64, m0_i64)
+                fast_locals[pl] = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, diff64)
+            }
+        }
+        pi += 1
+    }
+}
+
+pure fn k2_gd_advance_ptr_vids(
+    inout fb ksdk.KbcBuilder,
+    ptr_locals List[Int],
+    cur_ptr_vids List[Int],
+    fast_meta List[K2Range],
+) List[Int]
+    ensures result.len() == ptr_locals.len()
+{
+    var out List[Int] = []
+    var pi = 0
+    while pi < ptr_locals.len()
+        invariant pi >= 0 && pi <= ptr_locals.len() && out.len() == pi
+    {
+        let pl = ptr_locals[pi]
+        let prev_p = cg_int_at(cur_ptr_vids, pi, -1)
+        if pl >= 0 && pl < fast_meta.len() && fast_meta[pl].fast_ptr_vid >= 0 {
+            let fm = fast_meta[pl]
+            let nxt = if fm.fast_ptr_off == 0u64 {
+                fm.fast_ptr_vid
+            } else if fm.fast_ptr_off <= 0x7FFFFFFFu64 {
+                fb.ptr_add_off(fm.fast_ptr_vid, fm.fast_ptr_off.as(Int))
+            } else {
+                let co = fb.const_int(ksdk.K_TY_I64, fm.fast_ptr_off)
+                fb.emit_binop(ksdk.K_OP_PTR_ADD, ksdk.K_TY_PTR, fm.fast_ptr_vid, co)
+            }
+            out.push(nxt)
+        } else {
+            out.push(prev_p)
+        }
+        pi += 1
+    }
+    out
+}
+
+/// Emits a single-body fast guarded loop (for linear memory, GC array, or monomorphic `call_indirect`).
+pure fn k2_gd_emit_fast_single_loop(
+    inout fb ksdk.KbcBuilder,
+    vm ValidatedModule,
+    vf ValidatedFunc,
+    fidx Int,
+    target_id Int,
+    canon_ids List[Int],
+    all_param_tys List[List[Int]],
+    all_ret_tys List[List[Int]],
+    glob_tys List[Int],
+    glob_muts List[Bool],
+    glob_nonnull List[Bool],
+    glob_arr_lens List[Int],
+    table_is_const Bool,
+    leaf K2LeafInlineInfo,
+    may_write_global List[Bool],
+    fn_may_grow_mem Bool,
+    is_aarch64 Bool,
+    allow_v128 Bool,
+    init_args List[Int],
+    entry_ctx Int,
+    loop_m0 Int,
+    simd_ctx K2SimdCtx,
+    tre_hdr_bb Int,
+    tre_acc_vid Int,
+    tre_acc_op UInt16,
+    tre_base_guard Bool,
+    inline_base_only Bool,
+    is_split_body Bool,
+    local_tys List[Int],
+    local_nonnull List[Bool],
+    ssa FuncSsaScan,
+    plan K2GuardLoopPlan,
+    fast_hphis List[Int],
+    ephis List[Int],
+    hgphis List[Int],
+    egphis List[Int],
+    entry_locs List[Int],
+    entry_meta_saved List[K2Range],
+    entry_globs List[Int],
+    fast_dirty UInt64,
+    ptr_locals List[Int],
+    init_ptr_vids List[Int],
+    ptr_live_scalar List[Bool],
+    inv_u64_locs List[Int],
+    inv_u64_vids List[Int],
+    inv_base_locs List[Int],
+    inv_base_ptrs List[Int],
+    gc_arr_locs List[Int],
+    gc_data_ptrs List[Int],
+    gc_max_c Int,
+    ci_pcs List[Int],
+    ci_fn_ptrs List[Int],
+    ebb Int,
+) Result[UInt64, WasmError]
+    ensures match result { Ok(_) => fidx >= 0, Err(_) => true }
+{
+    if fidx < 0 { return Err(WasmError.native_unavailable("invalid func index")) }
+    var hdr_tys = append_phi_tys_all([], fast_hphis, local_tys, hgphis, ssa.gslots, glob_tys)
+    var init_hargs = append_phi_vids_all([], fast_hphis, entry_locs, hgphis, entry_globs)
+    var pi = 0
+    while pi < init_ptr_vids.len()
+        invariant pi >= 0 && pi <= init_ptr_vids.len()
+    {
+        hdr_tys.push(ksdk.K_TY_PTR)
+        init_hargs.push(init_ptr_vids[pi])
+        pi += 1
+    }
+    let fast_hbb = fb.new_block_with_params(hdr_tys)
+    let fast_exit_bb = fb.new_block()
+    fb.emit_jmp_args(fast_hbb, init_hargs)
+    fb.switch_to(fast_hbb)
+
+    var f_locs = clone_int_list(entry_locs)
+    var phi_i = 0
+    while phi_i < fast_hphis.len()
+        invariant phi_i >= 0 && phi_i <= fast_hphis.len()
+    {
+        let p = fast_hphis[phi_i]
+        if p >= 0 && p < f_locs.len() { f_locs[p] = fb.block_param_vid(fast_hbb, phi_i) }
+        phi_i += 1
+    }
+    var f_globs = clone_int_list(entry_globs)
+    var gphi_i = 0
+    while gphi_i < hgphis.len()
+        invariant gphi_i >= 0 && gphi_i <= hgphis.len()
+    {
+        let gp = hgphis[gphi_i]
+        if gp >= 0 && gp < f_globs.len() {
+            f_globs[gp] = fb.block_param_vid(fast_hbb, fast_hphis.len() + gphi_i)
+        }
+        gphi_i += 1
+    }
+    var cur_ptr_vids List[Int] = []
+    let ptr_base_param = fast_hphis.len() + hgphis.len()
+    pi = 0
+    while pi < ptr_locals.len()
+        invariant pi >= 0 && pi <= ptr_locals.len()
+    {
+        cur_ptr_vids.push(fb.block_param_vid(fast_hbb, ptr_base_param + pi))
+        pi += 1
+    }
+
+    var f_meta = k2_clone_local_meta(entry_meta_saved)
+    let bid = cg_int_at(ssa.blk_id_at, plan.pc_loop, -1)
+    k2_reset_modified_local_meta(f_meta, ssa, bid, 1)
+    k2_gd_init_fast_meta(f_meta, plan, ptr_locals, cur_ptr_vids, f_locs)
+
+    let fast_ctx = K2GuardFastCtx {
+        active = true,
+        allow_iv_scale = plan.base_ivs.len() > 0,
+        loop_m0 = loop_m0,
+        ptr_locals = ptr_locals,
+        ptr_vids = cur_ptr_vids,
+        ptr_live_scalar = ptr_live_scalar,
+        inv_u64_locals = inv_u64_locs,
+        inv_u64_vids = inv_u64_vids,
+        inv_base_locals = inv_base_locs,
+        inv_base_ptrs = inv_base_ptrs,
+        gc_arr_locals = gc_arr_locs,
+        gc_arr_ptrs = gc_data_ptrs,
+        gc_iv_local = plan.iv_local,
+        gc_max_c_off = gc_max_c,
+        call_ind_pcs = ci_pcs,
+        call_ind_fn_ptrs = ci_fn_ptrs,
+    }
+
+    var f_dirty = fast_dirty
+    var f_pair = K2PairLoadCache {}
+    var f_unroll = K2LoopUnrollState {}
+    var f_unreach = false
+    var f_stk List[K2Val] = []
+
+    if plan.kind_call_ind {
+        var f_blocks List[K2Block] = [K2Block {
+                opcode = OP_LOOP, head_bb = fast_hbb, end_bb = ebb, else_bb = -1, has_else = false,
+                stack_base = 0, param_tys = [], result_tys = [],
+                head_phis = fast_hphis, end_phis = ephis, head_gphis = hgphis, end_gphis = egphis,
+                entry_vals = [], entry_locals = entry_locs, entry_globals = entry_globs,
+                entry_dirty = fast_dirty, end_dirty = 0u64, entry_unreachable = false, end_reachable = true,
+                blk_id = bid, entry_meta = entry_meta_saved, end_u32_state = -1,
+        }]
+        var pc = plan.pc_loop + 1
+        while pc >= 0 && pc < plan.pc_end
+            invariant fidx >= 0
+        {
+            if f_unreach {
+                f_pair = K2PairLoadCache {}
+                let uins = cg_instr_at(vf.body.code, pc)
+                discard k2_lower_unreach_op(
+                    fb, vm, uins.op, uins.imm_a, allow_v128, ssa,
+                    f_blocks, f_stk, f_locs, f_meta, f_globs, f_dirty, f_unreach
+                )?
+                pc += 1
+                continue
+            }
+            discard k2_lower_body_step(
+                fb, vm, vf, fidx, target_id, canon_ids, all_param_tys, all_ret_tys,
+                glob_tys, glob_muts, glob_nonnull, glob_arr_lens, table_is_const,
+                leaf, may_write_global, fn_may_grow_mem, is_aarch64, allow_v128, init_args, 0,
+                entry_ctx, simd_ctx, tre_hdr_bb, tre_acc_vid, tre_acc_op, tre_base_guard, inline_base_only,
+                is_split_body, local_tys, local_nonnull, ssa, f_blocks, f_stk, f_locs, f_meta,
+                f_globs, f_dirty, loop_m0, f_pair, f_unroll, fast_ctx, f_unreach, pc
+            )?
+            pc += 1
+        }
+        var out_d = if f_blocks.len() > 0 { f_blocks[0].end_dirty } else { 0u64 }
+        if !f_unreach {
+            out_d = out_d | f_dirty
+            fb.emit_jmp_args(ebb, append_phi_vids_all([], ephis, f_locs, egphis, f_globs))
+        }
+        return Ok(out_d)
+    }
+
+    var f_blocks List[K2Block] = [K2Block {
+            opcode = OP_LOOP, head_bb = fast_hbb, end_bb = fast_exit_bb, else_bb = -1, has_else = false,
+            stack_base = 0, param_tys = [], result_tys = [],
+            head_phis = fast_hphis, end_phis = ephis, head_gphis = hgphis, end_gphis = egphis,
+            entry_vals = [], entry_locals = entry_locs, entry_globals = entry_globs,
+            entry_dirty = fast_dirty, end_dirty = 0u64, entry_unreachable = false, end_reachable = true,
+            blk_id = bid, entry_meta = entry_meta_saved, end_u32_state = -1,
+    }]
+    var pc = plan.pc_loop + 1
+    while pc >= 0 && pc < plan.latch_pc
+        invariant fidx >= 0
+    {
+        discard k2_lower_body_step(
+            fb, vm, vf, fidx, target_id, canon_ids, all_param_tys, all_ret_tys,
+            glob_tys, glob_muts, glob_nonnull, glob_arr_lens, table_is_const,
+            leaf, may_write_global, fn_may_grow_mem, is_aarch64, allow_v128, init_args, 0,
+            entry_ctx, simd_ctx, tre_hdr_bb, tre_acc_vid, tre_acc_op, tre_base_guard, inline_base_only,
+            is_split_body, local_tys, local_nonnull, ssa, f_blocks, f_stk, f_locs, f_meta,
+            f_globs, f_dirty, loop_m0, f_pair, f_unroll, fast_ctx, f_unreach, pc
+        )?
+        pc += 1
+    }
+    let cond_v = pop_k2(f_stk)
+    let (cond_i1, cond_inv) = k2_cond_i1(fb, cond_v)
+    let next_ptr_vids = k2_gd_advance_ptr_vids(fb, ptr_locals, cur_ptr_vids, f_meta)
+    var back_args = append_phi_vids_all([], fast_hphis, f_locs, hgphis, f_globs)
+    var np = 0
+    while np < next_ptr_vids.len()
+        invariant np >= 0 && np <= next_ptr_vids.len()
+    {
+        back_args.push(next_ptr_vids[np])
+        np += 1
+    }
+    if cond_inv {
+        fb.emit_br_args(cond_i1, ksdk.K_FLAG_COLD, fast_exit_bb, [], fast_hbb, back_args)
+    } else {
+        fb.emit_br_args(cond_i1, ksdk.K_FLAG_HOT, fast_hbb, back_args, fast_exit_bb, [])
+    }
+    fb.switch_to(fast_exit_bb)
+    k2_gd_reconstruct_live_out_ptrs(fb, loop_m0, ephis, ptr_locals, next_ptr_vids, ptr_live_scalar, f_locs)
+    fb.emit_jmp_args(ebb, append_phi_vids_all([], ephis, f_locs, egphis, f_globs))
+    Ok(f_dirty)
+}

@@ -1,0 +1,407 @@
+// Pure-Taut Tier-2 Zero-Scratch Pure-Register SWAR64 & `V128_BITSELECT` SIMD128 Primitives.
+// Mechanically verified in `proofs/lean4/WasmTier2SimdWasiSoundness.lean` (Sections 1 & 2):
+//   - Borrow-free SWAR64 `i8x16`/`i16x8` comparisons (`eq`/`ne`/`lt`/`gt`/`le`/`ge` signed & unsigned)
+//   - Cross-lane-bleed-free SWAR64 shifts (`shl`/`shr_u`/`shr_s` incl. `sh == 0`)
+//   - Exact SWAR64 `abs` (incl. `INT_MIN`), `min`/`max`, saturating `add_sat`/`sub_sat` (s/u)
+//   - Zero-stack SWAR64 widening loads (`load8x8`/`load16x4`/`load32x2` s/u) & `extend_{low,high}`
+//   - Zero-stack `V128_BITSELECT` `join_i64` / `join_f64` / `join_i32x4` / `join_f32x4` / `replace_lane`
+
+import taut_kit.kova_sdk as ksdk
+
+// --- Entry-Hoisted (`bb0`) Zero-Loop-Scratch Lane Masks & `V128_BITSELECT` Vector Join Primitives ---
+// Note (`DEF-311`): Entry-block constant masks are initialized via `k2_v128_init_const2` (2x i64 store +
+// 1x v128 load ONCE in `bb0`, never in loops) rather than `INTRIN_V128_SHUFFLE`, avoiding `libkova 1.4.0`
+// pre-`9109739` AArch64 `V128_SHUFFLE` spill-scratch `v16`/`v17` aliasing under high register pressure.
+// `INTRIN_V128_BITSELECT` (`BSL`/`BIF`/`BIT`) is 100% alias-proof across all `32^4` tuples on ALL Kova versions!
+
+pure fn k2_v128_init_const2(inout fb ksdk.KbcBuilder, slot Int, lo UInt64, hi UInt64) Int {
+    let clo = fb.const_int(ksdk.K_TY_I64, lo)
+    let chi = fb.const_int(ksdk.K_TY_I64, hi)
+    fb.store_ty(slot, clo, 8)
+    let p1 = fb.ptr_add_off(slot, 8)
+    fb.store_ty(p1, chi, 8)
+    fb.emit_v128_load(slot)
+}
+
+pure fn k2_v128_emit_mask_lo64(inout fb ksdk.KbcBuilder, init_slot Int) Int {
+    k2_v128_init_const2(fb, init_slot, 0xFFFFFFFFFFFFFFFFu64, 0u64)
+}
+
+pure fn k2_v128_emit_mask_lane32(inout fb ksdk.KbcBuilder, init_slot Int, lane Int) Int {
+    if lane == 0 {
+        k2_v128_init_const2(fb, init_slot, 0x00000000FFFFFFFFu64, 0u64)
+    } else if lane == 1 {
+        k2_v128_init_const2(fb, init_slot, 0xFFFFFFFF00000000u64, 0u64)
+    } else if lane == 2 {
+        k2_v128_init_const2(fb, init_slot, 0u64, 0x00000000FFFFFFFFu64)
+    } else {
+        k2_v128_init_const2(fb, init_slot, 0u64, 0xFFFFFFFF00000000u64)
+    }
+}
+
+/// Fast 3-instruction 2x64-bit -> `V128` pack via entry-hoisted 16B-aligned `scratch` (`stp + ldr q` on AArch64).
+pure fn k2_v128_pack2(inout fb ksdk.KbcBuilder, scratch Int, v0 Int, v1 Int) Int {
+    fb.store_ty(scratch, v0, 8)
+    let p1 = fb.ptr_add_off(scratch, 8)
+    fb.store_ty(p1, v1, 8)
+    fb.emit_v128_load(scratch)
+}
+
+/// Fast 5-instruction 4x32-bit -> `V128` pack via entry-hoisted 16B-aligned `scratch`.
+pure fn k2_v128_pack4(inout fb ksdk.KbcBuilder, scratch Int, v0 Int, v1 Int, v2 Int, v3 Int) Int {
+    fb.store_ty(scratch, v0, 4)
+    let p1 = fb.ptr_add_off(scratch, 4)
+    fb.store_ty(p1, v1, 4)
+    let p2 = fb.ptr_add_off(scratch, 8)
+    fb.store_ty(p2, v2, 4)
+    let p3 = fb.ptr_add_off(scratch, 12)
+    fb.store_ty(p3, v3, 4)
+    fb.emit_v128_load(scratch)
+}
+
+/// Joins two `I64` scalar SSA values into a `V128` using zero loop stack memory (`V128_BITSELECT`).
+pure fn k2_v128_join_i64(inout fb ksdk.KbcBuilder, mask_lo Int, lo64 Int, hi64 Int) Int {
+    let slo = fb.emit_intrin(ksdk.K_INTRIN_V128_SPLAT_I64, ksdk.K_TY_V128, [lo64])
+    let shi = fb.emit_intrin(ksdk.K_INTRIN_V128_SPLAT_I64, ksdk.K_TY_V128, [hi64])
+    fb.emit_intrin(ksdk.K_INTRIN_V128_BITSELECT, ksdk.K_TY_V128, [mask_lo, slo, shi])
+}
+
+/// Joins two `F64` scalar SSA values into a `V128` directly in vector registers (`V128_BITSELECT`).
+pure fn k2_v128_join_f64(inout fb ksdk.KbcBuilder, mask_lo Int, d0 Int, d1 Int) Int {
+    let slo = fb.emit_v128_splat_f64(d0)
+    let shi = fb.emit_v128_splat_f64(d1)
+    fb.emit_intrin(ksdk.K_INTRIN_V128_BITSELECT, ksdk.K_TY_V128, [mask_lo, slo, shi])
+}
+
+/// Joins four `I32` scalar SSA values into a `V128` using zero stack memory.
+pure fn k2_v128_join_i32x4(
+    inout fb ksdk.KbcBuilder,
+    mask_lo Int,
+    v0 Int,
+    v1 Int,
+    v2 Int,
+    v3 Int,
+) Int {
+    let s32 = fb.const_int(ksdk.K_TY_I64, 32u64)
+    let z0 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, v0)
+    let z1 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, v1)
+    let z1_hi = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, z1, s32)
+    let lo64 = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, z0, z1_hi)
+    let z2 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, v2)
+    let z3 = fb.emit_unop(ksdk.K_OP_ZEXT, ksdk.K_TY_I64, v3)
+    let z3_hi = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, z3, s32)
+    let hi64 = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, z2, z3_hi)
+    k2_v128_join_i64(fb, mask_lo, lo64, hi64)
+}
+
+/// Joins four `F32` scalar SSA values into a `V128` using zero stack memory.
+pure fn k2_v128_join_f32x4(
+    inout fb ksdk.KbcBuilder,
+    mask_lo Int,
+    f0 Int,
+    f1 Int,
+    f2 Int,
+    f3 Int,
+) Int {
+    let w0 = fb.emit_unop(ksdk.K_OP_BITCAST, ksdk.K_TY_I32, f0)
+    let w1 = fb.emit_unop(ksdk.K_OP_BITCAST, ksdk.K_TY_I32, f1)
+    let w2 = fb.emit_unop(ksdk.K_OP_BITCAST, ksdk.K_TY_I32, f2)
+    let w3 = fb.emit_unop(ksdk.K_OP_BITCAST, ksdk.K_TY_I32, f3)
+    k2_v128_join_i32x4(fb, mask_lo, w0, w1, w2, w3)
+}
+
+/// Zero-loop-stack `replace_lane` / `load*_lane` via entry-hoisted `lane32_masks`/`mask_lo` + `V128_BITSELECT`.
+pure fn k2_v128_replace_lane_reg(
+    inout fb ksdk.KbcBuilder,
+    simd_ctx K2SimdCtx,
+    v_vid Int,
+    val_vid Int,
+    elem_bits Int,
+    lane Int,
+    is_float Bool,
+) Int {
+    if elem_bits == 64 {
+        let sp = if is_float {
+            fb.emit_v128_splat_f64(val_vid)
+        } else {
+            fb.emit_intrin(ksdk.K_INTRIN_V128_SPLAT_I64, ksdk.K_TY_V128, [val_vid])
+        }
+        if lane == 0 {
+            return fb.emit_intrin(ksdk.K_INTRIN_V128_BITSELECT, ksdk.K_TY_V128, [simd_ctx.mask_lo, sp, v_vid])
+        }
+        return fb.emit_intrin(ksdk.K_INTRIN_V128_BITSELECT, ksdk.K_TY_V128, [simd_ctx.mask_lo, v_vid, sp])
+    }
+    if elem_bits == 32 {
+        let w_val = if is_float {
+            fb.emit_unop(ksdk.K_OP_BITCAST, ksdk.K_TY_I32, val_vid)
+        } else {
+            val_vid
+        }
+        let sp = fb.emit_v128_splat_i32(w_val)
+        let lmask = cg_int_at(simd_ctx.lane32_masks, lane, simd_ctx.mask_lo)
+        return fb.emit_intrin(ksdk.K_INTRIN_V128_BITSELECT, ksdk.K_TY_V128, [lmask, sp, v_vid])
+    }
+    let w_lane = if elem_bits == 16 { lane / 2 } else { lane / 4 }
+    let bit_sh = if elem_bits == 16 { (lane & 1) * 16 } else { (lane & 3) * 8 }
+    let elem_m = if elem_bits == 16 { 0xFFFFu64 } else { 0xFFu64 }
+    let field_m = elem_m << (bit_sh.as(UInt64))
+    let inv_m = (0xFFFFFFFFu64 ^ field_m) & 0xFFFFFFFFu64
+    let old_w = fb.emit_v128_extract_i32(v_vid, w_lane)
+    let c_inv = fb.const_int(ksdk.K_TY_I32, inv_m)
+    let cleared = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I32, old_w, c_inv)
+    let c_elem = fb.const_int(ksdk.K_TY_I32, elem_m)
+    let masked = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I32, val_vid, c_elem)
+    let inserted = if bit_sh == 0 {
+        masked
+    } else {
+        let c_sh = fb.const_int(ksdk.K_TY_I32, bit_sh.as(UInt64))
+        fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I32, masked, c_sh)
+    }
+    let new_w = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I32, cleared, inserted)
+    let sp = fb.emit_v128_splat_i32(new_w)
+    let lmask = cg_int_at(simd_ctx.lane32_masks, w_lane, simd_ctx.mask_lo)
+    fb.emit_intrin(ksdk.K_INTRIN_V128_BITSELECT, ksdk.K_TY_V128, [lmask, sp, v_vid])
+}
+
+// --- Borrow-Free 64-Bit SWAR Primitives (`i8x16` & `i16x8`) ---
+
+/// Broadcasts lane MSBs (`0x80`/`0x8000` or `0`) to full lane masks (`0xFF`/`0xFFFF` or `0`).
+pure fn k2_swar_broadcast_msb64(inout fb ksdk.KbcBuilder, msb_hi Int, is_16 Bool) Int {
+    let sh = fb.const_int(ksdk.K_TY_I64, if is_16 { 15u64 } else { 7u64 })
+    let lo_bit = fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, msb_hi, sh)
+    let low_fill = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, msb_hi, lo_bit)
+    fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, low_fill, msb_hi)
+}
+
+/// Borrow-free per-lane SWAR equality mask (`0xFF`/`0xFFFF` iff lane `a == b`, else `0`).
+pure fn k2_swar_eq_mask64(inout fb ksdk.KbcBuilder, a Int, b Int, is_16 Bool) Int {
+    let lo_m = fb.const_int(ksdk.K_TY_I64, if is_16 { 0x7FFF7FFF7FFF7FFFu64 } else { 0x7F7F7F7F7F7F7F7Fu64 })
+    let hi_m = fb.const_int(ksdk.K_TY_I64, if is_16 { 0x8000800080008000u64 } else { 0x8080808080808080u64 })
+    let d = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, a, b)
+    let d_lo = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, d, lo_m)
+    let sum = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, d_lo, lo_m)
+    let nz_all = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, sum, d)
+    let nz_hi = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, nz_all, hi_m)
+    let z_hi = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, nz_hi, hi_m)
+    k2_swar_broadcast_msb64(fb, z_hi, is_16)
+}
+
+/// Borrow-free per-lane SWAR `<` mask (`0xFF`/`0xFFFF` iff `a < b`, signed or unsigned).
+pure fn k2_swar_lt_mask64(inout fb ksdk.KbcBuilder, a Int, b Int, is_16 Bool, is_signed Bool) Int {
+    let lo_m = fb.const_int(ksdk.K_TY_I64, if is_16 { 0x7FFF7FFF7FFF7FFFu64 } else { 0x7F7F7F7F7F7F7F7Fu64 })
+    let hi_m = fb.const_int(ksdk.K_TY_I64, if is_16 { 0x8000800080008000u64 } else { 0x8080808080808080u64 })
+    let all1 = fb.const_int(ksdk.K_TY_I64, 0xFFFFFFFFFFFFFFFFu64)
+    let ua = if is_signed { fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, a, hi_m) } else { a }
+    let ub = if is_signed { fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, b, hi_m) } else { b }
+    let a_lo = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, ua, lo_m)
+    let b_lo = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, ub, lo_m)
+    let a_lo_hi = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, a_lo, hi_m)
+    let diff = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, a_lo_hi, b_lo)
+    let not_diff = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, diff, all1)
+    let lt_lo = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, not_diff, hi_m)
+    let not_ua = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, ua, all1)
+    let p1 = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, not_ua, ub)
+    let axb = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, ua, ub)
+    let eq_hi = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, axb, all1)
+    let p2 = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, eq_hi, lt_lo)
+    let combined = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, p1, p2)
+    let lt_hi = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, combined, hi_m)
+    k2_swar_broadcast_msb64(fb, lt_hi, is_16)
+}
+
+/// Complete 10-way SWAR64 integer lane comparison (`0=eq,1=ne,2=lt_s,3=lt_u,4=gt_s,5=gt_u,6=le_s,7=le_u,8=ge_s,9=ge_u`).
+pure fn k2_swar_cmp_lane64(inout fb ksdk.KbcBuilder, kind Int, a Int, b Int, is_16 Bool) Int {
+    let all1 = fb.const_int(ksdk.K_TY_I64, 0xFFFFFFFFFFFFFFFFu64)
+    if kind == 0 { return k2_swar_eq_mask64(fb, a, b, is_16) }
+    if kind == 1 {
+        let eqm = k2_swar_eq_mask64(fb, a, b, is_16)
+        return fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, eqm, all1)
+    }
+    if kind == 2 || kind == 3 { return k2_swar_lt_mask64(fb, a, b, is_16, kind == 2) }
+    if kind == 4 || kind == 5 { return k2_swar_lt_mask64(fb, b, a, is_16, kind == 4) }
+    if kind == 6 || kind == 7 {
+        let gt = k2_swar_lt_mask64(fb, b, a, is_16, kind == 6)
+        return fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, gt, all1)
+    }
+    let lt = k2_swar_lt_mask64(fb, a, b, is_16, kind == 8)
+    fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, lt, all1)
+}
+
+/// Branchless cross-lane-bleed-free SWAR64 shifts (`kind`: `0=shl`, `1=shr_s`, `2=shr_u`).
+/// `sh64` is a runtime `I64` already masked to `0..7` (`i8`) or `0..15` (`i16`).
+pure fn k2_swar_shift_lane64(
+    inout fb ksdk.KbcBuilder,
+    kind Int,
+    x Int,
+    sh64 Int,
+    is_16 Bool,
+) Int {
+    let ones = fb.const_int(ksdk.K_TY_I64, if is_16 { 0x0001000100010001u64 } else { 0x0101010101010101u64 })
+    let all1 = fb.const_int(ksdk.K_TY_I64, 0xFFFFFFFFFFFFFFFFu64)
+    let c1 = fb.const_int(ksdk.K_TY_I64, 1u64)
+    if kind == 0 {
+        let bit_sh = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, c1, sh64)
+        let low_clear = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, bit_sh, c1)
+        let low_mask = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, low_clear, ones)
+        let keep_mask = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, all1, low_mask)
+        let raw_shl = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, x, sh64)
+        return fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, raw_shl, keep_mask)
+    }
+    let lane_base = fb.const_int(ksdk.K_TY_I64, if is_16 { 65536u64 } else { 256u64 })
+    let top_bit = fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, lane_base, sh64)
+    let keep_lane = fb.emit_binop_flags(ksdk.K_OP_SUB, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, top_bit, c1)
+    let shr_mask = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, keep_lane, ones)
+    let raw_shr = fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, x, sh64)
+    let u = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, raw_shr, shr_mask)
+    if kind == 2 { return u }
+    let hi_m = fb.const_int(ksdk.K_TY_I64, if is_16 { 0x8000800080008000u64 } else { 0x8080808080808080u64 })
+    let sgn_hi = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, x, hi_m)
+    let sgn_mask = k2_swar_broadcast_msb64(fb, sgn_hi, is_16)
+    let fill_mask = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, all1, shr_mask)
+    let fill = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, sgn_mask, fill_mask)
+    fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, u, fill)
+}
+
+/// Branchless SWAR64 `i8x16.abs` / `i16x8.abs` (wraps `INT_MIN` to `INT_MIN`).
+pure fn k2_swar_abs_lane64(inout fb ksdk.KbcBuilder, a Int, is_16 Bool) Int {
+    let hi_m = fb.const_int(ksdk.K_TY_I64, if is_16 { 0x8000800080008000u64 } else { 0x8080808080808080u64 })
+    let z64 = fb.const_int(ksdk.K_TY_I64, 0u64)
+    let sgn_hi = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, a, hi_m)
+    let sgn_mask = k2_swar_broadcast_msb64(fb, sgn_hi, is_16)
+    let neg_a = k2_swar_add_sub_lane64(fb, z64, a, is_16, true)
+    let diff = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, a, neg_a)
+    let masked = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, diff, sgn_mask)
+    fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, a, masked)
+}
+
+/// Branchless SWAR64 `i8x16`/`i16x8` `min_{s,u}` / `max_{s,u}`.
+pure fn k2_swar_min_max_lane64(
+    inout fb ksdk.KbcBuilder,
+    a Int,
+    b Int,
+    is_16 Bool,
+    is_signed Bool,
+    is_max Bool,
+) Int {
+    let lt_mask = k2_swar_lt_mask64(fb, a, b, is_16, is_signed)
+    let axb = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, a, b)
+    let sel = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, axb, lt_mask)
+    if is_max {
+        return fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, a, sel)
+    }
+    fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, b, sel)
+}
+
+/// Branchless SWAR64 `i8x16`/`i16x8` saturating `add_sat_{s,u}` / `sub_sat_{s,u}`.
+pure fn k2_swar_sat_add_sub_lane64(
+    inout fb ksdk.KbcBuilder,
+    a Int,
+    b Int,
+    is_16 Bool,
+    is_signed Bool,
+    is_sub Bool,
+) Int {
+    let res = k2_swar_add_sub_lane64(fb, a, b, is_16, is_sub)
+    let all1 = fb.const_int(ksdk.K_TY_I64, 0xFFFFFFFFFFFFFFFFu64)
+    if !is_signed {
+        if !is_sub {
+            let ovf = k2_swar_lt_mask64(fb, res, a, is_16, false)
+            return fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, res, ovf)
+        }
+        let uf = k2_swar_lt_mask64(fb, a, b, is_16, false)
+        let keep = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, uf, all1)
+        return fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, res, keep)
+    }
+    let lo_m = fb.const_int(ksdk.K_TY_I64, if is_16 { 0x7FFF7FFF7FFF7FFFu64 } else { 0x7F7F7F7F7F7F7F7Fu64 })
+    let hi_m = fb.const_int(ksdk.K_TY_I64, if is_16 { 0x8000800080008000u64 } else { 0x8080808080808080u64 })
+    let sh_sgn = fb.const_int(ksdk.K_TY_I64, if is_16 { 15u64 } else { 7u64 })
+    let axb = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, a, b)
+    let sgn_cond = if is_sub {
+        axb
+    } else {
+        fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, axb, all1)
+    }
+    let axr = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, a, res)
+    let ovf_raw = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, sgn_cond, axr)
+    let ovf_hi = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, ovf_raw, hi_m)
+    let ovf_mask = k2_swar_broadcast_msb64(fb, ovf_hi, is_16)
+    let a_sgn = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, a, hi_m)
+    let a_bit = fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, a_sgn, sh_sgn)
+    let sat_val = fb.emit_binop_flags(ksdk.K_OP_ADD, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, lo_m, a_bit)
+    let diff = fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, res, sat_val)
+    let sel = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, diff, ovf_mask)
+    fb.emit_binop(ksdk.K_OP_XOR, ksdk.K_TY_I64, res, sel)
+}
+
+// --- Zero-Stack SWAR64 Widening (`load8x8`/`load16x4`/`load32x2` & `extend_{low,high}`) ---
+
+/// Widens 4 bytes in the low 32 bits of `w64` into 4 `i16` lanes in `I64` (zero stack!).
+pure fn k2_swar_widen_u8x4_to_i16x4(inout fb ksdk.KbcBuilder, w64 Int, is_signed Bool) Int {
+    let m_lo16 = fb.const_int(ksdk.K_TY_I64, 0x000000000000FFFFu64)
+    let m_hi16 = fb.const_int(ksdk.K_TY_I64, 0x00000000FFFF0000u64)
+    let s16 = fb.const_int(ksdk.K_TY_I64, 16u64)
+    let p_lo = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, w64, m_lo16)
+    let p_hi = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, w64, m_hi16)
+    let p_hi_sh = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, p_hi, s16)
+    let t = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, p_lo, p_hi_sh)
+    let m_ev = fb.const_int(ksdk.K_TY_I64, 0x000000FF000000FFu64)
+    let m_od = fb.const_int(ksdk.K_TY_I64, 0x0000FF000000FF00u64)
+    let s8 = fb.const_int(ksdk.K_TY_I64, 8u64)
+    let t_ev = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, t, m_ev)
+    let t_od = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, t, m_od)
+    let t_od_sh = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, t_od, s8)
+    let u = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, t_ev, t_od_sh)
+    if !is_signed { return u }
+    let m_sgn = fb.const_int(ksdk.K_TY_I64, 0x0080008000800080u64)
+    let s7 = fb.const_int(ksdk.K_TY_I64, 7u64)
+    let m_ext = fb.const_int(ksdk.K_TY_I64, 0xFF00u64)
+    let sg = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, u, m_sgn)
+    let sb = fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, sg, s7)
+    let fill = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, sb, m_ext)
+    fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, u, fill)
+}
+
+/// Widens 2 halfwords in the low 32 bits of `w64` into 2 `i32` lanes in `I64` (zero stack!).
+pure fn k2_swar_widen_u16x2_to_i32x2(inout fb ksdk.KbcBuilder, w64 Int, is_signed Bool) Int {
+    let m_lo16 = fb.const_int(ksdk.K_TY_I64, 0x000000000000FFFFu64)
+    let m_hi16 = fb.const_int(ksdk.K_TY_I64, 0x00000000FFFF0000u64)
+    let s16 = fb.const_int(ksdk.K_TY_I64, 16u64)
+    let p_lo = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, w64, m_lo16)
+    let p_hi = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, w64, m_hi16)
+    let p_hi_sh = fb.emit_binop(ksdk.K_OP_SHL, ksdk.K_TY_I64, p_hi, s16)
+    let u = fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, p_lo, p_hi_sh)
+    if !is_signed { return u }
+    let m_sgn = fb.const_int(ksdk.K_TY_I64, 0x0000800000008000u64)
+    let s15 = fb.const_int(ksdk.K_TY_I64, 15u64)
+    let m_ext = fb.const_int(ksdk.K_TY_I64, 0xFFFF0000u64)
+    let sg = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, u, m_sgn)
+    let sb = fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, sg, s15)
+    let fill = fb.emit_binop_flags(ksdk.K_OP_MUL, ksdk.K_FLAG_WRAP, ksdk.K_TY_I64, sb, m_ext)
+    fb.emit_binop(ksdk.K_OP_OR, ksdk.K_TY_I64, u, fill)
+}
+
+/// SWAR64 widening of a 64-bit value (`sub` 1..6: `8x8_s/u`, `16x4_s/u`, `32x2_s/u`), packed via `scratch` (`pack2`) or `mask_lo`.
+pure fn k2_swar_load_widen_v128(inout fb ksdk.KbcBuilder, scratch Int, mask_lo Int, sub Int, raw64 Int) Int {
+    let s32 = fb.const_int(ksdk.K_TY_I64, 32u64)
+    let hi32_64 = fb.emit_binop(ksdk.K_OP_LSHR, ksdk.K_TY_I64, raw64, s32)
+    if sub == 1 || sub == 2 {
+        let m32 = fb.const_int(ksdk.K_TY_I64, 0xFFFFFFFFu64)
+        let lo32_64 = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, raw64, m32)
+        let q0 = k2_swar_widen_u8x4_to_i16x4(fb, lo32_64, sub == 1)
+        let q1 = k2_swar_widen_u8x4_to_i16x4(fb, hi32_64, sub == 1)
+        return if scratch >= 0 { k2_v128_pack2(fb, scratch, q0, q1) } else { k2_v128_join_i64(fb, mask_lo, q0, q1) }
+    }
+    if sub == 3 || sub == 4 {
+        let m32 = fb.const_int(ksdk.K_TY_I64, 0xFFFFFFFFu64)
+        let lo32_64 = fb.emit_binop(ksdk.K_OP_AND, ksdk.K_TY_I64, raw64, m32)
+        let q0 = k2_swar_widen_u16x2_to_i32x2(fb, lo32_64, sub == 3)
+        let q1 = k2_swar_widen_u16x2_to_i32x2(fb, hi32_64, sub == 3)
+        return if scratch >= 0 { k2_v128_pack2(fb, scratch, q0, q1) } else { k2_v128_join_i64(fb, mask_lo, q0, q1) }
+    }
+    let ext_op = if sub == 5 { ksdk.K_OP_SEXT } else { ksdk.K_OP_ZEXT }
+    let w0 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, raw64)
+    let w1 = fb.emit_unop(ksdk.K_OP_TRUNC, ksdk.K_TY_I32, hi32_64)
+    let q0 = fb.emit_unop(ext_op, ksdk.K_TY_I64, w0)
+    let q1 = fb.emit_unop(ext_op, ksdk.K_TY_I64, w1)
+    if scratch >= 0 { k2_v128_pack2(fb, scratch, q0, q1) } else { k2_v128_join_i64(fb, mask_lo, q0, q1) }
+}

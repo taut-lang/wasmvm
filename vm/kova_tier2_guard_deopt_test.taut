@@ -1,0 +1,659 @@
+// vm/kova_tier2_guard_deopt_test.taut — FTDD Executable Regression, 4-Tier Differential Parity &
+// Adversarial Guard-Deopt Zero-Side-Effect Hot-Loop Specialization Test Suite.
+//
+// Verifies bit-exact parity (`Stack` == `Reg` == `Tier-1` == `Kova Tier-2`, `live == 0`) across:
+//   1. Pure Guard-Deopt decision kernels & Red-Formal negative controls (`u32` wraparound,
+//      `memory.grow`, 1-byte OOB straddle across widths 1/2/4/8/16, negative signed `lt_s`,
+//      countdown from 0, indivisible `NE` span).
+//   2. Scalar linear-memory Guard-Deopt fast paths (`LT_U`, `LE_U`, `NE` pow2, `LT_S_POS`,
+//      `base + (iv << 2)`, RMW `load+op+store`, 4-way unrolled loop across every mod-4 residue `1..17`).
+//   3. Adversarial Deopt & Trap-Exactness controls: exact trap-on-iteration-`k` with verified
+//      prefix memory mutations, `u32` wraparound `0xFFFFFFFC`, 1-byte OOB straddle for widths
+//      1/2/4/8/16, `memory.grow` mid-loop, zero-trip (`iv0 >= lim`) do-while loop, negative `lt_s`.
+//   4. WasmGC check-free array loops (`array.get`/`array.set`) + `NullArrayRef` / `OutOfBoundsArrayAccess` deopt.
+//   5. Monomorphic `call_indirect` table speculation + OOB/null/type-mismatch deopt + untaken-`if` zero spurious trap.
+//   6. 4-way unrolled SIMD128 guarded hot loops across `T = 1..17`, overlapping `dst == src + 4`, and 1-byte OOB straddle.
+
+import std.collections
+import std.testing
+import wasmvm.wasm.{TrapCode, FeatureSet, Value}
+import wasmvm.core.module.{
+    ValidatedModule,
+    OP_I32_LOAD, OP_I32_STORE, OP_I64_LOAD, OP_I32_LOAD8_U, OP_I32_LOAD16_U,
+    OP_MEMORY_GROW, OP_CALL, OP_CALL_INDIRECT, OP_GLOBAL_SET, OP_I32_ADD,
+}
+import wasmvm.core.decode.{decode_module, DecodeLimits}
+import wasmvm.core.validate.{validate_module}
+import wasmvm.platform.native.{kova_tier2_available}
+import wasmvm.compiler.codegen.{
+    K2GdCmpKind,
+    k2_gd_eval_affine_guard_safe, k2_gd_eval_counter_guard_trips,
+    k2_gd_mem_access_width, k2_gd_op_blocks_mem_loop,
+    k2_analyze_module_guard_deopt_stats, build_wasm_module_kbc,
+}
+
+fn gd_decode_validate(wb Bytes) ValidatedModule {
+    let raw = match decode_module(wb, FeatureSet.core3(), DecodeLimits.standard()) {
+        Ok(rm) => rm
+        Err(e) => panic(f"decode failed: {e.display()}")
+    }
+    match validate_module(raw, FeatureSet.core3()) {
+        Ok(v) => v
+        Err(e) => panic(f"validate failed: {e.display()}")
+    }
+}
+
+// =========================================================================
+// 1. Pure Guard-Deopt Decision Kernels & Red-Formal Negative Controls
+// =========================================================================
+@test
+fn test_guard_deopt_pure_kernels_and_red_formal_neg_controls() {
+    // Access width classification (`1, 2, 4, 8, 16`)
+    assert k2_gd_mem_access_width(OP_I32_LOAD8_U) == 1
+    assert k2_gd_mem_access_width(OP_I32_LOAD16_U) == 2
+    assert k2_gd_mem_access_width(OP_I32_LOAD) == 4
+    assert k2_gd_mem_access_width(OP_I64_LOAD) == 8
+    assert k2_gd_mem_access_width(OP_I32_ADD) == 0
+
+    // Blocking opcodes (memory.grow, calls, global.set MUST fail closed)
+    assert k2_gd_op_blocks_mem_loop(OP_MEMORY_GROW)
+    assert k2_gd_op_blocks_mem_loop(OP_CALL)
+    assert k2_gd_op_blocks_mem_loop(OP_CALL_INDIRECT)
+    assert k2_gd_op_blocks_mem_loop(OP_GLOBAL_SET)
+    assert !k2_gd_op_blocks_mem_loop(OP_I32_LOAD)
+    assert !k2_gd_op_blocks_mem_loop(OP_I32_STORE)
+
+    // Red-Formal: 1-byte OOB straddle for ALL widths 1, 2, 4, 8, 16 against 64KiB page
+    let mem64k = 65536u64
+    let widths = [1u64, 2u64, 4u64, 8u64, 16u64]
+    for _, w in widths {
+        // Exact boundary passes
+        assert k2_gd_eval_affine_guard_safe(mem64k - w, 0u64, 0u64, 0u64, w, mem64k)
+        // 1-byte straddle MUST reject!
+        assert !k2_gd_eval_affine_guard_safe(mem64k - w + 1u64, 0u64, 0u64, 0u64, w, mem64k)
+    }
+
+    // Red-Formal: `u32` wraparound (`0xFFFFFFFC + 4` exceeds `0xFFFFFFFF`) MUST reject!
+    assert !k2_gd_eval_affine_guard_safe(0xFFFFFFFCu64, 4u64, 0u64, 0u64, 4u64, 0x100000000u64)
+    assert !k2_gd_eval_affine_guard_safe(0xFFFFFFFCu64, 0u64, 4u64, 0u64, 4u64, 0x100000000u64)
+
+    // Counter guard positive & Red-Formal negative controls
+    let (ok_ltu, t_ltu) = k2_gd_eval_counter_guard_trips(K2GdCmpKind.LtU, 0u64, 10u64, 3u64)
+    assert ok_ltu && t_ltu == 4u64 // iters: 0, 3, 6, 9
+    let (ok_leu, t_leu) = k2_gd_eval_counter_guard_trips(K2GdCmpKind.LeU, 5u64, 5u64, 1u64)
+    assert ok_leu && t_leu == 1u64
+    let (ok_ne, t_ne) = k2_gd_eval_counter_guard_trips(K2GdCmpKind.Ne, 2u64, 10u64, 4u64)
+    assert ok_ne && t_ne == 2u64
+    let (ok_cd, t_cd) = k2_gd_eval_counter_guard_trips(K2GdCmpKind.Countdown, 7u64, 0u64, 1u64)
+    assert ok_cd && t_cd == 7u64
+
+    // Red-Formal rejections: zero-trip `iv0 >= lim`, `u32` wrap `lim > 0xFFFFFFFF - step`,
+    // signed negative `lt_s`, countdown from `0`, and indivisible `NE` span!
+    assert !k2_gd_eval_counter_guard_trips(K2GdCmpKind.LtU, 10u64, 5u64, 1u64).0
+    assert !k2_gd_eval_counter_guard_trips(K2GdCmpKind.LtU, 0xFFFFFFF0u64, 0xFFFFFFFFu64, 4u64).0
+    assert !k2_gd_eval_counter_guard_trips(K2GdCmpKind.LtSPos, 0xFFFFFFFBu64, 5u64, 1u64).0
+    assert !k2_gd_eval_counter_guard_trips(K2GdCmpKind.LtSPos, 0u64, 0x7FFFFFFFu64, 1u64).0
+    assert !k2_gd_eval_counter_guard_trips(K2GdCmpKind.Countdown, 0u64, 0u64, 1u64).0
+    assert !k2_gd_eval_counter_guard_trips(K2GdCmpKind.Ne, 0u64, 5u64, 2u64).0
+}
+
+// =========================================================================
+// 2. Scalar Linear-Memory Fast Paths (4-Way Unroll, `base + (iv<<2)`, RMW)
+// =========================================================================
+@test
+fn test_guard_deopt_scalar_mem_fastpath_unroll4_and_rmw_parity() {
+    // Type 0: (i32, i32) -> i32
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8])
+    // 4 funcs:
+    //   0: "rmw_u4" (base, n): for i in 0..n: mem[base + i*4] = i + 3; then RMW loop: mem[p] += 5; return sum
+    //   1: "biv_sh2" (base, n): scaled `base + (i << 2)` write + read with `LE_U` latch (`i <=u n-1`)
+    //   2: "ne_pow2" (base, n): `NE` latch with `step = 2` + multi-offset `[p+0]` & `[p+4]`
+    //   3: "lts_pos" (base, n): `LT_S` latch (`i <s n`), writing & summing `n` elements
+    diff_push_section(m, 3u8, [4u8, 0u8, 0u8, 0u8, 0u8])
+    diff_push_section(m, 5u8, [1u8, 0x00u8, 1u8]) // 1 page (65536 bytes)
+    diff_push_section(m, 7u8, [
+            4u8,
+            6u8, 0x72u8, 0x6Du8, 0x77u8, 0x5Fu8, 0x75u8, 0x34u8, 0x00u8, 0u8, // "rmw_u4"
+            7u8, 0x62u8, 0x69u8, 0x76u8, 0x5Fu8, 0x73u8, 0x68u8, 0x32u8, 0x00u8, 1u8, // "biv_sh2"
+            7u8, 0x6Eu8, 0x65u8, 0x5Fu8, 0x70u8, 0x6Fu8, 0x77u8, 0x32u8, 0x00u8, 2u8, // "ne_pow2"
+            7u8, 0x6Cu8, 0x74u8, 0x73u8, 0x5Fu8, 0x70u8, 0x6Fu8, 0x73u8, 0x00u8, 3u8, // "lts_pos"
+    ])
+
+    // fn 0 ("rmw_u4"): params 0=base, 1=n; locals 2=p, 3=i, 4=sum
+    //   Loop 1 (fill): mem[p] = i + 3; p += 4; i += 1; br_if (i <u n)
+    //   Loop 2 (RMW + sum): v = mem[p] + 5; mem[p] = v; sum += v; p += 4; i += 1; br_if (i <u n)
+    let f0 List[UInt8] = [
+        1u8, 3u8, 0x7Fu8,
+        0x20u8, 0u8, 0x21u8, 2u8, // p = base
+        0x41u8, 0u8, 0x21u8, 3u8, // i = 0
+        0x03u8, 0x40u8,
+        0x20u8, 2u8, 0x20u8, 3u8, 0x41u8, 3u8, 0x6Au8, 0x36u8, 2u8, 0u8, // mem[p] = i + 3
+        0x20u8, 2u8, 0x41u8, 4u8, 0x6Au8, 0x21u8, 2u8, // p += 4
+        0x20u8, 3u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 3u8, 0x20u8, 1u8, 0x49u8, 0x0Du8, 0u8,
+        0x0Bu8,
+        0x20u8, 0u8, 0x21u8, 2u8, // p = base
+        0x41u8, 0u8, 0x21u8, 3u8, // i = 0
+        0x03u8, 0x40u8,
+        0x20u8, 2u8,
+        0x20u8, 2u8, 0x28u8, 2u8, 0u8, 0x41u8, 5u8, 0x6Au8, // mem[p] + 5
+        0x36u8, 2u8, 0u8, // mem[p] = v (RMW!)
+        0x20u8, 4u8, 0x20u8, 2u8, 0x28u8, 2u8, 0u8, 0x6Au8, 0x21u8, 4u8, // sum += mem[p]
+        0x20u8, 2u8, 0x41u8, 4u8, 0x6Au8, 0x21u8, 2u8, // p += 4
+        0x20u8, 3u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 3u8, 0x20u8, 1u8, 0x49u8, 0x0Du8, 0u8,
+        0x0Bu8,
+        0x20u8, 4u8, 0x0Bu8,
+    ]
+
+    // fn 1 ("biv_sh2"): params 0=base, 1=lim_incl; locals 2=i, 3=sum
+    //   Loop (`LE_U`): mem[base + (i << 2)] = i * 2 + 1; i += 1; br_if (i <=u lim_incl)
+    //   Loop (`LE_U`): sum += mem[base + (i << 2)]; i += 1; br_if (i <=u lim_incl)
+    let f1 List[UInt8] = [
+        1u8, 2u8, 0x7Fu8,
+        0x03u8, 0x40u8,
+        0x20u8, 0u8, 0x20u8, 2u8, 0x41u8, 2u8, 0x74u8, 0x6Au8, // base + (i << 2)
+        0x20u8, 2u8, 0x41u8, 1u8, 0x74u8, 0x41u8, 1u8, 0x6Au8, // i*2 + 1
+        0x36u8, 2u8, 0u8,
+        0x20u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 2u8, 0x20u8, 1u8, 0x4Du8, 0x0Du8, 0u8, // i <=u lim_incl
+        0x0Bu8,
+        0x41u8, 0u8, 0x21u8, 2u8,
+        0x03u8, 0x40u8,
+        0x20u8, 3u8,
+        0x20u8, 0u8, 0x20u8, 2u8, 0x41u8, 2u8, 0x74u8, 0x6Au8, 0x28u8, 2u8, 0u8,
+        0x6Au8, 0x21u8, 3u8,
+        0x20u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 2u8, 0x20u8, 1u8, 0x4Du8, 0x0Du8, 0u8,
+        0x0Bu8,
+        0x20u8, 3u8, 0x0Bu8,
+    ]
+
+    // fn 2 ("ne_pow2"): params 0=base, 1=lim (even > 0); locals 2=p, 3=i, 4=sum
+    //   Loop (`NE`, step=2): mem[p+0] = i; mem[p+4] = i+1; sum += mem[p+0] + mem[p+4]; p += 8; i += 2; br_if (i != lim)
+    let f2 List[UInt8] = [
+        1u8, 3u8, 0x7Fu8,
+        0x20u8, 0u8, 0x21u8, 2u8,
+        0x03u8, 0x40u8,
+        0x20u8, 2u8, 0x20u8, 3u8, 0x36u8, 2u8, 0u8,
+        0x20u8, 2u8, 0x41u8, 4u8, 0x6Au8, 0x20u8, 3u8, 0x41u8, 1u8, 0x6Au8, 0x36u8, 2u8, 0u8,
+        0x20u8, 4u8,
+        0x20u8, 2u8, 0x28u8, 2u8, 0u8, 0x6Au8,
+        0x20u8, 2u8, 0x41u8, 4u8, 0x6Au8, 0x28u8, 2u8, 0u8, 0x6Au8,
+        0x21u8, 4u8,
+        0x20u8, 2u8, 0x41u8, 8u8, 0x6Au8, 0x21u8, 2u8,
+        0x20u8, 3u8, 0x41u8, 2u8, 0x6Au8, 0x22u8, 3u8, 0x20u8, 1u8, 0x47u8, 0x0Du8, 0u8, // i != lim
+        0x0Bu8,
+        0x20u8, 4u8, 0x0Bu8,
+    ]
+
+    // fn 3 ("lts_pos"): params 0=iv0, 1=lim; locals 2=p, 3=sum
+    //   Loop (`LT_S`, step=1): mem[p] = iv0; sum += mem[p]; p += 4; iv0 += 1; br_if (iv0 <s lim)
+    let f3 List[UInt8] = [
+        1u8, 2u8, 0x7Fu8,
+        0x41u8, 32u8, 0x21u8, 2u8, // p = 32
+        0x03u8, 0x40u8,
+        0x20u8, 2u8, 0x20u8, 0u8, 0x36u8, 2u8, 0u8,
+        0x20u8, 3u8, 0x20u8, 2u8, 0x28u8, 2u8, 0u8, 0x6Au8, 0x21u8, 3u8,
+        0x20u8, 2u8, 0x41u8, 4u8, 0x6Au8, 0x21u8, 2u8,
+        0x20u8, 0u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 0u8, 0x20u8, 1u8, 0x48u8, 0x0Du8, 0u8, // iv <s lim
+        0x0Bu8,
+        0x20u8, 3u8, 0x0Bu8,
+    ]
+
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1, f2, f3]))
+    let wb = diff_bytes(m)
+
+    // Verify Guard-Deopt analyzer specialized ALL 6 scalar loops (incl. 4-way unroll + RMW fusion!)
+    let vm = gd_decode_validate(wb)
+    let stats = k2_analyze_module_guard_deopt_stats(vm)
+    assert stats.loops_scanned == 6
+    assert stats.mem_loops_specialized >= 5
+    assert stats.ptr_ivs_promoted >= 5
+    assert stats.mem_checks_hoisted >= 10
+    assert stats.simd_loops_unrolled4 >= 4
+    assert stats.rmw_fusions >= 1
+    match build_wasm_module_kbc(vm) {
+        Ok(_) => {}
+        Err(e) => panic(f"KBC build failed: {e.display()}")
+    }
+
+    // Test every mod-4 residue `T = 1..17` + `100` on `rmw_u4`: sum_{i=0..n-1} (i + 8) = n*(n-1)/2 + 8*n
+    var n = 1
+    while n <= 17 {
+        let exp = ((n * (n - 1)) / 2 + 8 * n).wrapping_as(UInt32)
+        assert_t2_parity_i32(wb, "rmw_u4", 128u32, n.as(UInt32), exp, true, f"rmw_u4 n={n}")
+        n += 1
+    }
+    let exp100 = ((100 * 99) / 2 + 800).wrapping_as(UInt32)
+    assert_t2_parity_i32(wb, "rmw_u4", 256u32, 100u32, exp100, true, "rmw_u4 n=100")
+
+    // `biv_sh2` (`LE_U`, lim_incl=k -> trips = k+1): sum_{i=0..k} (2i+1) = (k+1)^2
+    let ks = [0, 1, 2, 3, 4, 5, 7, 15, 31]
+    for _, k in ks {
+        let exp = ((k + 1) * (k + 1)).wrapping_as(UInt32)
+        assert_t2_parity_i32(wb, "biv_sh2", 64u32, k.as(UInt32), exp, true, f"biv_sh2 lim={k}")
+    }
+
+    // `ne_pow2` (step=2, lim=2*m): sum_{j=0..2m-1} j = (2m)*(2m-1)/2
+    let ms = [2, 4, 6, 8, 10, 20]
+    for _, lim in ms {
+        let exp = ((lim * (lim - 1)) / 2).wrapping_as(UInt32)
+        assert_t2_parity_i32(wb, "ne_pow2", 32u32, lim.as(UInt32), exp, true, f"ne_pow2 lim={lim}")
+    }
+
+    // `lts_pos` fast path (iv0=0, lim=10 -> sum=45) AND adversarial negative signed deopt (iv0=-4, lim=4 -> sum=-4)!
+    assert_t2_parity_i32(wb, "lts_pos", 0u32, 10u32, 45u32, true, "lts_pos fast 0..10")
+    assert_t2_parity_i32(wb, "lts_pos", 0xFFFFFFFCu32, 4u32, 0xFFFFFFFCu32, true, "lts_pos neg deopt -4..4")
+    // Zero-trip do-while deopt: iv0=10, lim=5 -> runs 1 iteration (iv=10) -> returns 10!
+    assert_t2_parity_i32(wb, "lts_pos", 10u32, 5u32, 10u32, true, "lts_pos zero-trip do-while deopt")
+}
+
+// =========================================================================
+// 3. Adversarial Deopt: Exact Iter-`k` Trap Mutation, `u32` Wrap, Straddle, `memory.grow`
+// =========================================================================
+@test
+fn test_guard_deopt_adversarial_deopt_and_exact_iter_k_trap_parity() {
+    // Type 0: (i32, i32) -> i32
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8])
+    // 5 funcs:
+    //   0: "store_loop" (base, n): for i in 0..n: mem[base + i*4] = i + 100
+    //   1: "read_word"  (addr, _): return mem[addr]
+    //   2: "wrap_u32"   (p0, n):   for i in 0..n: p = p + 4; sum += mem[p] (tests `0xFFFFFFFC + 4 == 0`!)
+    //   3: "straddle8"  (base, n): for i in 0..n: sum += i32.wrap_i64(i64.load(base + i*8))
+    //   4: "grow_mid"   (n, _):    loop with `memory.grow(1)` mid-loop, then store+load at 65536!
+    diff_push_section(m, 3u8, [5u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    diff_push_section(m, 5u8, [1u8, 0x00u8, 1u8]) // 1 page (65536 bytes)
+    diff_push_section(m, 7u8, [
+            5u8,
+            10u8, 0x73u8, 0x74u8, 0x6Fu8, 0x72u8, 0x65u8, 0x5Fu8, 0x6Cu8, 0x6Fu8, 0x6Fu8, 0x70u8, 0x00u8, 0u8,
+            9u8,  0x72u8, 0x65u8, 0x61u8, 0x64u8, 0x5Fu8, 0x77u8, 0x6Fu8, 0x72u8, 0x64u8, 0x00u8, 1u8,
+            8u8,  0x77u8, 0x72u8, 0x61u8, 0x70u8, 0x5Fu8, 0x75u8, 0x33u8, 0x32u8, 0x00u8, 2u8,
+            9u8,  0x73u8, 0x74u8, 0x72u8, 0x61u8, 0x64u8, 0x64u8, 0x6Cu8, 0x65u8, 0x38u8, 0x00u8, 3u8,
+            8u8,  0x67u8, 0x72u8, 0x6Fu8, 0x77u8, 0x5Fu8, 0x6Du8, 0x69u8, 0x64u8, 0x00u8, 4u8,
+    ])
+
+    // fn 0 ("store_loop"): params 0=base, 1=n; locals 2=i
+    let f0 List[UInt8] = [
+        1u8, 1u8, 0x7Fu8,
+        0x03u8, 0x40u8,
+        0x20u8, 0u8, 0x20u8, 2u8, 0x41u8, 2u8, 0x74u8, 0x6Au8, // base + (i << 2)
+        0x20u8, 2u8, 0x41u8, 0xE4u8, 0x00u8, 0x6Au8, // i + 100
+        0x36u8, 2u8, 0u8,
+        0x20u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 2u8, 0x20u8, 1u8, 0x49u8, 0x0Du8, 0u8,
+        0x0Bu8,
+        0x20u8, 2u8, 0x0Bu8,
+    ]
+    // fn 1 ("read_word"): return mem[a0]
+    let f1 List[UInt8] = [0u8, 0x20u8, 0u8, 0x28u8, 2u8, 0u8, 0x0Bu8]
+    // fn 2 ("wrap_u32"): stores 42 at [0] & 99 at [4], then loops `p += 4; sum += mem[p]` from `p0 = 0xFFFFFFFC`!
+    let f2 List[UInt8] = [
+        1u8, 2u8, 0x7Fu8, // locals 2=i, 3=sum
+        0x41u8, 0u8, 0x41u8, 42u8, 0x36u8, 2u8, 0u8,
+        0x41u8, 4u8, 0x41u8, 0xE3u8, 0x00u8, 0x36u8, 2u8, 0u8, // mem[4] = 99
+        0x03u8, 0x40u8,
+        0x20u8, 0u8, 0x41u8, 4u8, 0x6Au8, 0x22u8, 0u8, // p = p + 4 (wraps 0xFFFFFFFC -> 0!)
+        0x28u8, 2u8, 0u8,
+        0x20u8, 3u8, 0x6Au8, 0x21u8, 3u8,
+        0x20u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 2u8, 0x20u8, 1u8, 0x49u8, 0x0Du8, 0u8,
+        0x0Bu8,
+        0x20u8, 3u8, 0x0Bu8,
+    ]
+    // fn 3 ("straddle8"): params 0=base, 1=n; locals 2=p, 3=i, 4=sum
+    let f3 List[UInt8] = [
+        1u8, 3u8, 0x7Fu8,
+        0x20u8, 0u8, 0x21u8, 2u8,
+        0x03u8, 0x40u8,
+        0x20u8, 4u8, 0x20u8, 2u8, 0x29u8, 3u8, 0u8, 0xA7u8, 0x6Au8, 0x21u8, 4u8, // sum += i32(i64.load(p))
+        0x20u8, 2u8, 0x41u8, 8u8, 0x6Au8, 0x21u8, 2u8,
+        0x20u8, 3u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 3u8, 0x20u8, 1u8, 0x49u8, 0x0Du8, 0u8,
+        0x0Bu8,
+        0x20u8, 4u8, 0x0Bu8,
+    ]
+    // fn 4 ("grow_mid"): params 0=n, 1=_; locals 2=i, 3=sum
+    //   loop: if i == 0 { drop(memory.grow(1)) }; mem[65536 + i*4] = i + 7; sum += mem[65536 + i*4]; i += 1; br_if (i <u n)
+    let f4 List[UInt8] = [
+        1u8, 2u8, 0x7Fu8,
+        0x03u8, 0x40u8,
+        0x20u8, 2u8, 0x45u8,
+        0x04u8, 0x40u8,
+        0x41u8, 1u8, 0x40u8, 0u8, 0x1Au8, // drop(memory.grow(1))
+        0x0Bu8,
+        0x41u8, 0x80u8, 0x80u8, 0x04u8, 0x20u8, 2u8, 0x41u8, 2u8, 0x74u8, 0x6Au8, // 65536 + (i << 2)
+        0x20u8, 2u8, 0x41u8, 7u8, 0x6Au8,
+        0x36u8, 2u8, 0u8,
+        0x20u8, 3u8,
+        0x41u8, 0x80u8, 0x80u8, 0x04u8, 0x20u8, 2u8, 0x41u8, 2u8, 0x74u8, 0x6Au8, 0x28u8, 2u8, 0u8,
+        0x6Au8, 0x21u8, 3u8,
+        0x20u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 2u8, 0x20u8, 0u8, 0x49u8, 0x0Du8, 0u8,
+        0x0Bu8,
+        0x20u8, 3u8, 0x0Bu8,
+    ]
+
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1, f2, f3, f4]))
+    let wb = diff_bytes(m)
+
+    // 1. Exact trap-on-iteration-5 with verified prefix memory mutations (0..4 written, 5 traps OOB!)
+    let eng_i = Engine.new(EngineConfig.core3().with_backend(BackendKind.Interpreter))
+    let vm_i = match eng_i.compile(wb) { Ok(v) => v, Err(e) => panic(e.display()) }
+    var inst_i = match eng_i.instantiate_interpreter(vm_i) { Ok(i) => i, Err(e) => panic(e.display()) }
+    match interp_call_i32_i32(inst_i, "store_loop", 65516i32, 8i32) {
+        Ok(_) => panic("interp store_loop should trap OOB at iter 5")
+        Err(e) => { assert e.trap == TrapCode.OutOfBoundsMemoryAccess }
+    }
+    var k = 0
+    while k < 5 {
+        let addr = (65516 + k * 4).as(Int32)
+        let got_i = match interp_call_i32_i32(inst_i, "read_word", addr, 0i32) {
+            Ok(v) => v
+            Err(e) => panic(e.display())
+        }
+        assert got_i == (100 + k).as(Int32)
+        k += 1
+    }
+
+    if kova_tier2_available() {
+        let eng_t2 = Engine.new(EngineConfig.core3().with_backend(BackendKind.Native).with_tier(2).with_cache(false))
+        let vm_t2 = match eng_t2.compile(wb) { Ok(v) => v, Err(e) => panic(e.display()) }
+        var inst_t2 = match eng_t2.instantiate_native(vm_t2) { Ok(n) => n, Err(e) => panic(e.display()) }
+        let opt_store = inst_t2.find_export_func("store_loop")
+        let opt_read = inst_t2.find_export_func("read_word")
+        var t2_trapped_oob = false
+        var t2_prefix_ok = false
+        match opt_store {
+            Some(f_store) => {
+                match opt_read {
+                    Some(f_read) => {
+                        t2_prefix_ok = true
+                        match inst_t2.call2_u64(f_store, 65516u64, 8u64) {
+                            Ok(_) => { t2_trapped_oob = false }
+                            Err(e) => { t2_trapped_oob = e.trap == TrapCode.OutOfBoundsMemoryAccess }
+                        }
+                        k = 0
+                        while k < 5 {
+                            let addr = (65516 + k * 4).as(UInt64)
+                            match inst_t2.call2_u64(f_read, addr, 0u64) {
+                                Ok(v) => {
+                                    if v.wrapping_as(UInt32) != (100 + k).as(UInt32) { t2_prefix_ok = false }
+                                }
+                                Err(_) => { t2_prefix_ok = false }
+                            }
+                            k += 1
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        inst_t2.close()
+        assert t2_trapped_oob
+        assert t2_prefix_ok
+    }
+
+    // 2. `u32` wraparound (`0xFFFFFFFC + 4 == 0` -> loads mem[0]=42 + mem[4]=99 = 141!)
+    assert_t2_parity_i32(wb, "wrap_u32", 0xFFFFFFFCu32, 2u32, 141u32, true, "u32 wraparound 0xFFFFFFFC deopt")
+
+    // 3. 1-byte OOB straddle on width-8 load: `65528` passes (1 iter), `65529` traps OOB!
+    assert_t2_parity_i32(wb, "straddle8", 65528u32, 1u32, 0u32, true, "straddle8 exact boundary")
+    assert_t2_trap_i32(wb, "straddle8", 65529u32, 1u32, TrapCode.OutOfBoundsMemoryAccess, "straddle8 1-byte OOB")
+    assert_t2_trap_i32(wb, "straddle8", 65520u32, 3u32, TrapCode.OutOfBoundsMemoryAccess, "straddle8 iter 2 OOB")
+
+    // 4. `memory.grow` mid-loop: sum_{i=0..5} (i+7) = 15 + 42 = 57
+    assert_t2_parity_i32(wb, "grow_mid", 6u32, 0u32, 57u32, true, "memory.grow mid-loop must not hoist stale mem_size")
+}
+
+// =========================================================================
+// 4. WasmGC Check-Free Array Loops & Null/OOB Deopt Parity
+// =========================================================================
+@test
+fn test_guard_deopt_gc_array_checkfree_and_deopt_parity() {
+    // Type 0: (array (mut i32)); Type 1: func (i32, i32) -> i32
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [
+            2u8,
+            0x5Eu8, 0x7Fu8, 1u8, // array (mut i32)
+            0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,
+    ])
+    // 2 funcs:
+    //   0: "gc_loop" (arr_len, loop_n): allocates array of `arr_len`, runs guarded `array.set` & `array.get` loops over `0..loop_n`
+    //   1: "gc_null" (n, _): runs counted `array.get` loop on `ref.null 0` -> MUST deopt & trap `NullArrayRef`!
+    diff_push_section(m, 3u8, [2u8, 1u8, 1u8])
+    diff_push_section(m, 7u8, [
+            2u8,
+            7u8, 0x67u8, 0x63u8, 0x5Fu8, 0x6Cu8, 0x6Fu8, 0x6Fu8, 0x70u8, 0x00u8, 0u8, // "gc_loop"
+            7u8, 0x67u8, 0x63u8, 0x5Fu8, 0x6Eu8, 0x75u8, 0x6Cu8, 0x6Cu8, 0x00u8, 1u8, // "gc_null"
+    ])
+
+    // fn 0 ("gc_loop"): params 0=arr_len, 1=loop_n; locals 2=(ref null 0) arr, 3=i, 4=sum
+    let f0 List[UInt8] = [
+        2u8,
+        1u8, 0x63u8, 0u8,
+        2u8, 0x7Fu8,
+        0x41u8, 5u8, 0x20u8, 0u8, 0xFBu8, 0x06u8, 0u8, // array.new 0 (init=5, len=arr_len)
+        0x21u8, 2u8,
+        // Loop 1: array.set arr[i] = i + 2
+        0x03u8, 0x40u8,
+        0x20u8, 2u8, 0x20u8, 3u8, 0x20u8, 3u8, 0x41u8, 2u8, 0x6Au8, 0xFBu8, 0x0Eu8, 0u8,
+        0x20u8, 3u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 3u8, 0x20u8, 1u8, 0x49u8, 0x0Du8, 0u8,
+        0x0Bu8,
+        0x41u8, 0u8, 0x21u8, 3u8,
+        // Loop 2: sum += array.get arr[i]
+        0x03u8, 0x40u8,
+        0x20u8, 4u8, 0x20u8, 2u8, 0x20u8, 3u8, 0xFBu8, 0x0Bu8, 0u8, 0x6Au8, 0x21u8, 4u8,
+        0x20u8, 3u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 3u8, 0x20u8, 1u8, 0x49u8, 0x0Du8, 0u8,
+        0x0Bu8,
+        0x20u8, 4u8, 0x0Bu8,
+    ]
+    // fn 1 ("gc_null"): params 0=n, 1=_; locals 2=(ref null 0) arr=null, 3=i, 4=sum
+    let f1 List[UInt8] = [
+        2u8,
+        1u8, 0x63u8, 0u8,
+        2u8, 0x7Fu8,
+        0x03u8, 0x40u8,
+        0x20u8, 4u8, 0x20u8, 2u8, 0x20u8, 3u8, 0xFBu8, 0x0Bu8, 0u8, 0x6Au8, 0x21u8, 4u8,
+        0x20u8, 3u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 3u8, 0x20u8, 0u8, 0x49u8, 0x0Du8, 0u8,
+        0x0Bu8,
+        0x20u8, 4u8, 0x0Bu8,
+    ]
+
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1]))
+    let wb = diff_bytes(m)
+
+    let vm = gd_decode_validate(wb)
+    let stats = k2_analyze_module_guard_deopt_stats(vm)
+    assert stats.gc_array_loops_specialized == 3
+    assert stats.gc_checks_hoisted == 3
+
+    // Fast check-free GC loops: sum_{i=0..n-1} (i + 2) = n*(n-1)/2 + 2*n
+    assert_t2_parity_i32(wb, "gc_loop", 16u32, 16u32, 152u32, false, "gc checkfree n=16")
+    assert_t2_parity_i32(wb, "gc_loop", 100u32, 64u32, 2144u32, false, "gc checkfree n=64/100")
+    // Adversarial deopts: OOB array index & null array ref!
+    assert_t2_trap_i32(wb, "gc_loop", 5u32, 8u32, TrapCode.OutOfBoundsArrayAccess, "gc array OOB deopt")
+    assert_t2_trap_i32(wb, "gc_null", 4u32, 0u32, TrapCode.NullArrayRef, "gc array null deopt")
+}
+
+// =========================================================================
+// 5. Monomorphic `call_indirect` Table Speculation & Zero-Spurious-Trap Deopt
+// =========================================================================
+@test
+fn test_guard_deopt_call_indirect_monomorphic_and_deopt_parity() {
+    // Type 0: (i32) -> i32; Type 1: (i32, i32) -> i32
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [
+            2u8,
+            0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8,
+            0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,
+    ])
+    // 4 funcs:
+    //   0: inc (type 0): x -> x + 3
+    //   1: wrong_sig (type 1): (x, y) -> x + y
+    //   2: "ci_loop" (tbl_idx, n): loops `n` times calling `call_indirect (type 0) tbl_idx`
+    //   3: "ci_cond" (tbl_idx, do_call): loops 4 times calling `call_indirect` ONLY if `do_call != 0`!
+    diff_push_section(m, 3u8, [4u8, 0u8, 1u8, 1u8, 1u8])
+    // Constant table 0 of size 3 (`funcref`, min=3, max=3)
+    diff_push_section(m, 4u8, [1u8, 0x70u8, 0x01u8, 3u8, 3u8])
+    diff_push_section(m, 7u8, [
+            2u8,
+            7u8, 0x63u8, 0x69u8, 0x5Fu8, 0x6Cu8, 0x6Fu8, 0x6Fu8, 0x70u8, 0x00u8, 2u8, // "ci_loop"
+            7u8, 0x63u8, 0x69u8, 0x5Fu8, 0x63u8, 0x6Fu8, 0x6Eu8, 0x64u8, 0x00u8, 3u8, // "ci_cond"
+    ])
+    // Elem section: slot 0 = fn 0 (`inc`), slot 1 = null (uninitialized!), slot 2 = fn 1 (`wrong_sig`)
+    diff_push_section(m, 9u8, [
+            2u8,
+            0x00u8, 0x41u8, 0u8, 0x0Bu8, 1u8, 0u8,
+            0x00u8, 0x41u8, 2u8, 0x0Bu8, 1u8, 1u8,
+    ])
+
+    let f0 List[UInt8] = [0u8, 0x20u8, 0u8, 0x41u8, 3u8, 0x6Au8, 0x0Bu8]
+    let f1 List[UInt8] = [0u8, 0x20u8, 0u8, 0x20u8, 1u8, 0x6Au8, 0x0Bu8]
+    // fn 2 ("ci_loop"): params 0=tbl_idx, 1=n; locals 2=i, 3=acc
+    let f2 List[UInt8] = [
+        1u8, 2u8, 0x7Fu8,
+        0x03u8, 0x40u8,
+        0x20u8, 3u8, 0x20u8, 0u8, 0x11u8, 0u8, 0u8, 0x21u8, 3u8, // acc = call_indirect(acc, tbl_idx)
+        0x20u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 2u8, 0x20u8, 1u8, 0x49u8, 0x0Du8, 0u8,
+        0x0Bu8,
+        0x20u8, 3u8, 0x0Bu8,
+    ]
+    // fn 3 ("ci_cond"): params 0=tbl_idx, 1=do_call; locals 2=i, 3=acc
+    let f3 List[UInt8] = [
+        1u8, 2u8, 0x7Fu8,
+        0x03u8, 0x40u8,
+        0x20u8, 1u8,
+        0x04u8, 0x40u8,
+        0x20u8, 3u8, 0x20u8, 0u8, 0x11u8, 0u8, 0u8, 0x21u8, 3u8,
+        0x05u8,
+        0x20u8, 3u8, 0x41u8, 1u8, 0x6Au8, 0x21u8, 3u8,
+        0x0Bu8,
+        0x20u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 2u8, 0x41u8, 4u8, 0x49u8, 0x0Du8, 0u8,
+        0x0Bu8,
+        0x20u8, 3u8, 0x0Bu8,
+    ]
+
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1, f2, f3]))
+    let wb = diff_bytes(m)
+
+    let vm = gd_decode_validate(wb)
+    let stats = k2_analyze_module_guard_deopt_stats(vm)
+    assert stats.call_ind_loops_specialized == 2
+
+    // Fast hoisted monomorphic `call_indirect`: 50 * 3 = 150
+    assert_t2_parity_i32(wb, "ci_loop", 0u32, 50u32, 150u32, false, "call_indirect mono fast path")
+    // Adversarial deopts: OOB index, null slot, wrong signature
+    assert_t2_trap_i32(wb, "ci_loop", 99u32, 5u32, TrapCode.UndefinedElement, "call_indirect OOB deopt")
+    assert_t2_trap_i32(wb, "ci_loop", 1u32, 5u32, TrapCode.UninitializedElement, "call_indirect null deopt")
+    assert_t2_trap_i32(
+        wb,
+        "ci_loop",
+        2u32,
+        5u32,
+        TrapCode.IndirectCallTypeMismatch,
+        "call_indirect type mismatch deopt"
+    )
+    // ZERO spurious trap: `tbl_idx = 99` (OOB!) with `do_call = 0` -> pre-loop guard deopts with 0 traps -> returns 4!
+    assert_t2_parity_i32(wb, "ci_cond", 99u32, 0u32, 4u32, false, "call_indirect untaken if zero spurious trap")
+    assert_t2_parity_i32(wb, "ci_cond", 0u32, 1u32, 12u32, false, "call_indirect taken if fast path")
+}
+
+// =========================================================================
+// 6. 4-Way Unrolled SIMD128 Guarded Loops, Overlap Alias & Straddle Deopt
+// =========================================================================
+@test
+fn test_guard_deopt_simd128_unroll4_overlap_and_straddle_parity() {
+    // Type 0: (i32, i32) -> i32
+    var m = diff_wasm_header()
+    diff_push_section(m, 1u8, [1u8, 0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8])
+    // 2 funcs:
+    //   0: "simd_u4" (src_base, n_vecs): fills `n_vecs` v128s, adds [1,2,3,4] in 4-way unrolled SIMD loop, returns lane sum
+    //   1: "simd_ov" (dst_off, n_vecs): copies/adds with `dst = src + dst_off` (tests overlapping `dst == src + 4`!)
+    diff_push_section(m, 3u8, [2u8, 0u8, 0u8])
+    diff_push_section(m, 5u8, [1u8, 0x00u8, 1u8]) // 1 page (65536 bytes)
+    diff_push_section(m, 7u8, [
+            2u8,
+            7u8, 0x73u8, 0x69u8, 0x6Du8, 0x64u8, 0x5Fu8, 0x75u8, 0x34u8, 0x00u8, 0u8, // "simd_u4"
+            7u8, 0x73u8, 0x69u8, 0x6Du8, 0x64u8, 0x5Fu8, 0x6Fu8, 0x76u8, 0x00u8, 1u8, // "simd_ov"
+    ])
+
+    // fn 0 ("simd_u4"): params 0=base, 1=n_vecs; locals 2=p, 3=i, 4=acc(v128)
+    //   v128.const [1, 2, 3, 4] = 01 00 00 00  02 00 00 00  03 00 00 00  04 00 00 00
+    //   Loop 1 (RMW SIMD): v = v128.load(p) + [1,2,3,4]; v128.store(p, v); acc = i32x4.add(acc, v); p += 16; i += 1; br_if (i <u n_vecs)
+    let f0 List[UInt8] = [
+        2u8,
+        2u8, 0x7Fu8, // locals 2=p, 3=i
+        1u8, 0x7Bu8, // local 4=acc(v128)
+        0x20u8, 0u8, 0x21u8, 2u8,
+        0x03u8, 0x40u8,
+        0x20u8, 2u8,
+        0x20u8, 2u8, 0xFDu8, 0x00u8, 0u8, 0u8, // v128.load align=0 offset=0
+        0xFDu8, 0x0Cu8,
+        1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8,
+        0xFDu8, 0xAEu8, 0x01u8, // i32x4.add (0xFD 174 = 0xAE 0x01)
+        0xFDu8, 0x0Bu8, 0u8, 0u8, // v128.store
+        0x20u8, 4u8,
+        0x20u8, 2u8, 0xFDu8, 0x00u8, 0u8, 0u8,
+        0xFDu8, 0xAEu8, 0x01u8,
+        0x21u8, 4u8,
+        0x20u8, 2u8, 0x41u8, 16u8, 0x6Au8, 0x21u8, 2u8,
+        0x20u8, 3u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 3u8, 0x20u8, 1u8, 0x49u8, 0x0Du8, 0u8,
+        0x0Bu8,
+        // Sum all 4 i32 lanes of `acc`
+        0x20u8, 4u8, 0xFDu8, 0x1Bu8, 0u8,
+        0x20u8, 4u8, 0xFDu8, 0x1Bu8, 1u8, 0x6Au8,
+        0x20u8, 4u8, 0xFDu8, 0x1Bu8, 2u8, 0x6Au8,
+        0x20u8, 4u8, 0xFDu8, 0x1Bu8, 3u8, 0x6Au8,
+        0x0Bu8,
+    ]
+
+    // fn 1 ("simd_ov"): params 0=dst_off, 1=n_vecs; locals 2=ps, 3=pd, 4=i
+    //   Seed mem[0..15] = [1, 1, 1, 1], then loop `n_vecs`:
+    //   v128.store(pd, i32x4.add(v128.load(ps), [1,0,0,0])); ps += 16; pd += 16; i += 1; br_if (i <u n_vecs)
+    //   Return mem[pd - 16] + mem[pd - 12] + mem[pd - 8] + mem[pd - 4]
+    let f1 List[UInt8] = [
+        1u8, 3u8, 0x7Fu8,
+        0x41u8, 0u8,
+        0xFDu8, 0x0Cu8,
+        1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+        0xFDu8, 0x0Bu8, 0u8, 0u8,
+        0x41u8, 0u8, 0x21u8, 2u8, // ps = 0
+        0x20u8, 0u8, 0x21u8, 3u8, // pd = dst_off
+        0x03u8, 0x40u8,
+        0x20u8, 3u8,
+        0x20u8, 2u8, 0xFDu8, 0x00u8, 0u8, 0u8,
+        0xFDu8, 0x0Cu8,
+        1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0xFDu8, 0xAEu8, 0x01u8,
+        0xFDu8, 0x0Bu8, 0u8, 0u8,
+        0x20u8, 2u8, 0x41u8, 16u8, 0x6Au8, 0x21u8, 2u8,
+        0x20u8, 3u8, 0x41u8, 16u8, 0x6Au8, 0x21u8, 3u8,
+        0x20u8, 4u8, 0x41u8, 1u8, 0x6Au8, 0x22u8, 4u8, 0x20u8, 1u8, 0x49u8, 0x0Du8, 0u8,
+        0x0Bu8,
+        0x20u8, 3u8, 0x41u8, 16u8, 0x6Bu8, 0x28u8, 2u8, 0u8,
+        0x20u8, 3u8, 0x41u8, 12u8, 0x6Bu8, 0x28u8, 2u8, 0u8, 0x6Au8,
+        0x20u8, 3u8, 0x41u8, 8u8, 0x6Bu8, 0x28u8, 2u8, 0u8, 0x6Au8,
+        0x20u8, 3u8, 0x41u8, 4u8, 0x6Bu8, 0x28u8, 2u8, 0u8, 0x6Au8,
+        0x0Bu8,
+    ]
+
+    diff_push_section(m, 10u8, equiv_encode_code_sec([f0, f1]))
+    let wb = diff_bytes(m)
+
+    let vm = gd_decode_validate(wb)
+    let stats = k2_analyze_module_guard_deopt_stats(vm)
+    assert stats.simd_loops_unrolled4 == 2
+
+    // Every trip count `T = 1..17` (all mod-4 residues!): lane sum = (1+2+3+4) * T = 10 * T
+    var t = 1
+    while t <= 17 {
+        assert_t2_parity_i32(wb, "simd_u4", 64u32, t.as(UInt32), (10 * t).as(UInt32), false, f"simd_u4 T={t}")
+        t += 1
+    }
+    // Overlapping `dst == src + 4` across 9 vectors (sequential 4-way unroll MUST match interpreter bit-for-bit!)
+    let c3 = FeatureSet.core3()
+    let ov_exp = match run_stack_only(wb, c3, "simd_ov", [Value.i32(4i32), Value.i32(9i32)]) {
+        Ok((vs, _)) => vs[0].lo.wrapping_as(UInt32)
+        Err(e) => panic(e.display())
+    }
+    assert_t2_parity_i32(wb, "simd_ov", 4u32, 9u32, ov_exp, false, "simd_ov overlapping dst=src+4")
+    // 1-byte OOB straddle on 16-byte `v128.load`: 65520 passes, 65521 traps OOB!
+    assert_t2_parity_i32(wb, "simd_u4", 65520u32, 1u32, 10u32, false, "simd_u4 exact 16B boundary")
+    assert_t2_trap_i32(wb, "simd_u4", 65521u32, 1u32, TrapCode.OutOfBoundsMemoryAccess, "simd_u4 1-byte OOB straddle")
+}

@@ -1,0 +1,373 @@
+// WASI Preview 3 Canonical ABI Async Builtins, Monotonic Clock Saturation (`DEF-310`),
+// Subtask Cancellation State Machine, Error Contexts & Backpressure Controls.
+// Mechanically verified in `proofs/lean4/WasmTier2SimdWasiSoundness.lean` (Section 4).
+
+import std.collections
+import std.sync
+import std.time
+import wasmvm.wasm.{WasmError, Value}
+import wasmvm.engine.state.{Instance}
+
+const P23_I64_MAX Int = 9223372036854775807
+
+/// Saturating overflow-free monotonic deadline (`DEF-310` fix!).
+/// Proved in `WasmTier2SimdWasiSoundness.lean#safe_subscribe_duration_not_premature_ready`.
+pub pure fn p23_safe_subscribe_duration_deadline(now Int, dur_u UInt64) Int
+    ensures result >= 0 && (dur_u == 0u64 || now < 0 || now >= P23_I64_MAX || result > now)
+{
+    if dur_u == 0u64 { return 0 }
+    let now_c = if now >= 0 { now } else { 0 }
+    if now_c >= P23_I64_MAX { return P23_I64_MAX }
+    let rem_u = (P23_I64_MAX - now_c).as(UInt64)
+    if dur_u >= rem_u { return P23_I64_MAX }
+    now_c + dur_u.as(Int)
+}
+
+/// Saturating overflow-free `subscribe-instant` deadline (`DEF-310` fix!).
+/// Proved in `WasmTier2SimdWasiSoundness.lean#safe_subscribe_instant_exact`.
+pub pure fn p23_safe_subscribe_instant_deadline(now Int, target_u UInt64) Int
+    ensures result >= 0
+{
+    let now_c = if now >= 0 { now } else { 0 }
+    let now_u = now_c.as(UInt64)
+    if target_u <= now_u { return 0 }
+    let max_u = P23_I64_MAX.as(UInt64)
+    if target_u > max_u { return P23_I64_MAX }
+    target_u.as(Int)
+}
+
+/// Canonical ABI `[subtask-cancel]` state transition (`0=STARTING,1=STARTED,2=RETURNED,3/4=CANCELLED`).
+/// Proved in `WasmTier2SimdWasiSoundness.lean#subtask_cancel_sound`.
+pub pure fn p23_subtask_cancel_transition(state Int) (Int, Int)
+    ensures (result.1 == 2 || result.1 == 3 || result.1 == 4 || result.1 == -1)
+{
+    if state == 0 { return (4, 4) }
+    if state == 1 { return (3, 3) }
+    if state == 2 { return (2, 2) }
+    (-1, -1)
+}
+
+/// Non-negative backpressure counter step (`WasmTier2SimdWasiSoundness.lean#backpressure_nonneg_and_monotone`).
+pub pure fn p23_backpressure_apply(cur Int, delta Int) Int
+    ensures result >= 0
+{
+    let c = if cur >= 0 { cur } else { 0 }
+    if delta > 0 {
+        if c > 2147483647 - delta { return 2147483647 }
+        return c + delta
+    }
+    if delta < 0 {
+        let dec = if delta == -2147483648 { 2147483647 } else { -delta }
+        if dec >= c { return 0 }
+        return c - dec
+    }
+    c
+}
+
+impl ComponentRuntime {
+    pure fn set_handle_subtask_state(inout self, h Int, st UInt8) {
+        if h > 0 && h < self.handles.len() {
+            self.handles[h].subtask_state = st
+        }
+    }
+
+    pure fn cancel_subtask_backing(inout self, h Int, idx Int) {
+        if idx < 0 && idx >= -2147483647 {
+            let tidx = -1 - idx
+            if tidx >= 0 && tidx < self.timers.len() {
+                self.timers[tidx].active = false
+            }
+        } else if idx >= 0 && idx < self.streams.len() {
+            if self.streams[idx].pending_http_subtask == h {
+                var ru = self.streams[idx]
+                ru.pending_http_subtask = 0
+                ru.pending_http_req_idx = -1
+                ru.pending_http_retptr = 0u32
+                ru.pending_http_ws = 0
+                ru.pending_http_done = false
+                self.streams[idx] = ru
+            }
+        }
+        self.purge_all_waitset_events(h)
+    }
+
+    fn handle_p3_subtask_cancel(inout self, h Int) Result[Int, WasmError]
+        ensures match result { Ok(_) => h > 0, Err(_) => true }
+    {
+        if h <= 0 || h >= self.handles.len() {
+            return Err(WasmError.component_err("invalid subtask handle in subtask-cancel"))
+        }
+        let he = self.handles[h]
+        if !he.alive || he.kind != HandleKind.Subtask {
+            return Err(WasmError.component_err("dead or non-subtask handle in subtask-cancel"))
+        }
+        let idx = he.idx
+        var cur_state = he.subtask_state.as(Int)
+        if cur_state < 2 {
+            if idx < 0 && idx >= -2147483647 {
+                let tidx = -1 - idx
+                if tidx >= 0 && tidx < self.timers.len() {
+                    let tm = self.timers[tidx]
+                    let elapsed_u = (time.monotonic_ns().wrapping_sub(tm.start_ns)).wrapping_as(UInt64)
+                    if tm.fired || elapsed_u >= tm.dur_u64 {
+                        cur_state = 2
+                    }
+                }
+            } else if idx >= 0 && idx < self.streams.len() {
+                let st = self.streams[idx]
+                if st.pending_http_subtask == h && st.pending_http_done {
+                    cur_state = 2
+                }
+            }
+        }
+        let tr = p23_subtask_cancel_transition(cur_state)
+        let next_state = tr.0
+        let rc = tr.1
+        if rc < 2 || rc > 4 {
+            return Err(WasmError.component_err("subtask-cancel called on already-cancelled subtask"))
+        }
+        self.set_handle_subtask_state(h, next_state.wrapping_as(UInt8))
+        self.cancel_subtask_backing(h, idx)
+        Ok(rc)
+    }
+
+    fn dispatch_p3_subtask_cancel_err_bp(
+        inout self,
+        fn_name Text,
+        args List[Value],
+        inout inst Instance,
+    ) Result[Option[List[Value]], WasmError]
+        ensures match result { Ok(_) => fn_name.len() > 0, Err(_) => true }
+    {
+        if fn_name.len() == 0 { return Err(WasmError.link("empty P3 async builtin name")) }
+        if fn_name == "[subtask-cancel]" {
+            let h = p23_arg_uint(args, 0)
+            let rc = self.handle_p3_subtask_cancel(h)?
+            return Ok(Some([Value.i32(rc.wrapping_as(Int32))]))
+        }
+        if str_contains(fn_name, "[error-context-new") {
+            let ptr = p23_arg_u32(args, 0)
+            let slen = p23_arg_uint(args, 1)
+            var msg = ""
+            if slen > 0 {
+                let raw_b = p23_mem0_read_slice(inst, ptr.as(UInt64), slen)?
+                msg = raw_b.to_text()
+            }
+            let eidx = self.error_contexts.len()
+            self.error_contexts.push(msg)
+            let eh = self.alloc_handle(HandleKind.ErrorContext, eidx)?
+            return Ok(Some([Value.i32(eh.wrapping_as(Int32))]))
+        }
+        if str_contains(fn_name, "[error-context-debug-message") {
+            let eh = p23_arg_uint(args, 0)
+            let retptr = p23_arg_u32(args, 1)
+            var msg = ""
+            match self.handle_idx_of(eh, HandleKind.ErrorContext) {
+                Some(eidx) => {
+                    if eidx >= 0 && eidx < self.error_contexts.len() {
+                        msg = self.error_contexts[eidx]
+                    }
+                }
+                None => {}
+            }
+            let mb = Bytes.from_text(msg)
+            var mp = 0u32
+            if mb.len() > 0 {
+                mp = self.cabi_alloc(inst, 1, mb.len())?
+                discard p23_mem0_write_bytes(inst, mp.as(UInt64), mb, 0, mb.len())?
+            }
+            discard p23_mem0_store_u32(inst, retptr.as(UInt64), mp)?
+            discard p23_mem0_store_u32(inst, (retptr.as(UInt64)).wrapping_add(4u64), mb.len().wrapping_as(UInt32))?
+            return Ok(Some([]))
+        }
+        if str_contains(fn_name, "[error-context-drop") {
+            let eh = p23_arg_uint(args, 0)
+            match self.live_handle_idx_of(eh, HandleKind.ErrorContext) {
+                Some(_) => { self.mark_handle_dead(eh) }
+                None => {}
+            }
+            return Ok(Some([]))
+        }
+        if fn_name == "[backpressure-set]" {
+            let v = p23_arg_uint(args, 0)
+            self.backpressure_count = if v != 0 { 1 } else { 0 }
+            return Ok(Some([]))
+        }
+        if fn_name == "[backpressure-inc]" {
+            let cur = if self.backpressure_count >= 0 { self.backpressure_count } else { 0 }
+            self.backpressure_count = p23_backpressure_apply(cur, 1)
+            return Ok(Some([]))
+        }
+        if fn_name == "[backpressure-dec]" {
+            let cur = if self.backpressure_count >= 0 { self.backpressure_count } else { 0 }
+            self.backpressure_count = p23_backpressure_apply(cur, -1)
+            return Ok(Some([]))
+        }
+        Ok(None)
+    }
+
+    fn dispatch_cm_async_builtins(
+        inout self,
+        fn_name Text,
+        args List[Value],
+        inout inst Instance,
+    ) Result[Option[List[Value]], WasmError]
+        ensures match result { Ok(_) => fn_name.len() > 0, Err(_) => true }
+    {
+        if fn_name.len() == 0 { return Err(WasmError.link("empty async-builtin function name")) }
+        if str_contains(fn_name, "[task-return]") {
+            let disc = p23_arg_u32(args, 0)
+            self.task_returned = true
+            self.task_exit_code = if disc == 0u32 { 0 } else { 1 }
+            if fn_name == "[task-return]handle" {
+                self.http_task_returned = true
+                self.http_resp_is_err = disc != 0u32
+                if disc == 0u32 && args.len() >= 2 {
+                    self.http_resp_handle = p23_arg_uint(args, 1)
+                }
+            }
+            return Ok(Some([]))
+        }
+        if fn_name == "[task-cancel]" {
+            self.task_returned = true
+            self.task_exit_code = 1
+            return Ok(Some([]))
+        }
+        if fn_name == "[context-get-0]" { return Ok(Some([Value.i32(self.context_0.wrapping_as(Int32))])) }
+        if fn_name == "[context-set-0]" {
+            self.context_0 = p23_arg_u32(args, 0)
+            return Ok(Some([]))
+        }
+        if fn_name == "[thread-yield]" {
+            discard self.poll_pending_io(inst)?
+            return Ok(Some([Value.i32(0i32)]))
+        }
+        if fn_name == "[waitable-set-new]" {
+            let ws = self.wait_sets.len()
+            self.wait_sets.push(CmWaitSet { active = true, events = [] })
+            return Ok(Some([Value.i32(ws.wrapping_as(Int32))]))
+        }
+        if fn_name == "[waitable-set-drop]" {
+            let ws = p23_arg_uint(args, 0)
+            if ws > 0 && ws < self.wait_sets.len() { self.wait_sets[ws] = CmWaitSet { active = false, events = [] } }
+            return Ok(Some([]))
+        }
+        if fn_name == "[waitable-join]" {
+            let wh = p23_arg_uint(args, 0)
+            let ws = p23_arg_uint(args, 1)
+            match self.handle_entry(wh) {
+                Some(he) => {
+                    if he.alive {
+                        let k = he.kind
+                        let idx = he.idx
+                        if k == HandleKind.StreamRead && idx >= 0 && idx < self.streams.len() {
+                            let old_ws = self.streams[idx].read_ws
+                            self.streams[idx].read_ws = ws
+                            self.migrate_waitset_events(old_ws, ws, wh)
+                        } else if k == HandleKind.StreamWrite && idx >= 0 && idx < self.streams.len() {
+                            let old_ws = self.streams[idx].write_ws
+                            self.streams[idx].write_ws = ws
+                            self.migrate_waitset_events(old_ws, ws, wh)
+                        } else if k == HandleKind.FutureRead && idx >= 0 && idx < self.futures.len() {
+                            let old_ws = self.futures[idx].read_ws
+                            self.futures[idx].read_ws = ws
+                            self.migrate_waitset_events(old_ws, ws, wh)
+                        } else if k == HandleKind.FutureWrite && idx >= 0 && idx < self.futures.len() {
+                            let old_ws = self.futures[idx].write_ws
+                            self.futures[idx].write_ws = ws
+                            self.migrate_waitset_events(old_ws, ws, wh)
+                        } else if k == HandleKind.Subtask {
+                            let old_ws = he.extra.as(Int)
+                            self.set_handle_extra(wh, ws.as(Int64))
+                            self.migrate_waitset_events(old_ws, ws, wh)
+                            if idx < 0 && idx >= -2147483647 {
+                                let tidx = -1 - idx
+                                if tidx >= 0 && tidx < self.timers.len() {
+                                    let tm = self.timers[tidx]
+                                    let due = tm.fired
+                                        || ((time.monotonic_ns().wrapping_sub(tm.start_ns)).wrapping_as(UInt64)) >= tm.dur_u64
+                                    if tm.active && due && ws > 0 {
+                                        self.timers[tidx] = {
+                                            var ru = tm
+                                            ru.ws = ws
+                                            ru.active = false
+                                            ru.fired = true
+                                            ru
+                                        }
+                                        self.push_event(ws, CM_EVENT_SUBTASK, wh, 2u32)
+                                    } else {
+                                        self.timers[tidx] = {
+                                            var ru = tm
+                                            ru.ws = ws
+                                            ru.fired = due
+                                            ru
+                                        }
+                                    }
+                                }
+                            } else if idx >= 0 && idx < self.streams.len()
+                                && self.streams[idx].pending_http_subtask == wh {
+                                let st = self.streams[idx]
+                                if st.pending_http_done && ws > 0 {
+                                    self.streams[idx] = {
+                                        var ru = st
+                                        ru.pending_http_ws = ws
+                                        ru.pending_http_subtask = 0
+                                        ru.pending_http_done = false
+                                        ru
+                                    }
+                                    self.push_event(ws, CM_EVENT_SUBTASK, wh, 2u32)
+                                } else {
+                                    self.streams[idx] = {
+                                        var ru = st
+                                        ru.pending_http_ws = ws
+                                        ru
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+            return Ok(Some([]))
+        }
+        if fn_name == "[waitable-set-poll]" || fn_name == "[waitable-set-wait]" {
+            let ws = p23_arg_uint(args, 0)
+            let retptr = p23_arg_u32(args, 1)
+            let is_wait = fn_name == "[waitable-set-wait]"
+            discard self.poll_pending_io(inst)?
+            var ev_opt = self.pop_event(ws)
+            if is_wait && ev_opt.is_none() {
+                let max_wait_ms = if self.config.cli_timeout_ms > 0 { self.config.cli_timeout_ms } else { 30000 }
+                let wait_start = time.monotonic_ns()
+                let cap_ns = (max_wait_ms.as(UInt64)).wrapping_mul(1000000u64)
+                var wsteps = 0
+                while wsteps < 30000
+                    invariant wsteps >= 0 && fn_name.len() > 0
+                {
+                    if !self.has_pending_async_work(ws) { break }
+                    if ((time.monotonic_ns().wrapping_sub(wait_start)).wrapping_as(UInt64)) >= cap_ns { break }
+                    sync.sleep_ms(1)
+                    discard self.poll_pending_io(inst)?
+                    ev_opt = self.pop_event(ws)
+                    if ev_opt.is_some() { break }
+                    wsteps += 1
+                }
+            }
+            match ev_opt {
+                Some(ev) => {
+                    discard p23_mem0_store_u32(inst, retptr.as(UInt64), ev.waitable)?
+                    discard p23_mem0_store_u32(inst, (retptr.as(UInt64)).wrapping_add(4u64), ev.payload)?
+                    return Ok(Some([Value.i32(ev.code.wrapping_as(Int32))]))
+                }
+                None => {
+                    discard p23_mem0_store_u32(inst, retptr.as(UInt64), 0u32)?
+                    discard p23_mem0_store_u32(inst, (retptr.as(UInt64)).wrapping_add(4u64), 0u32)?
+                    return Ok(Some([Value.i32(CM_EVENT_NONE.as(Int32))]))
+                }
+            }
+        }
+        let r = self.dispatch_cm_futures_and_drops(fn_name, args, inst)?
+        Ok(r)
+    }
+}
