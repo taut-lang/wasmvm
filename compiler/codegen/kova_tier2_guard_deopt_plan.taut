@@ -1,0 +1,1194 @@
+// Formally Verified Guard-Deopt Zero-Side-Effect Hot-Loop Specialization: Plans, Predicates & Analysis
+// (`compiler/codegen/kova_tier2_guard_deopt_plan.taut`):
+//
+// Companion to `kova_tier2_guard_deopt.taut` (split to keep every codegen module well under 1,450 LOC).
+// Formally proved in Pure Taut (`verify/guard_deopt_proofs.taut`, verified by `taut-kernel` and
+// `taut-lean --strict`, plus `@verify.model_check` Protocols 11–12 in `protocols/protocols_tier2.taut`).
+
+import taut_kit.kova_sdk as ksdk
+import wasmvm.core.module.{
+    ValidatedModule, ValidatedFunc, Instr,
+    OP_UNREACHABLE, OP_BLOCK, OP_LOOP, OP_IF, OP_ELSE,
+    OP_BR, OP_BR_IF, OP_BR_TABLE, OP_RETURN,
+    OP_CALL, OP_RETURN_CALL, OP_CALL_INDIRECT, OP_RETURN_CALL_INDIRECT,
+    OP_CALL_REF, OP_RETURN_CALL_REF, OP_DROP, OP_SELECT, OP_SELECT_T,
+    OP_LOCAL_GET, OP_LOCAL_SET, OP_LOCAL_TEE, OP_GLOBAL_GET, OP_GLOBAL_SET,
+    OP_TABLE_SET, OP_TABLE_SIZE, OP_TABLE_GROW, OP_TABLE_FILL, OP_TABLE_COPY, OP_TABLE_INIT,
+    OP_I32_LOAD, OP_I64_LOAD, OP_F32_LOAD, OP_F64_LOAD,
+    OP_I32_LOAD8_S, OP_I32_LOAD8_U, OP_I32_LOAD16_S, OP_I32_LOAD16_U,
+    OP_I64_LOAD8_S, OP_I64_LOAD8_U, OP_I64_LOAD16_S, OP_I64_LOAD16_U,
+    OP_I64_LOAD32_S, OP_I64_LOAD32_U,
+    OP_I32_STORE, OP_I64_STORE, OP_F32_STORE, OP_F64_STORE,
+    OP_I32_STORE8, OP_I32_STORE16, OP_I64_STORE8, OP_I64_STORE16, OP_I64_STORE32,
+    OP_MEMORY_SIZE, OP_MEMORY_GROW, OP_MEMORY_COPY, OP_MEMORY_FILL,
+    OP_I32_CONST, OP_I64_CONST, OP_F32_CONST, OP_F64_CONST,
+    OP_I32_NE, OP_I32_LT_S, OP_I32_LT_U, OP_I32_GT_S, OP_I32_GT_U,
+    OP_I32_LE_U, OP_I32_GE_U,
+    OP_I32_ADD, OP_I32_SUB, OP_I32_MUL, OP_I32_SHL,
+    OP_I32_DIV_S, OP_I32_DIV_U, OP_I32_REM_S, OP_I32_REM_U,
+    OP_I64_DIV_S, OP_I64_DIV_U, OP_I64_REM_S, OP_I64_REM_U,
+    OP_I32_TRUNC_F32_S, OP_I64_TRUNC_F64_U,
+    OP_BR_ON_NULL, OP_BR_ON_NON_NULL, OP_BR_ON_CAST, OP_BR_ON_CAST_FAIL,
+    OP_ARRAY_GET, OP_ARRAY_GET_S, OP_ARRAY_GET_U, OP_ARRAY_SET,
+    OP_TRY_TABLE, OP_THROW, OP_THROW_REF,
+    OP_BASE_FC, OP_BASE_FD, OP_BASE_FE,
+}
+
+@derive(Eq)
+pub enum K2GdCmpKind {
+    None
+    LtU
+    LeU
+    Ne
+    LtSPos
+    Countdown
+}
+
+const LOOP_BODY_OP_CAP Int = 180
+const AFFINE_CONST_OFF_CAP Int = 4096
+const MEMARG_OFFSET_CAP Int = 65536
+const PTR_IV_SLOT_CAP Int = 4
+const BASE_IV_SLOT_CAP Int = 4
+const GC_ARR_SLOT_CAP Int = 4
+const CALL_IND_SITE_CAP Int = 4
+
+// Abstract value kinds for linear single-block loop address analysis.
+@derive(Eq)
+enum K2AbsKind {
+    Unknown
+    Const
+    InvLoc
+    Iv
+    PtrIv
+    BaseIv
+    GcArr
+}
+
+pub record K2GuardPtrIv {
+    pub local_idx      Int
+    pub stride_const   Int
+    pub stride_local   Int
+    pub max_c_off      Int
+    pub max_end_off    Int
+    pub inv_off_loc    Int
+    pub is_iv_counter  Bool
+    pub used_as_scalar Bool
+    pub mem_uses       Int
+}
+
+pub record K2GuardBaseIv {
+    pub base_loc     Int
+    pub iv_loc       Int
+    pub stride_const Int
+    pub shift        Int
+    pub max_c_off    Int
+    pub max_end_off  Int
+    pub mem_uses     Int
+}
+
+pub record K2GuardDirectAddr {
+    pub is_const   Bool
+    pub const_addr UInt64
+    pub inv_loc    Int
+    pub max_end    Int
+}
+
+pub record K2GuardGcArr {
+    pub arr_local Int
+    pub max_c_off Int
+    pub acc_uses  Int
+}
+
+pub record K2GuardCallInd {
+    pub site_pc   Int
+    pub type_idx  Int
+    pub idx_local Int
+}
+
+pub record K2GuardLoopPlan {
+    pub eligible         Bool = false
+    pub kind_mem         Bool = false
+    pub kind_gc          Bool = false
+    pub kind_call_ind    Bool = false
+    pub unroll4_simd     Bool = false
+    pub pc_loop          Int = -1
+    pub pc_end           Int = -1
+    pub latch_start_pc   Int = -1
+    pub latch_pc         Int = -1
+    pub iv_local         Int = -1
+    pub cmp_kind         K2GdCmpKind = K2GdCmpKind.None
+    pub step             Int = 0
+    pub lim_is_const     Bool = false
+    pub lim_const        UInt64 = 0u64
+    pub lim_local        Int = -1
+    pub ptr_ivs          List[K2GuardPtrIv] = []
+    pub base_ivs         List[K2GuardBaseIv] = []
+    pub direct_addrs     List[K2GuardDirectAddr] = []
+    pub gc_arrs          List[K2GuardGcArr] = []
+    pub call_inds        List[K2GuardCallInd] = []
+    pub mem_access_count Int = 0
+    pub gc_access_count  Int = 0
+    pub rmw_fusion_count Int = 0
+    pub has_simd_mem     Bool = false
+    where self.pc_loop >= -1
+}
+
+/// Active fast-path context passed into lowering while emitting a Guard-Deopt fast loop.
+pub record K2GuardFastCtx {
+    pub active           Bool = false
+    pub allow_iv_scale   Bool = false
+    pub loop_m0          Int = -1
+    pub ptr_locals       List[Int] = []
+    pub ptr_vids         List[Int] = []
+    pub ptr_live_scalar  List[Bool] = []
+    pub inv_u64_locals   List[Int] = []
+    pub inv_u64_vids     List[Int] = []
+    pub inv_base_locals  List[Int] = []
+    pub inv_base_ptrs    List[Int] = []
+    pub gc_arr_locals    List[Int] = []
+    pub gc_arr_ptrs      List[Int] = []
+    pub gc_iv_local      Int = -1
+    pub gc_max_c_off     Int = 0
+    pub call_ind_pcs     List[Int] = []
+    pub call_ind_fn_ptrs List[Int] = []
+}
+
+/// Module-wide Guard-Deopt compile-time specialization telemetry (zero runtime overhead).
+pub record K2GuardDeoptStats {
+    pub loops_scanned              Int = 0
+    pub mem_loops_specialized      Int = 0
+    pub ptr_ivs_promoted           Int = 0
+    pub mem_checks_hoisted         Int = 0
+    pub gc_array_loops_specialized Int = 0
+    pub gc_checks_hoisted          Int = 0
+    pub call_ind_loops_specialized Int = 0
+    pub simd_loops_unrolled4       Int = 0
+    pub rmw_fusions                Int = 0
+    where self.loops_scanned >= 0 && self.mem_loops_specialized >= 0
+    where self.ptr_ivs_promoted >= 0 && self.mem_checks_hoisted >= 0
+    where self.gc_array_loops_specialized >= 0 && self.gc_checks_hoisted >= 0
+    where self.call_ind_loops_specialized >= 0 && self.simd_loops_unrolled4 >= 0
+    where self.rmw_fusions >= 0
+}
+
+impl K2GuardFastCtx {
+    pub pure fn empty() K2GuardFastCtx {
+        K2GuardFastCtx {}
+    }
+
+    pure fn lookup_inv_u64(self, lidx Int) Int {
+        if !self.active || lidx < 0 { return -1 }
+        var i = 0
+        while i < self.inv_u64_locals.len()
+            invariant i >= 0 && i <= self.inv_u64_locals.len()
+        {
+            if self.inv_u64_locals[i] == lidx { return cg_int_at(self.inv_u64_vids, i, -1) }
+            i += 1
+        }
+        -1
+    }
+
+    pure fn lookup_inv_base_ptr(self, lidx Int) Int {
+        if !self.active || lidx < 0 { return -1 }
+        var i = 0
+        while i < self.inv_base_locals.len()
+            invariant i >= 0 && i <= self.inv_base_locals.len()
+        {
+            if self.inv_base_locals[i] == lidx { return cg_int_at(self.inv_base_ptrs, i, -1) }
+            i += 1
+        }
+        -1
+    }
+
+    pure fn lookup_gc_arr_data_ptr(self, arr_loc Int, idx_v K2Val) Int {
+        if !self.active || arr_loc < 0 || self.gc_iv_local < 0 { return -1 }
+        let idx_ok = (idx_v.src_local == self.gc_iv_local)
+            || (idx_v.fast_iv_loc == self.gc_iv_local && idx_v.fast_iv_shift == 0
+            && self.gc_max_c_off >= 0 && idx_v.fast_ptr_off <= (self.gc_max_c_off.as(UInt64)))
+        if !idx_ok { return -1 }
+        var i = 0
+        while i < self.gc_arr_locals.len()
+            invariant i >= 0 && i <= self.gc_arr_locals.len()
+        {
+            if self.gc_arr_locals[i] == arr_loc { return cg_int_at(self.gc_arr_ptrs, i, -1) }
+            i += 1
+        }
+        -1
+    }
+
+    pure fn lookup_call_ind_fn_ptr(self, pc Int) Int {
+        if !self.active || pc < 0 { return -1 }
+        var i = 0
+        while i < self.call_ind_pcs.len()
+            invariant i >= 0 && i <= self.call_ind_pcs.len()
+        {
+            if self.call_ind_pcs[i] == pc { return cg_int_at(self.call_ind_fn_ptrs, i, -1) }
+            i += 1
+        }
+        -1
+    }
+}
+
+// =========================================================================
+// 1. Pure Helpers: Width, Power-of-2, Latch Matching & Guard Math
+// =========================================================================
+
+pub pure fn k2_gd_is_pow2(n Int) Bool
+    ensures !result || n >= 1
+{
+    n >= 1 && (n & (n - 1)) == 0
+}
+
+pub pure fn k2_gd_log2_pow2(n Int) Int
+    ensures result >= 0 && result <= 30
+{
+    if n <= 1 { return 0 }
+    var v = n
+    var sh = 0
+    while v > 1 && sh < 30
+        invariant sh >= 0 && sh <= 30 && v >= 1
+    {
+        v = v >> 1
+        sh += 1
+    }
+    sh
+}
+
+/// Returns byte access width (`1/2/4/8/16`) for linear-memory load/store opcodes, or `0`.
+pub pure fn k2_gd_mem_access_width(op UInt16) Int
+    ensures result >= 0 && result <= 16
+{
+    if op.match(OP_I32_LOAD8_S | OP_I32_LOAD8_U | OP_I64_LOAD8_S | OP_I64_LOAD8_U | OP_I32_STORE8 | OP_I64_STORE8) {
+        return 1
+    }
+    if op.match(OP_I32_LOAD16_S | OP_I32_LOAD16_U | OP_I64_LOAD16_S | OP_I64_LOAD16_U | OP_I32_STORE16 |
+        OP_I64_STORE16) {
+        return 2
+    }
+    if op.match(OP_I32_LOAD | OP_F32_LOAD | OP_I64_LOAD32_S | OP_I64_LOAD32_U | OP_I32_STORE | OP_F32_STORE |
+        OP_I64_STORE32) {
+        return 4
+    }
+    if op.match(OP_I64_LOAD | OP_F64_LOAD | OP_I64_STORE | OP_F64_STORE) {
+        return 8
+    }
+    let op_i = op.as(Int)
+    let fd_b = OP_BASE_FD.as(Int)
+    if op_i >= fd_b && op_i < (OP_BASE_FE.as(Int)) {
+        let sub = op_i - fd_b
+        if sub == 0 || sub == 11 { return 16 }
+        if (sub >= 1 && sub <= 6) || sub.match(10 | 93 | 87 | 91) { return 8 }
+        if sub.match(9 | 92 | 86 | 90) { return 4 }
+        if sub.match(8 | 85 | 89) { return 2 }
+        if sub.match(7 | 84 | 88) { return 1 }
+    }
+    0
+}
+
+pub pure fn k2_gd_is_mem_store(op UInt16) Bool
+    ensures !result || op >= OP_I32_STORE
+{
+    if op >= OP_I32_STORE && op <= OP_I64_STORE32 { return true }
+    let op_i = op.as(Int)
+    let fd_b = OP_BASE_FD.as(Int)
+    if op_i >= fd_b && op_i < (OP_BASE_FE.as(Int)) {
+        let sub = op_i - fd_b
+        return sub == 11 || (sub >= 88 && sub <= 91)
+    }
+    false
+}
+
+/// Fail-closed check: returns true iff `op` disqualifies a single-block memory/GC guarded loop.
+pub pure fn k2_gd_op_blocks_mem_loop(op UInt16) Bool
+    ensures op != OP_MEMORY_GROW || result
+{
+    if op == OP_MEMORY_GROW { return true }
+    if op.match(
+        OP_BLOCK | OP_LOOP | OP_IF | OP_ELSE | OP_TRY_TABLE | OP_THROW | OP_THROW_REF
+        | OP_BR | OP_BR_TABLE | OP_RETURN | OP_UNREACHABLE
+        | OP_CALL | OP_RETURN_CALL | OP_CALL_INDIRECT | OP_RETURN_CALL_INDIRECT
+        | OP_CALL_REF | OP_RETURN_CALL_REF
+        | OP_GLOBAL_SET | OP_MEMORY_GROW | OP_MEMORY_COPY | OP_MEMORY_FILL
+        | OP_TABLE_SET | OP_TABLE_GROW | OP_TABLE_FILL | OP_TABLE_COPY | OP_TABLE_INIT
+        | OP_BR_ON_NULL | OP_BR_ON_NON_NULL | OP_BR_ON_CAST | OP_BR_ON_CAST_FAIL
+    ) {
+        return true
+    }
+    let op_i = op.as(Int)
+    if op_i >= (OP_BASE_FC.as(Int)) && op_i < (OP_BASE_FD.as(Int)) {
+        return op_i > (OP_BASE_FC.as(Int)) + 7
+    }
+    false
+}
+
+pure fn k2_gd_op_may_nonmem_trap(op UInt16) Bool {
+    op.match(
+        OP_I32_DIV_S | OP_I32_DIV_U | OP_I32_REM_S | OP_I32_REM_U
+        | OP_I64_DIV_S | OP_I64_DIV_U | OP_I64_REM_S | OP_I64_REM_U
+    ) || (op >= OP_I32_TRUNC_F32_S && op <= OP_I64_TRUNC_F64_U)
+}
+
+/// Pure decision predicate mirroring `verify/guard_deopt_proofs.taut`:
+/// evaluates whether an affine loop access `(p0, span, c_off, moff, width)` is provably
+/// wrap-free (`<= 0xFFFFFFFF`) and strictly in-bounds (`<= mem_size`).
+pub pure fn k2_gd_eval_affine_guard_safe(
+    p0 UInt64,
+    span UInt64,
+    c_off UInt64,
+    moff UInt64,
+    width UInt64,
+    mem_size UInt64,
+) Bool
+    ensures !result || (width >= 1u64 && mem_size >= width)
+{
+    if width < 1u64 || width > 16u64 || c_off > 4096u64 || moff > 65536u64 {
+        return false
+    }
+    if p0 > 0xFFFFFFFFu64 || span > 0xFFFFFFFFu64 || mem_size > 0x100000000u64 {
+        return false
+    }
+    let max_u32 = p0 + span + c_off
+    if max_u32 > 0xFFFFFFFFu64 {
+        return false
+    }
+    let max_end = max_u32 + moff + width
+    max_end <= mem_size
+}
+
+/// Pure decision predicate mirroring `verify/guard_deopt_proofs.taut`:
+/// evaluates whether counter parameters `(cmp_kind, iv0, lim, step)` guarantee exact wrap-free
+/// trip count `T >= 1` (returns `(ok, trips)`).
+pub pure fn k2_gd_eval_counter_guard_trips(
+    cmp_kind K2GdCmpKind,
+    iv0 UInt64,
+    lim UInt64,
+    step UInt64,
+) (Bool, UInt64)
+    ensures !result.0 || result.1 >= 1u64
+{
+    if iv0 > 0xFFFFFFFFu64 || lim > 0xFFFFFFFFu64 {
+        return (false, 0u64)
+    }
+    if cmp_kind == K2GdCmpKind.Countdown {
+        if iv0 == 0u64 { return (false, 0u64) }
+        return (true, iv0)
+    }
+    if step < 1u64 || step > 256u64 {
+        return (false, 0u64)
+    }
+    if cmp_kind == K2GdCmpKind.LtU {
+        if iv0 >= lim || lim > 0xFFFFFFFFu64 - step { return (false, 0u64) }
+        let diff = lim - iv0
+        let t = (diff + step - 1u64) / step
+        if t >= 1u64 { return (true, t) }
+        return (false, 0u64)
+    }
+    if cmp_kind == K2GdCmpKind.Ne {
+        if iv0 >= lim || !k2_gd_is_pow2(step.as(Int)) { return (false, 0u64) }
+        let diff = lim - iv0
+        if (diff & (step - 1u64)) != 0u64 { return (false, 0u64) }
+        let t = diff / step
+        if t >= 1u64 { return (true, t) }
+        return (false, 0u64)
+    }
+    if cmp_kind == K2GdCmpKind.LeU {
+        if iv0 > lim || lim > 0xFFFFFFFFu64 - step { return (false, 0u64) }
+        let diff = lim - iv0
+        let t = (diff / step) + 1u64
+        if t >= 1u64 { return (true, t) }
+        return (false, 0u64)
+    }
+    if cmp_kind == K2GdCmpKind.LtSPos {
+        if iv0 >= lim || lim > 0x7FFFFFFFu64 - step { return (false, 0u64) }
+        let diff = lim - iv0
+        let t = (diff + step - 1u64) / step
+        if t >= 1u64 { return (true, t) }
+        return (false, 0u64)
+    }
+    (false, 0u64)
+}
+
+record K2LatchMatch {
+    ok           Bool = false
+    latch_start  Int = -1
+    iv_local     Int = -1
+    cmp_kind     K2GdCmpKind = K2GdCmpKind.None
+    step         Int = 0
+    lim_is_const Bool = false
+    lim_const    UInt64 = 0u64
+    lim_local    Int = -1
+}
+
+pure fn k2_gd_map_cmp_lhs_iv(op UInt16, step Int) K2GdCmpKind {
+    if op == OP_I32_LT_U { return K2GdCmpKind.LtU }
+    if op == OP_I32_LE_U { return K2GdCmpKind.LeU }
+    if op == OP_I32_LT_S { return K2GdCmpKind.LtSPos }
+    if op == OP_I32_NE && k2_gd_is_pow2(step) { return K2GdCmpKind.Ne }
+    K2GdCmpKind.None
+}
+
+pure fn k2_gd_map_cmp_rhs_iv(op UInt16, step Int) K2GdCmpKind {
+    if op == OP_I32_GT_U { return K2GdCmpKind.LtU }
+    if op == OP_I32_GE_U { return K2GdCmpKind.LeU }
+    if op == OP_I32_GT_S { return K2GdCmpKind.LtSPos }
+    if op == OP_I32_NE && k2_gd_is_pow2(step) { return K2GdCmpKind.Ne }
+    K2GdCmpKind.None
+}
+
+pure fn k2_gd_build_latch(
+    latch_start Int,
+    iv Int,
+    ck K2GdCmpKind,
+    step Int,
+    ilim Instr,
+    local_tys List[Int],
+    ssa FuncSsaScan,
+    bid Int,
+) K2LatchMatch {
+    let nope = K2LatchMatch {}
+    if ck == K2GdCmpKind.None || step < 1 || step > 256
+        || iv < 0 || iv >= local_tys.len() || local_tys[iv] != ksdk.K_TY_I32
+    {
+        return nope
+    }
+    if ilim.op == OP_I32_CONST {
+        return K2LatchMatch {
+            ok = true, latch_start = latch_start, iv_local = iv, cmp_kind = ck, step = step,
+            lim_is_const = true, lim_const = (ilim.imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64,
+        }
+    }
+    if ilim.op == OP_LOCAL_GET {
+        let ll = ilim.imm_a.as(Int)
+        if ll >= 0 && ll < local_tys.len() && ll != iv && local_tys[ll] == ksdk.K_TY_I32
+            && !ssa.blk_modifies_local(bid, ll)
+        {
+            return K2LatchMatch {
+                ok = true, latch_start = latch_start, iv_local = iv, cmp_kind = ck, step = step,
+                lim_local = ll,
+            }
+        }
+    }
+    nope
+}
+
+/// Match canonical counted Wasm loop latch ending at `latch_pc` (`OP_BR_IF 0`).
+pure fn k2_gd_match_latch(
+    code List[Instr],
+    pc_loop Int,
+    latch_pc Int,
+    local_tys List[Int],
+    ssa FuncSsaScan,
+    bid Int,
+) K2LatchMatch {
+    let nope = K2LatchMatch {}
+    if pc_loop < 0 || latch_pc <= pc_loop + 3 || latch_pc >= code.len() { return nope }
+    let ilatch = cg_instr_at(code, latch_pc)
+    if ilatch.op != OP_BR_IF || ilatch.imm_a != 0i64 { return nope }
+
+    // Pattern L4: Countdown `local.get iv; i32.const -1; i32.add; local.tee iv; br_if 0`
+    //             OR `local.get iv; i32.const 1; i32.sub; local.tee iv; br_if 0`
+    if latch_pc - 4 > pc_loop {
+        let i0 = cg_instr_at(code, latch_pc - 4)
+        let i1 = cg_instr_at(code, latch_pc - 3)
+        let i2 = cg_instr_at(code, latch_pc - 2)
+        let i3 = cg_instr_at(code, latch_pc - 1)
+        let dec_ok = (i2.op == OP_I32_ADD && i1.op == OP_I32_CONST
+            && ((i1.imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64) == 0xFFFFFFFFu64)
+            || (i2.op == OP_I32_SUB && i1.op == OP_I32_CONST && i1.imm_a == 1i64)
+        if i0.op == OP_LOCAL_GET && dec_ok && i3.op == OP_LOCAL_TEE && i0.imm_a == i3.imm_a {
+            let iv = i0.imm_a.as(Int)
+            if iv >= 0 && iv < local_tys.len() && local_tys[iv] == ksdk.K_TY_I32 {
+                return K2LatchMatch {
+                    ok = true, latch_start = latch_pc - 4, iv_local = iv,
+                    cmp_kind = K2GdCmpKind.Countdown, step = 1,
+                }
+            }
+        }
+    }
+
+    // Pattern L1 (CoreMark/Clang RHS-iv): `lim; iv + step -> tee iv; cmp; br_if 0`
+    if latch_pc - 6 > pc_loop {
+        let ilim = cg_instr_at(code, latch_pc - 6)
+        let i0 = cg_instr_at(code, latch_pc - 5)
+        let i1 = cg_instr_at(code, latch_pc - 4)
+        let i2 = cg_instr_at(code, latch_pc - 3)
+        let i3 = cg_instr_at(code, latch_pc - 2)
+        let icmp = cg_instr_at(code, latch_pc - 1)
+        if i0.op == OP_LOCAL_GET && i1.op == OP_I32_CONST && i2.op == OP_I32_ADD
+            && i3.op == OP_LOCAL_TEE && i0.imm_a == i3.imm_a
+        {
+            let step = i1.imm_a.as(Int)
+            let m = k2_gd_build_latch(
+                latch_pc - 6, i0.imm_a.as(Int), k2_gd_map_cmp_rhs_iv(icmp.op, step), step, ilim, local_tys, ssa, bid
+            )
+            if m.ok { return m }
+        }
+    }
+
+    // Pattern L2 (Standard LHS-iv): `iv + step -> tee iv; lim; cmp; br_if 0`
+    if latch_pc - 6 > pc_loop {
+        let i0 = cg_instr_at(code, latch_pc - 6)
+        let i1 = cg_instr_at(code, latch_pc - 5)
+        let i2 = cg_instr_at(code, latch_pc - 4)
+        let i3 = cg_instr_at(code, latch_pc - 3)
+        let ilim = cg_instr_at(code, latch_pc - 2)
+        let icmp = cg_instr_at(code, latch_pc - 1)
+        if i0.op == OP_LOCAL_GET && i1.op == OP_I32_CONST && i2.op == OP_I32_ADD
+            && i3.op == OP_LOCAL_TEE && i0.imm_a == i3.imm_a
+        {
+            let step = i1.imm_a.as(Int)
+            let m = k2_gd_build_latch(
+                latch_pc - 6, i0.imm_a.as(Int), k2_gd_map_cmp_lhs_iv(icmp.op, step), step, ilim, local_tys, ssa, bid
+            )
+            if m.ok { return m }
+        }
+    }
+
+    // Pattern L3 (Separated `local.set iv; local.get iv; lim; cmp; br_if 0`)
+    if latch_pc - 7 > pc_loop {
+        let i0 = cg_instr_at(code, latch_pc - 7)
+        let i1 = cg_instr_at(code, latch_pc - 6)
+        let i2 = cg_instr_at(code, latch_pc - 5)
+        let i3 = cg_instr_at(code, latch_pc - 4)
+        let i4 = cg_instr_at(code, latch_pc - 3)
+        let ilim = cg_instr_at(code, latch_pc - 2)
+        let icmp = cg_instr_at(code, latch_pc - 1)
+        if i0.op == OP_LOCAL_GET && i1.op == OP_I32_CONST && i2.op == OP_I32_ADD
+            && i3.op == OP_LOCAL_SET && i4.op == OP_LOCAL_GET
+            && i0.imm_a == i3.imm_a && i0.imm_a == i4.imm_a
+        {
+            let step = i1.imm_a.as(Int)
+            let m = k2_gd_build_latch(
+                latch_pc - 7, i0.imm_a.as(Int), k2_gd_map_cmp_lhs_iv(icmp.op, step), step, ilim, local_tys, ssa, bid
+            )
+            if m.ok { return m }
+        }
+    }
+    nope
+}
+
+// =========================================================================
+// 2. Single-Pass Abstract Stack Loop Analyzer (Memory, GC Array & `call_indirect`)
+// =========================================================================
+
+record K2AbsVal {
+    kind      K2AbsKind = K2AbsKind.Unknown
+    const_u64 UInt64 = 0u64
+    loc       Int = -1
+    base_loc  Int = -1
+    inv_off   Int = -1
+    shift     Int = 0
+    c_off     Int = 0
+}
+
+pure fn k2_abs_pop(inout stk List[K2AbsVal]) K2AbsVal {
+    stk.pop() ?? K2AbsVal {}
+}
+
+pure fn k2_gd_find_ptr_slot(ivs List[K2GuardPtrIv], lidx Int) Int {
+    var i = 0
+    while i < ivs.len()
+        invariant i >= 0 && i <= ivs.len()
+    {
+        if ivs[i].local_idx == lidx { return i }
+        i += 1
+    }
+    -1
+}
+
+/// Scans `[pc_loop + 1, latch_start)` for affine pointer IVs `p = p + stride` (modified once, bottom of loop).
+pure fn k2_gd_discover_ptr_ivs(
+    code List[Instr],
+    pc_loop Int,
+    latch_start Int,
+    iv_local Int,
+    iv_step Int,
+    cmp_kind K2GdCmpKind,
+    local_tys List[Int],
+    ssa FuncSsaScan,
+    bid Int,
+) List[K2GuardPtrIv] {
+    var out List[K2GuardPtrIv] = []
+    let nloc = local_tys.len()
+    if pc_loop < 0 || nloc <= 0 || latch_start <= pc_loop + 1 || latch_start > code.len() { return out }
+    var set_cnt = List.filled(nloc, 0)
+    var last_set_pc = List.filled(nloc, -1)
+    var pc = pc_loop + 1
+    while pc < latch_start
+        invariant pc >= pc_loop + 1 && pc <= latch_start && set_cnt.len() == nloc && last_set_pc.len() == nloc
+    {
+        let ins = cg_instr_at(code, pc)
+        if ins.op == OP_LOCAL_SET || ins.op == OP_LOCAL_TEE {
+            let l = ins.imm_a.as(Int)
+            if l >= 0 && l < nloc {
+                set_cnt[l] = set_cnt[l] + 1
+                last_set_pc[l] = pc
+            }
+        }
+        pc += 1
+    }
+    if cmp_kind != K2GdCmpKind.Countdown && iv_local >= 0 && iv_local < nloc
+        && set_cnt[iv_local] == 0 && iv_step >= 1 && iv_step <= AFFINE_CONST_OFF_CAP
+    {
+        out.push(K2GuardPtrIv {
+                local_idx = iv_local, stride_const = iv_step, stride_local = -1,
+                max_c_off = 0, max_end_off = 0, inv_off_loc = -1,
+                is_iv_counter = true, used_as_scalar = false, mem_uses = 0,
+        })
+    }
+    var l = 0
+    while l < nloc && out.len() < PTR_IV_SLOT_CAP
+        invariant l >= 0 && l <= nloc && set_cnt.len() == nloc && last_set_pc.len() == nloc
+    {
+        if l != iv_local && set_cnt[l] == 1 && local_tys[l] == ksdk.K_TY_I32 {
+            let sp = last_set_pc[l]
+            if sp >= pc_loop + 4 && sp < latch_start && cg_instr_at(code, sp).op == OP_LOCAL_SET {
+                let i0 = cg_instr_at(code, sp - 3)
+                let i1 = cg_instr_at(code, sp - 2)
+                let i2 = cg_instr_at(code, sp - 1)
+                var read_after = false
+                var rp = sp + 1
+                while rp < latch_start
+                    invariant rp >= sp + 1 && rp <= latch_start
+                {
+                    let ri = cg_instr_at(code, rp)
+                    if ri.op == OP_LOCAL_GET && (ri.imm_a.as(Int)) == l {
+                        read_after = true
+                        break
+                    }
+                    rp += 1
+                }
+                if !read_after && i2.op == OP_I32_ADD {
+                    let is_lhs = i0.op == OP_LOCAL_GET && (i0.imm_a.as(Int)) == l
+                    let is_rhs = !is_lhs && i1.op == OP_LOCAL_GET && (i1.imm_a.as(Int)) == l
+                    if is_lhs || is_rhs {
+                        let other = if is_lhs { i1 } else { i0 }
+                        if other.op == OP_I32_CONST {
+                            let st = other.imm_a.as(Int)
+                            if st >= 1 && st <= AFFINE_CONST_OFF_CAP {
+                                out.push(K2GuardPtrIv {
+                                        local_idx = l, stride_const = st, stride_local = -1,
+                                        max_c_off = 0, max_end_off = 0, inv_off_loc = -1,
+                                        is_iv_counter = false, used_as_scalar = false, mem_uses = 0,
+                                })
+                            }
+                        } else if other.op == OP_LOCAL_GET {
+                            let sl = other.imm_a.as(Int)
+                            if sl >= 0 && sl < nloc && sl != l && local_tys[sl] == ksdk.K_TY_I32
+                                && !ssa.blk_modifies_local(bid, sl)
+                            {
+                                out.push(K2GuardPtrIv {
+                                        local_idx = l, stride_const = 0, stride_local = sl,
+                                        max_c_off = 0, max_end_off = 0, inv_off_loc = -1,
+                                        is_iv_counter = false, used_as_scalar = false, mem_uses = 0,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        l += 1
+    }
+    out
+}
+
+pure fn k2_gd_abs_add(a K2AbsVal, b K2AbsVal, ptr_ivs List[K2GuardPtrIv]) K2AbsVal {
+    if a.kind == K2AbsKind.PtrIv && b.kind == K2AbsKind.Const && b.const_u64 <= (AFFINE_CONST_OFF_CAP.as(UInt64)) {
+        let nc = a.c_off + (b.const_u64.as(Int))
+        if nc <= AFFINE_CONST_OFF_CAP {
+            return K2AbsVal { kind = K2AbsKind.PtrIv, loc = a.loc, inv_off = a.inv_off, c_off = nc }
+        }
+    }
+    if b.kind == K2AbsKind.PtrIv && a.kind == K2AbsKind.Const && a.const_u64 <= (AFFINE_CONST_OFF_CAP.as(UInt64)) {
+        let nc = b.c_off + (a.const_u64.as(Int))
+        if nc <= AFFINE_CONST_OFF_CAP {
+            return K2AbsVal { kind = K2AbsKind.PtrIv, loc = b.loc, inv_off = b.inv_off, c_off = nc }
+        }
+    }
+    if a.kind == K2AbsKind.PtrIv && a.inv_off < 0 && b.kind == K2AbsKind.InvLoc && a.loc >= 0 && a.loc < ptr_ivs.len() {
+        return K2AbsVal { kind = K2AbsKind.PtrIv, loc = a.loc, inv_off = b.loc, c_off = a.c_off }
+    }
+    if b.kind == K2AbsKind.PtrIv && b.inv_off < 0 && a.kind == K2AbsKind.InvLoc && b.loc >= 0 && b.loc < ptr_ivs.len() {
+        return K2AbsVal { kind = K2AbsKind.PtrIv, loc = b.loc, inv_off = a.loc, c_off = b.c_off }
+    }
+    if a.kind == K2AbsKind.InvLoc && b.kind == K2AbsKind.Iv {
+        return K2AbsVal { kind = K2AbsKind.BaseIv, base_loc = a.loc, loc = b.loc, shift = b.shift, c_off = b.c_off }
+    }
+    if b.kind == K2AbsKind.InvLoc && a.kind == K2AbsKind.Iv {
+        return K2AbsVal { kind = K2AbsKind.BaseIv, base_loc = b.loc, loc = a.loc, shift = a.shift, c_off = a.c_off }
+    }
+    if a.kind == K2AbsKind.BaseIv && b.kind == K2AbsKind.Const && b.const_u64 <= (AFFINE_CONST_OFF_CAP.as(UInt64)) {
+        let nc = a.c_off + (b.const_u64.as(Int))
+        if nc <= AFFINE_CONST_OFF_CAP {
+            return K2AbsVal { kind = K2AbsKind.BaseIv, base_loc = a.base_loc, loc = a.loc, shift = a.shift, c_off = nc }
+        }
+    }
+    if b.kind == K2AbsKind.BaseIv && a.kind == K2AbsKind.Const && a.const_u64 <= (AFFINE_CONST_OFF_CAP.as(UInt64)) {
+        let nc = b.c_off + (a.const_u64.as(Int))
+        if nc <= AFFINE_CONST_OFF_CAP {
+            return K2AbsVal { kind = K2AbsKind.BaseIv, base_loc = b.base_loc, loc = b.loc, shift = b.shift, c_off = nc }
+        }
+    }
+    if a.kind == K2AbsKind.Iv && b.kind == K2AbsKind.Const && b.const_u64 <= (AFFINE_CONST_OFF_CAP.as(UInt64)) {
+        let nc = a.c_off + (b.const_u64.as(Int))
+        if nc <= AFFINE_CONST_OFF_CAP {
+            return K2AbsVal { kind = K2AbsKind.Iv, loc = a.loc, shift = a.shift, c_off = nc }
+        }
+    }
+    if b.kind == K2AbsKind.Iv && a.kind == K2AbsKind.Const && a.const_u64 <= (AFFINE_CONST_OFF_CAP.as(UInt64)) {
+        let nc = b.c_off + (a.const_u64.as(Int))
+        if nc <= AFFINE_CONST_OFF_CAP {
+            return K2AbsVal { kind = K2AbsKind.Iv, loc = b.loc, shift = b.shift, c_off = nc }
+        }
+    }
+    K2AbsVal {}
+}
+
+pure fn k2_gd_record_mem_addr(
+    addr K2AbsVal,
+    moff Int,
+    width Int,
+    iv_local Int,
+    iv_step Int,
+    cmp_kind K2GdCmpKind,
+    inout ptr_ivs List[K2GuardPtrIv],
+    inout base_ivs List[K2GuardBaseIv],
+    inout direct_addrs List[K2GuardDirectAddr],
+) Bool {
+    if moff < 0 || moff > MEMARG_OFFSET_CAP || width <= 0 || width > 16 { return false }
+    if addr.kind == K2AbsKind.PtrIv {
+        let slot = addr.loc
+        if slot < 0 || slot >= ptr_ivs.len() { return false }
+        let cur = ptr_ivs[slot]
+        if addr.inv_off >= 0 {
+            if cur.inv_off_loc >= 0 && cur.inv_off_loc != addr.inv_off {
+                if cur.stride_const <= 0 { return false }
+                let end_o = addr.c_off + moff + width
+                var bi = 0
+                while bi < base_ivs.len()
+                    invariant bi >= 0 && bi <= base_ivs.len()
+                {
+                    if base_ivs[bi].base_loc == addr.inv_off && base_ivs[bi].iv_loc == cur.local_idx
+                        && base_ivs[bi].shift == 0
+                    {
+                        if addr.c_off > base_ivs[bi].max_c_off { base_ivs[bi].max_c_off = addr.c_off }
+                        if end_o > base_ivs[bi].max_end_off { base_ivs[bi].max_end_off = end_o }
+                        base_ivs[bi].mem_uses = base_ivs[bi].mem_uses + 1
+                        return true
+                    }
+                    bi += 1
+                }
+                if base_ivs.len() >= BASE_IV_SLOT_CAP { return false }
+                base_ivs.push(K2GuardBaseIv {
+                        base_loc = addr.inv_off, iv_loc = cur.local_idx, stride_const = cur.stride_const,
+                        shift = 0, max_c_off = addr.c_off, max_end_off = end_o, mem_uses = 1,
+                })
+                return true
+            }
+            ptr_ivs[slot].inv_off_loc = addr.inv_off
+        }
+        let end_o = addr.c_off + moff + width
+        if addr.c_off > ptr_ivs[slot].max_c_off { ptr_ivs[slot].max_c_off = addr.c_off }
+        if end_o > ptr_ivs[slot].max_end_off { ptr_ivs[slot].max_end_off = end_o }
+        ptr_ivs[slot].mem_uses = ptr_ivs[slot].mem_uses + 1
+        return true
+    }
+    if addr.kind == K2AbsKind.BaseIv || addr.kind == K2AbsKind.Iv {
+        if cmp_kind == K2GdCmpKind.Countdown || addr.loc != iv_local { return false }
+        let bl = if addr.kind == K2AbsKind.BaseIv { addr.base_loc } else { -1 }
+        let end_o = addr.c_off + moff + width
+        var bi = 0
+        while bi < base_ivs.len()
+            invariant bi >= 0 && bi <= base_ivs.len()
+        {
+            if base_ivs[bi].base_loc == bl && base_ivs[bi].iv_loc == addr.loc && base_ivs[bi].shift == addr.shift {
+                if addr.c_off > base_ivs[bi].max_c_off { base_ivs[bi].max_c_off = addr.c_off }
+                if end_o > base_ivs[bi].max_end_off { base_ivs[bi].max_end_off = end_o }
+                base_ivs[bi].mem_uses = base_ivs[bi].mem_uses + 1
+                return true
+            }
+            bi += 1
+        }
+        if base_ivs.len() >= BASE_IV_SLOT_CAP { return false }
+        base_ivs.push(K2GuardBaseIv {
+                base_loc = bl, iv_loc = addr.loc, stride_const = iv_step,
+                shift = addr.shift, max_c_off = addr.c_off, max_end_off = end_o, mem_uses = 1,
+        })
+        return true
+    }
+    if addr.kind == K2AbsKind.Const && addr.const_u64 <= (MEMARG_OFFSET_CAP.as(UInt64)) && direct_addrs.len() < 4 {
+        direct_addrs.push(K2GuardDirectAddr {
+                is_const = true, const_addr = addr.const_u64, inv_loc = -1, max_end = moff + width,
+        })
+        return true
+    }
+    if addr.kind == K2AbsKind.InvLoc && addr.loc >= 0 && direct_addrs.len() < 4 {
+        direct_addrs.push(K2GuardDirectAddr {
+                is_const = false, const_addr = 0u64, inv_loc = addr.loc, max_end = moff + width,
+        })
+        return true
+    }
+    false
+}
+
+pure fn k2_gd_mark_ptr_scalar(v K2AbsVal, inout ptr_ivs List[K2GuardPtrIv]) {
+    if v.kind == K2AbsKind.PtrIv && v.loc >= 0 && v.loc < ptr_ivs.len() {
+        ptr_ivs[v.loc].used_as_scalar = true
+    }
+}
+
+/// Complete fail-closed Guard-Deopt hot-loop eligibility analyzer.
+pub pure fn k2_analyze_guard_deopt_loop(
+    vm ValidatedModule,
+    vf ValidatedFunc,
+    pc_loop Int,
+    clen Int,
+    ssa FuncSsaScan,
+    local_tys List[Int],
+    table_is_const Bool,
+    is_split_body Bool,
+    entry_ctx Int,
+) K2GuardLoopPlan
+    ensures result.pc_loop >= -1
+{
+    let nope = K2GuardLoopPlan { pc_loop = -1 }
+    let code = vf.body.code
+    if pc_loop < 0 || pc_loop + 4 >= clen || clen > code.len() { return nope }
+    if code[pc_loop].op != OP_LOOP || code[pc_loop].imm_a != -1i64 { return nope }
+    let bid = cg_int_at(ssa.blk_id_at, pc_loop, -1)
+    if bid < 0 { return nope }
+    let pc_end = cg_int_at(ssa.blk_end_pc, bid, -1)
+    if pc_end <= pc_loop + 4 || pc_end >= clen { return nope }
+    let body_ops = pc_end - (pc_loop + 1)
+    if body_ops < 4 || body_ops > LOOP_BODY_OP_CAP { return nope }
+
+    let latch_pc = pc_end - 1
+    let latch_ins = cg_instr_at(code, latch_pc)
+    var single_block_ok Bool = latch_ins.op == OP_BR_IF && latch_ins.imm_a == 0i64
+    var has_any_mem = false
+    var has_any_gc_arr = false
+    var has_nonmem_trap = false
+    var has_simd_mem = false
+    var pc = pc_loop + 1
+    while pc < latch_pc && single_block_ok
+        invariant pc >= pc_loop + 1 && pc <= latch_pc
+    {
+        let op = code[pc].op
+        if k2_gd_op_blocks_mem_loop(op) || op == OP_BR_IF {
+            single_block_ok = false
+            break
+        }
+        if k2_gd_op_may_nonmem_trap(op) { has_nonmem_trap = true }
+        if k2_gd_mem_access_width(op) > 0 {
+            has_any_mem = true
+            if (op.as(Int)) >= (OP_BASE_FD.as(Int)) { has_simd_mem = true }
+        }
+        if op.match(OP_ARRAY_GET | OP_ARRAY_GET_S | OP_ARRAY_GET_U | OP_ARRAY_SET) {
+            has_any_gc_arr = true
+        }
+        pc += 1
+    }
+
+    if !single_block_ok || (!has_any_mem && !has_any_gc_arr) {
+        if is_split_body && entry_ctx < 0 { return nope }
+        return k2_gd_scan_call_indirect_loop(vm, code, pc_loop, pc_end, ssa, bid, local_tys, table_is_const)
+    }
+    if has_any_mem && is_split_body && entry_ctx < 0 { return nope }
+
+    let lm = k2_gd_match_latch(code, pc_loop, latch_pc, local_tys, ssa, bid)
+    if !lm.ok || lm.latch_start < pc_loop + 1 || lm.latch_start > latch_pc { return nope }
+
+    pc = pc_loop + 1
+    while pc < lm.latch_start
+        invariant pc >= pc_loop + 1 && pc <= lm.latch_start
+    {
+        let ins = code[pc]
+        if (ins.op == OP_LOCAL_SET || ins.op == OP_LOCAL_TEE) && (ins.imm_a.as(Int)) == lm.iv_local {
+            return nope
+        }
+        pc += 1
+    }
+
+    var ptr_ivs = k2_gd_discover_ptr_ivs(
+        code, pc_loop, lm.latch_start, lm.iv_local, lm.step, lm.cmp_kind, local_tys, ssa, bid
+    )
+    var base_ivs List[K2GuardBaseIv] = []
+    var direct_addrs List[K2GuardDirectAddr] = []
+    var gc_arrs List[K2GuardGcArr] = []
+    var mem_acc_cnt = 0
+    var gc_acc_cnt = 0
+    var rmw_cnt = 0
+    var all_mem_ok = true
+    var all_gc_ok = true
+
+    let nloc = local_tys.len()
+    var end_live = List.filled(nloc, false)
+    let ephis = ssa.collect_blk_end_phi_locals(bid, nloc, pc_end)
+    var ei = 0
+    while ei < ephis.len()
+        invariant ei >= 0 && ei <= ephis.len() && end_live.len() == nloc
+    {
+        let el = ephis[ei]
+        if el >= 0 && el < nloc { end_live[el] = true }
+        ei += 1
+    }
+
+    var alocs List[K2AbsVal] = []
+    var li = 0
+    while li < nloc
+        invariant li >= 0 && li <= nloc && alocs.len() == li
+    {
+        let pslot = k2_gd_find_ptr_slot(ptr_ivs, li)
+        if pslot >= 0 {
+            alocs.push(K2AbsVal { kind = K2AbsKind.PtrIv, loc = pslot })
+        } else if li == lm.iv_local {
+            alocs.push(K2AbsVal { kind = K2AbsKind.Iv, loc = li })
+        } else if !ssa.blk_modifies_local(bid, li) {
+            if local_tys[li] == ksdk.K_TY_I32 {
+                alocs.push(K2AbsVal { kind = K2AbsKind.InvLoc, loc = li })
+            } else if local_tys[li] == ksdk.K_TY_I64 {
+                alocs.push(K2AbsVal { kind = K2AbsKind.GcArr, loc = li })
+            } else {
+                alocs.push(K2AbsVal {})
+            }
+        } else {
+            alocs.push(K2AbsVal {})
+        }
+        li += 1
+    }
+
+    var astk List[K2AbsVal] = []
+    var last_load_kind = K2AbsKind.Unknown
+    var last_load_loc = -1
+    var last_load_coff = -1
+    pc = pc_loop + 1
+    while pc < lm.latch_start
+        invariant pc >= pc_loop + 1 && pc <= lm.latch_start && alocs.len() == nloc && end_live.len() == nloc
+    {
+        let ins = code[pc]
+        let op = ins.op
+        let mw = k2_gd_mem_access_width(op)
+        if op == OP_LOCAL_GET {
+            let l = ins.imm_a.as(Int)
+            astk.push(if l >= 0 && l < nloc { alocs[l] } else { K2AbsVal {} })
+        } else if op == OP_LOCAL_SET || op == OP_LOCAL_TEE {
+            let v = if op == OP_LOCAL_SET {
+                k2_abs_pop(astk)
+            } else if astk.len() > 0 {
+                astk[astk.len() - 1]
+            } else {
+                K2AbsVal {}
+            }
+            let l = ins.imm_a.as(Int)
+            if l >= 0 && l < nloc {
+                let pslot = k2_gd_find_ptr_slot(ptr_ivs, l)
+                if pslot < 0 {
+                    alocs[l] = v
+                    // If a non-self live-out local receives a derived pointer value, keep the source ptr IV's 32-bit scalar phi!
+                    if end_live[l] { k2_gd_mark_ptr_scalar(v, ptr_ivs) }
+                }
+            }
+        } else if op == OP_I32_CONST {
+            astk.push(K2AbsVal { kind = K2AbsKind.Const, const_u64 = (ins.imm_a.wrapping_as(UInt64)) & 0xFFFFFFFFu64 })
+        } else if op.match(OP_I64_CONST | OP_F32_CONST | OP_F64_CONST | OP_GLOBAL_GET | OP_MEMORY_SIZE |
+            OP_TABLE_SIZE) {
+            astk.push(K2AbsVal {})
+        } else if op == OP_DROP {
+            discard k2_abs_pop(astk)
+        } else if op == OP_SELECT || op == OP_SELECT_T {
+            let sc = k2_abs_pop(astk); let sf = k2_abs_pop(astk); let st = k2_abs_pop(astk)
+            k2_gd_mark_ptr_scalar(sc, ptr_ivs); k2_gd_mark_ptr_scalar(sf, ptr_ivs); k2_gd_mark_ptr_scalar(st, ptr_ivs)
+            astk.push(K2AbsVal {})
+        } else if op == OP_I32_ADD {
+            let b = k2_abs_pop(astk); let a = k2_abs_pop(astk)
+            let res = k2_gd_abs_add(a, b, ptr_ivs)
+            if res.kind == K2AbsKind.Unknown {
+                k2_gd_mark_ptr_scalar(a, ptr_ivs); k2_gd_mark_ptr_scalar(b, ptr_ivs)
+            }
+            astk.push(res)
+        } else if op == OP_I32_SHL || op == OP_I32_MUL {
+            let b = k2_abs_pop(astk); let a = k2_abs_pop(astk)
+            let a_iv = (a.kind == K2AbsKind.Iv && a.shift == 0 && a.c_off == 0)
+                || (a.kind == K2AbsKind.PtrIv && a.loc >= 0 && a.loc < ptr_ivs.len() && ptr_ivs[a.loc].is_iv_counter && a.inv_off < 0 && a.c_off == 0)
+            let b_iv = (b.kind == K2AbsKind.Iv && b.shift == 0 && b.c_off == 0)
+                || (b.kind == K2AbsKind.PtrIv && b.loc >= 0 && b.loc < ptr_ivs.len() && ptr_ivs[b.loc].is_iv_counter && b.inv_off < 0 && b.c_off == 0)
+            var sh = 0
+            if op == OP_I32_SHL && a_iv && b.kind == K2AbsKind.Const {
+                let s = (b.const_u64 & 31u64).as(Int)
+                if s >= 1 && s <= 3 { sh = s }
+            } else if op == OP_I32_MUL && a_iv && b.kind == K2AbsKind.Const {
+                sh = k2_pow2_shift_1_3(b.const_u64)
+            } else if op == OP_I32_MUL && b_iv && a.kind == K2AbsKind.Const {
+                sh = k2_pow2_shift_1_3(a.const_u64)
+            }
+            if sh > 0 {
+                astk.push(K2AbsVal { kind = K2AbsKind.Iv, loc = lm.iv_local, shift = sh, c_off = 0 })
+            } else {
+                k2_gd_mark_ptr_scalar(a, ptr_ivs); k2_gd_mark_ptr_scalar(b, ptr_ivs)
+                astk.push(K2AbsVal {})
+            }
+        } else if mw > 0 {
+            if (((ins.imm_b >> 8) & 0xFFFFFFFFi64).as(Int)) != 0 {
+                all_mem_ok = false
+                break
+            }
+            let moff = ins.imm_a.as(Int)
+            let is_st = k2_gd_is_mem_store(op)
+            if is_st { k2_gd_mark_ptr_scalar(k2_abs_pop(astk), ptr_ivs) }
+            let addr = k2_abs_pop(astk)
+            if !k2_gd_record_mem_addr(
+                addr, moff, mw, lm.iv_local, lm.step, lm.cmp_kind, ptr_ivs, base_ivs, direct_addrs
+            ) {
+                all_mem_ok = false
+                break
+            }
+            mem_acc_cnt += 1
+            if is_st {
+                if addr.kind != K2AbsKind.Unknown && addr.kind == last_load_kind
+                    && addr.loc == last_load_loc && addr.c_off == last_load_coff
+                {
+                    rmw_cnt += 1
+                }
+            } else {
+                last_load_kind = addr.kind
+                last_load_loc = addr.loc
+                last_load_coff = addr.c_off
+                let op_i = op.as(Int)
+                let sub = op_i - (OP_BASE_FD.as(Int))
+                if op_i >= (OP_BASE_FD.as(Int)) && sub >= 84 && sub <= 87 {
+                    discard k2_abs_pop(astk)
+                }
+                astk.push(K2AbsVal {})
+            }
+        } else if op.match(OP_ARRAY_GET | OP_ARRAY_GET_S | OP_ARRAY_GET_U | OP_ARRAY_SET) {
+            if op == OP_ARRAY_SET { k2_gd_mark_ptr_scalar(k2_abs_pop(astk), ptr_ivs) }
+            let idx_a = k2_abs_pop(astk)
+            let arr_a = k2_abs_pop(astk)
+            let idx_ok = (idx_a.kind == K2AbsKind.Iv && idx_a.loc == lm.iv_local && idx_a.shift == 0 && idx_a.c_off <= 256)
+                || (idx_a.kind == K2AbsKind.PtrIv && idx_a.loc >= 0 && idx_a.loc < ptr_ivs.len()
+                && ptr_ivs[idx_a.loc].is_iv_counter && idx_a.inv_off < 0 && idx_a.c_off <= 256)
+            if arr_a.kind == K2AbsKind.GcArr && arr_a.loc >= 0 && idx_ok {
+                var found_g = false
+                var gi = 0
+                while gi < gc_arrs.len()
+                    invariant gi >= 0 && gi <= gc_arrs.len()
+                {
+                    if gc_arrs[gi].arr_local == arr_a.loc {
+                        if idx_a.c_off > gc_arrs[gi].max_c_off { gc_arrs[gi].max_c_off = idx_a.c_off }
+                        gc_arrs[gi].acc_uses = gc_arrs[gi].acc_uses + 1
+                        found_g = true
+                        break
+                    }
+                    gi += 1
+                }
+                if !found_g {
+                    if gc_arrs.len() < GC_ARR_SLOT_CAP {
+                        gc_arrs.push(K2GuardGcArr { arr_local = arr_a.loc, max_c_off = idx_a.c_off, acc_uses = 1 })
+                    } else {
+                        all_gc_ok = false
+                    }
+                }
+                gc_acc_cnt += 1
+            } else {
+                all_gc_ok = false
+            }
+            if op != OP_ARRAY_SET { astk.push(K2AbsVal {}) }
+        } else {
+            let (npop, npush) = k2_gd_generic_stack_arity(op)
+            if npop < 0 || npush < 0 {
+                all_mem_ok = false
+                all_gc_ok = false
+                break
+            }
+            var pk = 0
+            while pk < npop
+                invariant pk >= 0 && pk <= npop
+            {
+                k2_gd_mark_ptr_scalar(k2_abs_pop(astk), ptr_ivs)
+                pk += 1
+            }
+            var ps = 0
+            while ps < npush
+                invariant ps >= 0 && ps <= npush
+            {
+                astk.push(K2AbsVal {})
+                ps += 1
+            }
+        }
+        pc += 1
+    }
+
+    var active_ptrs List[K2GuardPtrIv] = []
+    var pi = 0
+    while pi < ptr_ivs.len()
+        invariant pi >= 0 && pi <= ptr_ivs.len()
+    {
+        if ptr_ivs[pi].mem_uses > 0 { active_ptrs.push(ptr_ivs[pi]) }
+        pi += 1
+    }
+
+    let mem_elig = has_any_mem && all_mem_ok && mem_acc_cnt > 0
+        && (active_ptrs.len() > 0 || base_ivs.len() > 0)
+    let gc_elig = has_any_gc_arr && all_gc_ok && gc_arrs.len() > 0 && gc_acc_cnt > 0
+    if !mem_elig && !gc_elig { return nope }
+
+    // Profitability cost model:
+    //   - WasmGC array loops (`gc_elig`): always profitable (eliminates 2-4 software checks/iter).
+    //   - Compact counted linear-memory loops (`body_ops <= 32`, `clen <= 600`, no runtime stride,
+    //     no non-mem traps, forward counter): 4-way unrolled native-pointer-IV fast loop (`unroll4`).
+    //   - Larger 1x linear-memory loops: only when `clen <= 600`, forward counter, constant stride,
+    //     and folding >= 2 constant offsets or a scaled `base + (iv << sh)` addressing mode (avoids
+    //     bloating huge already-unrolled functions like CoreMark's 1,490-op `core_bench_matrix`).
+    var has_runtime_stride = false
+    var folded_off_score = 0
+    pi = 0
+    while pi < active_ptrs.len()
+        invariant pi >= 0 && pi <= active_ptrs.len() && folded_off_score >= 0
+    {
+        if active_ptrs[pi].stride_local >= 0 { has_runtime_stride = true }
+        if active_ptrs[pi].max_c_off > 0 && folded_off_score < 1000 { folded_off_score += 2 }
+        pi += 1
+    }
+    var has_scaled_biv = false
+    var bi_p = 0
+    while bi_p < base_ivs.len()
+        invariant bi_p >= 0 && bi_p <= base_ivs.len() && folded_off_score >= 0
+    {
+        if base_ivs[bi_p].shift > 0 { has_scaled_biv = true }
+        if base_ivs[bi_p].max_c_off > 0 && folded_off_score < 1000 { folded_off_score += 1 }
+        bi_p += 1
+    }
+    let can_u4 = mem_elig && !gc_elig && !has_nonmem_trap && !has_runtime_stride
+        && lm.cmp_kind != K2GdCmpKind.Countdown && body_ops <= 32 && clen <= 600 && astk.len() == 0
+    let mem_1x_ok = mem_elig && !has_runtime_stride && lm.cmp_kind != K2GdCmpKind.Countdown
+        && clen <= 600 && body_ops <= 64 && (has_scaled_biv || folded_off_score >= 2 || has_simd_mem)
+    let mem_profitable = can_u4 || mem_1x_ok
+    if !mem_profitable && !gc_elig { return nope }
+    let eff_mem = mem_elig && mem_profitable
+    K2GuardLoopPlan {
+        eligible = true,
+        kind_mem = eff_mem,
+        kind_gc = gc_elig,
+        kind_call_ind = false,
+        unroll4_simd = can_u4,
+        pc_loop = pc_loop,
+        pc_end = pc_end,
+        latch_start_pc = lm.latch_start,
+        latch_pc = latch_pc,
+        iv_local = lm.iv_local,
+        cmp_kind = lm.cmp_kind,
+        step = lm.step,
+        lim_is_const = lm.lim_is_const,
+        lim_const = lm.lim_const,
+        lim_local = lm.lim_local,
+        ptr_ivs = if eff_mem { active_ptrs } else { [] },
+        base_ivs = if eff_mem { base_ivs } else { [] },
+        direct_addrs = if eff_mem { direct_addrs } else { [] },
+        gc_arrs = gc_arrs,
+        mem_access_count = if eff_mem { mem_acc_cnt } else { 0 },
+        gc_access_count = gc_acc_cnt,
+        rmw_fusion_count = if eff_mem { rmw_cnt } else { 0 },
+        has_simd_mem = has_simd_mem,
+    }
+}
